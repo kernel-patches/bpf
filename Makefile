@@ -1374,6 +1374,7 @@ PHONY += vmlinux
 #  vmlinux: private export LDFLAGS_vmlinux := $(LDFLAGS_vmlinux)
 vmlinux: private _LDFLAGS_vmlinux := $(LDFLAGS_vmlinux)
 vmlinux: export LDFLAGS_vmlinux = $(_LDFLAGS_vmlinux)
+vmlinux: export BPFTOOL := $(BPFTOOL)
 vmlinux: vmlinux.o $(KBUILD_LDS) modpost
 	$(Q)$(MAKE) -f $(srctree)/scripts/Makefile.vmlinux
 
@@ -1615,6 +1616,10 @@ ifneq ($(wildcard $(resolve_btfids_O)),)
 	$(Q)$(MAKE) -sC $(srctree)/tools/bpf/resolve_btfids O=$(resolve_btfids_O) clean
 endif
 
+ifdef CONFIG_VMLINUX_H
+vmlinux: bpftool
+endif
+
 PHONY += bpftool bpftool_clean
 
 bpftool_O = $(abspath $(objtree))/tools/bpf/bpftool
@@ -1786,7 +1791,7 @@ CLEAN_FILES += vmlinux.symvers modules-only.symvers \
 	       vmlinux.BTF.inline \
 	       vmlinux.thinlto-index builtin.order \
 	       compile_commands.json rust/test \
-	       rust-project.json .vmlinux.objs .vmlinux.export.c \
+	       rust-project.json .vmlinux.objs .vmlinux.export.c vmlinux.h \
 	       .builtin-dtbs-list .builtin-dtbs.S sbom-*.spdx.json
 
 # Directories & files removed with 'make mrproper'
