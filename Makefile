@@ -556,6 +556,7 @@ CLIPPY_DRIVER	= clippy-driver
 BINDGEN		= bindgen
 PAHOLE		= pahole
 RESOLVE_BTFIDS	= $(objtree)/tools/bpf/resolve_btfids/resolve_btfids
+BPFTOOL		= $(objtree)/tools/bpf/bpftool/bootstrap/bpftool
 LEX		= flex
 YACC		= bison
 AWK		= awk
@@ -1614,6 +1615,19 @@ ifneq ($(wildcard $(resolve_btfids_O)),)
 	$(Q)$(MAKE) -sC $(srctree)/tools/bpf/resolve_btfids O=$(resolve_btfids_O) clean
 endif
 
+PHONY += bpftool bpftool_clean
+
+bpftool_O = $(abspath $(objtree))/tools/bpf/bpftool
+
+bpftool_clean:
+ifneq ($(wildcard $(bpftool_O)),)
+	$(Q)$(MAKE) -sC $(abs_srctree)/tools/bpf/bpftool O=$(bpftool_O) srctree=$(abs_srctree) clean
+endif
+
+bpftool: FORCE
+	$(Q)mkdir -p $(bpftool_O)
+	$(Q)$(MAKE) -C $(abs_srctree)/tools/bpf/bpftool O=$(bpftool_O) srctree=$(abs_srctree) bootstrap
+
 PHONY += objtool_clean objtool_mrproper
 
 objtool_O = $(abspath $(objtree))/tools/objtool
@@ -1799,7 +1813,7 @@ vmlinuxclean:
 	$(Q)$(CONFIG_SHELL) $(srctree)/scripts/link-vmlinux.sh clean
 	$(Q)$(if $(ARCH_POSTLINK), $(MAKE) -f $(ARCH_POSTLINK) clean)
 
-clean: archclean vmlinuxclean resolve_btfids_clean objtool_clean bootconfig_clean
+clean: archclean vmlinuxclean resolve_btfids_clean bpftool_clean objtool_clean bootconfig_clean
 
 # mrproper - Delete all generated files, including .config
 #
