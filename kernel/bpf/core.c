@@ -3003,6 +3003,7 @@ static void bpf_map_owner_init(struct bpf_map_owner *owner, const struct bpf_pro
 	owner->jited = fp->jited;
 	owner->xdp_has_frags = aux->xdp_has_frags;
 	owner->sleepable = fp->sleepable;
+	owner->kprobe_write_ctx = aux->kprobe_write_ctx;
 	owner->expected_attach_type = attach_type;
 	owner->attach_func_proto = aux->attach_func_proto;
 	owner->st_ops = aux->st_ops;
@@ -3025,6 +3026,7 @@ static bool bpf_map_owner_matches(const struct bpf_map *map, const struct bpf_pr
 	    owner->jited != fp->jited ||
 	    owner->xdp_has_frags != aux->xdp_has_frags ||
 	    owner->sleepable != fp->sleepable ||
+	    owner->kprobe_write_ctx != aux->kprobe_write_ctx ||
 	    owner->st_ops != aux->st_ops ||
 	    owner->hook_key != hook_key)
 		return false;
