@@ -17,6 +17,7 @@
 #include "tailcall_callback.skel.h"
 #include "tailcall_bpf2bpf2.skel.h"
 #include "tailcall_bpf2bpf_fexit.skel.h"
+#include "tailcall_map_compatible.skel.h"
 
 /* test_tailcall_1 checks basic functionality by patching multiple locations
  * in a single program for a single tail call slot with nop->jmp, jmp->nop
@@ -2065,6 +2066,40 @@ out:
 	tailcall_large_stack__destroy(skel);
 }
 
+static void test_map_compatible_kprobe_write_ctx(void)
+{
+	struct tailcall_map_compatible *skel;
+	int err, map_fd, prog_fd, key = 0;
+
+	skel = tailcall_map_compatible__open();
+	if (!ASSERT_OK_PTR(skel, "tailcall_map_compatible__open"))
+		return;
+
+	bpf_program__set_autoload(skel->progs.kprobe_no_write, true);
+	bpf_program__set_autoload(skel->progs.kprobe_write, true);
+
+	err = tailcall_map_compatible__load(skel);
+	/* Some architectures do not allow writes to pt_regs. */
+	if (err == -EACCES) {
+		test__skip();
+		goto out;
+	}
+	if (!ASSERT_OK(err, "tailcall_map_compatible__load"))
+		goto out;
+
+	map_fd = bpf_map__fd(skel->maps.prog_array_1);
+	prog_fd = bpf_program__fd(skel->progs.kprobe_write);
+	err = bpf_map_update_elem(map_fd, &key, &prog_fd, BPF_ANY);
+	ASSERT_EQ(err, -EINVAL, "bpf_map_update_elem 1");
+
+	map_fd = bpf_map__fd(skel->maps.prog_array_2);
+	prog_fd = bpf_program__fd(skel->progs.kprobe_no_write);
+	err = bpf_map_update_elem(map_fd, &key, &prog_fd, BPF_ANY);
+	ASSERT_EQ(err, -EINVAL, "bpf_map_update_elem 2");
+out:
+	tailcall_map_compatible__destroy(skel);
+}
+
 void test_tailcalls(void)
 {
 	if (test__start_subtest("tailcall_1"))
@@ -2138,4 +2173,6 @@ void test_tailcalls(void)
 		test_tailcall_bpf2bpf_fexit_links();
 	if (test__start_subtest("tailcall_large_stack"))
 		test_tailcall_large_stack();
+	if (test__start_subtest("map_compatible/kprobe_write_ctx"))
+		test_map_compatible_kprobe_write_ctx();
 }
