@@ -3008,6 +3008,7 @@ static void bpf_map_owner_init(struct bpf_map_owner *owner, const struct bpf_pro
 	owner->attach_func_proto = aux->attach_func_proto;
 	owner->st_ops = aux->st_ops;
 	owner->hook_key = hook_key;
+	owner->max_ctx_offset = aux->max_ctx_offset;
 	for_each_cgroup_storage_type(i)
 		owner->storage_cookie[i] = aux->cgroup_storage[i] ?
 			aux->cgroup_storage[i]->cookie : 0;
@@ -3033,6 +3034,14 @@ static bool bpf_map_owner_matches(const struct bpf_map *map, const struct bpf_pr
 
 	if (map->map_type == BPF_MAP_TYPE_PROG_ARRAY &&
 	    owner->expected_attach_type != attach_type)
+		return false;
+
+	/* Tracepoint context size depends on the event selected at attach time. */
+	if (map->map_type == BPF_MAP_TYPE_PROG_ARRAY &&
+	    (prog_type == BPF_PROG_TYPE_TRACEPOINT ||
+	     prog_type == BPF_PROG_TYPE_RAW_TRACEPOINT ||
+	     prog_type == BPF_PROG_TYPE_RAW_TRACEPOINT_WRITABLE) &&
+	    owner->max_ctx_offset != aux->max_ctx_offset)
 		return false;
 
 	for_each_cgroup_storage_type(i) {
