@@ -32,3 +32,21 @@ int kprobe_write(struct pt_regs *regs)
 	bpf_tail_call_static(regs, &prog_array_write, 0);
 	return 0;
 }
+
+u64 data;
+
+SEC("?tp/raw_syscalls/sys_enter")
+int tp_sys_enter(struct trace_event_raw_sys_enter *ctx)
+{
+	data = ctx->args[1];
+	bpf_tail_call_static(ctx, &prog_array_no_write, 0);
+	return 0;
+}
+
+SEC("?tp/raw_syscalls/sys_exit")
+int tp_sys_exit(struct trace_event_raw_sys_exit *ctx)
+{
+	data = ctx->ret;
+	bpf_tail_call_static(ctx, &prog_array_write, 0);
+	return 0;
+}

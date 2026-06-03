@@ -2100,6 +2100,35 @@ out:
 	tailcall_map_compatible__destroy(skel);
 }
 
+static void test_map_compatible_max_ctx_offset(void)
+{
+	struct tailcall_map_compatible *skel;
+	int err, map_fd, prog_fd, key = 0;
+
+	skel = tailcall_map_compatible__open();
+	if (!ASSERT_OK_PTR(skel, "tailcall_map_compatible__open"))
+		return;
+
+	bpf_program__set_autoload(skel->progs.tp_sys_enter, true);
+	bpf_program__set_autoload(skel->progs.tp_sys_exit, true);
+
+	err = tailcall_map_compatible__load(skel);
+	if (!ASSERT_OK(err, "tailcall_map_compatible__load"))
+		goto out;
+
+	map_fd = bpf_map__fd(skel->maps.prog_array_no_write);
+	prog_fd = bpf_program__fd(skel->progs.tp_sys_exit);
+	err = bpf_map_update_elem(map_fd, &key, &prog_fd, BPF_ANY);
+	ASSERT_EQ(err, -EINVAL, "sys_enter to sys_exit");
+
+	map_fd = bpf_map__fd(skel->maps.prog_array_write);
+	prog_fd = bpf_program__fd(skel->progs.tp_sys_enter);
+	err = bpf_map_update_elem(map_fd, &key, &prog_fd, BPF_ANY);
+	ASSERT_EQ(err, -EINVAL, "sys_exit to sys_enter");
+out:
+	tailcall_map_compatible__destroy(skel);
+}
+
 void test_tailcalls(void)
 {
 	if (test__start_subtest("tailcall_1"))
@@ -2175,4 +2204,6 @@ void test_tailcalls(void)
 		test_tailcall_large_stack();
 	if (test__start_subtest("map_compatible/kprobe_write_ctx"))
 		test_map_compatible_kprobe_write_ctx();
+	if (test__start_subtest("map_compatible/max_ctx_offset"))
+		test_map_compatible_max_ctx_offset();
 }
