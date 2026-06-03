@@ -302,6 +302,7 @@ struct bpf_map_owner {
 	const struct bpf_struct_ops *st_ops;
 	enum bpf_attach_type expected_attach_type;
 	u64 hook_key;
+	u32 max_ctx_offset;
 };
 
 struct bpf_map {
