@@ -864,6 +864,7 @@ enum skb_tstamp_type {
  *	@napi_id: id of the NAPI struct this skb came from
  *	@sender_cpu: (aka @napi_id) source CPU in XPS
  *	@alloc_cpu: CPU which did the skb allocation.
+ *	@traced: tag for gated life-cycle tracepoints
  *	@secmark: security marking
  *	@mark: Generic packet mark
  *	@reserved_tailroom: (aka @mark) number of bytes of free space available
@@ -1094,6 +1095,7 @@ struct sk_buff {
 	); /* end headers group */
 
 	u16			alloc_cpu;
+	__u8			traced:1;
 
 	/* These elements must be at the end, see alloc_skb() for details.  */
 	sk_buff_data_t		tail;

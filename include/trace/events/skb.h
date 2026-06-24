@@ -92,6 +92,34 @@ TRACE_EVENT(skb_copy_datagram_iovec,
 	TP_printk("skbaddr=%p len=%d", __entry->skbaddr, __entry->len)
 );
 
+/*
+ * Gated lifecycle tracepoint. It fires when an SKB is dropped or consumed, or
+ * when its shell is reused. It can fire before the shell is destroyed and more
+ * than once for the same shell.
+ */
+
+TRACE_EVENT_CONDITION(skb_release,
+
+	TP_PROTO(struct sk_buff *skb, void *location),
+
+	TP_ARGS(skb, location),
+
+	TP_CONDITION(skb->traced),
+
+	TP_STRUCT__entry(
+		__field(void *,	skbaddr)
+		__field(void *,	location)
+	),
+
+	TP_fast_assign(
+		__entry->skbaddr = skb;
+		__entry->location = location;
+	),
+
+	TP_printk("skbaddr=%p location=%pS",
+		  __entry->skbaddr, __entry->location)
+);
+
 #endif /* _TRACE_SKB_H */
 
 /* This part must be outside protection */
