@@ -4958,6 +4958,7 @@ int snd_usb_mixer_apply_create_quirk(struct usb_mixer_interface *mixer)
 		err = snd_evo_controls_create(mixer);
 		break;
 
+	case USB_ID(0x152a, 0x8756): /* Topping E2x2 OTG */
 	case USB_ID(0x152a, 0x875c): /* Topping M62 */
 		err = snd_topping_init(mixer);
 		break;
