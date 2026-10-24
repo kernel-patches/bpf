@@ -3918,11 +3918,10 @@ static struct inode *f2fs_nfs_get_inode(struct super_block *sb,
 		return ERR_PTR(-ESTALE);
 
 	/*
-	 * f2fs_iget isn't quite right if the inode is currently unallocated!
-	 * However f2fs_iget currently does appropriate checks to handle stale
-	 * inodes so everything is OK.
+	 * A deleted inode's nid can be reused for a non-inode node.  Treat such
+	 * reuse as a stale file handle instead of filesystem corruption.
 	 */
-	inode = f2fs_iget(sb, ino);
+	inode = f2fs_iget_handle(sb, ino);
 	if (IS_ERR(inode))
 		return ERR_CAST(inode);
 	if (unlikely(generation && inode->i_generation != generation)) {

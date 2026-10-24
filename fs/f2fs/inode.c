@@ -422,7 +422,7 @@ static void init_idisk_time(struct inode *inode)
 	fi->i_disk_time[2] = inode_get_mtime(inode);
 }
 
-static int do_read_inode(struct inode *inode)
+static int do_read_inode(struct inode *inode, bool from_handle)
 {
 	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
 	struct f2fs_inode_info *fi = F2FS_I(inode);
@@ -434,9 +434,17 @@ static int do_read_inode(struct inode *inode)
 	if (f2fs_check_nid_range(sbi, inode->i_ino))
 		return -EINVAL;
 
-	node_entry = f2fs_get_inode_cache(sbi, inode->i_ino);
+	if (from_handle)
+		node_entry = f2fs_get_node_cache(sbi, inode->i_ino,
+						 NODE_TYPE_REGULAR);
+	else
+		node_entry = f2fs_get_inode_cache(sbi, inode->i_ino);
 	if (IS_ERR(node_entry))
 		return PTR_ERR(node_entry);
+	if (from_handle && !IS_INODE(sbi, node_entry)) {
+		f2fs_put_cache(node_entry, true);
+		return -ESTALE;
+	}
 
 	ri = F2FS_INODE(node_entry);
 
@@ -574,7 +582,8 @@ static int do_read_inode(struct inode *inode)
 	return 0;
 }
 
-struct inode *f2fs_iget(struct super_block *sb, unsigned long ino)
+static struct inode *__f2fs_iget(struct super_block *sb, unsigned long ino,
+				 bool from_handle)
 {
 	struct f2fs_sb_info *sbi = F2FS_SB(sb);
 	struct inode *inode;
@@ -589,7 +598,7 @@ struct inode *f2fs_iget(struct super_block *sb, unsigned long ino)
 		return inode;
 	}
 
-	ret = do_read_inode(inode);
+	ret = do_read_inode(inode, from_handle);
 	if (ret)
 		goto bad_inode;
 
@@ -633,6 +642,16 @@ bad_inode:
 	iget_failed(inode);
 	trace_f2fs_iget_exit(inode, ret);
 	return ERR_PTR(ret);
+}
+
+struct inode *f2fs_iget(struct super_block *sb, unsigned long ino)
+{
+	return __f2fs_iget(sb, ino, false);
+}
+
+struct inode *f2fs_iget_handle(struct super_block *sb, unsigned long ino)
+{
+	return __f2fs_iget(sb, ino, true);
 }
 
 struct inode *f2fs_iget_retry(struct super_block *sb, unsigned long ino)
