@@ -74,6 +74,8 @@ struct tg_color;
 struct output_pixel_processor;
 struct mpcc_blnd_cfg;
 struct rmcm;
+struct dc_transfer_func;
+struct dc_3dlut;
 
 struct hwseq_private_funcs {
 
@@ -193,16 +195,15 @@ struct hwseq_private_funcs {
 	bool (*wait_for_blank_complete)(struct output_pixel_processor *opp);
 	void (*dccg_init)(struct dce_hwseq *hws);
 	bool (*set_blend_lut)(struct dpp *dpp,
-			struct dc_plane_state *plane_state);
+			const struct dc_transfer_func *blend_func);
 	bool (*set_shaper_3dlut)(struct dpp *dpp,
-			struct dc_plane_state *plane_state);
-	bool (*set_mcm_luts)(struct dc *dc, struct dpp *dpp, struct hubp *hubp,
-			struct hubp *primary_hubp, struct mpc *mpc, int mpcc_id,
-			struct dc_stream_state *stream,
-			struct dc_plane_state *plane_state);
-	bool (*set_rmcm_luts)(struct set_input_transfer_func_params *params);
+			const struct dc_transfer_func *shaper_func,
+			const struct dc_3dlut *lut3d_func);
+	bool (*set_mcm_luts)(const struct set_mcm_luts_params *params);
+	bool (*set_rmcm_luts)(const struct set_rmcm_luts_params *params);
 	void (*disable_mcm_luts)(struct mpc *mpc, int mpcc_id);
-	void (*disable_rmcm_luts)(struct dc *dc, struct rmcm *rmcm, struct hubp *hubp, int mpcc_id);
+	void (*disable_rmcm_luts)(struct rmcm **rmcm_pool, int rmcm_count,
+			struct rmcm *rmcm, struct hubp *hubp, int mpcc_id);
 	void (*PLAT_58856_wa)(struct dc_state *context,
 			struct pipe_ctx *pipe_ctx);
 	void (*setup_hpo_hw_control)(const struct dce_hwseq *hws, bool enable);

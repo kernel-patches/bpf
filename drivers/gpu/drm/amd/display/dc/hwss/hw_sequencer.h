@@ -101,16 +101,58 @@ struct update_plane_addr_params {
 };
 
 struct set_input_transfer_func_params {
-	struct dc *dc;
+	struct dce_hwseq *hws;
 	struct dpp *dpp;
 	struct hubp *hubp;
 	struct hubp *primary_hubp;
 	struct mpc *mpc;
 	struct rmcm *rmcm;
+	/* Borrowed res_pool->rmcm array, valid for the driver lifetime */
+	struct rmcm **rmcm_pool;
+	int rmcm_count;
 	int mpcc_id;
-	struct dc_stream_state *stream;
 	struct input_pixel_processor *ipp;
-	struct dc_plane_state *plane_state;
+	enum surface_pixel_format format;
+	enum dc_scaling_linearity scaling_linearity;
+	bool always_use_regamma;
+	bool blend_enable;
+	bool shaper_enable;
+	bool lut3d_enable;
+	bool lut3d_dma_enable;
+	bool rmcm_enable;
+	/* Borrowed from the plane state, must stay valid until the step executes */
+	const struct dc_transfer_func *in_transfer_func;
+	const struct dc_gamma *gamma_correction;
+	const struct dc_plane_cm *cm;
+};
+
+/* Arguments of the set_mcm_luts hook, built from set_input_transfer_func_params. */
+struct set_mcm_luts_params {
+	struct dpp *dpp;
+	struct hubp *hubp;
+	struct hubp *primary_hubp;
+	struct mpc *mpc;
+	int mpcc_id;
+	bool blend_enable;
+	bool shaper_enable;
+	bool lut3d_enable;
+	bool lut3d_dma_enable;
+	bool rmcm_enable;
+	const struct dc_plane_cm *cm;
+};
+
+/* Arguments of the set_rmcm_luts hook, built from set_input_transfer_func_params. */
+struct set_rmcm_luts_params {
+	struct dpp *dpp;
+	struct hubp *hubp;
+	struct rmcm *rmcm;
+	struct rmcm **rmcm_pool;
+	int rmcm_count;
+	int mpcc_id;
+	bool shaper_enable;
+	bool lut3d_enable;
+	bool lut3d_dma_enable;
+	const struct dc_plane_cm *cm;
 };
 
 struct program_gamut_remap_params {
@@ -2735,6 +2777,12 @@ void hwss_hubp_wait_for_dcc_meta_prop(struct dc *dc, struct pipe_ctx *top_pipe_t
 
 void hwss_set_input_transfer_func(struct dc *dc, struct pipe_ctx *pipe_ctx);
 
+void hwss_resolve_set_input_transfer_func_params(struct dc *dc,
+		struct pipe_ctx *pipe_ctx,
+		struct set_input_transfer_func_params *params);
+
+void hwss_dpp_set_input_transfer_func(union block_sequence_params *params);
+
 void hwss_add_optc_pipe_control_lock(struct block_sequence_state *seq_state,
 		struct dc *dc, struct pipe_ctx *pipe_ctx, bool lock);
 
@@ -2751,7 +2799,7 @@ void hwss_add_hubp_update_plane_addr(struct block_sequence_state *seq_state,
 		struct dc *dc, struct pipe_ctx *pipe_ctx);
 
 void hwss_add_dpp_set_input_transfer_func(struct block_sequence_state *seq_state,
-		struct dc *dc, struct pipe_ctx *pipe_ctx);
+		const struct set_input_transfer_func_params *params);
 
 void hwss_add_dpp_program_gamut_remap(struct block_sequence_state *seq_state,
 		struct pipe_ctx *pipe_ctx);

@@ -116,6 +116,52 @@ void hwss_dmub_fams2_update_config(union block_sequence_params *params)
 	dc_dmub_srv_fams2_update_config(p->dmub_srv, &p->data);
 }
 
+/*
+ * Resolve everything DPP_SET_INPUT_TRANSFER_FUNC needs from the pipe and plane,
+ * so the hwseq implementation never reads dc, stream or plane state.
+ */
+void hwss_resolve_set_input_transfer_func_params(struct dc *dc,
+		struct pipe_ctx *pipe_ctx,
+		struct set_input_transfer_func_params *params)
+{
+	struct pipe_ctx *primary_dpp_pipe = resource_get_primary_dpp_pipe(pipe_ctx);
+	const struct dc_plane_state *plane_state = pipe_ctx->plane_state;
+
+	*params = (struct set_input_transfer_func_params) {
+		.hws = dc->hwseq,
+		.dpp = pipe_ctx->plane_res.dpp,
+		.hubp = pipe_ctx->plane_res.hubp,
+		.primary_hubp = primary_dpp_pipe ?
+			primary_dpp_pipe->plane_res.hubp : pipe_ctx->plane_res.hubp,
+		.mpc = dc->res_pool->mpc,
+		.rmcm = pipe_ctx->plane_res.rmcm,
+		.mpcc_id = pipe_ctx->plane_res.mpcc_inst,
+		.ipp = pipe_ctx->plane_res.ipp,
+		.always_use_regamma = dc->debug.always_use_regamma,
+	};
+
+	if (dc->res_pool->res_cap) {
+		int rmcm_count = dc->res_pool->res_cap->num_rmcm;
+
+		params->rmcm_pool = dc->res_pool->rmcm;
+		params->rmcm_count = rmcm_count < MAX_RMCM_INST ? rmcm_count : MAX_RMCM_INST;
+	}
+
+	if (!plane_state)
+		return;
+
+	params->format = plane_state->format;
+	params->scaling_linearity = plane_state->scaling_linearity;
+	params->blend_enable = plane_state->cm.flags.bits.blend_enable != 0;
+	params->shaper_enable = plane_state->cm.flags.bits.shaper_enable != 0;
+	params->lut3d_enable = plane_state->cm.flags.bits.lut3d_enable != 0;
+	params->lut3d_dma_enable = plane_state->cm.flags.bits.lut3d_dma_enable != 0;
+	params->rmcm_enable = plane_state->cm.flags.bits.rmcm_enable != 0;
+	params->in_transfer_func = &plane_state->in_transfer_func;
+	params->gamma_correction = &plane_state->gamma_correction;
+	params->cm = &plane_state->cm;
+}
+
 #define MAX_NUM_MCACHE 8
 
 /* used as index in array of black_color_format */
@@ -1541,26 +1587,12 @@ void hwss_build_fast_sequence(struct dc *dc,
 					block_sequence[*num_steps].func = HUBP_ENABLE_3DLUT_FL;
 					(*num_steps)++;
 				}
-				if (hws->funcs.set_input_transfer_func && current_mpc_pipe->plane_state->update_bits.gamma_change) {
-					struct pipe_ctx *primary_dpp_pipe =
-						resource_get_primary_dpp_pipe(current_mpc_pipe);
+				if (current_mpc_pipe->plane_state->update_bits.gamma_change) {
+					struct set_input_transfer_func_params itf_params;
 
-					block_sequence[*num_steps].params.set_input_transfer_func_params =
-						(struct set_input_transfer_func_params) {
-						.dc = dc,
-						.dpp = current_mpc_pipe->plane_res.dpp,
-						.hubp = current_mpc_pipe->plane_res.hubp,
-						.primary_hubp = primary_dpp_pipe ?
-							primary_dpp_pipe->plane_res.hubp : current_mpc_pipe->plane_res.hubp,
-						.ipp = current_mpc_pipe->plane_res.ipp,
-						.mpc = dc->res_pool->mpc,
-						.rmcm = current_mpc_pipe->plane_res.rmcm,
-						.mpcc_id = current_mpc_pipe->plane_res.mpcc_inst,
-						.stream = current_mpc_pipe->stream,
-						.plane_state = current_mpc_pipe->plane_state,
-					};
-					block_sequence[*num_steps].func = DPP_SET_INPUT_TRANSFER_FUNC;
-					(*num_steps)++;
+					hwss_resolve_set_input_transfer_func_params(dc, current_mpc_pipe,
+							&itf_params);
+					hwss_add_dpp_set_input_transfer_func(&seq_state, &itf_params);
 				}
 
 				if (current_mpc_pipe->plane_state->update_bits.hdr_mult) {
@@ -1737,7 +1769,7 @@ void hwss_execute_sequence(struct dc *dc,
 					params->update_plane_addr_params.dcc);
 			break;
 		case DPP_SET_INPUT_TRANSFER_FUNC:
-			hws->funcs.set_input_transfer_func(&params->set_input_transfer_func_params);
+			hwss_dpp_set_input_transfer_func(params);
 			break;
 		case DPP_PROGRAM_GAMUT_REMAP:
 			if (dc->hwss.program_gamut_remap)
@@ -2391,27 +2423,18 @@ void hwss_add_hubp_update_plane_addr(struct block_sequence_state *seq_state,
 /*
  * Helper function to add DPP set input transfer function to block sequence
  */
-void hwss_add_dpp_set_input_transfer_func(struct block_sequence_state *seq_state, struct dc *dc,
-	struct pipe_ctx *pipe_ctx)
+void hwss_add_dpp_set_input_transfer_func(struct block_sequence_state *seq_state,
+		const struct set_input_transfer_func_params *params)
 {
-	if (*seq_state->num_steps < MAX_HWSS_BLOCK_SEQUENCE_SIZE) {
-		struct pipe_ctx *primary_dpp_pipe = resource_get_primary_dpp_pipe(pipe_ctx);
+	if (!seq_state || !seq_state->steps || !seq_state->num_steps || !params || !params->hws ||
+			!params->hws->funcs.set_input_transfer_func)
+		return;
 
-		seq_state->steps[*seq_state->num_steps].params.set_input_transfer_func_params =
-			(struct set_input_transfer_func_params) {
-			.dc = dc,
-			.dpp = pipe_ctx->plane_res.dpp,
-			.hubp = pipe_ctx->plane_res.hubp,
-			.primary_hubp = primary_dpp_pipe ?
-				primary_dpp_pipe->plane_res.hubp : pipe_ctx->plane_res.hubp,
-			.ipp = pipe_ctx->plane_res.ipp,
-			.mpc = dc->res_pool->mpc,
-			.rmcm = pipe_ctx->plane_res.rmcm,
-			.mpcc_id = pipe_ctx->plane_res.mpcc_inst,
-			.plane_state = pipe_ctx->plane_state,
-			.stream = pipe_ctx->stream,
-		};
-		seq_state->steps[*seq_state->num_steps].func = DPP_SET_INPUT_TRANSFER_FUNC;
+	if (*seq_state->num_steps < MAX_HWSS_BLOCK_SEQUENCE_SIZE) {
+		struct block_sequence *step = &seq_state->steps[*seq_state->num_steps];
+
+		step->params.set_input_transfer_func_params = *params;
+		step->func = DPP_SET_INPUT_TRANSFER_FUNC;
 		(*seq_state->num_steps)++;
 	}
 }
@@ -4942,22 +4965,18 @@ void hwss_disable_audio_stream(struct dc *dc, union block_sequence_params *param
 void hwss_set_input_transfer_func(struct dc *dc, struct pipe_ctx *pipe_ctx)
 {
 	if (dc->hwseq->funcs.set_input_transfer_func) {
-		struct pipe_ctx *primary_dpp_pipe = resource_get_primary_dpp_pipe(pipe_ctx);
+		struct set_input_transfer_func_params params;
 
-		dc->hwseq->funcs.set_input_transfer_func(&(struct set_input_transfer_func_params) {
-			.dc = dc,
-			.dpp = pipe_ctx->plane_res.dpp,
-			.hubp = pipe_ctx->plane_res.hubp,
-			.primary_hubp = primary_dpp_pipe ?
-				primary_dpp_pipe->plane_res.hubp : pipe_ctx->plane_res.hubp,
-			.ipp = pipe_ctx->plane_res.ipp,
-			.mpc = dc->res_pool->mpc,
-			.rmcm = pipe_ctx->plane_res.rmcm,
-			.mpcc_id = pipe_ctx->plane_res.mpcc_inst,
-			.plane_state = pipe_ctx->plane_state,
-			.stream = pipe_ctx->stream,
-		});
+		hwss_resolve_set_input_transfer_func_params(dc, pipe_ctx, &params);
+		dc->hwseq->funcs.set_input_transfer_func(&params);
 	}
+}
+
+void hwss_dpp_set_input_transfer_func(union block_sequence_params *params)
+{
+	struct set_input_transfer_func_params *itf_params = &params->set_input_transfer_func_params;
+
+	itf_params->hws->funcs.set_input_transfer_func(itf_params);
 }
 
 void hwss_prepare_bandwidth(struct dc *dc, union block_sequence_params *params)

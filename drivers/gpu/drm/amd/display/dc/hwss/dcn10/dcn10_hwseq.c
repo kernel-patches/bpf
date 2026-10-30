@@ -2119,19 +2119,16 @@ void dcn10_update_plane_addr(const struct dc *dc, struct pipe_ctx *pipe_ctx)
 bool dcn10_set_input_transfer_func(struct set_input_transfer_func_params *params)
 {
 	struct dpp *dpp = params->dpp;
-	struct dc_plane_state *plane_state = params->plane_state;
-	const struct dc_transfer_func *tf = NULL;
+	const struct dc_transfer_func *tf = params->in_transfer_func;
 	bool result = true;
 
-	if (dpp == NULL)
+	if (dpp == NULL || tf == NULL)
 		return false;
 
-	tf = &plane_state->in_transfer_func;
-
-	if (!dpp->ctx->dc->debug.always_use_regamma
-		&& !plane_state->gamma_correction.is_identity
-			&& dce_use_lut(plane_state->format))
-		dpp->funcs->dpp_program_input_lut(dpp, &plane_state->gamma_correction);
+	if (!params->always_use_regamma
+		&& !params->gamma_correction->is_identity
+			&& dce_use_lut(params->format))
+		dpp->funcs->dpp_program_input_lut(dpp, params->gamma_correction);
 
 	if (tf->type == TF_TYPE_PREDEFINED) {
 		switch (tf->tf) {
