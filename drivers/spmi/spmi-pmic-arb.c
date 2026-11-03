@@ -736,7 +736,7 @@ static int periph_interrupt(struct spmi_pmic_arb_bus *bus, u16 apid)
 
 	status = readl_relaxed(pmic_arb->ver_ops->irq_status(bus, apid));
 	while (status) {
-		id = ffs(status) - 1;
+		id = (ffs(status) - 1) & FIELD_MAX(HWIRQ_IRQID_MASK);
 		status &= ~BIT(id);
 		irq = irq_find_mapping(bus->domain,
 				       spec_to_hwirq(sid, per, id, apid));
