@@ -1154,10 +1154,34 @@ struct hubp_mem_program_viewport_params {
 	const struct rect *viewport_c;
 };
 
-struct cursor_lock_params {
-	struct dc *dc;
-	struct pipe_ctx *pipe_ctx;
+struct tg_delay_cursor_until_vupdate_params {
+	struct timing_generator *tg;
+	uint32_t h_total;
+	uint32_t v_total;
+	uint32_t pix_clk_100hz;
+	uint32_t vupdate_start;
+	uint32_t vupdate_end;
+};
+
+struct mpc_cursor_lock_params {
+	struct mpc *mpc;
+	int opp_inst;
 	bool lock;
+};
+
+struct dmub_hw_lock_mgr_cmd_params {
+	struct dc_dmub_srv *dmub_srv;
+	bool lock;
+	union dmub_hw_lock_flags hw_locks;
+	struct dmub_hw_lock_inst_flags inst_flags;
+};
+
+struct cursor_lock_sequence_params {
+	bool delay_until_vupdate;
+	struct tg_delay_cursor_until_vupdate_params delay;
+	bool use_dmub_inbox1;
+	struct dmub_hw_lock_mgr_cmd_params dmub_lock;
+	struct mpc_cursor_lock_params mpc_lock;
 };
 
 struct setup_periodic_interrupt_params {
@@ -1536,7 +1560,9 @@ union block_sequence_params {
 	struct dpp_set_scaler_params dpp_set_scaler_params;
 	struct hubp_mem_program_viewport_params hubp_mem_program_viewport_params;
 	struct abort_cursor_offload_update_params abort_cursor_offload_update_params;
-	struct cursor_lock_params cursor_lock_params;
+	struct tg_delay_cursor_until_vupdate_params tg_delay_cursor_until_vupdate_params;
+	struct mpc_cursor_lock_params mpc_cursor_lock_params;
+	struct dmub_hw_lock_mgr_cmd_params dmub_hw_lock_mgr_cmd_params;
 	struct setup_periodic_interrupt_params setup_periodic_interrupt_params;
 	struct send_cursor_info_to_dmu_params send_cursor_info_to_dmu_params;
 	struct set_cursor_attribute_params set_cursor_attribute_params;
@@ -1774,7 +1800,6 @@ enum block_sequence_func {
 	DPP_SET_SCALER,
 	HUBP_MEM_PROGRAM_VIEWPORT,
 	ABORT_CURSOR_OFFLOAD_UPDATE,
-	HWSS_CURSOR_LOCK,
 	HWSS_BEGIN_CURSOR_OFFLOAD_UPDATE,
 	HWSS_COMMIT_CURSOR_OFFLOAD_UPDATE,
 	HWSS_UPDATE_CURSOR_OFFLOAD_PIPE,
@@ -1903,6 +1928,9 @@ enum block_sequence_func {
 	PMFW_SEND_MESSAGE_AND_WAIT,
 	DMUB_SEND_DMCUB_CMD2,
 	PANEL_CNTL_STORE_BACKLIGHT_LEVEL,
+	TG_DELAY_CURSOR_UNTIL_VUPDATE,
+	MPC_CURSOR_LOCK,
+	DMUB_HW_LOCK_MGR_CMD,
 	/* This must be the last value in this enum, add new ones above */
 	HWSS_BLOCK_SEQUENCE_FUNC_COUNT
 };
@@ -1973,6 +2001,9 @@ struct hw_sequencer_funcs {
 	bool (*build_pipe_control_lock_sequence)(struct dc *dc,
 			struct pipe_ctx *pipe, bool lock,
 			struct pipe_control_lock_params *params);
+	bool (*build_cursor_lock_sequence)(struct dc *dc,
+			struct pipe_ctx *pipe, bool lock,
+			struct cursor_lock_sequence_params *params);
 	void (*tg_lock)(struct tg_lock_params *params);
 	void (*interdependent_update_lock)(struct dc *dc,
 			struct dc_state *context, bool lock);
@@ -2682,7 +2713,11 @@ void hwss_hubp_set_blank(union block_sequence_params *params);
 
 void hwss_phantom_hubp_post_enable(union block_sequence_params *params);
 
-void hwss_cursor_lock(union block_sequence_params *params);
+void hwss_tg_delay_cursor_until_vupdate(union block_sequence_params *params);
+
+void hwss_mpc_cursor_lock(union block_sequence_params *params);
+
+void hwss_dmub_hw_lock_mgr_cmd(union block_sequence_params *params);
 
 void hwss_begin_cursor_offload_update(struct dc *dc, union block_sequence_params *params);
 
@@ -3237,6 +3272,15 @@ void hwss_add_cursor_lock(struct block_sequence_state *seq_state,
 		struct dc *dc,
 		struct pipe_ctx *pipe_ctx,
 		bool lock);
+
+void hwss_add_tg_delay_cursor_until_vupdate(struct block_sequence_state *seq_state,
+		const struct tg_delay_cursor_until_vupdate_params *params);
+
+void hwss_add_mpc_cursor_lock(struct block_sequence_state *seq_state,
+		const struct mpc_cursor_lock_params *params);
+
+void hwss_add_dmub_hw_lock_mgr_cmd(struct block_sequence_state *seq_state,
+		const struct dmub_hw_lock_mgr_cmd_params *params);
 
 void hwss_add_send_update_cursor_info_to_dmu(struct block_sequence_state *seq_state,
 		struct pipe_ctx *pipe_ctx);

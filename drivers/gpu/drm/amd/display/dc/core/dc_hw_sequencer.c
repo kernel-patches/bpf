@@ -1387,20 +1387,10 @@ void hwss_build_fast_sequence(struct dc *dc,
 				if (enable_cursor_offload && dc->hwss.begin_cursor_offload_update) {
 					hwss_add_begin_cursor_offload_update(&seq_state, dc, current_pipe);
 				} else {
-					block_sequence[*num_steps].params.cursor_lock_params.dc = dc;
-					block_sequence[*num_steps].params.cursor_lock_params.pipe_ctx = current_pipe;
-					block_sequence[*num_steps].params.cursor_lock_params.lock = true;
-					block_sequence[*num_steps].func = HWSS_CURSOR_LOCK;
-					(*num_steps)++;
-
-					if (current_pipe->next_odm_pipe) {
-						block_sequence[*num_steps].params.cursor_lock_params.dc = dc;
-						block_sequence[*num_steps].params.cursor_lock_params.pipe_ctx =
-							current_pipe->next_odm_pipe;
-						block_sequence[*num_steps].params.cursor_lock_params.lock = true;
-						block_sequence[*num_steps].func = HWSS_CURSOR_LOCK;
-						(*num_steps)++;
-					}
+					hwss_add_cursor_lock(&seq_state, dc, current_pipe, true);
+					if (current_pipe->next_odm_pipe)
+						hwss_add_cursor_lock(&seq_state, dc,
+								current_pipe->next_odm_pipe, true);
 				}
 			}
 
@@ -1435,20 +1425,10 @@ void hwss_build_fast_sequence(struct dc *dc,
 			if (enable_cursor_offload && dc->hwss.commit_cursor_offload_update) {
 				hwss_add_commit_cursor_offload_update(&seq_state, dc, cursor_pipe_to_program);
 			} else {
-				block_sequence[*num_steps].params.cursor_lock_params.dc = dc;
-				block_sequence[*num_steps].params.cursor_lock_params.pipe_ctx = cursor_pipe_to_program;
-				block_sequence[*num_steps].params.cursor_lock_params.lock = false;
-				block_sequence[*num_steps].func = HWSS_CURSOR_LOCK;
-				(*num_steps)++;
-
-				if (cursor_pipe_to_program->next_odm_pipe) {
-					block_sequence[*num_steps].params.cursor_lock_params.dc = dc;
-					block_sequence[*num_steps].params.cursor_lock_params.pipe_ctx =
-						cursor_pipe_to_program->next_odm_pipe;
-					block_sequence[*num_steps].params.cursor_lock_params.lock = false;
-					block_sequence[*num_steps].func = HWSS_CURSOR_LOCK;
-					(*num_steps)++;
-				}
+				hwss_add_cursor_lock(&seq_state, dc, cursor_pipe_to_program, false);
+				if (cursor_pipe_to_program->next_odm_pipe)
+					hwss_add_cursor_lock(&seq_state, dc,
+							cursor_pipe_to_program->next_odm_pipe, false);
 			}
 		}
 	}
@@ -1477,11 +1457,7 @@ void hwss_build_fast_sequence(struct dc *dc,
 				if (enable_cursor_offload && dc->hwss.begin_cursor_offload_update) {
 					hwss_add_begin_cursor_offload_update(&seq_state, dc, current_pipe);
 				} else {
-					block_sequence[*num_steps].params.cursor_lock_params.dc = dc;
-					block_sequence[*num_steps].params.cursor_lock_params.pipe_ctx = current_pipe;
-					block_sequence[*num_steps].params.cursor_lock_params.lock = true;
-					block_sequence[*num_steps].func = HWSS_CURSOR_LOCK;
-					(*num_steps)++;
+					hwss_add_cursor_lock(&seq_state, dc, current_pipe, true);
 				}
 			}
 
@@ -1510,11 +1486,7 @@ void hwss_build_fast_sequence(struct dc *dc,
 			if (enable_cursor_offload && dc->hwss.commit_cursor_offload_update) {
 				hwss_add_commit_cursor_offload_update(&seq_state, dc, cursor_pipe_to_program);
 			} else {
-				block_sequence[*num_steps].params.cursor_lock_params.dc = dc;
-				block_sequence[*num_steps].params.cursor_lock_params.pipe_ctx = cursor_pipe_to_program;
-				block_sequence[*num_steps].params.cursor_lock_params.lock = false;
-				block_sequence[*num_steps].func = HWSS_CURSOR_LOCK;
-				(*num_steps)++;
+				hwss_add_cursor_lock(&seq_state, dc, cursor_pipe_to_program, false);
 			}
 		}
 	}
@@ -2152,9 +2124,6 @@ void hwss_execute_sequence(struct dc *dc,
 		case HUBP_MEM_PROGRAM_VIEWPORT:
 			hwss_hubp_mem_program_viewport(params);
 			break;
-		case HWSS_CURSOR_LOCK:
-			hwss_cursor_lock(params);
-			break;
 		case HWSS_BEGIN_CURSOR_OFFLOAD_UPDATE:
 			hwss_begin_cursor_offload_update(dc, params);
 			break;
@@ -2265,6 +2234,15 @@ void hwss_execute_sequence(struct dc *dc,
 			break;
 		case DMUB_FAMS2_UPDATE_CONFIG:
 			hwss_dmub_fams2_update_config(params);
+			break;
+		case TG_DELAY_CURSOR_UNTIL_VUPDATE:
+			hwss_tg_delay_cursor_until_vupdate(params);
+			break;
+		case MPC_CURSOR_LOCK:
+			hwss_mpc_cursor_lock(params);
+			break;
+		case DMUB_HW_LOCK_MGR_CMD:
+			hwss_dmub_hw_lock_mgr_cmd(params);
 			break;
 		default:
 			ASSERT(false);
@@ -4554,14 +4532,72 @@ void hwss_hubp_mem_program_viewport(union block_sequence_params *params)
 		hubp->funcs->mem_program_viewport(hubp, viewport, viewport_c);
 }
 
-void hwss_cursor_lock(union block_sequence_params *params)
+/**
+ * hwss_tg_delay_cursor_until_vupdate() - Delay cursor update if too close to VUPDATE.
+ *
+ * Software keepout workaround to prevent cursor update locking from stalling
+ * out cursor updates indefinitely or from old values from being retained in
+ * the case where the viewport changes in the same frame as the cursor.
+ *
+ * The idea is to calculate the remaining time from VPOS to VUPDATE. If it's
+ * too close to VUPDATE, then stall out until VUPDATE finishes.
+ *
+ * TODO: Optimize cursor programming to be once per frame before VUPDATE
+ *       to avoid the need for this workaround.
+ *
+ * @params: TG, stream timing and VUPDATE window captured when building
+ */
+void hwss_tg_delay_cursor_until_vupdate(union block_sequence_params *params)
 {
-	struct dc *dc = params->cursor_lock_params.dc;
-	struct pipe_ctx *pipe_ctx = params->cursor_lock_params.pipe_ctx;
-	bool lock = params->cursor_lock_params.lock;
+	const struct tg_delay_cursor_until_vupdate_params *p =
+			&params->tg_delay_cursor_until_vupdate_params;
+	struct crtc_position position;
+	uint32_t vupdate_end = p->vupdate_end;
+	unsigned int lines_to_vupdate, us_to_vupdate, vpos;
+	unsigned int us_per_line, us_vupdate;
 
-	if (dc && dc->hwss.cursor_lock)
-		dc->hwss.cursor_lock(dc, pipe_ctx, lock);
+	p->tg->funcs->get_position(p->tg, &position);
+	vpos = position.vertical_count;
+
+	if (vpos <= p->vupdate_start) {
+		/* VPOS is in VACTIVE or back porch. */
+		lines_to_vupdate = p->vupdate_start - vpos;
+	} else {
+		lines_to_vupdate = p->v_total - vpos + p->vupdate_start;
+	}
+
+	/* Calculate time until VUPDATE in microseconds. */
+	us_per_line = p->h_total * 10000u / p->pix_clk_100hz;
+	us_to_vupdate = lines_to_vupdate * us_per_line;
+
+	/* Stall out until the cursor update completes. */
+	if (vupdate_end < p->vupdate_start)
+		vupdate_end += p->v_total;
+
+	/* Position is in the range of vupdate start and end*/
+	if (lines_to_vupdate > p->v_total - vupdate_end + p->vupdate_start)
+		us_to_vupdate = 0;
+
+	/* 70 us is a conservative estimate of cursor update time*/
+	if (us_to_vupdate > 70)
+		return;
+
+	us_vupdate = (vupdate_end - p->vupdate_start + 1) * us_per_line;
+	udelay(us_to_vupdate + us_vupdate);
+}
+
+void hwss_mpc_cursor_lock(union block_sequence_params *params)
+{
+	struct mpc_cursor_lock_params *p = &params->mpc_cursor_lock_params;
+
+	p->mpc->funcs->cursor_lock(p->mpc, p->opp_inst, p->lock);
+}
+
+void hwss_dmub_hw_lock_mgr_cmd(union block_sequence_params *params)
+{
+	struct dmub_hw_lock_mgr_cmd_params *p = &params->dmub_hw_lock_mgr_cmd_params;
+
+	dmub_hw_lock_mgr_cmd(p->dmub_srv, p->lock, &p->hw_locks, &p->inst_flags);
 }
 
 void hwss_begin_cursor_offload_update(struct dc *dc, union block_sequence_params *params)
@@ -6389,15 +6425,57 @@ void hwss_add_cursor_lock(struct block_sequence_state *seq_state,
 		struct pipe_ctx *pipe_ctx,
 		bool lock)
 {
+	struct cursor_lock_sequence_params params = { 0 };
+
 	/* cursor lock is per MPCC tree, so only need to lock one pipe per stream */
 	if (!pipe_ctx || pipe_ctx->top_pipe)
 		return;
 
+	if (!dc->hwss.build_cursor_lock_sequence) {
+		/* DCE binds cursor_lock to hwss_pipe_control_lock. */
+		if (dc->hwss.cursor_lock)
+			hwss_add_optc_pipe_control_lock(seq_state, dc, pipe_ctx, lock);
+		return;
+	}
+
+	if (!dc->hwss.build_cursor_lock_sequence(dc, pipe_ctx, lock, &params))
+		return;
+
+	if (params.delay_until_vupdate)
+		hwss_add_tg_delay_cursor_until_vupdate(seq_state, &params.delay);
+
+	if (params.use_dmub_inbox1)
+		hwss_add_dmub_hw_lock_mgr_cmd(seq_state, &params.dmub_lock);
+	else
+		hwss_add_mpc_cursor_lock(seq_state, &params.mpc_lock);
+}
+
+void hwss_add_tg_delay_cursor_until_vupdate(struct block_sequence_state *seq_state,
+		const struct tg_delay_cursor_until_vupdate_params *params)
+{
 	if (*seq_state->num_steps < MAX_HWSS_BLOCK_SEQUENCE_SIZE) {
-		seq_state->steps[*seq_state->num_steps].func = HWSS_CURSOR_LOCK;
-		seq_state->steps[*seq_state->num_steps].params.cursor_lock_params.dc = dc;
-		seq_state->steps[*seq_state->num_steps].params.cursor_lock_params.pipe_ctx = pipe_ctx;
-		seq_state->steps[*seq_state->num_steps].params.cursor_lock_params.lock = lock;
+		seq_state->steps[*seq_state->num_steps].func = TG_DELAY_CURSOR_UNTIL_VUPDATE;
+		seq_state->steps[*seq_state->num_steps].params.tg_delay_cursor_until_vupdate_params = *params;
+		(*seq_state->num_steps)++;
+	}
+}
+
+void hwss_add_mpc_cursor_lock(struct block_sequence_state *seq_state,
+		const struct mpc_cursor_lock_params *params)
+{
+	if (*seq_state->num_steps < MAX_HWSS_BLOCK_SEQUENCE_SIZE) {
+		seq_state->steps[*seq_state->num_steps].func = MPC_CURSOR_LOCK;
+		seq_state->steps[*seq_state->num_steps].params.mpc_cursor_lock_params = *params;
+		(*seq_state->num_steps)++;
+	}
+}
+
+void hwss_add_dmub_hw_lock_mgr_cmd(struct block_sequence_state *seq_state,
+		const struct dmub_hw_lock_mgr_cmd_params *params)
+{
+	if (*seq_state->num_steps < MAX_HWSS_BLOCK_SEQUENCE_SIZE) {
+		seq_state->steps[*seq_state->num_steps].func = DMUB_HW_LOCK_MGR_CMD;
+		seq_state->steps[*seq_state->num_steps].params.dmub_hw_lock_mgr_cmd_params = *params;
 		(*seq_state->num_steps)++;
 	}
 }
