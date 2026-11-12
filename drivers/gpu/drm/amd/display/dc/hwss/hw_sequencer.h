@@ -309,6 +309,25 @@ struct hubbub_init_crb_params {
 	struct hubbub *hubbub;
 };
 
+struct hubbub_init_params {
+	struct hubbub *hubbub;
+};
+
+struct hubbub_global_timer_enable_params {
+	struct hubbub *hubbub;
+	bool enable;
+	uint32_t refdiv;
+};
+
+struct mpc_init_params {
+	struct mpc *mpc;
+};
+
+struct fpga_set_clk_params {
+	struct dc_context *ctx;
+	int freq_khz;
+};
+
 struct hubbub_set_request_limit_params {
 	struct hubbub *hubbub;
 	unsigned int num_chans;
@@ -1668,6 +1687,10 @@ union block_sequence_params {
 			dccg_set_root_clock_gating_params;
 	struct hubbub_init_watermarks_params hubbub_init_watermarks_params;
 	struct hubbub_init_crb_params hubbub_init_crb_params;
+	struct hubbub_init_params hubbub_init_params;
+	struct hubbub_global_timer_enable_params hubbub_global_timer_enable_params;
+	struct mpc_init_params mpc_init_params;
+	struct fpga_set_clk_params fpga_set_clk_params;
 	struct hubbub_set_request_limit_params hubbub_set_request_limit_params;
 	struct clk_mgr_initialize_min_clocks_params
 			clk_mgr_initialize_min_clocks_params;
@@ -1973,6 +1996,12 @@ enum block_sequence_func {
 	TG_DELAY_CURSOR_UNTIL_VUPDATE,
 	MPC_CURSOR_LOCK,
 	DMUB_HW_LOCK_MGR_CMD,
+	HUBBUB_INIT,
+	HUBBUB_GLOBAL_TIMER_ENABLE,
+	MPC_INIT,
+	FPGA_SET_DTBCLK,
+	FPGA_SET_DPREFCLK,
+	FPGA_SET_REFCLK,
 	/* This must be the last value in this enum, add new ones above */
 	HWSS_BLOCK_SEQUENCE_FUNC_COUNT
 };

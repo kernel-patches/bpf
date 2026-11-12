@@ -23,6 +23,7 @@
 #include "link_service.h"
 #include "dc_bios_types.h"
 #include "gpio_service_interface.h"
+#include "dm_helpers.h"
 #include "hwss/hw_sequencer_private.h"
 #include "bls_executor/bls_executor.h"
 #include "dmub_messenger/dmub_messenger.h"
@@ -117,7 +118,7 @@ static noinline_for_stack bool dc2_bls_step_supported(const struct dc2 *dc2,
 	case HPO_SET_HW_CONTROL: {
 		struct dce_hwseq *hws = step->params.hwseq_reg_control_params.hws;
 
-		return hws && hws->funcs.init_hpo_hw_control;
+		return hws && hws->funcs.setup_hpo_hw_control;
 	}
 	case PG_SET_PLANE_POWER_GATING: {
 		struct dce_hwseq *hws = step->params.hwseq_reg_control_params.hws;
@@ -282,6 +283,22 @@ static noinline_for_stack bool dc2_bls_step_supported(const struct dc2 *dc2,
 				step->params.hubbub_init_crb_params.hubbub;
 
 		return hubbub && hubbub->funcs && hubbub->funcs->init_crb;
+	}
+	case HUBBUB_INIT: {
+		struct hubbub *hubbub = step->params.hubbub_init_params.hubbub;
+
+		return hubbub && hubbub->funcs && hubbub->funcs->dchubbub_init;
+	}
+	case HUBBUB_GLOBAL_TIMER_ENABLE: {
+		struct hubbub *hubbub =
+				step->params.hubbub_global_timer_enable_params.hubbub;
+
+		return hubbub && hubbub->funcs && hubbub->funcs->global_timer_enable;
+	}
+	case MPC_INIT: {
+		struct mpc *init_mpc = step->params.mpc_init_params.mpc;
+
+		return init_mpc && init_mpc->funcs && init_mpc->funcs->mpc_init;
 	}
 	case HUBBUB_SET_REQUEST_LIMIT: {
 		struct hubbub *hubbub =
@@ -909,7 +926,7 @@ enum dc2_bls_exec_result dc2_bls_execute(
 			struct dce_hwseq *hws =
 					entry->params.hwseq_reg_control_params.hws;
 
-			hws->funcs.init_hpo_hw_control(hws,
+			hws->funcs.setup_hpo_hw_control(hws,
 					entry->params.hwseq_reg_control_params
 					.enable);
 			break;
@@ -1148,6 +1165,27 @@ enum dc2_bls_exec_result dc2_bls_execute(
 					entry->params.hubbub_init_crb_params.hubbub;
 
 			hubbub->funcs->init_crb(hubbub);
+			break;
+		}
+		case HUBBUB_INIT: {
+			struct hubbub *hubbub =
+					entry->params.hubbub_init_params.hubbub;
+
+			hubbub->funcs->dchubbub_init(hubbub);
+			break;
+		}
+		case HUBBUB_GLOBAL_TIMER_ENABLE: {
+			const struct hubbub_global_timer_enable_params *p =
+					&entry->params.hubbub_global_timer_enable_params;
+
+			p->hubbub->funcs->global_timer_enable(p->hubbub, p->enable,
+					p->refdiv);
+			break;
+		}
+		case MPC_INIT: {
+			struct mpc *init_mpc = entry->params.mpc_init_params.mpc;
+
+			init_mpc->funcs->mpc_init(init_mpc);
 			break;
 		}
 		case HUBBUB_SET_REQUEST_LIMIT: {
