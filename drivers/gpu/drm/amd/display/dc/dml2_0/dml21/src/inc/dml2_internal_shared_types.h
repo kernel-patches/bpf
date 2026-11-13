@@ -163,6 +163,7 @@ struct dml2_clock_granularity_adjuster {
 	double dispclk_dppclk_vco_speed_mhz;
 	double dispclk_ramp_margin_percent;
 	double max_dispclk_mhz;
+	double max_adjusted_dispclk_mhz;
 	void (*initialize)(const struct dml2_cga_initialize_in_out *in_out);
 	double (*adjust_dispclk_mhz)(const struct dml2_clock_granularity_adjuster *adjuster, double dispclk_mhz);
 	void (*adjust_dppclks_mhz)(const struct dml2_clock_granularity_adjuster *adjuster, unsigned int count,

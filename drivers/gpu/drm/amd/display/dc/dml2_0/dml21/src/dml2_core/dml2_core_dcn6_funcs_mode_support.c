@@ -860,7 +860,6 @@ void dcn6_ms_calculate_odm_mode(
 {
 	const struct dml2_display_cfg *display_cfg = ctx->display_cfg;
 	const struct dml2_core_ip_params *ip = ctx->ip;
-	const struct dml2_utm_soc_bb *soc_bb = ctx->soc_bb;
 	struct dml2_core_internal_mode_support *inputs = states;
 	struct dml2_core_internal_mode_support *outputs = states;
 	const struct dml2_stream_parameters *stream;
@@ -880,7 +879,7 @@ void dcn6_ms_calculate_odm_mode(
 				stream->output.output_format,
 				stream->output.output_encoder,
 				stream->overrides.odm_mode,
-				((double) soc_bb->max_dispclk_khz / 1000),
+				ctx->clock_adjuster->max_dispclk_mhz,
 				inputs->RequiresDSC[k], // DSCEnable
 				totalNumberOfActiveDPP,
 				ip->max_num_dpp,
@@ -1176,7 +1175,7 @@ bool dcn6_ms_check_dispclk_and_dppclk_support(
 	struct dml2_core_internal_mode_support *outputs = states;
 
 	DML_LOG_FUNC_ENTER();
-	outputs->support.DISPCLK_DPPCLK_Support = (inputs->RequiredDISPCLK <= ((double) soc_bb->max_dispclk_khz / 1000))
+	outputs->support.DISPCLK_DPPCLK_Support = (inputs->RequiredDISPCLK <= ctx->clock_adjuster->max_adjusted_dispclk_mhz)
 			&& (inputs->GlobalDPPCLK <= ((double) soc_bb->max_dppclk_khz / 1000));
 
 	DML_LOG_DEBUG_BOOL(outputs->support.DISPCLK_DPPCLK_Support);
