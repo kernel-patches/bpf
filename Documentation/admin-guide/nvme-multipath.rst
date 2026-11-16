@@ -24,12 +24,37 @@ Policies
 
 All policies follow the ANA (Asymmetric Namespace Access) mechanism, meaning
 that when an optimized path is available, it will be chosen over a non-optimized
-one. Current the NVMe multipath policies include numa(default), round-robin and
-queue-depth.
+one. The NVMe multipath policies currently include numa(default),
+round-robin and queue-depth.
 
-To set the desired policy (e.g., round-robin), use one of the following methods:
-   1. echo -n "round-robin" > /sys/module/nvme_core/parameters/iopolicy
-   2. or add the "nvme_core.iopolicy=round-robin" to cmdline.
+To set the desired policy, use one of the following methods:
+
+  1. Set the global default policy (e.g., round-robin), which is applied to
+     every subsystem when it is created, using either the sysfs module
+     parameter::
+
+	echo -n "round-robin" > /sys/module/nvme_core/parameters/iopolicy
+
+     or the kernel command line parameter "nvme_core.iopolicy=round-robin".
+     Subsystems that already exist keep their current policy.
+
+  2. Change the policy of a single subsystem at runtime::
+
+	echo -n "queue-depth" > /sys/class/nvme-subsystem/nvme-subsys0/iopolicy
+
+     The per-subsystem "iopolicy" attribute shows the policy currently in
+     effect. Writing a supported policy name to it takes effect immediately
+     for that subsystem only: the currently selected path of each namespace
+     is dropped, so that subsequent I/O is dispatched according to the new
+     policy, and the change is reported in the kernel log.
+
+The list of policies supported by the kernel can be read from the read-only
+"iopolicies" attribute::
+
+	cat /sys/class/nvme-subsystem/nvme-subsys0/iopolicies
+
+Discovery subsystems have no I/O paths and report "none" for both attributes;
+writing to their "iopolicy" attribute is not supported.
 
 
 NUMA
