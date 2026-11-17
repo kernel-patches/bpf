@@ -2629,9 +2629,13 @@ static void bpf_kprobe_multi_show_fdinfo(const struct bpf_link *link,
 
 	seq_printf(seq,
 		   "kprobe_cnt:\t%u\n"
+		   "kprobe_inline_cnt:\t%u\n"
+		   "kprobe_inline_skipped:\t%u\n"
 		   "missed:\t%lu\n",
 		   kmulti_link->cnt,
-		   kmulti_link->fp.nmissed);
+		   kmulti_link->inlines.cnt,
+		   kmulti_link->inlines.sites_cnt - kmulti_link->inlines.cnt,
+		   kmulti_link->fp.nmissed + inline_sites_missed(&kmulti_link->inlines));
 
 	seq_printf(seq, "%s\t %s\n", "cookie", "func");
 	for (int i = 0; i < kmulti_link->cnt; i++) {
