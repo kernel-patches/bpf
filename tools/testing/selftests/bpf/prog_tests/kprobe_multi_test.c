@@ -775,6 +775,8 @@ static int find_inline_sites(struct btf *inline_btf, unsigned long base, const c
 /* BTF used to find inlined instances, loaded once on first use. */
 static struct btf *vmlinux_btf;
 static struct btf *vmlinux_inline_btf;
+static struct btf *testmod_btf;
+static struct btf *testmod_inline_btf;
 
 static struct btf *get_vmlinux_btf(void)
 {
@@ -805,9 +807,11 @@ static int get_split_btf(struct btf **cache, const char *path, struct btf *base)
 
 static void free_inline_btf(void)
 {
+	btf__free(testmod_inline_btf);
+	btf__free(testmod_btf);
 	btf__free(vmlinux_inline_btf);
 	btf__free(vmlinux_btf);
-	vmlinux_inline_btf = vmlinux_btf = NULL;
+	testmod_inline_btf = testmod_btf = vmlinux_inline_btf = vmlinux_btf = NULL;
 }
 
 /*
@@ -837,6 +841,56 @@ static int get_inline_sites(const char *func, unsigned long *addrs, int max)
 	}
 
 	return find_inline_sites(vmlinux_inline_btf, base, func, addrs, max);
+}
+
+/* Get address of bpf_testmod .text section, zero if it's not available. */
+static unsigned long get_testmod_text_addr(void)
+{
+	static unsigned long addr;
+	FILE *f;
+
+	if (addr)
+		return addr;
+
+	f = fopen("/sys/module/bpf_testmod/sections/.text", "r");
+	if (!f)
+		return 0;
+	if (fscanf(f, "%lx", &addr) != 1)
+		addr = 0;
+	fclose(f);
+	return addr;
+}
+
+/*
+ * Get addresses of inlined instances of @func from bpf_testmod inline BTF.
+ * Returns number of instances or -ENOENT if there's no inline BTF.
+ */
+static int get_testmod_inline_sites(const char *func, unsigned long *addrs, int max)
+{
+	unsigned long base;
+	int err;
+
+	/* LOCSEC offsets are relative to the module .text section base. */
+	base = get_testmod_text_addr();
+	if (!ASSERT_NEQ(base, 0, "testmod_text_addr"))
+		return -EINVAL;
+
+	if (!ASSERT_OK_PTR(get_vmlinux_btf(), "vmlinux_btf"))
+		return -EINVAL;
+
+	err = get_split_btf(&testmod_btf, "/sys/kernel/btf/bpf_testmod", vmlinux_btf);
+	if (!ASSERT_OK(err, "testmod_btf"))
+		return -EINVAL;
+
+	err = get_split_btf(&testmod_inline_btf, "/sys/kernel/btf/bpf_testmod.inline", testmod_btf);
+	if (err) {
+		/* pahole may not have inline BTF feature support. */
+		if (err != -ENOENT)
+			ASSERT_OK(err, "parse_testmod_inline_btf");
+		return err;
+	}
+
+	return find_inline_sites(testmod_inline_btf, base, func, addrs, max);
 }
 
 static int inline_hits(struct kprobe_multi_inline *skel, unsigned long ip, __u64 cookie)
@@ -1049,6 +1103,63 @@ cleanup:
 	kprobe_multi_inline__destroy(skel);
 }
 
+/* Attach inlined function in kernel module. */
+static void test_inline_module(void)
+{
+	LIBBPF_OPTS(bpf_kprobe_multi_opts, opts);
+	const char *syms[1] = { "bpf_testmod_kprobe_multi_inline" };
+	struct kprobe_multi_inline *skel = NULL;
+	unsigned long sites[INLINE_MAX];
+	__u64 cookies[1] = { 7 };
+	struct ksym *ksym;
+	int cnt;
+
+	cnt = get_testmod_inline_sites(syms[0], sites, INLINE_MAX);
+	if (cnt == -ENOENT) {
+		test__skip();
+		return;
+	}
+	if (!ASSERT_EQ(cnt, 1, "sites_cnt"))
+		return;
+
+	ksym = ksym_search(sites[0]);
+	if (!ASSERT_OK_PTR(ksym, "ksym_search"))
+		return;
+	ASSERT_STREQ(ksym->name, "bpf_testmod_kprobe_multi_inline_test", "inline_site_caller");
+
+	skel = kprobe_multi_inline__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "kprobe_multi_inline__open_and_load"))
+		return;
+
+	skel->bss->pid = getpid();
+
+	opts.syms = syms;
+	opts.cookies = cookies;
+	opts.cnt = ARRAY_SIZE(syms);
+	opts.inlined = true;
+
+	skel->links.test_kprobe_inline =
+		bpf_program__attach_kprobe_multi_opts(skel->progs.test_kprobe_inline, NULL, &opts);
+	if (!ASSERT_OK_PTR(skel->links.test_kprobe_inline, "attach_kprobe_multi_opts"))
+		goto cleanup;
+
+	skel->bss->hits_cnt = 0;
+	ASSERT_OK(trigger_module_test_read(1), "trigger_read");
+
+	ASSERT_EQ(skel->bss->hits_cnt, 1, "hits_cnt");
+	ASSERT_EQ(inline_hits(skel, sites[0], 7), 1, "inline_site_hit");
+
+	/* Make sure the probe is gone after detach. */
+	kprobe_multi_inline__detach(skel);
+
+	skel->bss->hits_cnt = 0;
+	ASSERT_OK(trigger_module_test_read(1), "trigger_read");
+	ASSERT_EQ(skel->bss->hits_cnt, 0, "hits_cnt_detached");
+
+cleanup:
+	kprobe_multi_inline__destroy(skel);
+}
+
 /*
  * Make sure the link create fails with @error and kernel explains
  * the failure with @msg in the log.
@@ -1231,6 +1342,8 @@ static void test_inline_subtests(void)
 		test_inline_skip();
 	if (test__start_subtest("inline_fails"))
 		test_inline_fails();
+	if (test__start_subtest("inline_module"))
+		test_inline_module();
 
 	free_inline_btf();
 }
