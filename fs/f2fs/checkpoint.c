@@ -1768,7 +1768,9 @@ static inline void check_cp_time(struct f2fs_sb_info *sbi, struct cp_control *cp
 					cpc->stats.times[CP_TIME_START]);
 
 	if (cur_diff > sb_diff) {
+		spin_lock(&sbi->stat_lock);
 		sbi->cp_stats = cpc->stats;
+		spin_unlock(&sbi->stat_lock);
 		if (cur_diff < CP_LONG_LATENCY_THRESHOLD)
 			return;
 
