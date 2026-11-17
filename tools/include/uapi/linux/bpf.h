@@ -6979,6 +6979,11 @@ struct bpf_link_info {
 			__u32 flags;
 			__u64 missed;
 			__aligned_u64 cookies;
+			__aligned_u64 inline_addrs;
+			__aligned_u64 inline_cookies;
+			__aligned_u64 inline_ids;
+			__u32 inline_count; /* in/out: kprobe_multi inlined instances count */
+			__u32 inline_skipped;
 		} kprobe_multi;
 		struct {
 			__aligned_u64 path;

@@ -2373,6 +2373,7 @@ struct inline_site {
 	struct bpf_kprobe_multi_link *link;
 	u64 cookie;
 	u32 sym_idx;
+	u32 func_id;
 	bool has_entry;
 	bool traceable;
 };
@@ -2494,6 +2495,60 @@ static void bpf_kprobe_multi_link_release(struct bpf_link *link)
 	kprobe_multi_put_modules(kmulti_link->mods, kmulti_link->mods_cnt);
 }
 
+static unsigned long inline_sites_missed(const struct inline_sites *inlines)
+{
+	unsigned long missed = 0;
+	u32 i;
+
+	for (i = 0; i < inlines->cnt; i++)
+		missed += inlines->kps[i]->nmissed;
+	return missed;
+}
+
+/*
+ * Fill addresses, cookies and function BTF ids of attached inlined
+ * instances, with the same semantics as for the link functions.
+ */
+static int inline_sites_fill_link_info(const struct inline_sites *inlines,
+				       struct bpf_link_info *info)
+{
+	u64 __user *ucookies = u64_to_user_ptr(info->kprobe_multi.inline_cookies);
+	u64 __user *uaddrs = u64_to_user_ptr(info->kprobe_multi.inline_addrs);
+	u32 __user *uids = u64_to_user_ptr(info->kprobe_multi.inline_ids);
+	bool show = kallsyms_show_value(current_cred());
+	u32 ucount = info->kprobe_multi.inline_count;
+	const struct inline_site *site;
+	int err = 0;
+	u32 i;
+
+	if (!uaddrs ^ !ucount)
+		return -EINVAL;
+	if ((ucookies || uids) && !ucount)
+		return -EINVAL;
+
+	info->kprobe_multi.inline_count = inlines->cnt;
+	info->kprobe_multi.inline_skipped = inlines->sites_cnt - inlines->cnt;
+
+	if (!uaddrs)
+		return 0;
+	if (ucount < inlines->cnt)
+		err = -ENOSPC;
+	else
+		ucount = inlines->cnt;
+
+	for (i = 0; i < ucount; i++) {
+		site = container_of(inlines->kps[i], struct inline_site, kp);
+
+		if (put_user(show ? (unsigned long)site->kp.addr : 0, uaddrs + i))
+			return -EFAULT;
+		if (ucookies && put_user(site->cookie, ucookies + i))
+			return -EFAULT;
+		if (uids && put_user(site->func_id, uids + i))
+			return -EFAULT;
+	}
+	return err;
+}
+
 static void bpf_kprobe_multi_link_dealloc(struct bpf_link *link)
 {
 	struct bpf_kprobe_multi_link *kmulti_link;
@@ -2524,10 +2579,15 @@ static int bpf_kprobe_multi_link_fill_link_info(const struct bpf_link *link,
 	kmulti_link = container_of(link, struct bpf_kprobe_multi_link, link);
 	info->kprobe_multi.count = kmulti_link->cnt;
 	info->kprobe_multi.flags = kmulti_link->link.flags;
-	info->kprobe_multi.missed = kmulti_link->fp.nmissed;
+	info->kprobe_multi.missed = kmulti_link->fp.nmissed +
+				    inline_sites_missed(&kmulti_link->inlines);
+
+	err = inline_sites_fill_link_info(&kmulti_link->inlines, info);
+	if (err && err != -ENOSPC)
+		return err;
 
 	if (!uaddrs)
-		return 0;
+		return err;
 	if (ucount < kmulti_link->cnt)
 		err = -ENOSPC;
 	else
@@ -2904,7 +2964,8 @@ struct inline_lookup {
 	u32 cap;
 };
 
-static int inline_lookup_add(struct inline_lookup *lookup, unsigned long addr, u32 sym_idx)
+static int inline_lookup_add(struct inline_lookup *lookup, unsigned long addr,
+			     u32 sym_idx, u32 func_id)
 {
 	struct inline_site *sites;
 	u32 cap;
@@ -2924,6 +2985,7 @@ static int inline_lookup_add(struct inline_lookup *lookup, unsigned long addr, u
 	lookup->sites[lookup->cnt++] = (struct inline_site) {
 		.kp.addr = (kprobe_opcode_t *)addr,
 		.sym_idx = sym_idx,
+		.func_id = func_id,
 	};
 	return 0;
 }
@@ -2943,7 +3005,7 @@ static int inline_lookup_locsec(struct inline_lookup *lookup, const struct btf *
 		idx = inline_sym_idx(btf, loc, lookup->syms, lookup->syms_cnt);
 		if (idx < 0)
 			continue;
-		err = inline_lookup_add(lookup, base + loc->offset, idx);
+		err = inline_lookup_add(lookup, base + loc->offset, idx, loc->func);
 		if (err)
 			return err;
 	}
