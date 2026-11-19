@@ -358,6 +358,21 @@ static noinline_for_stack bool dc2_bls_step_supported(const struct dc2 *dc2,
 		tg = step->params.tg_wait_odm_doublebuffer_pending_clear_params.tg;
 		return tg && tg->funcs &&
 				tg->funcs->wait_odm_doublebuffer_pending_clear;
+	case TG_ENABLE_RESET_TRIGGER:
+		tg = step->params.tg_enable_reset_trigger_params.tg;
+		return tg && tg->funcs && tg->funcs->enable_reset_trigger;
+	case TG_WAIT_FOR_RESET_TRIGGER:
+		tg = step->params.tg_wait_for_reset_trigger_params.tg;
+		return tg && tg->funcs && tg->funcs->is_counter_moving &&
+				tg->funcs->did_triggered_reset_occur &&
+				tg->funcs->wait_for_state;
+	case TG_DISABLE_RESET_TRIGGER:
+		tg = step->params.tg_disable_reset_trigger_params.tg;
+		return tg && tg->funcs && tg->funcs->disable_reset_trigger;
+	case OPP_PROGRAM_DPG_DIMENSIONS:
+		opp = step->params.opp_program_dpg_dimensions_params.opp;
+		return opp && opp->funcs &&
+				opp->funcs->opp_program_dpg_dimensions;
 	case TG_PROGRAM_STEREO:
 		tg = step->params.tg_program_stereo_params.tg;
 		return tg && tg->funcs && tg->funcs->program_stereo &&
@@ -787,6 +802,24 @@ static noinline_for_stack bool dc2_bls_wait_for_blank_complete(
 	}
 
 	return w->opp->funcs->dpg_is_blanked(w->opp);
+}
+
+static noinline_for_stack bool dc2_bls_wait_for_reset_trigger(
+		const struct tg_wait_for_reset_trigger_params *w)
+{
+	struct timing_generator *tg = w->tg;
+	unsigned int i;
+
+	for (i = 0; i < w->frames; i++) {
+		if (!tg->funcs->is_counter_moving(tg))
+			return false;
+		if (tg->funcs->did_triggered_reset_occur(tg))
+			return true;
+		tg->funcs->wait_for_state(tg, CRTC_STATE_VACTIVE);
+		tg->funcs->wait_for_state(tg, CRTC_STATE_VBLANK);
+	}
+
+	return false;
 }
 
 static noinline_for_stack void dc2_bls_wait_for_all_pending_updates(
@@ -1299,6 +1332,32 @@ enum dc2_bls_exec_result dc2_bls_execute(
 					.tg_wait_odm_doublebuffer_pending_clear_params.tg;
 			tg->funcs->wait_odm_doublebuffer_pending_clear(tg);
 			break;
+		case TG_ENABLE_RESET_TRIGGER:
+			tg = entry->params.tg_enable_reset_trigger_params.tg;
+			tg->funcs->enable_reset_trigger(tg, entry->params
+					.tg_enable_reset_trigger_params.source_tg_inst);
+			break;
+		case TG_WAIT_FOR_RESET_TRIGGER:
+			if (dc2_bls_wait_for_reset_trigger(&entry->params
+					.tg_wait_for_reset_trigger_params))
+				break;
+			if (!entry->params.tg_wait_for_reset_trigger_params
+					.continue_on_error)
+				return DC2_BLS_EXEC_ERROR;
+			result = DC2_BLS_EXEC_CONTINUED_ON_ERROR;
+			break;
+		case TG_DISABLE_RESET_TRIGGER:
+			tg = entry->params.tg_disable_reset_trigger_params.tg;
+			tg->funcs->disable_reset_trigger(tg);
+			break;
+		case OPP_PROGRAM_DPG_DIMENSIONS: {
+			const struct opp_program_dpg_dimensions_params *p =
+					&entry->params.opp_program_dpg_dimensions_params;
+
+			p->opp->funcs->opp_program_dpg_dimensions(p->opp,
+					p->width, p->height);
+			break;
+		}
 		case TG_PROGRAM_STEREO: {
 			const struct tg_program_stereo_params *p =
 					&entry->params.tg_program_stereo_params;

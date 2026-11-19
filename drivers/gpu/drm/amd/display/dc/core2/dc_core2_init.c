@@ -293,7 +293,7 @@ static void core2_run_wrapped_hardware_init(struct dc *dc)
 		if (build_result != BLS_BUILD_SUCCESS &&
 				build_result != BLS_BUILD_MORE_STAGES)
 			goto out;
-		if (!core2_run_sequence(dc, builder, wam,
+		if (!core2_run_sequence(dc, builder, wam, NULL,
 				params->head_sequence, &params->head_num_steps))
 			goto out;
 		if (builder->postprocess)

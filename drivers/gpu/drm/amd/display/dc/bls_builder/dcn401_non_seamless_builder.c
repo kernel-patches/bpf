@@ -339,6 +339,31 @@ static const struct dcn401_commit_step output[] = {
 };
 
 /*
+ * Net effect: dc_trigger_sync after apply_ctx_to_hw and again after
+ * optimize_bandwidth, which is dcn10_enable_timing_synchronization for
+ * each new OTG master that resets to another OTG master with the same
+ * timing. Each table runs for every such OTG master before the next
+ * table, as DC1 runs each loop for every pipe of the group. The wait
+ * returns at once on an OTG that has already reset, so each OTG master
+ * can wait. The DPG height that DC1 raises around the reset is a
+ * workaround, which the workaround manager adds.
+ */
+static const struct dcn401_commit_step sync_trigger_on[] = {
+	{ .func = TG_ENABLE_RESET_TRIGGER,
+	  .meta.skip_if.no_timing_sync_source = true },
+};
+
+static const struct dcn401_commit_step sync_wait[] = {
+	{ .func = TG_WAIT_FOR_RESET_TRIGGER,
+	  .meta.skip_if.no_timing_sync_source = true },
+};
+
+static const struct dcn401_commit_step sync_trigger_off[] = {
+	{ .func = TG_DISABLE_RESET_TRIGGER,
+	  .meta.skip_if.no_timing_sync_source = true },
+};
+
+/*
  * Net effect: finish the head for the new OTG master. program_front_end
  * for a master with no plane: update_odm, which programs each plane-less
  * OPP head and blanks each ODM slice. Then stereo, then the waits that
@@ -443,6 +468,21 @@ static const struct dcn401_sub_sequence bls_head[] = {
 	{ .flags = DCN401_NEW_STATE | DCN401_PER_STREAM_PER_OTG_MASTER,
 	  .steps = output,
 	  .count = ARRAY_SIZE(output) },
+};
+
+static const struct dcn401_sub_sequence bls_sync[] = {
+	{ .flags = DCN401_NEW_STATE | DCN401_PER_STREAM_PER_OTG_MASTER,
+	  .steps = sync_trigger_on,
+	  .count = ARRAY_SIZE(sync_trigger_on) },
+	{ .flags = DCN401_NEW_STATE | DCN401_PER_STREAM_PER_OTG_MASTER,
+	  .steps = sync_wait,
+	  .count = ARRAY_SIZE(sync_wait) },
+	{ .flags = DCN401_NEW_STATE | DCN401_PER_STREAM_PER_OTG_MASTER,
+	  .steps = sync_trigger_off,
+	  .count = ARRAY_SIZE(sync_trigger_off) },
+};
+
+static const struct dcn401_sub_sequence bls_front_end[] = {
 	{ .flags = DCN401_NEW_STATE | DCN401_PER_STREAM_PER_OTG_MASTER,
 	  .steps = front_end_lock,
 	  .count = ARRAY_SIZE(front_end_lock) },
@@ -487,6 +527,8 @@ static enum bls_builder_result dcn401_build_non_seamless_commit(
 
 	dcn401_init_and_unpack_params(params, &state_args, &head);
 	DCN401_ADD_SUB_SEQUENCES(&head, &state_args, bls_head);
+	DCN401_ADD_SUB_SEQUENCES(&head, &state_args, bls_sync);
+	DCN401_ADD_SUB_SEQUENCES(&head, &state_args, bls_front_end);
 	for (i = 0; i < state_args.new_state->stream_count; i++) {
 		state_args.stream = state_args.new_state->streams[i];
 		if (!dcn401_stream_kept(params->dc, params->current_state,
@@ -500,6 +542,7 @@ static enum bls_builder_result dcn401_build_non_seamless_commit(
 	state_args.stream = NULL;
 	state_args.stream_unchanged = false;
 	DCN401_ADD_SUB_SEQUENCES(&head, &state_args, bls_postamble);
+	DCN401_ADD_SUB_SEQUENCES(&head, &state_args, bls_sync);
 
 	return BLS_BUILD_SUCCESS;
 }

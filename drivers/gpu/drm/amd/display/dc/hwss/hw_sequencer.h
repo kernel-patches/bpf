@@ -416,6 +416,27 @@ struct tg_wait_odm_doublebuffer_pending_clear_params {
 	struct timing_generator *tg;
 };
 
+struct tg_enable_reset_trigger_params {
+	struct timing_generator *tg;
+	int source_tg_inst;
+};
+
+struct tg_wait_for_reset_trigger_params {
+	struct timing_generator *tg;
+	unsigned int frames;
+	bool continue_on_error;
+};
+
+struct tg_disable_reset_trigger_params {
+	struct timing_generator *tg;
+};
+
+struct opp_program_dpg_dimensions_params {
+	struct output_pixel_processor *opp;
+	uint32_t width;
+	uint32_t height;
+};
+
 struct tg_program_stereo_params {
 	struct timing_generator *tg;
 	const struct dc_crtc_timing *timing;
@@ -1710,6 +1731,12 @@ union block_sequence_params {
 	struct tg_disable_crtc_params tg_disable_crtc_params;
 	struct tg_wait_odm_doublebuffer_pending_clear_params
 			tg_wait_odm_doublebuffer_pending_clear_params;
+	struct tg_enable_reset_trigger_params tg_enable_reset_trigger_params;
+	struct tg_wait_for_reset_trigger_params
+			tg_wait_for_reset_trigger_params;
+	struct tg_disable_reset_trigger_params tg_disable_reset_trigger_params;
+	struct opp_program_dpg_dimensions_params
+			opp_program_dpg_dimensions_params;
 	struct tg_program_stereo_params tg_program_stereo_params;
 	struct opp_program_stereo_params opp_program_stereo_params;
 	struct opp_wait_for_blank_complete_params
@@ -2002,6 +2029,10 @@ enum block_sequence_func {
 	FPGA_SET_DTBCLK,
 	FPGA_SET_DPREFCLK,
 	FPGA_SET_REFCLK,
+	TG_ENABLE_RESET_TRIGGER,
+	TG_WAIT_FOR_RESET_TRIGGER,
+	TG_DISABLE_RESET_TRIGGER,
+	OPP_PROGRAM_DPG_DIMENSIONS,
 	/* This must be the last value in this enum, add new ones above */
 	HWSS_BLOCK_SEQUENCE_FUNC_COUNT
 };

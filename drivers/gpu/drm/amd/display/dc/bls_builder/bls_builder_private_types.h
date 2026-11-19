@@ -137,6 +137,8 @@ struct dcn401_commit_step_meta {
 		/* The OPP MPC tree has no plane yet. */
 		bool opp_tree_empty;
 		bool no_dsc;
+		/* The OTG master of the pipe has no OTG to reset to. */
+		bool no_timing_sync_source;
 		struct dcn401_pipe_deltas pipe_deltas;
 		/*
 		 * Skip only when each delta named in pipe_deltas is true. Clear,

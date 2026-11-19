@@ -58,6 +58,7 @@ void core2_destruct(struct dc *dc)
 bool core2_run_sequence(struct dc *dc,
 		const struct bls_builder *builder,
 		const struct workaround_manager *wam,
+		const struct dc_state *target,
 		struct block_sequence *steps, unsigned int *num_steps)
 {
 	struct workaround_context wa_ctx = {0};
@@ -67,6 +68,7 @@ bool core2_run_sequence(struct dc *dc,
 	sequence.steps = steps;
 	sequence.num_steps = num_steps;
 	wa_ctx.current_state = dc->current_state;
+	wa_ctx.target = target;
 	wa_ctx.builder_name = builder->name;
 	wa_ctx.dcn_version = dc->ctx->dce_version;
 	wa_ctx.bug_wa = &dc->work_arounds;
@@ -109,7 +111,7 @@ static bool core2_query_accelerated_mode(struct dc *dc)
 
 	if (builder->build.declarative(params) != BLS_BUILD_SUCCESS ||
 			params->tail_num_steps ||
-			!core2_run_sequence(dc, builder, wam,
+			!core2_run_sequence(dc, builder, wam, NULL,
 			params->head_sequence, &params->head_num_steps))
 		accelerated_mode = false;
 
@@ -202,7 +204,7 @@ static enum dc_status core2_build_and_run(struct dc *dc,
 			status = DC_NOT_SUPPORTED;
 			goto out;
 		}
-		if (!core2_run_sequence(dc, builder, wam,
+		if (!core2_run_sequence(dc, builder, wam, new_state,
 				params->head_sequence, &params->head_num_steps))
 			goto out;
 

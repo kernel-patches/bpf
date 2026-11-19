@@ -55,6 +55,7 @@
 #define DCN401_STATIC_SCREEN_NUM_FRAMES 2
 #define DCN401_PENDING_UPDATE_POLL_INTERVAL_US 1
 #define DCN401_PENDING_UPDATE_TIMEOUT_US 100000
+#define DCN401_RESET_TRIGGER_WAIT_FRAMES 10
 #define DCN401_FLIP_PENDING_POLL_INTERVAL_US 100
 #define DCN401_PLANE_ENABLE_DELAY_US 500
 /* 1.0 in the HDR multiplier and MPCC gain format. */
@@ -2218,6 +2219,20 @@ static void dcn401_add_step(struct block_sequence_state *sequence,
 		p->tg_wait_odm_doublebuffer_pending_clear_params.tg =
 				pipe->stream_res.tg;
 		break;
+	case TG_ENABLE_RESET_TRIGGER:
+		p->tg_enable_reset_trigger_params.tg = pipe->stream_res.tg;
+		p->tg_enable_reset_trigger_params.source_tg_inst =
+				args->timing_sync_source->stream_res.tg->inst;
+		break;
+	case TG_WAIT_FOR_RESET_TRIGGER:
+		p->tg_wait_for_reset_trigger_params.tg = pipe->stream_res.tg;
+		p->tg_wait_for_reset_trigger_params.frames =
+				DCN401_RESET_TRIGGER_WAIT_FRAMES;
+		p->tg_wait_for_reset_trigger_params.continue_on_error = true;
+		break;
+	case TG_DISABLE_RESET_TRIGGER:
+		p->tg_disable_reset_trigger_params.tg = pipe->stream_res.tg;
+		break;
 	case TG_ENABLE_OPTC_CLOCK:
 		p->tg_enable_optc_clock_params.tg = pipe->stream_res.tg;
 		p->tg_enable_optc_clock_params.enable =
@@ -2818,6 +2833,9 @@ static bool dcn401_skip_step(const struct dcn401_commit_step_args *args,
 		return true;
 	if (step->meta.skip_if.no_dsc && !args->pipe->stream_res.dsc)
 		return true;
+	if (step->meta.skip_if.no_timing_sync_source &&
+			!args->timing_sync_source)
+		return true;
 	if (dcn401_pipe_deltas_match(skip, &deltas,
 			step->meta.skip_if.pipe_deltas_all))
 		return true;
@@ -2853,6 +2871,42 @@ static bool dcn401_walks_stream(const struct dcn401_commit_step_args *args,
 			args->new_state, stream);
 }
 
+/*
+ * The OTG master that pipe resets to, chosen as program_timing_sync does:
+ * the first OTG master with the same timing that shows a plane, else the
+ * first one. NULL when that is pipe.
+ */
+static const struct pipe_ctx *dcn401_timing_sync_source(
+		const struct dcn401_commit_step_args *args,
+		const struct pipe_ctx *pipe)
+{
+	const struct dc_state_update_flags *flags = args->update_flags;
+	const struct pipe_ctx *source = NULL;
+	const struct pipe_ctx *member;
+	unsigned int i;
+
+	if (args->dc->debug.disable_timing_sync)
+		return NULL;
+	for (i = 0; i < args->dc->res_pool->pipe_count; i++) {
+		member = &args->new_state->res_ctx.pipe_ctx[i];
+		if (!member->stream || member->top_pipe ||
+				member->prev_odm_pipe ||
+				!resource_are_streams_timing_synchronizable(
+				member->stream, pipe->stream))
+			continue;
+		if (flags->cur_pipes[i].has_plane &&
+				flags->new_pipes[i].has_plane) {
+			source = member;
+			break;
+		}
+		if (!source)
+			source = member;
+	}
+	if (!source || source->pipe_idx == pipe->pipe_idx)
+		return NULL;
+	return source;
+}
+
 static void dcn401_add_per_otg_master(struct block_sequence_state *sequence,
 		const struct dcn401_commit_step_args *state_args,
 		struct dc_state *state,
@@ -2868,6 +2922,8 @@ static void dcn401_add_per_otg_master(struct block_sequence_state *sequence,
 				&state->res_ctx, state->streams[i]);
 		if (!args.pipe)
 			continue;
+		args.timing_sync_source = dcn401_timing_sync_source(&args,
+				args.pipe);
 		dcn401_add_steps(sequence, &args, steps, count);
 	}
 }
@@ -2964,6 +3020,7 @@ void dcn401_init_and_unpack_params(
 	state_args->stream_unchanged = false;
 	state_args->hardware_remapped = true;
 	state_args->pipe_configs_changed = true;
+	state_args->timing_sync_source = NULL;
 
 	params->head_num_steps = 0;
 	params->tail_num_steps = 0;

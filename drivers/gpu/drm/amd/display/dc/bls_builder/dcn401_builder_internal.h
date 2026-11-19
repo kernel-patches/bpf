@@ -129,6 +129,8 @@ struct dcn401_commit_step_args {
 	bool hardware_remapped;
 	/* update_flags: a stream change or a non-address plane change. */
 	bool pipe_configs_changed;
+	/* The new state OTG master that pipe resets its timing to, or NULL. */
+	const struct pipe_ctx *timing_sync_source;
 };
 
 /*
