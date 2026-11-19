@@ -4917,6 +4917,11 @@ static int f2fs_sec_trim_file(struct file *filp, unsigned long arg)
 		return ret;
 	inode_lock(inode);
 
+	if (IS_IMMUTABLE(inode) || IS_APPEND(inode)) {
+		ret = -EPERM;
+		goto err;
+	}
+
 	if (f2fs_is_atomic_file(inode) || f2fs_compressed_file(inode) ||
 			range.start >= inode->i_size) {
 		ret = -EINVAL;
