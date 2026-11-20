@@ -1373,6 +1373,9 @@ enum {
 
 	/* Attach also to inlined function instances, skip those that fail. */
 	BPF_F_KPROBE_MULTI_INLINE = (1U << 1),
+
+	/* With BPF_F_KPROBE_MULTI_INLINE, fail if inlined instance fails. */
+	BPF_F_KPROBE_MULTI_INLINE_STRICT = (1U << 2),
 };
 
 /* link_create.uprobe_multi.flags used in LINK_CREATE command for
