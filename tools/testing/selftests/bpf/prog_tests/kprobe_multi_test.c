@@ -487,6 +487,33 @@ static void test_unique_match(void)
 	kprobe_multi__destroy(skel);
 }
 
+/*
+ * Get value of the @name counter from fdinfo of kprobe multi link.
+ *
+ * The same counters are available also in link info, but we want to
+ * have fdinfo tested as well and link info has its own test in
+ * fill_link_info.c.
+ */
+static long get_fdinfo_cnt(int link_fd, const char *name)
+{
+	char path[64], buf[256], fmt[64];
+	long cnt = -1;
+	FILE *f;
+
+	snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", link_fd);
+	f = fopen(path, "r");
+	if (!ASSERT_OK_PTR(f, "open_fdinfo"))
+		return -1;
+
+	snprintf(fmt, sizeof(fmt), "%s:\t%%ld", name);
+	while (fgets(buf, sizeof(buf), f)) {
+		if (sscanf(buf, fmt, &cnt) == 1)
+			break;
+	}
+	fclose(f);
+	return cnt;
+}
+
 static void do_bench_test(struct kprobe_multi_empty *skel, struct bpf_kprobe_multi_opts *opts)
 {
 	long attach_start_ns, attach_end_ns;
@@ -949,6 +976,79 @@ cleanup:
 	kprobe_multi_inline__destroy(skel);
 }
 
+/* Inlined instances that can't be attached are skipped. */
+static void test_inline_skip(void)
+{
+	LIBBPF_OPTS(bpf_kprobe_multi_opts, opts);
+	const char *syms[1] = { "bpf_kprobe_multi_inline_partial" };
+	const char *nosyms[1] = { "bpf_kprobe_multi_inline_nokprobe" };
+	struct kprobe_multi_inline *skel = NULL;
+	unsigned long sites[INLINE_MAX];
+	__u64 cookies[1] = { 8 };
+	int cnt, i, saved_error, link_fd;
+	struct ksym *ksym;
+	bool attached;
+
+	cnt = get_inline_sites(syms[0], sites, INLINE_MAX);
+	if (cnt == -ENOENT) {
+		test__skip();
+		return;
+	}
+
+	/* One instance in function that kprobes can attach and one that can't. */
+	if (!ASSERT_EQ(cnt, 2, "inline_sites_cnt"))
+		return;
+
+	skel = kprobe_multi_inline__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "kprobe_multi_inline__open_and_load"))
+		return;
+
+	skel->bss->pid = getpid();
+
+	opts.syms = syms;
+	opts.cookies = cookies;
+	opts.cnt = ARRAY_SIZE(syms);
+	opts.inlined = true;
+
+	skel->links.test_kprobe_inline =
+		bpf_program__attach_kprobe_multi_opts(skel->progs.test_kprobe_inline, NULL, &opts);
+	if (!ASSERT_OK_PTR(skel->links.test_kprobe_inline, "attach_kprobe_multi_opts"))
+		goto cleanup;
+
+	link_fd = bpf_link__fd(skel->links.test_kprobe_inline);
+	ASSERT_EQ(get_fdinfo_cnt(link_fd, "kprobe_inline_cnt"), 1, "kprobe_inline_cnt");
+	ASSERT_EQ(get_fdinfo_cnt(link_fd, "kprobe_inline_skipped"), 1, "kprobe_inline_skipped");
+
+	inline_trigger(skel);
+
+	/* Only the instance outside of the nokprobe function is hit. */
+	ASSERT_EQ(skel->bss->hits_cnt, 1, "hits_cnt");
+
+	for (i = 0; i < cnt; i++) {
+		ksym = ksym_search(sites[i]);
+		if (!ASSERT_OK_PTR(ksym, "ksym_search"))
+			continue;
+		attached = !strcmp(ksym->name, "bpf_kprobe_multi_inline_test3");
+		ASSERT_EQ(inline_hits(skel, sites[i], 8), attached ? 1 : 0, "inline_site_hit");
+	}
+
+	kprobe_multi_inline__detach(skel);
+
+	/* Function with no entry and all inlined instances skipped fails to attach. */
+	opts.syms = nosyms;
+	opts.cookies = NULL;
+
+	skel->links.test_kprobe_inline =
+		bpf_program__attach_kprobe_multi_opts(skel->progs.test_kprobe_inline, NULL, &opts);
+	saved_error = -errno;
+	if (!ASSERT_ERR_PTR(skel->links.test_kprobe_inline, "attach_nokprobe"))
+		goto cleanup;
+	ASSERT_EQ(saved_error, -EINVAL, "attach_nokprobe_error");
+
+cleanup:
+	kprobe_multi_inline__destroy(skel);
+}
+
 /* Run all the tests for attaching to inlined functions. */
 static void test_inline_subtests(void)
 {
@@ -961,6 +1061,8 @@ static void test_inline_subtests(void)
 		test_inline_attach();
 	if (test__start_subtest("inline_mixed"))
 		test_inline_mixed();
+	if (test__start_subtest("inline_skip"))
+		test_inline_skip();
 
 	free_inline_btf();
 }
