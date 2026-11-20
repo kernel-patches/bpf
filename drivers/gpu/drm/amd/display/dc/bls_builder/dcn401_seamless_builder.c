@@ -2866,6 +2866,8 @@ static void dcn401_add_per_otg_master(struct block_sequence_state *sequence,
 			continue;
 		args.pipe = resource_get_otg_master_for_stream(
 				&state->res_ctx, state->streams[i]);
+		if (!args.pipe)
+			continue;
 		dcn401_add_steps(sequence, &args, steps, count);
 	}
 }
