@@ -796,7 +796,7 @@ void dm_handle_mst_sideband_msg_ready_event(
 	enum mst_msg_ready_type msg_rdy_type)
 {
 	uint8_t esi[DP_PSR_ERROR_STATUS - DP_SINK_COUNT_ESI] = { 0 };
-	uint8_t dret;
+	ssize_t dret;
 	bool new_irq_handled = false;
 	int dpcd_addr;
 	uint8_t dpcd_bytes_to_read;
