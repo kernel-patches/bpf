@@ -308,6 +308,12 @@ config HAVE_OPTPROBES
 config HAVE_KPROBES_ON_FTRACE
 	bool
 
+config HAVE_KPROBE_MULTI_INLINE
+	bool
+	help
+	  The architecture supports kprobe multi link attach to inlined
+	  functions (BPF_F_KPROBE_MULTI_INLINE).
+
 config ARCH_CORRECT_STACKTRACE_ON_KRETPROBE
 	bool
 	help
