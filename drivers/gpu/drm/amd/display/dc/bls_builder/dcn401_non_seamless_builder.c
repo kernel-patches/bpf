@@ -241,7 +241,19 @@ static const struct dcn401_commit_step stream_off[] = {
 	  .meta.link_enc_connect_dig_be_to_fe.connect = false },
 	{ .func = DCCG_DISABLE_SYMCLK_SE },
 	{ .func = DIO_LINK_ENC_DISABLE_OUTPUT },
+};
 
+static const struct dcn401_commit_step optc_dsc_off[] = {
+	{ .func = TG_SET_DSC_CONFIG, .meta.skip_if.no_dsc = true },
+};
+
+static const struct dcn401_commit_step dsc_off[] = {
+	{ .func = DSC_DISCONNECT, .meta.skip_if.no_dsc = true },
+	{ .func = DSC_DISABLE, .meta.skip_if.no_dsc = true },
+	{ .func = DCCG_SET_REF_DSCCLK, .meta.skip_if.no_dsc = true },
+};
+
+static const struct dcn401_commit_step otg_off[] = {
 	{ .func = TG_DISABLE_CRTC },
 	{ .func = TG_ENABLE_OPTC_CLOCK,
 	  .meta.tg_enable_optc_clock.enable = false },
@@ -302,6 +314,20 @@ static const struct dcn401_commit_step crtc[] = {
 	{ .func = TG_SET_STATIC_SCREEN_CONTROL },
 
 	{ .func = TG_SET_OUT_MUX },
+};
+
+static const struct dcn401_commit_step dsc[] = {
+	{ .func = DCCG_SET_DTO_DSCCLK, .meta.skip_if.no_dsc = true },
+	{ .func = DSC_SET_CONFIG, .meta.skip_if.no_dsc = true },
+	{ .func = DSC_ENABLE, .meta.skip_if.no_dsc = true },
+};
+
+static const struct dcn401_commit_step optc_dsc[] = {
+	{ .func = TG_SET_DSC_CONFIG, .meta.tg_set_dsc_config.enable = true,
+	  .meta.skip_if.no_dsc = true },
+};
+
+static const struct dcn401_commit_step output[] = {
 	{ .func = DIO_LINK_ENC_ENABLE_DP_OUTPUT },
 	{ .func = DCCG_ENABLE_SYMCLK_SE },
 	/* dcn401_enable_stream divides by one unless the signal is HDMI or DVI. */
@@ -373,6 +399,9 @@ static_assert(ARRAY_SIZE(prepare_bandwidth) +
 		ARRAY_SIZE(unlock) +
 		DCN401_MAX_DPP_PIPES * ARRAY_SIZE(dcn401_power_down) +
 		ARRAY_SIZE(stream_off) +
+		ARRAY_SIZE(optc_dsc_off) +
+		DCN401_MAX_OPP_HEADS * ARRAY_SIZE(dsc_off) +
+		ARRAY_SIZE(otg_off) +
 		ARRAY_SIZE(postamble) <=
 		DC2_BLS_MAX_STEPS,
 		"dcn401 commit stream-off head exceeds DC2_BLS_MAX_STEPS");
@@ -380,11 +409,14 @@ static_assert(ARRAY_SIZE(prepare_bandwidth) +
 		ARRAY_SIZE(stream_timing) +
 		ARRAY_SIZE(opp_clock) +
 		ARRAY_SIZE(crtc) +
+		2 * ARRAY_SIZE(optc_dsc) +
+		ARRAY_SIZE(output) +
 		ARRAY_SIZE(front_end_lock) +
 		ARRAY_SIZE(front_end) +
 		DCN401_MAX_OPP_HEADS * (
 		ARRAY_SIZE(odm) +
 		2 * ARRAY_SIZE(blank) +
+		2 * ARRAY_SIZE(dsc) +
 		ARRAY_SIZE(front_end_odm)) +
 		ARRAY_SIZE(postamble) <=
 		DC2_BLS_MAX_STEPS,
@@ -412,6 +444,15 @@ static const struct dcn401_sub_sequence bls_head[] = {
 	{ .flags = DCN401_CURRENT_STATE | DCN401_PER_STREAM_PER_OTG_MASTER,
 	  .steps = stream_off,
 	  .count = ARRAY_SIZE(stream_off) },
+	{ .flags = DCN401_CURRENT_STATE | DCN401_PER_STREAM_PER_OTG_MASTER,
+	  .steps = optc_dsc_off,
+	  .count = ARRAY_SIZE(optc_dsc_off) },
+	{ .flags = DCN401_CURRENT_STATE | DCN401_PER_STREAM_PER_OPP_HEAD,
+	  .steps = dsc_off,
+	  .count = ARRAY_SIZE(dsc_off) },
+	{ .flags = DCN401_CURRENT_STATE | DCN401_PER_STREAM_PER_OTG_MASTER,
+	  .steps = otg_off,
+	  .count = ARRAY_SIZE(otg_off) },
 	{ .flags = DCN401_NEW_STATE | DCN401_PER_STREAM_PER_OTG_MASTER,
 	  .steps = stream_timing,
 	  .count = ARRAY_SIZE(stream_timing) },
@@ -427,12 +468,27 @@ static const struct dcn401_sub_sequence bls_head[] = {
 	{ .flags = DCN401_NEW_STATE | DCN401_PER_STREAM_PER_OTG_MASTER,
 	  .steps = crtc,
 	  .count = ARRAY_SIZE(crtc) },
+	{ .flags = DCN401_NEW_STATE | DCN401_PER_STREAM_PER_OPP_HEAD,
+	  .steps = dsc,
+	  .count = ARRAY_SIZE(dsc) },
+	{ .flags = DCN401_NEW_STATE | DCN401_PER_STREAM_PER_OTG_MASTER,
+	  .steps = optc_dsc,
+	  .count = ARRAY_SIZE(optc_dsc) },
+	{ .flags = DCN401_NEW_STATE | DCN401_PER_STREAM_PER_OTG_MASTER,
+	  .steps = output,
+	  .count = ARRAY_SIZE(output) },
 	{ .flags = DCN401_NEW_STATE | DCN401_PER_STREAM_PER_OTG_MASTER,
 	  .steps = front_end_lock,
 	  .count = ARRAY_SIZE(front_end_lock) },
 	{ .flags = DCN401_NEW_STATE | DCN401_PER_STREAM_PER_OPP_HEAD,
 	  .steps = front_end_odm,
 	  .count = ARRAY_SIZE(front_end_odm) },
+	{ .flags = DCN401_NEW_STATE | DCN401_PER_STREAM_PER_OPP_HEAD,
+	  .steps = dsc,
+	  .count = ARRAY_SIZE(dsc) },
+	{ .flags = DCN401_NEW_STATE | DCN401_PER_STREAM_PER_OTG_MASTER,
+	  .steps = optc_dsc,
+	  .count = ARRAY_SIZE(optc_dsc) },
 	{ .flags = DCN401_NEW_STATE | DCN401_PER_STREAM_PER_OPP_HEAD,
 	  .steps = blank,
 	  .count = ARRAY_SIZE(blank) },

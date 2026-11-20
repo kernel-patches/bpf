@@ -45,6 +45,7 @@ static noinline_for_stack bool dc2_bls_step_supported(const struct dc2 *dc2,
 	struct hubp *hubp;
 	struct dpp *dpp;
 	struct mpc *mpc;
+	const struct display_stream_compressor *dsc;
 
 	switch (step->func) {
 	case LEGACY_CLK_MGR_INIT_CLOCKS:
@@ -439,6 +440,28 @@ static noinline_for_stack bool dc2_bls_step_supported(const struct dc2 *dc2,
 	case DCCG_SET_DTBCLK_P_SRC:
 		dccg = step->params.dccg_set_dtbclk_p_src_params.dccg;
 		return dccg && dccg->funcs && dccg->funcs->set_dtbclk_p_src;
+	case DCCG_SET_DTO_DSCCLK:
+		dccg = step->params.dccg_set_dto_dscclk_params.dccg;
+		return dccg && dccg->funcs && dccg->funcs->set_dto_dscclk;
+	case DCCG_SET_REF_DSCCLK:
+		dccg = step->params.dccg_set_ref_dscclk_params.dccg;
+		return dccg && dccg->funcs && dccg->funcs->set_ref_dscclk &&
+				step->params.dccg_set_ref_dscclk_params.dsc;
+	case DSC_SET_CONFIG:
+		dsc = step->params.dsc_set_config_params.dsc;
+		return dsc && dsc->funcs && dsc->funcs->dsc_set_config;
+	case DSC_ENABLE:
+		dsc = step->params.dsc_enable_params.dsc;
+		return dsc && dsc->funcs && dsc->funcs->dsc_enable;
+	case DSC_DISCONNECT:
+		dsc = step->params.dsc_disconnect_params.dsc;
+		return dsc && dsc->funcs && dsc->funcs->dsc_disconnect;
+	case DSC_DISABLE:
+		dsc = step->params.dsc_disable_params.dsc;
+		return dsc && dsc->funcs && dsc->funcs->dsc_disable;
+	case TG_SET_DSC_CONFIG:
+		tg = step->params.tg_set_dsc_config_params.tg;
+		return tg && tg->funcs && tg->funcs->set_dsc_config;
 	case CLK_SRC_PROGRAM_PIX_CLK: {
 		const struct clk_src_program_pix_clk_params *p =
 				&step->params.clk_src_program_pix_clk_params;
@@ -1443,6 +1466,57 @@ enum dc2_bls_exec_result dc2_bls_execute(
 
 			p->dccg->funcs->set_dtbclk_p_src(p->dccg, p->src,
 					p->otg_inst);
+			break;
+		}
+		case DCCG_SET_DTO_DSCCLK: {
+			const struct dccg_set_dto_dscclk_params *p =
+					&entry->params.dccg_set_dto_dscclk_params;
+
+			p->dccg->funcs->set_dto_dscclk(p->dccg, p->inst,
+					p->num_slices_h);
+			break;
+		}
+		case DCCG_SET_REF_DSCCLK: {
+			const struct dccg_set_ref_dscclk_params *p =
+					&entry->params.dccg_set_ref_dscclk_params;
+
+			p->dccg->funcs->set_ref_dscclk(p->dccg, p->dsc->inst);
+			break;
+		}
+		case DSC_SET_CONFIG: {
+			struct display_stream_compressor *dsc =
+					entry->params.dsc_set_config_params.dsc;
+
+			dsc->funcs->dsc_set_config(dsc);
+			break;
+		}
+		case DSC_ENABLE: {
+			const struct dsc_enable_params *p =
+					&entry->params.dsc_enable_params;
+
+			p->dsc->funcs->dsc_enable(p->dsc, p->opp_inst);
+			break;
+		}
+		case DSC_DISCONNECT: {
+			struct display_stream_compressor *dsc =
+					entry->params.dsc_disconnect_params.dsc;
+
+			dsc->funcs->dsc_disconnect(dsc);
+			break;
+		}
+		case DSC_DISABLE: {
+			struct display_stream_compressor *dsc =
+					entry->params.dsc_disable_params.dsc;
+
+			dsc->funcs->dsc_disable(dsc);
+			break;
+		}
+		case TG_SET_DSC_CONFIG: {
+			const struct tg_set_dsc_config_params *p =
+					&entry->params.tg_set_dsc_config_params;
+
+			p->tg->funcs->set_dsc_config(p->tg, p->dsc_mode,
+					p->bytes_per_pixel, p->slice_width);
 			break;
 		}
 		case CLK_SRC_PROGRAM_PIX_CLK: {

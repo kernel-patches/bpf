@@ -189,14 +189,19 @@ static bool check_link_encoder(const struct dc *dc,
 	return link->ep_type == DISPLAY_ENDPOINT_PHY && link->link_enc;
 }
 
-static bool check_timing_flags(const struct dc *dc,
+static bool check_no_interlace(const struct dc *dc,
 		const struct dc_state *state, unsigned int i)
 {
-	const struct dc_crtc_timing *timing = &state->streams[i]->timing;
-
 	(void)dc;
-	return !timing->flags.DSC && !timing->flags.INTERLACE &&
-			timing->timing_3d_format == TIMING_3D_FORMAT_NONE;
+	return !state->streams[i]->timing.flags.INTERLACE;
+}
+
+static bool check_no_stereo(const struct dc *dc,
+		const struct dc_state *state, unsigned int i)
+{
+	(void)dc;
+	return state->streams[i]->timing.timing_3d_format ==
+			TIMING_3D_FORMAT_NONE;
 }
 
 /* The DPG black and the pixel rate divider are fixed for RGB. */
@@ -389,11 +394,26 @@ static bool check_pipe_audio(const struct dc *dc,
 static bool check_pipe_dsc(const struct dc *dc,
 		const struct dc_state *state, unsigned int i)
 {
-	const struct pipe_ctx *pipe = dcn401_otg_master(state,
-			state->streams[i]);
+	const struct dc_stream_state *stream = state->streams[i];
+	struct pipe_ctx *opp_heads[MAX_PIPES];
+	int j, n;
 
 	(void)dc;
-	return pipe && !pipe->stream_res.dsc;
+	n = resource_get_opp_heads_for_stream(stream,
+			(struct resource_context *)&state->res_ctx, opp_heads);
+	for (j = 0; j < n; j++)
+		if (!opp_heads[j]->stream_res.dsc != !stream->timing.flags.DSC)
+			return false;
+	return true;
+}
+
+static bool check_dsc_pixel_clock(const struct dc *dc,
+		const struct dc_state *state, unsigned int i)
+{
+	const struct dc_crtc_timing *timing = &state->streams[i]->timing;
+
+	(void)dc;
+	return !timing->flags.DSC || timing->pix_clk_100hz > 480000;
 }
 
 static bool check_pipe_gsl(const struct dc *dc,
@@ -438,8 +458,10 @@ static enum bls_builder_result dcn401_check_one_stream(const struct dc *dc,
 	CHECK_STREAM_CONDITION(own_link, "streams share a link");
 	CHECK_STREAM_CONDITION(virtual_signal, "signal is not virtual");
 	CHECK_STREAM_RESOURCE(link_encoder, "link encoder is not DIO");
-	CHECK_STREAM_CONDITION(timing_flags,
-			"timing is DSC, interlace, or stereo");
+	CHECK_STREAM_CONDITION(no_interlace, "timing is interlace");
+	CHECK_STREAM_CONDITION(no_stereo, "timing is stereo");
+	CHECK_STREAM_CONDITION(dsc_pixel_clock,
+			"dsc pixel clock is 48 MHz or less");
 	CHECK_STREAM_CONDITION(rgb_srgb, "stream is not RGB sRGB");
 	CHECK_STREAM_CONDITION(no_drr, "DRR is set");
 	CHECK_STREAM_CONDITION(no_boot_dpms_writeback,
@@ -453,7 +475,8 @@ static enum bls_builder_result dcn401_check_one_stream(const struct dc *dc,
 	CHECK_STREAM_RESOURCE(otg_master_blocks,
 			"otg master is missing a stream resource or pixel clock");
 	CHECK_STREAM_CONDITION(pipe_audio, "audio is set");
-	CHECK_STREAM_CONDITION(pipe_dsc, "dsc is set");
+	CHECK_STREAM_RESOURCE(pipe_dsc,
+			"dsc differs from the timing on an opp head");
 	CHECK_STREAM_CONDITION(pipe_gsl, "gsl is set");
 	CHECK_STREAM_CONDITION(link_enc_assignment,
 			"link encoder assignment differs");
@@ -921,6 +944,43 @@ static bool check_no_cursor(const struct dc *dc,
 	return !new_state->streams[i]->cursor_attributes.address.quad_part;
 }
 
+static bool dcn401_same_opp_heads(const struct dc_state *current_state,
+		const struct dc_state *new_state,
+		const struct dc_stream_state *stream)
+{
+	const struct pipe_ctx *cur = dcn401_otg_master(current_state, stream);
+	const struct pipe_ctx *new = dcn401_otg_master(new_state, stream);
+	struct pipe_ctx *cur_heads[MAX_PIPES], *new_heads[MAX_PIPES];
+	int i, n;
+
+	if (!cur || !new)
+		return false;
+	n = resource_get_opp_heads_for_otg_master(cur,
+			(struct resource_context *)&current_state->res_ctx,
+			cur_heads);
+	if (n != resource_get_opp_heads_for_otg_master(new,
+			(struct resource_context *)&new_state->res_ctx,
+			new_heads))
+		return false;
+	for (i = 0; i < n; i++)
+		if (!cur_heads[i]->stream_res.opp ||
+				!new_heads[i]->stream_res.opp ||
+				cur_heads[i]->stream_res.opp->inst !=
+				new_heads[i]->stream_res.opp->inst)
+			return false;
+	return true;
+}
+
+static bool check_dsc_odm_kept(const struct dc *dc,
+		const struct dc_state *current_state,
+		const struct dc_state *new_state, unsigned int i)
+{
+	(void)dc;
+	return !new_state->streams[i]->timing.flags.DSC ||
+			dcn401_same_opp_heads(current_state, new_state,
+			new_state->streams[i]);
+}
+
 static bool check_no_dsc_change(const struct dc *dc,
 		const struct dc_state *current_state,
 		const struct dc_state *new_state, unsigned int i)
@@ -1212,6 +1272,7 @@ enum bls_builder_result dcn401_check_stream_update(const struct dc *dc,
 	/* Not programmed by this update. */
 	CHECK_UPDATE(no_cursor, "cursor is set");
 	CHECK_UPDATE(no_dsc_change, "dsc changes");
+	CHECK_UPDATE(dsc_odm_kept, "odm changes on a dsc stream");
 	return BLS_BUILD_SUCCESS;
 }
 
@@ -1358,6 +1419,40 @@ static const struct dcn401_commit_step opp_odm[] = {
 	{ .func = OPP_PROGRAM_LEFT_EDGE_EXTRA_PIXEL,
 	  .meta.skip_if.stream_unchanged = true,
 	  .meta.skip_if.only_addresses_changed = true,
+	  .meta.skip_if.pipe_deltas.hubp_dpp_already_enabled = true,
+	  .meta.skip_if.pipe_deltas.odm_kept = true,
+	  .meta.skip_if.pipe_deltas_all = true },
+};
+
+static const struct dcn401_commit_step dsc[] = {
+	{ .func = DCCG_SET_DTO_DSCCLK,
+	  .meta.skip_if.stream_unchanged = true,
+	  .meta.skip_if.only_addresses_changed = true,
+	  .meta.skip_if.no_dsc = true,
+	  .meta.skip_if.pipe_deltas.hubp_dpp_already_enabled = true,
+	  .meta.skip_if.pipe_deltas.odm_kept = true,
+	  .meta.skip_if.pipe_deltas_all = true },
+	{ .func = DSC_SET_CONFIG,
+	  .meta.skip_if.stream_unchanged = true,
+	  .meta.skip_if.only_addresses_changed = true,
+	  .meta.skip_if.no_dsc = true,
+	  .meta.skip_if.pipe_deltas.hubp_dpp_already_enabled = true,
+	  .meta.skip_if.pipe_deltas.odm_kept = true,
+	  .meta.skip_if.pipe_deltas_all = true },
+	{ .func = DSC_ENABLE,
+	  .meta.skip_if.stream_unchanged = true,
+	  .meta.skip_if.only_addresses_changed = true,
+	  .meta.skip_if.no_dsc = true,
+	  .meta.skip_if.pipe_deltas.hubp_dpp_already_enabled = true,
+	  .meta.skip_if.pipe_deltas.odm_kept = true,
+	  .meta.skip_if.pipe_deltas_all = true },
+};
+
+static const struct dcn401_commit_step optc_dsc[] = {
+	{ .func = TG_SET_DSC_CONFIG, .meta.tg_set_dsc_config.enable = true,
+	  .meta.skip_if.stream_unchanged = true,
+	  .meta.skip_if.only_addresses_changed = true,
+	  .meta.skip_if.no_dsc = true,
 	  .meta.skip_if.pipe_deltas.hubp_dpp_already_enabled = true,
 	  .meta.skip_if.pipe_deltas.odm_kept = true,
 	  .meta.skip_if.pipe_deltas_all = true },
@@ -1751,9 +1846,11 @@ static_assert(
 		ARRAY_SIZE(lock) +
 		ARRAY_SIZE(first_hubp) +
 		ARRAY_SIZE(global_sync) +
+		ARRAY_SIZE(optc_dsc) +
 		DCN401_MAX_OPP_HEADS * (
 		ARRAY_SIZE(opp_unblank) +
-		ARRAY_SIZE(opp_odm)) +
+		ARRAY_SIZE(opp_odm) +
+		ARRAY_SIZE(dsc)) +
 		ARRAY_SIZE(unlock) +
 		ARRAY_SIZE(pstate) +
 		ARRAY_SIZE(odm_wait) +
@@ -1846,6 +1943,22 @@ static void dcn401_odm_combine_params(struct pipe_ctx *otg_master,
 			false);
 	p->last_odm_slice_width = resource_get_odm_slice_dst_width(otg_master,
 			true);
+}
+
+static void dcn401_dsc_config_params(struct pipe_ctx *otg_master,
+		bool enable, struct tg_set_dsc_config_params *p)
+{
+	struct dsc_optc_config optc;
+
+	p->tg = otg_master->stream_res.tg;
+	p->dsc_mode = OPTC_DSC_DISABLED;
+	if (!enable || !hwss_prepare_dsc_config_for_pipe(otg_master,
+			resource_get_odm_slice_count(otg_master), 0, &optc))
+		return;
+	p->dsc_mode = optc.is_pixel_format_444 ? OPTC_DSC_ENABLED_444 :
+			OPTC_DSC_ENABLED_NATIVE_SUBSAMPLED;
+	p->bytes_per_pixel = optc.bytes_per_pixel;
+	p->slice_width = optc.slice_width;
 }
 
 static void dcn401_program_timing_params(const struct pipe_ctx *pipe,
@@ -2199,6 +2312,39 @@ static void dcn401_add_step(struct block_sequence_state *sequence,
 				pipe->stream->timing.pixel_encoding;
 		p->opp_program_left_edge_extra_pixel_params.is_otg_master =
 				!pipe->prev_odm_pipe;
+		break;
+	case DCCG_SET_DTO_DSCCLK:
+		p->dccg_set_dto_dscclk_params.dccg = dc->res_pool->dccg;
+		p->dccg_set_dto_dscclk_params.inst = pipe->stream_res.dsc->inst;
+		p->dccg_set_dto_dscclk_params.num_slices_h =
+				pipe->stream->timing.dsc_cfg.num_slices_h /
+				resource_get_odm_slice_count(pipe);
+		break;
+	case DSC_SET_CONFIG:
+		if (!hwss_prepare_dsc_config_for_pipe(pipe,
+				resource_get_odm_slice_count(pipe), 0, NULL)) {
+			(*sequence->num_steps)--;
+			return;
+		}
+		p->dsc_set_config_params.dsc = pipe->stream_res.dsc;
+		break;
+	case DSC_ENABLE:
+		p->dsc_enable_params.dsc = pipe->stream_res.dsc;
+		p->dsc_enable_params.opp_inst = pipe->stream_res.opp->inst;
+		break;
+	case TG_SET_DSC_CONFIG:
+		dcn401_dsc_config_params(pipe, m->tg_set_dsc_config.enable,
+				&p->tg_set_dsc_config_params);
+		break;
+	case DSC_DISCONNECT:
+		p->dsc_disconnect_params.dsc = pipe->stream_res.dsc;
+		break;
+	case DSC_DISABLE:
+		p->dsc_disable_params.dsc = pipe->stream_res.dsc;
+		break;
+	case DCCG_SET_REF_DSCCLK:
+		p->dccg_set_ref_dscclk_params.dccg = dc->res_pool->dccg;
+		p->dccg_set_ref_dscclk_params.dsc = pipe->stream_res.dsc;
 		break;
 	case OPP_PROGRAM_FMT:
 		p->opp_program_fmt_params.opp = pipe->stream_res.opp;
@@ -2605,33 +2751,6 @@ static void dcn401_add_step(struct block_sequence_state *sequence,
 	}
 }
 
-static bool dcn401_same_opp_heads(const struct dc_state *current_state,
-		const struct dc_state *new_state,
-		const struct dc_stream_state *stream)
-{
-	const struct pipe_ctx *cur = dcn401_otg_master(current_state, stream);
-	const struct pipe_ctx *new = dcn401_otg_master(new_state, stream);
-	struct pipe_ctx *cur_heads[MAX_PIPES], *new_heads[MAX_PIPES];
-	int i, n;
-
-	if (!cur || !new)
-		return false;
-	n = resource_get_opp_heads_for_otg_master(cur,
-			(struct resource_context *)&current_state->res_ctx,
-			cur_heads);
-	if (n != resource_get_opp_heads_for_otg_master(new,
-			(struct resource_context *)&new_state->res_ctx,
-			new_heads))
-		return false;
-	for (i = 0; i < n; i++)
-		if (!cur_heads[i]->stream_res.opp ||
-				!new_heads[i]->stream_res.opp ||
-				cur_heads[i]->stream_res.opp->inst !=
-				new_heads[i]->stream_res.opp->inst)
-			return false;
-	return true;
-}
-
 static void dcn401_eval_pipe_deltas(const struct dcn401_commit_step_args *args,
 		unsigned int idx, struct dcn401_pipe_deltas *deltas)
 {
@@ -2719,6 +2838,8 @@ static bool dcn401_skip_step(const struct dcn401_commit_step_args *args,
 	if (step->meta.skip_if.opp_tree_empty &&
 			(!args->pipe->stream_res.opp ||
 			!args->pipe->stream_res.opp->mpc_tree_params.opp_list))
+		return true;
+	if (step->meta.skip_if.no_dsc && !args->pipe->stream_res.dsc)
 		return true;
 	if (dcn401_pipe_deltas_match(skip, &deltas,
 			step->meta.skip_if.pipe_deltas_all))
@@ -2917,6 +3038,12 @@ static const struct dcn401_sub_sequence bls_stream_update[] = {
 	{ .flags = DCN401_NEW_STATE | DCN401_PER_STREAM_PER_OPP_HEAD,
 	  .steps = opp_odm,
 	  .count = ARRAY_SIZE(opp_odm) },
+	{ .flags = DCN401_NEW_STATE | DCN401_PER_STREAM_PER_OPP_HEAD,
+	  .steps = dsc,
+	  .count = ARRAY_SIZE(dsc) },
+	{ .flags = DCN401_NEW_STATE | DCN401_PER_STREAM_PER_OTG_MASTER,
+	  .steps = optc_dsc,
+	  .count = ARRAY_SIZE(optc_dsc) },
 	{ .flags = DCN401_NEW_STATE | DCN401_PER_STREAM_PER_DPP_PIPE,
 	  .stages = enable_plane,
 	  .stage_count = ARRAY_SIZE(enable_plane) },
