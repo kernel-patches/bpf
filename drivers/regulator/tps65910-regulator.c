@@ -1237,6 +1237,19 @@ static void tps65910_shutdown(struct platform_device *pdev)
 		if (!pmic->rdev[i])
 			continue;
 
+		/*
+		 * Keep external control on always-on rails: they power the
+		 * SoC that is still executing this code. On the Microsoft
+		 * Surface RT the CPU rail (VDDCTRL) is controlled by EN1 and
+		 * its sleep voltage is 0, so releasing EN1 here drops the CPU
+		 * supply before the PMIC can be told to power off or restart,
+		 * leaving the system hung with the PMIC still on.
+		 */
+		if (pmic->board_ext_control[i] &&
+		    pmic->rdev[i]->constraints &&
+		    pmic->rdev[i]->constraints->always_on)
+			continue;
+
 		err = tps65910_set_ext_sleep_config(pmic, i, 0);
 		if (err < 0)
 			dev_err(&pdev->dev,
