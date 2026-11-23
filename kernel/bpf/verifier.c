@@ -13479,6 +13479,9 @@ static int check_helper_call(struct bpf_verifier_env *env, struct bpf_insn *insn
 		env->prog->call_get_func_ip = true;
 	}
 
+	if (func_id == BPF_FUNC_get_func_arg || func_id == BPF_FUNC_get_func_arg_cnt)
+		env->prog->call_get_func_arg = true;
+
 	/* a call that only a speculative state reaches is dead code */
 	if (func_id == BPF_FUNC_override_return && !env->cur_state->speculative)
 		env->prog->kprobe_override = 1;
