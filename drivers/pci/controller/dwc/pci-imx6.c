@@ -1395,10 +1395,9 @@ static int imx_pcie_host_init(struct dw_pcie_rp *pp)
 	if (bridge && list_empty(&bridge->ports)) {
 		/* Parse Root Port nodes if present */
 		ret = pci_host_common_parse_ports(dev, bridge);
-		if (ret) {
-			dev_err(dev, "Failed to parse Root Port nodes: %d\n", ret);
-			return ret;
-		}
+		if (ret)
+			return dev_err_probe(dev, ret,
+					     "Failed to parse Root Port nodes\n");
 
 		/* Fall back to legacy binding for DT backwards compatibility */
 		if (!imx_pcie_perst_found(bridge)) {
