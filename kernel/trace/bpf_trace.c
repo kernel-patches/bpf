@@ -2382,10 +2382,13 @@ struct bpf_kprobe_multi_link;
 struct inline_site {
 	struct kprobe kp;
 	struct bpf_kprobe_multi_link *link;
+	const struct btf *btf;
+	const struct btf_type *loc_proto;
 	u64 cookie;
 	u32 sym_idx;
 	u32 func_id;
 	bool has_entry;
+	bool is_vmlinux;
 	bool traceable;
 };
 
@@ -2734,6 +2737,109 @@ static u64 bpf_kprobe_multi_entry_ip(struct bpf_run_ctx *ctx)
 }
 
 /*
+ * Get @n-th argument of the inlined instance @site from its location
+ * described in inline BTF, @regs are registers of the probed instruction.
+ */
+static int inline_site_arg(const struct inline_site *site, struct pt_regs *regs,
+			   u32 n, u64 *value)
+{
+	const struct btf_loc_param *p;
+	const struct btf_type *t;
+	u32 id, flags, vlen;
+	unsigned long regval;
+	u64 val, mem = 0;
+	int err;
+
+	if (n >= btf_type_vlen(site->loc_proto))
+		return -EINVAL;
+
+	/* There's no location for the argument, it's likely optimized out. */
+	id = btf_loc_proto_params(site->loc_proto)[n];
+	if (!id)
+		return -ENOENT;
+
+	/*
+	 * The location is BTF_KIND_LOC_PARAM type, its size is the size
+	 * of the argument and its flags say how to get the argument value
+	 * from the vlen number of 32-bit values that follow.
+	 */
+	t = btf_type_by_id(site->btf, id);
+	p = btf_loc_param(t);
+	vlen = btf_type_vlen(t);
+	flags = p->flags;
+
+	/* The value needs to fit in u64. */
+	if (t->size > sizeof(u64))
+		return -EOPNOTSUPP;
+
+	/*
+	 * The argument is constant, stored in the first value, 64-bit
+	 * constant is stored in two values in {lo, hi} order.
+	 */
+	if (flags & BTF_LOC_PARAM_CONST) {
+		val = p->values[0];
+		if (vlen > 1)
+			val |= (u64)p->values[1] << 32;
+		if (flags & BTF_LOC_PARAM_ADDR) {
+			/* The address is relative to the kernel image start. */
+			if (!site->is_vmlinux)
+				return -EOPNOTSUPP;
+			val += (unsigned long)_text;
+		} else if (flags & BTF_LOC_PARAM_SIGNED) {
+			/* Sign extend the constant from the argument size. */
+			val = sign_extend64(val, t->size * 8 - 1);
+		}
+		*value = val;
+		return 0;
+	}
+
+	/*
+	 * The rest of the locations is based on register, the first value
+	 * is its DWARF number.
+	 */
+
+	/* Value stored in two registers. */
+	if (flags == BTF_LOC_PARAM_REG && vlen > 1)
+		return -EOPNOTSUPP;
+
+	/*
+	 * Fails for registers we don't have value for, which includes
+	 * frame base register (BTF_LOC_PARAM_FBREG).
+	 */
+	err = regs_get_dwarf_register(regs, p->values[0], &regval);
+	if (err)
+		return err;
+	val = regval;
+
+	/*
+	 * The offset follows the register number, it's either signed
+	 * 32-bit value or 64-bit value in {lo, hi} order.
+	 */
+	if (flags & BTF_LOC_PARAM_OFFSET) {
+		if (vlen > 2)
+			val += (u64)p->values[2] << 32 | p->values[1];
+		else
+			val += (s32)p->values[1];
+	}
+
+	/*
+	 * Without dereference the argument is the register value (plus
+	 * offset) itself, otherwise it's address the argument is read from.
+	 */
+	if (flags & BTF_LOC_PARAM_DEREF) {
+		if (copy_from_kernel_nofault(&mem, (void *)(unsigned long)val, t->size))
+			return -EFAULT;
+		/* On big endian the argument was read to the high bytes of mem. */
+		if (IS_ENABLED(CONFIG_CPU_BIG_ENDIAN))
+			mem >>= (sizeof(mem) - t->size) * 8;
+		val = mem;
+	}
+
+	*value = val;
+	return 0;
+}
+
+/*
  * Get number of arguments of the function we got executed for
  * through its entry probe.
  */
@@ -2759,9 +2865,8 @@ BPF_CALL_3(bpf_get_func_arg_kprobe_multi, struct pt_regs *, regs, u32, n, u64 *,
 
 	run_ctx = container_of(current->bpf_ctx, struct bpf_kprobe_multi_run_ctx,
 			       session_ctx.run_ctx);
-	/* Arguments of inlined instances are not supported. */
 	if (run_ctx->site)
-		return -EOPNOTSUPP;
+		return inline_site_arg(run_ctx->site, regs, n, value);
 	/* The arguments are not available in return probe. */
 	if (run_ctx->session_ctx.is_return)
 		return -EOPNOTSUPP;
@@ -2791,9 +2896,8 @@ BPF_CALL_1(bpf_get_func_arg_cnt_kprobe_multi, struct pt_regs *, regs)
 
 	run_ctx = container_of(current->bpf_ctx, struct bpf_kprobe_multi_run_ctx,
 			       session_ctx.run_ctx);
-	/* Arguments of inlined instances are not supported. */
 	if (run_ctx->site)
-		return 0;
+		return btf_type_vlen(run_ctx->site->loc_proto);
 
 	cnt = kprobe_multi_entry_args_cnt(run_ctx);
 	return cnt < 0 ? 0 : cnt;
@@ -3057,8 +3161,9 @@ struct inline_lookup {
 	u32 cap;
 };
 
-static int inline_lookup_add(struct inline_lookup *lookup, unsigned long addr,
-			     u32 sym_idx, u32 func_id)
+static int inline_lookup_add(struct inline_lookup *lookup, const struct btf *btf,
+			     const struct btf_loc *loc, unsigned long addr,
+			     u32 sym_idx, bool is_vmlinux)
 {
 	struct inline_site *sites;
 	u32 cap;
@@ -3077,8 +3182,11 @@ static int inline_lookup_add(struct inline_lookup *lookup, unsigned long addr,
 
 	lookup->sites[lookup->cnt++] = (struct inline_site) {
 		.kp.addr = (kprobe_opcode_t *)addr,
+		.btf = btf,
+		.loc_proto = btf_type_by_id(btf, loc->loc_proto),
 		.sym_idx = sym_idx,
-		.func_id = func_id,
+		.func_id = loc->func,
+		.is_vmlinux = is_vmlinux,
 	};
 	return 0;
 }
@@ -3088,7 +3196,8 @@ static int inline_lookup_add(struct inline_lookup *lookup, unsigned long addr,
  * the offsets of its locations are relative to @base address.
  */
 static int inline_lookup_locsec(struct inline_lookup *lookup, const struct btf *btf,
-				const struct btf_type *locsec, unsigned long base)
+				const struct btf_type *locsec, unsigned long base,
+				bool is_vmlinux)
 {
 	struct btf_loc *loc;
 	int idx, err;
@@ -3098,7 +3207,7 @@ static int inline_lookup_locsec(struct inline_lookup *lookup, const struct btf *
 		idx = inline_sym_idx(btf, loc, lookup->syms, lookup->syms_cnt);
 		if (idx < 0)
 			continue;
-		err = inline_lookup_add(lookup, base + loc->offset, idx, loc->func);
+		err = inline_lookup_add(lookup, btf, loc, base + loc->offset, idx, is_vmlinux);
 		if (err)
 			return err;
 	}
@@ -3131,7 +3240,7 @@ static int inline_lookup_module(struct module *mod, const struct btf *btf, void 
 		base = module_sect_addr(mod, name + strlen("inline"));
 		if (!base || !within_module_mem_type(base, mod, MOD_TEXT))
 			continue;
-		err = inline_lookup_locsec(lookup, btf, t, base);
+		err = inline_lookup_locsec(lookup, btf, t, base, false);
 		if (err)
 			return err;
 	}
@@ -3266,7 +3375,8 @@ static int inline_lookup_symbols(struct inline_lookup *lookup)
 	if (err)
 		goto error;
 
-	err = inline_lookup_locsec(lookup, btf, btf_type_by_id(btf, id), (unsigned long)_stext);
+	err = inline_lookup_locsec(lookup, btf, btf_type_by_id(btf, id),
+				   (unsigned long)_stext, true);
 	if (err)
 		goto error;
 

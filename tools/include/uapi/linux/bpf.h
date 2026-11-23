@@ -5681,13 +5681,16 @@ union bpf_attr {
  *		returned in **value**.
  *
  *		For kprobe multi programs get **n**-th argument (zero based) of
- *		the traced function.
+ *		the traced function or of its inlined instance.
  *
  *	Return
  *		0 on success.
  *		**-EINVAL** if n >= argument register count of traced function.
- *		**-EOPNOTSUPP** for kprobe multi programs executed in return
- *		probe or for inlined instances.
+ *		**-ENOENT** if the argument of inlined instance has no location.
+ *		**-EFAULT** if the argument of inlined instance can't be read.
+ *		**-EOPNOTSUPP** if the location of inlined instance argument is
+ *		not supported or for kprobe multi programs executed in return
+ *		probe.
  *
  * long bpf_get_func_ret(void *ctx, u64 *value)
  *	Description
@@ -5704,12 +5707,12 @@ union bpf_attr {
  *		function arguments are stored in these registers.
  *
  *		For kprobe multi programs get number of arguments of the traced
- *		function.
+ *		function or of its inlined instance.
  *
  *	Return
  *		The number of argument registers of the traced function.
  *		0 for kprobe multi programs attached with
- *		**BPF_F_KPROBE_MULTI_RETURN** flag or for inlined instances.
+ *		**BPF_F_KPROBE_MULTI_RETURN** flag.
  *
  * int bpf_get_retval(void)
  *	Description
