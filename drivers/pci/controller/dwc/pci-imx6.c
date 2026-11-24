@@ -651,8 +651,24 @@ static int imx6q_pcie_abort_handler(unsigned long addr,
 		unsigned int fsr, struct pt_regs *regs)
 {
 	unsigned long pc = instruction_pointer(regs);
-	unsigned long instr = *(unsigned long *)pc;
-	int reg = (instr >> 12) & 15;
+	unsigned long instr;
+	int reg;
+
+	/*
+	 * This handler is only for kernel-mode PCIe config/IO space accesses.
+	 * User-mode aborts must be handled by the normal fault path, which will
+	 * deliver SIGBUS to the faulting task. Dereferencing a user-mode PC
+	 * from kernel context triggers a secondary fault that escalates to an
+	 * unhandled kernel oops.
+	 */
+	if (user_mode(regs))
+		return 1;
+
+	/* Safely read the faulting instruction to prevent recursive faults */
+	if (get_kernel_nofault(instr, (unsigned long *)pc))
+		return 1;
+
+	reg = (instr >> 12) & 15;
 
 	/*
 	 * If the instruction being executed was a read,
