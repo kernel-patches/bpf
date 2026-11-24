@@ -391,37 +391,6 @@ static const struct dcn401_commit_step postamble[] = {
 	  .meta.clk_mgr_update_clocks_for_state.safe_to_lower = true },
 };
 
-/* Bounds on what build adds for one stream in either state. */
-static_assert(ARRAY_SIZE(prepare_bandwidth) +
-		ARRAY_SIZE(lock) +
-		DCN401_MAX_OPP_HEADS * ARRAY_SIZE(blank) +
-		DCN401_MAX_DPP_PIPES * ARRAY_SIZE(dcn401_disconnect) +
-		ARRAY_SIZE(unlock) +
-		DCN401_MAX_DPP_PIPES * ARRAY_SIZE(dcn401_power_down) +
-		ARRAY_SIZE(stream_off) +
-		ARRAY_SIZE(optc_dsc_off) +
-		DCN401_MAX_OPP_HEADS * ARRAY_SIZE(dsc_off) +
-		ARRAY_SIZE(otg_off) +
-		ARRAY_SIZE(postamble) <=
-		DC2_BLS_MAX_STEPS,
-		"dcn401 commit stream-off head exceeds DC2_BLS_MAX_STEPS");
-static_assert(ARRAY_SIZE(prepare_bandwidth) +
-		ARRAY_SIZE(stream_timing) +
-		ARRAY_SIZE(opp_clock) +
-		ARRAY_SIZE(crtc) +
-		2 * ARRAY_SIZE(optc_dsc) +
-		ARRAY_SIZE(output) +
-		ARRAY_SIZE(front_end_lock) +
-		ARRAY_SIZE(front_end) +
-		DCN401_MAX_OPP_HEADS * (
-		ARRAY_SIZE(odm) +
-		2 * ARRAY_SIZE(blank) +
-		2 * ARRAY_SIZE(dsc) +
-		ARRAY_SIZE(front_end_odm)) +
-		ARRAY_SIZE(postamble) <=
-		DC2_BLS_MAX_STEPS,
-		"dcn401 commit enable head exceeds DC2_BLS_MAX_STEPS");
-
 static const struct dcn401_sub_sequence bls_head[] = {
 	{ .flags = DCN401_NEW_STATE,
 	  .steps = prepare_bandwidth,

@@ -1349,6 +1349,8 @@ struct dc_debug_options {
 	bool disable_dynamic_expansion_for_test_pattern;
 	bool psr_phy_force_phy_power_down_up_level_2;
 	bool dmub_send_az_pme_restore;
+	/* Log and break when a DC2 builder emits more than DC2_BLS_MAX_STEPS. */
+	bool dc2_bls_report_step_overflow;
 	uint32_t dml21_custom_derate_num_dpms;
 	uint32_t dml21_custom_derate_at_dpm[DML2_MAX_NUM_DPM_LVL];
 	bool override_utm_client_qc_profile;

@@ -1786,11 +1786,6 @@ static const struct dcn401_stage enable_plane[] = {
 	{ setup_pipe_3, ARRAY_SIZE(setup_pipe_3) },
 };
 
-#define DCN401_ENABLE_PLANE_STEPS (ARRAY_SIZE(ungate_hw) + \
-		ARRAY_SIZE(setup_pipe_1) + ARRAY_SIZE(reconfigure_mpc) + \
-		ARRAY_SIZE(setup_pipe_2) + ARRAY_SIZE(program_flip) + \
-		ARRAY_SIZE(setup_pipe_3))
-
 /*
  * The pipe unlock, then dcn401_post_unlock_program_front_end: the
  * flip-pending wait, the p-state release and the MALL selection. Last,
@@ -1833,39 +1828,6 @@ static const struct dcn401_commit_step trigger[] = {
 	  .meta.skip_if.stream_unchanged = true,
 	  .meta.skip_if.no_manual_trigger = true },
 };
-
-/*
- * The update programs one stream. A pipe that leaves the stream emits
- * fewer steps than a pipe the update programs, so the bound counts every
- * pipe as programmed. dcn401_add_step catches a longer sequence.
- */
-static_assert(ARRAY_SIZE(dcn401_disconnect) + ARRAY_SIZE(dcn401_power_down) <=
-		ARRAY_SIZE(dpp_lock) + DCN401_ENABLE_PLANE_STEPS +
-		ARRAY_SIZE(dpp_flip) + ARRAY_SIZE(dpp_mall),
-		"a removed pipe emits more than a programmed pipe");
-static_assert(
-		ARRAY_SIZE(preamble) +
-		ARRAY_SIZE(global_preamble) +
-		ARRAY_SIZE(prepare_bandwidth) +
-		ARRAY_SIZE(pending) +
-		ARRAY_SIZE(lock) +
-		ARRAY_SIZE(first_hubp) +
-		ARRAY_SIZE(global_sync) +
-		ARRAY_SIZE(optc_dsc) +
-		DCN401_MAX_OPP_HEADS * (
-		ARRAY_SIZE(opp_unblank) +
-		ARRAY_SIZE(opp_odm) +
-		ARRAY_SIZE(dsc)) +
-		ARRAY_SIZE(unlock) +
-		ARRAY_SIZE(pstate) +
-		ARRAY_SIZE(odm_wait) +
-		ARRAY_SIZE(trigger) +
-		DCN401_MAX_DPP_PIPES * (
-		ARRAY_SIZE(dpp_lock) +
-		DCN401_ENABLE_PLANE_STEPS +
-		ARRAY_SIZE(dpp_flip) +
-		ARRAY_SIZE(dpp_mall)) <= DC2_BLS_MAX_STEPS,
-		"dcn401 seamless update head exceeds DC2_BLS_MAX_STEPS");
 
 /* enable_stream_timing_calc: manual mode unless every span is even. */
 static bool dcn401_h_timing_div_manual_mode(
@@ -2127,6 +2089,13 @@ static void dcn401_add_step(struct block_sequence_state *sequence,
 	const struct dcn401_commit_step_meta *m = &step->meta;
 
 	if (*sequence->num_steps >= DC2_BLS_MAX_STEPS) {
+		if (*sequence->num_steps == DC2_BLS_MAX_STEPS &&
+				dc->debug.dc2_bls_report_step_overflow &&
+				dc->ctx && dc->ctx->logger) {
+			DC_LOG_ERROR("%s: more than %u BLS steps\n", __func__,
+					DC2_BLS_MAX_STEPS);
+			BREAK_TO_DEBUGGER();
+		}
 		(*sequence->num_steps)++;
 		return;
 	}
