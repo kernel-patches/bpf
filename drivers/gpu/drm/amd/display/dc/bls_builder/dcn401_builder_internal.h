@@ -83,6 +83,12 @@ const struct pipe_ctx *dcn401_otg_master(const struct dc_state *state,
 /* The index of stream in state, or -1. */
 int dcn401_stream_index(const struct dc_state *state,
 		const struct dc_stream_state *stream);
+bool dcn401_pipe_on_stream(const struct pipe_ctx *pipe,
+		const struct dc_stream_state *stream);
+/* stream has the same OPP heads in both states. */
+bool dcn401_same_opp_heads(const struct dc_state *current_state,
+		const struct dc_state *new_state,
+		const struct dc_stream_state *stream);
 
 
 /*
