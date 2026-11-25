@@ -10,6 +10,7 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/acpi.h>
+#include <linux/async.h>
 #include <linux/bitmap.h>
 #include <linux/delay.h>
 #include <linux/errno.h>
@@ -638,6 +639,9 @@ static const struct device_type mdio_bus_phy_type = {
 static int phy_request_driver_module(struct phy_device *dev, u32 phy_id)
 {
 	int ret;
+
+	if (current_is_async())
+		return -EPROBE_DEFER;
 
 	ret = request_module(MDIO_MODULE_PREFIX MDIO_ID_FMT,
 			     MDIO_ID_ARGS(phy_id));
