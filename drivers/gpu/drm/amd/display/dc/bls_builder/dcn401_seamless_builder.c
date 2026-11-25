@@ -1055,32 +1055,37 @@ static bool check_no_stream_update_flags(const struct dc *dc,
 }
 
 /*
- * Any other plane update bit adds a step to the flip. DC1 hands an
- * offloaded flip to HWFQ. With triple-buffer flips, the pipe lock is not
- * a TG_LOCK leaf.
+ * Any other plane update bit adds a step to the flip. A plane without an
+ * address update would still get HUBP_UPDATE_PLANE_ADDR, which DC1 skips,
+ * so every plane of the stream flips. DC1 hands an offloaded flip to HWFQ.
+ * With triple-buffer flips, the pipe lock is not a TG_LOCK leaf.
  */
-static bool check_one_address_only_plane(const struct dc *dc,
+static bool check_address_only_planes(const struct dc *dc,
 		const struct dc_state *current_state,
 		const struct dc_state *new_state, unsigned int i)
 {
 	struct pipe_ctx *dpp_pipes[MAX_PIPES];
 	const struct dc_plane_state *plane;
+	int j, n;
 
 	(void)dc;
 	(void)current_state;
-	if (new_state->stream_status[i].plane_count != 1 ||
-			resource_get_opp_heads_for_stream(new_state->streams[i],
-			(struct resource_context *)&new_state->res_ctx,
-			dpp_pipes) != 1 ||
-			resource_get_dpp_pipes_for_stream(new_state->streams[i],
-			(struct resource_context *)&new_state->res_ctx,
-			dpp_pipes) != 1 ||
-			!dpp_pipes[0]->plane_state ||
-			!dpp_pipes[0]->plane_res.hubp)
+	if (!new_state->stream_status[i].plane_count)
 		return false;
-	plane = dpp_pipes[0]->plane_state;
-	return dc_check_address_only_update(plane->update_bits) &&
-			!plane->triplebuffer_flips;
+	n = resource_get_dpp_pipes_for_stream(new_state->streams[i],
+			(struct resource_context *)&new_state->res_ctx,
+			dpp_pipes);
+	if (n <= 0)
+		return false;
+	for (j = 0; j < n; j++) {
+		plane = dpp_pipes[j]->plane_state;
+		if (!plane || !dpp_pipes[j]->plane_res.hubp)
+			return false;
+		if (!dc_check_address_only_update(plane->update_bits) ||
+				plane->triplebuffer_flips)
+			return false;
+	}
+	return true;
 }
 
 static bool dcn401_pipe_on_either(const struct dc_state *current_state,
@@ -1156,8 +1161,8 @@ static enum bls_builder_result dcn401_check_flip(const struct dc *dc,
 	CHECK_UPDATE(no_subvp, "subvp is set");
 	CHECK_UPDATE(no_dmub_work, "psr, replay, abm or hwfq needs dmub");
 	CHECK_UPDATE(no_stream_update_flags, "stream update flags are set");
-	CHECK_UPDATE(one_address_only_plane,
-			"stream has odm, or not one plane with an address-only update");
+	CHECK_UPDATE(address_only_planes,
+			"a plane of the stream has no address-only update");
 	CHECK_CONDITION(triple_buffer, "triple buffer is disabled");
 	CHECK_UPDATE(no_immediate_dcc_flip, "immediate flip of a dcc surface");
 	CHECK_UPDATE(no_mcm_luts, "an mcm lut is enabled");
