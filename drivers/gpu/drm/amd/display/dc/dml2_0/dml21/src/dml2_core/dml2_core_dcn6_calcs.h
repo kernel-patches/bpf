@@ -14,11 +14,11 @@
 struct dml2_core_dcn6_calcs {
 	unsigned int (*calculate_max_vstartup)(
 			bool ptoi_supported,
+			bool alt_channel_supported,
 			unsigned int vblank_nom_default_us,
 			const struct dml2_timing_cfg *timing,
-			enum dml2_uclk_pstate_change_strategy pstate_strategy,
 			double write_back_delay_us,
-			unsigned int svp_lines);
+			double uclk_pstate_latency_us);
 	void (*calculate_alternate_params)(struct dml2_core_calcs_calculate_alternate_params *p);
 	void (*calculate_alternate_svp_lines)(struct dml2_core_calcs_calculate_alternate_svp_lines *p);
 	void (*calculate_flip_schedule)(

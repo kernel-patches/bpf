@@ -2397,6 +2397,7 @@ void dcn6_ms_calculate_max_vstartup(
 	struct dml2_core_internal_mode_support *outputs = states;
 	const struct dml2_display_cfg *display_cfg = ctx->display_cfg;
 	const struct dml2_core_ip_params *ip = ctx->ip;
+	const struct dml2_utm_soc_bb *soc_bb = ctx->soc_bb;
 	unsigned int k, stream_index;
 	const struct dml2_stream_parameters *stream;
 
@@ -2407,11 +2408,11 @@ void dcn6_ms_calculate_max_vstartup(
 		stream = &display_cfg->stream_descriptors[stream_index];
 		outputs->MaximumVStartup[k] = get_calcs(ctx)->calculate_max_vstartup(
 				ip->ptoi_supported,
+				ip->alt_channel_supported,
 				ip->vblank_nom_default_us,
 				&stream->timing,
-				display_cfg->plane_descriptors[k].overrides.uclk_pstate_change_strategy,
 				inputs->WritebackDelayTime[k],
-				inputs->svp0_dst_lines[stream_index] + inputs->svp1_dst_lines[stream_index]);
+				soc_bb->power_management_parameters.dram_clk_change_blackout_us);
 		outputs->MaxVStartupLines[k] = outputs->MaximumVStartup[k];
 	}
 	DML_LOG_VERBOSE("DML::%s: k=%u, MaximumVStartup = %u\n", __func__, k, outputs->MaximumVStartup[k]);

@@ -10,11 +10,11 @@
 
 unsigned int dcn6_calculate_max_vstartup(
 		bool ptoi_supported,
+		bool alt_channel_supported,
 		unsigned int vblank_nom_default_us,
 		const struct dml2_timing_cfg *timing,
-		enum dml2_uclk_pstate_change_strategy pstate_strategy,
 		double write_back_delay_us,
-		unsigned int svp_lines)
+		double uclk_pstate_latency_us)
 {
 	unsigned int vblank_size = 0;
 	unsigned int max_vstartup_lines = 0;
@@ -31,8 +31,11 @@ unsigned int dcn6_calculate_max_vstartup(
 	else
 		max_vstartup_lines = vblank_size - (unsigned int)math_max2(1.0, math_ceil2(write_back_delay_us / line_time_us, 1.0));
 
-	if (pstate_strategy == dml2_uclk_pstate_change_strategy_force_alternate)
-		max_vstartup_lines = (unsigned int)math_min2(max_vstartup_lines, svp_lines);
+	// alt-channel p-state requires limiting max_vstartup_lines to p-state x2
+	if (alt_channel_supported) {
+		max_vstartup_lines = (unsigned int)math_min2(max_vstartup_lines,
+				math_floor2(uclk_pstate_latency_us * 2.0 / line_time_us, 1.0));
+	}
 
 	max_vstartup_lines = (unsigned int)math_min2(max_vstartup_lines, __DML2_CALCS_MAX_VSTARTUP__);
 
