@@ -350,6 +350,7 @@ enum nvme_ctrl_flags {
 /* event bits in nvme_ctrl::events */
 enum nvme_events {
 	NVME_EVENT_NS_CHANGED,
+	NVME_EVENT_SMART_TEMP,
 };
 
 /*
@@ -398,6 +399,7 @@ struct nvme_ctrl {
 	struct kobject *queues_kobj;
 #ifdef CONFIG_NVME_HWMON
 	struct device *hwmon_device;
+	struct work_struct smart_work;
 #endif
 	struct cdev cdev;
 	struct work_struct reset_work;
@@ -1297,6 +1299,12 @@ static inline struct nvme_ns *nvme_get_ns_from_dev(struct device *dev)
 #ifdef CONFIG_NVME_HWMON
 int nvme_hwmon_init(struct nvme_ctrl *ctrl);
 void nvme_hwmon_exit(struct nvme_ctrl *ctrl);
+void nvme_hwmon_smart_event(struct nvme_ctrl *ctrl, u32 subtype);
+
+static inline bool nvme_hwmon_present(struct nvme_ctrl *ctrl)
+{
+	return ctrl->hwmon_device != NULL;
+}
 #else
 static inline int nvme_hwmon_init(struct nvme_ctrl *ctrl)
 {
@@ -1305,6 +1313,16 @@ static inline int nvme_hwmon_init(struct nvme_ctrl *ctrl)
 
 static inline void nvme_hwmon_exit(struct nvme_ctrl *ctrl)
 {
+}
+
+static inline void nvme_hwmon_smart_event(struct nvme_ctrl *ctrl,
+		u32 subtype)
+{
+}
+
+static inline bool nvme_hwmon_present(struct nvme_ctrl *ctrl)
+{
+	return false;
 }
 #endif
 
