@@ -4700,7 +4700,7 @@ static void nvme_scan_work(struct work_struct *work)
 		return;
 	}
 
-	if (test_and_clear_bit(NVME_AER_NOTICE_NS_CHANGED, &ctrl->events)) {
+	if (test_and_clear_bit(NVME_EVENT_NS_CHANGED, &ctrl->events)) {
 		dev_info(ctrl->device, "rescanning namespaces.\n");
 		nvme_clear_changed_ns_log(ctrl);
 	}
@@ -4721,7 +4721,7 @@ static void nvme_scan_work(struct work_struct *work)
 	mutex_unlock(&ctrl->scan_lock);
 
 	/* Requeue if we have missed AENs */
-	if (test_bit(NVME_AER_NOTICE_NS_CHANGED, &ctrl->events))
+	if (test_bit(NVME_EVENT_NS_CHANGED, &ctrl->events))
 		nvme_queue_scan(ctrl);
 #ifdef CONFIG_NVME_MULTIPATH
 	else if (ctrl->ana_log_buf)
@@ -4944,7 +4944,7 @@ static bool nvme_handle_aen_notice(struct nvme_ctrl *ctrl, u32 result)
 
 	switch (aer_notice_type) {
 	case NVME_AER_NOTICE_NS_CHANGED:
-		set_bit(NVME_AER_NOTICE_NS_CHANGED, &ctrl->events);
+		set_bit(NVME_EVENT_NS_CHANGED, &ctrl->events);
 		nvme_queue_scan(ctrl);
 		break;
 	case NVME_AER_NOTICE_FW_ACT_STARTING:

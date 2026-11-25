@@ -347,6 +347,11 @@ enum nvme_ctrl_flags {
 	NVME_CTRL_FROZEN		= 6,
 };
 
+/* event bits in nvme_ctrl::events */
+enum nvme_events {
+	NVME_EVENT_NS_CHANGED,
+};
+
 /*
  * Per-queue directory /sys/class/nvme/nvmeX/queues/<qid>/, allocated by the
  * core and carrying attributes provided by the transport.
