@@ -73,6 +73,8 @@ struct dml2_core_dcn6_calcs {
 			int num_active_planes,
 			const unsigned int v_blank_start[DML2_MAX_PLANES],
 			const unsigned int v_blank_end[DML2_MAX_PLANES],
+			const unsigned int v_startup[DML2_MAX_PLANES],
+			const unsigned int v_total[DML2_MAX_PLANES],
 			const double otg_vline_time_us[DML2_MAX_PLANES],
 			const double det_fill_delay_us[DML2_MAX_PLANES],
 			const double reserved_vblank_us[DML2_MAX_PLANES],

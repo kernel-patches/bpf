@@ -1715,6 +1715,8 @@ void dcn6_calculate_pstate_schedule_windows(
 		int num_active_planes,
 		const unsigned int v_blank_start[DML2_MAX_PLANES],
 		const unsigned int v_blank_end[DML2_MAX_PLANES],
+		const unsigned int v_startup[DML2_MAX_PLANES],
+		const unsigned int v_total[DML2_MAX_PLANES],
 		const double otg_vline_time_us[DML2_MAX_PLANES],
 		const double det_fill_delay_us[DML2_MAX_PLANES],
 		const double reserved_vblank_us[DML2_MAX_PLANES],
@@ -1728,6 +1730,7 @@ void dcn6_calculate_pstate_schedule_windows(
 	int det_fill_delay_otg_vlines;
 	int blackout_otg_vlines;
 	int reserved_vblank_otg_vlines;
+	int unallocated_vblank_otg_vlines;
 
 	/**
 	 * Calculate allow start and end for pstate in vactive:
@@ -1742,10 +1745,13 @@ void dcn6_calculate_pstate_schedule_windows(
 		blackout_otg_vlines = (int)(math_ceil(blackout_us / otg_vline_time_us[k]));
 		det_fill_delay_otg_vlines = (int)(math_ceil(det_fill_delay_us[k] / otg_vline_time_us[k]));
 		reserved_vblank_otg_vlines = (int)(math_ceil(reserved_vblank_us[k] / otg_vline_time_us[k]));
+		unallocated_vblank_otg_vlines = v_total[k] - v_blank_start[k] + v_blank_end[k] - v_startup[k];
 
 		/* for vactive only, make relative to vblank end */
 		allow_start_otg_vlines = det_fill_delay_otg_vlines;
-		allow_end_otg_vlines = v_blank_start[k] - v_blank_end[k] - (blackout_otg_vlines - reserved_vblank_otg_vlines);
+		allow_end_otg_vlines = v_blank_start[k] - v_blank_end[k] +
+				unallocated_vblank_otg_vlines -
+				(blackout_otg_vlines - reserved_vblank_otg_vlines);
 
 		/* Convert them back to time since the start of a frame */
 		allow_start_us[k] = allow_start_otg_vlines * otg_vline_time_us[k];

@@ -462,6 +462,7 @@ struct dml2_pstate_meta {
 		double reserved_vblank_required_us;
 		int max_vactive_det_fill_delay_otg_vlines;
 		int reserved_blank_required_vlines;
+		int vstartup_lines;
 		struct dml2_pstate_per_method_common_meta common;
 	} method_vactive;
 	struct {

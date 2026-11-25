@@ -3846,6 +3846,7 @@ void dcn6_ms_calculate_pstate_schedule_windows(
 	struct dml2_core_calcs_mode_support_locals *dummies = ctx->dummies;
 	unsigned int *v_blank_start = dummies->dummy_integer_array[0];
 	unsigned int *v_blank_end = dummies->dummy_integer_array[1];
+	unsigned int *v_total = dummies->dummy_integer_array[2];
 	double *otg_vline_time_us = dummies->dummy_double_array[0];
 	double *reserved_vblank_us = dummies->dummy_double_array[1];
 	const struct dml2_plane_parameters *plane = NULL;
@@ -3858,6 +3859,7 @@ void dcn6_ms_calculate_pstate_schedule_windows(
 		stream = &display_cfg->stream_descriptors[plane->stream_index];
 		v_blank_start[k] = stream->timing.v_blank_end + stream->timing.v_active;
 		v_blank_end[k] = stream->timing.v_blank_end;
+		v_total[k] = stream->timing.v_total;
 		otg_vline_time_us[k] = (double)stream->timing.h_total / stream->timing.pixel_clock_khz * 1000.0;
 		reserved_vblank_us[k] = plane->overrides.reserved_vblank_time_ns / 1000.0;
 	}
@@ -3868,6 +3870,8 @@ void dcn6_ms_calculate_pstate_schedule_windows(
 			display_cfg->num_planes,
 			v_blank_start,
 			v_blank_end,
+			inputs->MaxVStartupLines,
+			v_total,
 			otg_vline_time_us,
 			inputs->pstate_vactive_det_fill_delay_us[dml2_pstate_type_fclk],
 			reserved_vblank_us,
@@ -3883,6 +3887,8 @@ void dcn6_ms_calculate_pstate_schedule_windows(
 			display_cfg->num_planes,
 			v_blank_start,
 			v_blank_end,
+			inputs->MaxVStartupLines,
+			v_total,
 			otg_vline_time_us,
 			inputs->pstate_vactive_det_fill_delay_us[dml2_pstate_type_ppt],
 			reserved_vblank_us,
@@ -3900,6 +3906,8 @@ void dcn6_ms_calculate_pstate_schedule_windows(
 			display_cfg->num_planes,
 			v_blank_start,
 			v_blank_end,
+			inputs->MaxVStartupLines,
+			v_total,
 			otg_vline_time_us,
 			inputs->pstate_vactive_det_fill_delay_us[dml2_pstate_type_temp_read],
 			reserved_vblank_us,
