@@ -1739,6 +1739,11 @@ static int aw88166_init(struct aw88166 *aw88166, struct i2c_client *i2c, struct 
 		dev_err(&i2c->dev, "%s read chipid error. ret = %d\n", __func__, ret);
 		return ret;
 	}
+	if (chip_id != AW88166_CHIP_ID) {
+		dev_err(&i2c->dev, "unsupported chip ID 0x%04x\n", chip_id);
+		return -ENXIO;
+	}
+	dev_dbg(&i2c->dev, "chip ID 0x%04x\n", chip_id);
 
 	aw_dev = devm_kzalloc_obj(&i2c->dev, *aw_dev);
 	if (!aw_dev)
