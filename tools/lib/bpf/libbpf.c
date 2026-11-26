@@ -12114,6 +12114,9 @@ int bpf_map__set_type(struct bpf_map *map, enum bpf_map_type type)
 {
 	if (map_is_created(map))
 		return libbpf_err(-EBUSY);
+	/* The static slots point to maps or to programs, depending on the type. */
+	if (map->init_slots_sz)
+		return libbpf_err(-EINVAL);
 	map->def.type = type;
 	return 0;
 }

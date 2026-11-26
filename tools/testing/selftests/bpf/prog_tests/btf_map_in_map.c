@@ -130,6 +130,27 @@ static void test_diff_size(void)
 	test_btf_map_in_map__destroy(skel);
 }
 
+/*
+ * The static slots of outer_arr point to maps, which a program array would
+ * take for programs.
+ */
+static void test_set_type_static_slots(void)
+{
+	struct test_btf_map_in_map *skel;
+	int err;
+
+	skel = test_btf_map_in_map__open();
+	if (!ASSERT_OK_PTR(skel, "skel_open"))
+		return;
+
+	err = bpf_map__set_type(skel->maps.outer_arr, BPF_MAP_TYPE_PROG_ARRAY);
+	ASSERT_EQ(err, -EINVAL, "set_type_static_slots");
+	ASSERT_EQ(bpf_map__type(skel->maps.outer_arr), BPF_MAP_TYPE_ARRAY_OF_MAPS,
+		  "outer_arr_type_unchanged");
+
+	test_btf_map_in_map__destroy(skel);
+}
+
 void test_btf_map_in_map(void)
 {
 	if (test__start_subtest("lookup_update"))
@@ -137,4 +158,7 @@ void test_btf_map_in_map(void)
 
 	if (test__start_subtest("diff_size"))
 		test_diff_size();
+
+	if (test__start_subtest("set_type_static_slots"))
+		test_set_type_static_slots();
 }
