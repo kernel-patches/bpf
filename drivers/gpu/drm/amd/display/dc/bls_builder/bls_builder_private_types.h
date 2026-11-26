@@ -116,9 +116,6 @@ struct dcn401_commit_step_meta {
 			enum streamclk_source src;
 		} dccg_set_dtbclk_p_src;
 		struct {
-			enum pixel_rate_div k1;
-		} dccg_set_pixel_rate_div;
-		struct {
 			bool connect;
 		} link_enc_connect_dig_be_to_fe;
 		struct {

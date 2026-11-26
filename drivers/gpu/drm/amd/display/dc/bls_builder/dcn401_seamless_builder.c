@@ -204,17 +204,6 @@ static bool check_no_stereo(const struct dc *dc,
 			TIMING_3D_FORMAT_NONE;
 }
 
-/* The DPG black and the pixel rate divider are fixed for RGB. */
-static bool check_rgb_srgb(const struct dc *dc,
-		const struct dc_state *state, unsigned int i)
-{
-	const struct dc_stream_state *stream = state->streams[i];
-
-	(void)dc;
-	return stream->timing.pixel_encoding == PIXEL_ENCODING_RGB &&
-			stream->output_color_space == COLOR_SPACE_SRGB;
-}
-
 static bool check_no_drr(const struct dc *dc,
 		const struct dc_state *state, unsigned int i)
 {
@@ -462,7 +451,6 @@ static enum bls_builder_result dcn401_check_one_stream(const struct dc *dc,
 	CHECK_STREAM_CONDITION(no_stereo, "timing is stereo");
 	CHECK_STREAM_CONDITION(dsc_pixel_clock,
 			"dsc pixel clock is 48 MHz or less");
-	CHECK_STREAM_CONDITION(rgb_srgb, "stream is not RGB sRGB");
 	CHECK_STREAM_CONDITION(no_drr, "DRR is set");
 	CHECK_STREAM_CONDITION(no_boot_dpms_writeback,
 			"seamless boot, dpms, or writeback is set");
@@ -1870,8 +1858,8 @@ static uint32_t dcn401_early_cntl(const struct pipe_ctx *pipe)
 }
 
 /*
- * dcn20_blank_pixel_data: sRGB black over the ODM slice of this OPP head,
- * or the video on unblank.
+ * dcn20_blank_pixel_data: the black of the output color space over the ODM
+ * slice of this OPP head, or the video on unblank.
  */
 static void dcn401_opp_blank_params(const struct dc *dc,
 		struct pipe_ctx *pipe, bool unblank,
@@ -1885,6 +1873,8 @@ static void dcn401_opp_blank_params(const struct dc *dc,
 			CONTROLLER_DP_TEST_PATTERN_SOLID_COLOR;
 	p->color_space = CONTROLLER_DP_COLOR_SPACE_UDEFINED;
 	p->color_depth = timing->display_color_depth;
+	color_space_to_black_color(dc, pipe->stream->output_color_space,
+			&p->solid_color);
 	p->use_solid_color = true;
 	p->width = slice.width;
 	p->height = slice.height;
@@ -2072,6 +2062,19 @@ static enum dc_cm_lut_size dcn401_lut_mode_size(
 		return CM_LUT_SIZE_NONE;
 	return plane->cm.lut3d_func.lut_3d.use_tetrahedral_9 ?
 			CM_LUT_SIZE_999 : CM_LUT_SIZE_171717;
+}
+
+/*
+ * The divider dcn401_enable_stream_timing sets for the virtual signal. The
+ * divide by one dcn401_enable_stream passes later is a no-op, because
+ * dccg401_set_pixel_rate_div accepts only 2 and 4. The hwseq is built only
+ * with DC_FP; the builder is built without it.
+ */
+static enum pixel_rate_div dcn401_pixel_rate_div(
+		const struct pipe_ctx *pipe)
+{
+	return pipe->stream->timing.pixel_encoding == PIXEL_ENCODING_YCBCR420 ?
+			PIXEL_RATE_DIV_BY_2 : PIXEL_RATE_DIV_BY_4;
 }
 
 /* Writes one entry; build sized every sequence before adding to it. */
@@ -2365,7 +2368,7 @@ static void dcn401_add_step(struct block_sequence_state *sequence,
 		p->dccg_set_pixel_rate_div_params.otg_inst =
 				pipe->stream_res.tg->inst;
 		p->dccg_set_pixel_rate_div_params.k1 =
-				m->dccg_set_pixel_rate_div.k1;
+				dcn401_pixel_rate_div(pipe);
 		p->dccg_set_pixel_rate_div_params.k2 = PIXEL_RATE_DIV_NA;
 		break;
 	case CLK_SRC_PROGRAM_PIX_CLK:

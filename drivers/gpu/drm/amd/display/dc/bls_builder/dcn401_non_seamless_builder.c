@@ -282,8 +282,7 @@ static const struct dcn401_commit_step stream_timing[] = {
 
 	{ .func = OPP_PROGRAM_FMT },
 	{ .func = OPP_SET_DYN_EXPANSION },
-	{ .func = DCCG_SET_PIXEL_RATE_DIV,
-	  .meta.dccg_set_pixel_rate_div.k1 = PIXEL_RATE_DIV_BY_4 },
+	{ .func = DCCG_SET_PIXEL_RATE_DIV },
 	{ .func = OPTC_SET_ODM_COMBINE },
 	{ .func = DCCG_SET_DTBCLK_P_SRC,
 	  .meta.dccg_set_dtbclk_p_src.src = DPREFCLK },
@@ -330,9 +329,7 @@ static const struct dcn401_commit_step optc_dsc[] = {
 static const struct dcn401_commit_step output[] = {
 	{ .func = DIO_LINK_ENC_ENABLE_DP_OUTPUT },
 	{ .func = DCCG_ENABLE_SYMCLK_SE },
-	/* dcn401_enable_stream divides by one unless the signal is HDMI or DVI. */
-	{ .func = DCCG_SET_PIXEL_RATE_DIV,
-	  .meta.dccg_set_pixel_rate_div.k1 = PIXEL_RATE_DIV_BY_1 },
+	{ .func = DCCG_SET_PIXEL_RATE_DIV },
 	{ .func = DIO_LINK_ENC_CONNECT_DIG_BE_TO_FE,
 	  .meta.link_enc_connect_dig_be_to_fe.connect = true },
 	{ .func = TG_SET_EARLY_CONTROL },
