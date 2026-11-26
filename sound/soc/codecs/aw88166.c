@@ -989,12 +989,14 @@ static int aw_dev_update_reg_container(struct aw88166 *aw88166,
 		}
 
 		if (reg_addr == AW88166_ACR1_REG) {
-			aw88166->re_init_val |= (uint32_t)reg_val << 16;
+			aw88166->re_init_val = (aw88166->re_init_val & AW88166_CALI_RE_HBITS_MASK) |
+						(uint32_t)reg_val << AW88166_CALI_RE_HBITS_SHIFT;
 			continue;
 		}
 
 		if (reg_addr == AW88166_ACR2_REG) {
-			aw88166->re_init_val |= (uint32_t)reg_val;
+			aw88166->re_init_val = (aw88166->re_init_val & AW88166_CALI_RE_LBITS_MASK) |
+						(uint32_t)reg_val << AW88166_CALI_RE_LBITS_SHIFT;
 			continue;
 		}
 
