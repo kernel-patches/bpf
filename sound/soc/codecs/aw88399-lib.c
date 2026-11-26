@@ -437,11 +437,13 @@ static int aw_dev_fw_crc_check(struct aw_device *aw_dev)
 	/* enable fw crc check */
 	ret = regmap_update_bits(aw_dev->regmap, AW88399_CRCCTRL_REG,
 		~AW88399_CRC_CODE_EN_MASK, AW88399_CRC_CODE_EN_ENABLE_VALUE);
+	if (ret)
+		return ret;
 
 	usleep_range(AW88399_2000_US, AW88399_2000_US + 10);
 
 	/* read crc check result */
-	regmap_read(aw_dev->regmap, AW88399_HAGCST_REG, &reg_val);
+	ret = regmap_read(aw_dev->regmap, AW88399_HAGCST_REG, &reg_val);
 	if (ret)
 		return ret;
 
