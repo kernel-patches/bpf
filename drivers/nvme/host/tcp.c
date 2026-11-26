@@ -118,6 +118,7 @@ enum nvme_tcp_queue_flags {
 	NVME_TCP_Q_POLLING	= 2,
 	NVME_TCP_Q_IO_CPU_SET	= 3,
 	NVME_TCP_Q_IO_CPU_USER	= 4,
+	NVME_TCP_Q_POLLED	= 5,
 };
 
 #define NVME_TCP_OPT_NR_QUEUES(opts) ((opts)->nr_io_queues + \
@@ -460,15 +461,18 @@ static inline void nvme_tcp_queue_request(struct nvme_tcp_request *req,
 		list_empty(&queue->send_list) && !queue->request;
 
 	/*
-	 * if we're the first on the send_list and we can try to send
-	 * directly, otherwise queue io_work. Also, only do that if we
-	 * are on the same cpu, so we don't introduce contention.
+	 * On a poll queue, the submitting task keeps polling on its cpu
+	 * instead of sleeping. If that cpu is io_cpu, sending from io_work
+	 * would cause a context switch to the kworker for every request.
+	 * So send the request directly here if the queue is empty and we
+	 * are on io_cpu. Otherwise send from io_work.
 	 *
 	 * TLS kTLS send takes ctx->tx_lock while blk_mq holds set->srcu.
 	 * lockdep reports circular locking via elevator_lock.  Defer TLS
 	 * sends to the io workqueue instead of inline from this path.
 	 */
-	if (nvme_tcp_queue_io_cpu(queue) == raw_smp_processor_id() &&
+	if (test_bit(NVME_TCP_Q_POLLED, &queue->flags) &&
+	    nvme_tcp_queue_io_cpu(queue) == raw_smp_processor_id() &&
 	    !nvme_tcp_queue_tls(queue) &&
 	    empty && mutex_trylock(&queue->send_mutex)) {
 		nvme_tcp_send_all(queue);
@@ -2211,6 +2215,8 @@ static int nvme_tcp_alloc_queue(struct nvme_ctrl *nctrl, int qid,
 	if (!test_bit(NVME_TCP_Q_IO_CPU_USER, &queue->flags))
 		nvme_tcp_queue_change_io_cpu(queue, WORK_CPU_UNBOUND);
 	spin_unlock(&nvme_tcp_cpu_queues_lock);
+	assign_bit(NVME_TCP_Q_POLLED, &queue->flags,
+		   nvme_tcp_poll_queue(queue));
 	queue->request = NULL;
 	queue->data_remaining = 0;
 	queue->ddgst_remaining = 0;
