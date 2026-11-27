@@ -1915,6 +1915,9 @@ static void bcm_enet_remove(struct platform_device *pdev)
 	enet_writel(priv, 0, ENET_MIISC_REG);
 
 	if (priv->has_phy) {
+		if (!priv->use_external_mii)
+			clk_disable_unprepare(priv->phy_clk);
+
 		mdiobus_unregister(priv->mii_bus);
 		mdiobus_free(priv->mii_bus);
 	} else {
@@ -1927,7 +1930,6 @@ static void bcm_enet_remove(struct platform_device *pdev)
 	}
 
 	/* disable hw block clocks */
-	clk_disable_unprepare(priv->phy_clk);
 	clk_disable_unprepare(priv->mac_clk);
 
 	free_netdev(dev);
