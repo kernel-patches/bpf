@@ -587,13 +587,39 @@ error:
 static int rxgk_verify_packet(struct rxrpc_call *call, struct sk_buff *skb)
 {
 	struct rxrpc_skb_priv *sp = rxrpc_skb(skb);
-	struct rxgk_context *gk;
+	struct rxrpc_connection *conn = call->conn;
+	struct rxgk_context *gk, *cur = NULL;
 	u16 key_number = sp->hdr.cksum;
+	unsigned int current_key;
+	bool commit = false;
+	int ret;
 
 	_enter("{%d{%x}},{#%u}",
 	       call->debug_id, key_serial(call->conn->key), sp->hdr.seq);
 
-	gk = rxgk_get_key(call->conn, &key_number);
+	/* Verify a next-key packet before advancing the key window. */
+	if (conn->security_level == RXRPC_SECURITY_AUTH ||
+	    conn->security_level == RXRPC_SECURITY_ENCRYPT) {
+		read_lock(&conn->security_use_lock);
+		current_key = conn->rxgk.key_number;
+		cur = conn->rxgk.keys[current_key &
+			(ARRAY_SIZE(conn->rxgk.keys) - 1)];
+		if (cur && current_key < UINT_MAX &&
+		    key_number == (u16)(current_key + 1))
+			refcount_inc(&cur->usage);
+		else
+			cur = NULL;
+		read_unlock(&conn->security_use_lock);
+	}
+
+	if (cur) {
+		gk = rxgk_generate_transport_key(conn, cur->key,
+						 current_key + 1, GFP_NOFS);
+		rxgk_put(cur);
+		commit = true;
+	} else {
+		gk = rxgk_get_key(call->conn, &key_number);
+	}
 	if (IS_ERR(gk)) {
 		switch (PTR_ERR(gk)) {
 		case -ESTALE:
@@ -610,13 +636,23 @@ static int rxgk_verify_packet(struct rxrpc_call *call, struct sk_buff *skb)
 		rxgk_put(gk);
 		return 0;
 	case RXRPC_SECURITY_AUTH:
-		return rxgk_verify_packet_integrity(call, gk, skb);
+		ret = rxgk_verify_packet_integrity(call, gk, skb);
+		break;
 	case RXRPC_SECURITY_ENCRYPT:
-		return rxgk_verify_packet_encrypted(call, gk, skb);
+		ret = rxgk_verify_packet_encrypted(call, gk, skb);
+		break;
 	default:
 		rxgk_put(gk);
 		return -ENOANO;
 	}
+
+	if (ret == 0 && commit) {
+		/* A later packet with this key can retry a failed advance. */
+		gk = rxgk_get_key(conn, &key_number);
+		if (!IS_ERR(gk))
+			rxgk_put(gk);
+	}
+	return ret;
 }
 
 /*
