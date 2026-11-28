@@ -183,6 +183,7 @@ void __init check_wait(void)
 		cpu_wait = r4k_wait;
 		break;
 	case CPU_XBURST:
+	case CPU_XBURST2:
 		if (IS_ENABLED(CONFIG_MACH_JZ4780) &&
 		    IS_ENABLED(CONFIG_SMP) && num_possible_cpus() > 1)
 			cpu_wait = xburst_wait_irqoff;
