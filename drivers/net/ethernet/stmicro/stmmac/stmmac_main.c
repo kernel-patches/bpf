@@ -2041,6 +2041,25 @@ static void stmmac_set_tx_dma_last_segment(struct stmmac_tx_queue *tx_q,
 	tx_q->tx_skbuff_dma[entry].last_segment = true;
 }
 
+/* Normal descriptors have an 11-bit buffer size */
+static bool stmmac_ndesc_tx_too_long(struct stmmac_priv *priv,
+				     struct sk_buff *skb)
+{
+	unsigned int i;
+
+	if (priv->hw->desc != &ndesc_ops)
+		return false;
+
+	if (skb_headlen(skb) >= BUF_SIZE_2KiB)
+		return true;
+
+	for (i = 0; i < skb_shinfo(skb)->nr_frags; i++)
+		if (skb_frag_size(&skb_shinfo(skb)->frags[i]) >= BUF_SIZE_2KiB)
+			return true;
+
+	return false;
+}
+
 /**
  * __init_dma_tx_desc_rings - init the TX descriptor ring (per queue)
  * @priv: driver private structure
@@ -4945,6 +4964,12 @@ static netdev_tx_t stmmac_xmit(struct sk_buff *skb, struct net_device *dev)
 			priv->xstats.max_sdu_txq_drop[queue]++;
 			goto max_sdu_err;
 		}
+	}
+
+	if (unlikely(stmmac_ndesc_tx_too_long(priv, skb))) {
+		dev_kfree_skb(skb);
+		priv->xstats.tx_dropped++;
+		return NETDEV_TX_OK;
 	}
 
 	if (unlikely(stmmac_tx_avail(priv, queue) < nfrags + 1)) {
