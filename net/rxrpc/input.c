@@ -1242,6 +1242,13 @@ static void rxrpc_input_ackall(struct rxrpc_call *call, struct sk_buff *skb)
 
 	if (rxrpc_rotate_tx_window(call, call->tx_transmitted, &summary))
 		rxrpc_end_tx_phase(call, false, rxrpc_eproto_unexpected_ackall);
+
+	/* ACKALL acknowledges everything transmitted, but rotating the Tx
+	 * window only advances tx_bottom.  Advance the hard-ACK mark too so
+	 * that a subsequent TLP probe doesn't select a freed Tx buffer.
+	 */
+	if (after(call->tx_transmitted, call->acks_hard_ack))
+		call->acks_hard_ack = call->tx_transmitted;
 }
 
 /*
