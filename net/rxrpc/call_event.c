@@ -64,6 +64,9 @@ static bool rxrpc_retransmit_data(struct rxrpc_call *call,
 	unsigned int ix = req->seq & RXRPC_TXQ_MASK;
 	struct rxrpc_txbuf *txb = tq->bufs[ix];
 
+	if (!txb)
+		return false;
+
 	_enter("%x,%x,%x,%x", tq->qbase, req->seq, ix, txb->debug_id);
 
 	req->retrans = true;
@@ -141,6 +144,7 @@ void rxrpc_resend_tlp(struct rxrpc_call *call)
 	/* There's a chance it'll be on the tail segment of the queue. */
 	req.tq = READ_ONCE(call->tx_qtail);
 	if (req.tq &&
+	    after_eq(call->tx_transmitted, req.tq->qbase) &&
 	    before(call->tx_transmitted, req.tq->qbase + RXRPC_NR_TXQUEUE)) {
 		rxrpc_retransmit_data(call, &req);
 		return;
@@ -213,6 +217,7 @@ static void rxrpc_transmit_fresh_data(struct rxrpc_call *call, unsigned int limi
 		struct rxrpc_txbuf *txb;
 		rxrpc_seq_t send_top, seq;
 		int limit = min(space, max(call->peer->pmtud_jumbo, 1));
+		bool last;
 
 		/* Order send_top before the contents of the new txbufs and
 		 * txqueue pointers
@@ -244,17 +249,29 @@ static void rxrpc_transmit_fresh_data(struct rxrpc_call *call, unsigned int limi
 				break;
 		} while (req.n < limit && before(seq, send_top));
 
+		last = txb->flags & RXRPC_LAST_PACKET;
+
 		if (__rxrpc_call_state(call) == RXRPC_CALL_CLIENT_PRE_SEND)
 			rxrpc_set_call_state(call, RXRPC_CALL_CLIENT_SEND_REQUEST);
-		if (txb->flags & RXRPC_LAST_PACKET) {
-			rxrpc_close_tx_phase(call);
-			tq = NULL;
-		}
-		call->tx_qtail = tq;
-		call->tx_top = seq;
 
-		space -= req.n;
 		rxrpc_send_data_packet(call, &req);
+
+		if (call->tx_transmitted != seq) {
+			/* The wire header allocation failed; retry shortly. */
+			ktime_t delay = ms_to_ktime(100);
+
+			call->rack_timer_mode = RXRPC_CALL_RACKTIMER_TLP_PTO;
+			call->rack_timo_at = ktime_add(ktime_get_real(), delay);
+			trace_rxrpc_timer_set(call, delay,
+					      rxrpc_timer_trace_rack_tlp_pto);
+			break;
+		}
+
+		call->tx_qtail = last ? NULL : tq;
+		call->tx_top = seq;
+		if (last)
+			rxrpc_close_tx_phase(call);
+		space -= req.n;
 	}
 }
 
