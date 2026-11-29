@@ -217,7 +217,7 @@ int led_get_flash_fault(struct led_classdev_flash *fled_cdev, u32 *fault);
 /**
  * led_set_flash_duration - set flash LED duration
  * @fled_cdev: the flash LED to set
- * @timeout: the flash duration to set it to
+ * @duration: the flash duration to set it to
  *
  * Set the flash strobe duration.
  *
