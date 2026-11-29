@@ -2542,7 +2542,7 @@ static int ice_xdp_alloc_setup_rings(struct ice_vsi *vsi)
 
 		ring_stats = kzalloc_obj(*ring_stats);
 		if (!ring_stats) {
-			ice_free_tx_ring(xdp_ring);
+			kfree(xdp_ring);
 			goto free_xdp_rings;
 		}
 
@@ -2568,7 +2568,7 @@ static int ice_xdp_alloc_setup_rings(struct ice_vsi *vsi)
 
 free_xdp_rings:
 	for (; i >= 0; i--) {
-		if (vsi->xdp_rings[i] && vsi->xdp_rings[i]->desc) {
+		if (vsi->xdp_rings[i]) {
 			kfree_rcu(vsi->xdp_rings[i]->ring_stats, rcu);
 			vsi->xdp_rings[i]->ring_stats = NULL;
 			ice_free_tx_ring(vsi->xdp_rings[i]);
