@@ -106,10 +106,12 @@ static inline void wg_reset_packet(struct sk_buff *skb, bool encapsulating)
 
 static inline int wg_cpumask_choose_online(int *stored_cpu, unsigned int id)
 {
-	unsigned int cpu = *stored_cpu;
+	unsigned int cpu = READ_ONCE(*stored_cpu);
 
-	while (unlikely(cpu >= nr_cpu_ids || !cpu_online(cpu)))
-		cpu = *stored_cpu = cpumask_nth(id % num_online_cpus(), cpu_online_mask);
+	while (unlikely(cpu >= nr_cpu_ids || !cpu_online(cpu))) {
+		cpu = cpumask_nth(id % num_online_cpus(), cpu_online_mask);
+		WRITE_ONCE(*stored_cpu, cpu);
+	}
 
 	return cpu;
 }
