@@ -836,10 +836,32 @@ static inline void tcp_check_space(struct sock *sk)
 
 void tcp_sack_compress_send_ack(struct sock *sk);
 
-static inline void tcp_cleanup_skb(struct sk_buff *skb)
+/* Drop what the receive queue does not need, here on the RX CPU: dst and
+ * skb extensions. MPTCP may just have attached its own extension, and PSP
+ * checks queued skbs against a new association (psp_sock_set_tx_key()),
+ * so with either one only the secpath goes.
+ */
+static inline bool tcp_skb_keep_ext(const struct sk_buff *skb,
+				    const struct sock *sk)
+{
+	if (sk_is_mptcp(sk))
+		return true;
+#if IS_ENABLED(CONFIG_INET_PSP)
+	if (skb_ext_exist(skb, SKB_EXT_PSP))
+		return true;
+#endif
+	return false;
+}
+
+static inline void tcp_cleanup_skb(struct sk_buff *skb, const struct sock *sk)
 {
 	skb_dst_drop(skb);
-	secpath_reset(skb);
+	if (unlikely(skb_has_extensions(skb))) {
+		if (tcp_skb_keep_ext(skb, sk))
+			secpath_reset(skb);
+		else
+			skb_ext_reset(skb);
+	}
 }
 
 static inline void tcp_add_receive_queue(struct sock *sk, struct sk_buff *skb)
