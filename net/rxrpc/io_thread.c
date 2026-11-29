@@ -73,6 +73,10 @@ void rxrpc_error_report(struct sock *sk)
 	}
 
 	while ((skb = skb_dequeue(&sk->sk_error_queue))) {
+		/* The packet leaves the UDP socket's queue and may outlive the
+		 * socket, so it must not stay charged to it.
+		 */
+		skb_orphan(skb);
 		skb->mark = RXRPC_SKB_MARK_ERROR;
 		rxrpc_new_skb(skb, rxrpc_skb_new_error_report);
 		skb_queue_tail(&local->rx_queue, skb);
