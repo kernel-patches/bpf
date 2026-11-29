@@ -1460,7 +1460,7 @@ static int __tipc_sendmsg(struct socket *sock, struct msghdr *m, size_t dlen)
 			return -EOPNOTSUPP;
 		if (atype == TIPC_SERVICE_ADDR)
 			tsk->conn_addrtype = atype;
-		msg_set_syn(hdr, 1);
+		msg_set_syn(hdr, atype != TIPC_SERVICE_RANGE);
 	}
 
 	memset(&skaddr, 0, sizeof(skaddr));
