@@ -1176,6 +1176,7 @@ void tipc_node_check_dest(struct net *net, u32 addr,
 			  struct tipc_media_addr *maddr,
 			  bool *respond, bool *dupl_addr)
 {
+	struct tipc_net *tn = tipc_net(net);
 	struct tipc_node *n;
 	struct tipc_link *l;
 	struct tipc_link_entry *le;
@@ -1185,6 +1186,7 @@ void tipc_node_check_dest(struct net *net, u32 addr,
 	bool link_is_reset = false;
 	bool accept_addr = false;
 	bool reset = false;
+	bool existing;
 	char *if_name;
 	unsigned long intv;
 	u16 session;
@@ -1192,8 +1194,20 @@ void tipc_node_check_dest(struct net *net, u32 addr,
 	*dupl_addr = false;
 	*respond = false;
 
-	n = tipc_node_create(net, addr, peer_id, capabilities, hash_mixes,
-			     false);
+	spin_lock_bh(&tn->node_list_lock);
+	n = tipc_node_find(net, addr);
+	if (!n)
+		n = tipc_node_find_by_id(net, peer_id);
+	existing = n && !n->preliminary;
+	if (existing && (n->peer_hash_mix ^ hash_mixes))
+		tipc_node_assign_peer_net(n, hash_mixes);
+	spin_unlock_bh(&tn->node_list_lock);
+	if (!existing) {
+		if (n)
+			tipc_node_put(n);
+		n = tipc_node_create(net, addr, peer_id, capabilities,
+				     hash_mixes, false);
+	}
 	if (!n)
 		return;
 
@@ -1310,6 +1324,15 @@ void tipc_node_check_dest(struct net *net, u32 addr,
 	memcpy(&le->maddr, maddr, sizeof(*maddr));
 exit:
 	tipc_node_write_unlock(n);
+	/* Rejected duplicates must not update capabilities. */
+	if (existing && !*dupl_addr) {
+		struct tipc_node *updated;
+
+		updated = tipc_node_create(net, addr, peer_id, capabilities,
+					   hash_mixes, false);
+		if (updated)
+			tipc_node_put(updated);
+	}
 	if (reset && !link_is_reset)
 		tipc_node_link_down(n, b->identity, false);
 	tipc_node_put(n);
