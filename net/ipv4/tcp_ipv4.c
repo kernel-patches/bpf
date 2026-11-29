@@ -1935,7 +1935,11 @@ enum skb_drop_reason tcp_add_backlog(struct sock *sk, struct sk_buff *skb)
 	 */
 	skb_condense(skb);
 
-	tcp_cleanup_skb(skb);
+	/* Only the secpath: PSP needs its extension until tcp_v4_do_rcv(),
+	 * and the full cleanup runs when the backlog is processed.
+	 */
+	skb_dst_drop(skb);
+	secpath_reset(skb);
 
 	if (unlikely(tcp_checksum_complete(skb))) {
 		bh_unlock_sock(sk);
