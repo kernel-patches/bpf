@@ -989,6 +989,7 @@ config LEDS_LM3697
 	tristate "LED driver for LM3697"
 	depends on LEDS_CLASS && I2C && OF
 	select LEDS_TI_LMU_COMMON
+	select REGMAP_I2C
 	help
 	  Say Y to enable the LM3697 LED driver for TI LMU devices.
 	  This supports the LED device LM3697.
