@@ -580,8 +580,13 @@ more_data:
 		}
 		if (msg &&
 		    msg->sg.data[msg->sg.start].page_link &&
-		    msg->sg.data[msg->sg.start].length)
+		    msg->sg.data[msg->sg.start].length) {
+			if (fatal_signal_pending(current)) {
+				*copied -= sk_msg_free(sk, msg);
+				return -EINTR;
+			}
 			goto more_data;
+		}
 	}
 	return ret;
 }
