@@ -145,6 +145,37 @@ static bool task_is_hung(struct task_struct *t, unsigned long timeout)
 	return true;
 }
 
+static bool task_clear_reported(struct task_struct *t)
+{
+	bool reported = task_hung_task_reported(t);
+
+	if (reported)
+		task_clear_hung_task_reported(t);
+	return reported;
+}
+
+bool hung_task_check_reported(struct task_struct *t)
+{
+	if (current != watchdog_task || !in_task())
+		return false;
+
+	if (!task_clear_reported(t))
+		return false;
+
+	if (READ_ONCE(t->nvcsw) + READ_ONCE(t->nivcsw) == t->last_switch_count) {
+		pr_info("task %s:%d has been reported by hung task detector.\n",
+			t->comm, t->pid);
+		return true;
+	}
+	return false;
+}
+
+static void task_set_reported(struct task_struct *t, unsigned long si_mask)
+{
+	if (si_mask & SYS_INFO_BLOCKED_TASKS)
+		task_set_hung_task_reported(t);
+}
+
 #ifdef CONFIG_DETECT_HUNG_TASK_BLOCKER
 static void debug_show_blocker(struct task_struct *task, unsigned long timeout)
 {
@@ -240,12 +271,13 @@ static inline void debug_show_blocker(struct task_struct *task, unsigned long ti
  * @t: Pointer to the detected hung task.
  * @timeout: Timeout threshold for detecting hung tasks
  * @this_round_count: Count of hung tasks detected in the current iteration
+ * @si_mask: Sys info mask to track reported tasks
  *
  * Print structured information about the specified hung task, if warnings
  * are enabled or if the panic batch threshold is exceeded.
  */
 static void hung_task_info(struct task_struct *t, unsigned long timeout,
-			   unsigned long this_round_count)
+			   unsigned long this_round_count, unsigned long si_mask)
 {
 	trace_sched_process_hang(t);
 
@@ -275,6 +307,7 @@ static void hung_task_info(struct task_struct *t, unsigned long timeout,
 			" disables this message.\n");
 		sched_show_task(t);
 		debug_show_blocker(t, timeout);
+		task_set_reported(t, si_mask);
 
 		if (!hung_task_warnings_budget && !hung_task_call_panic)
 			pr_info("hung_task: further per-task details suppressed until warning budget is reset (see sysctl kernel.hung_task_warnings)\n");
@@ -342,6 +375,7 @@ static void check_hung_uninterruptible_tasks(unsigned long timeout)
 			last_break = jiffies;
 		}
 
+		task_clear_reported(t);
 		if (task_is_hung(t, timeout)) {
 			/*
 			 * Increment the global counter so that userspace could
@@ -351,7 +385,7 @@ static void check_hung_uninterruptible_tasks(unsigned long timeout)
 			 */
 			atomic_long_inc(&sysctl_hung_task_detect_count);
 			this_round_count++;
-			hung_task_info(t, timeout, this_round_count);
+			hung_task_info(t, timeout, this_round_count, si_mask);
 		}
 	}
  unlock:

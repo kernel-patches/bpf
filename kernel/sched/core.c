@@ -68,6 +68,7 @@
 #include <linux/wait_api.h>
 #include <linux/workqueue_api.h>
 #include <linux/livepatch_sched.h>
+#include <linux/hung_task.h>
 
 #ifdef CONFIG_PREEMPT_DYNAMIC
 # ifdef CONFIG_GENERIC_IRQ_ENTRY
@@ -8203,6 +8204,9 @@ state_filter_match(unsigned long state_filter, struct task_struct *p)
 	 * TASK_KILLABLE).
 	 */
 	if (state_filter == TASK_UNINTERRUPTIBLE && (state & TASK_NOLOAD))
+		return false;
+
+	if (state_filter == TASK_UNINTERRUPTIBLE && hung_task_check_reported(p))
 		return false;
 
 	return true;

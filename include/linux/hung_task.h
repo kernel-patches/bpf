@@ -12,6 +12,15 @@
 #include <linux/sched.h>
 #include <linux/compiler.h>
 
+#ifdef CONFIG_DETECT_HUNG_TASK
+bool hung_task_check_reported(struct task_struct *p);
+#else
+static inline bool hung_task_check_reported(struct task_struct *p)
+{
+	return false;
+}
+#endif
+
 /*
  * @blocker: Combines lock address and blocking type.
  *
