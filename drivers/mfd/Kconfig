@@ -1076,6 +1076,7 @@ config MFD_MAX77714
 	depends on OF
 	select MFD_CORE
 	select REGMAP_I2C
+	select REGMAP_IRQ
 	help
 	  Say yes here to add support for Maxim Semiconductor MAX77714.
 	  This is a Power Management IC with 4 buck regulators, 9
