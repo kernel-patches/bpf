@@ -446,6 +446,7 @@ static int spl2sw_probe(struct platform_device *pdev)
 		/* Get mac-address from nvmem. */
 		ret = spl2sw_nvmem_get_mac_address(&pdev->dev, port_np, mac_addr);
 		if (ret == -EPROBE_DEFER) {
+			of_node_put(eth_ports_np);
 			goto out_unregister_dev;
 		} else if (ret) {
 			dev_info(&pdev->dev, "Generate a random mac address!\n");
@@ -454,8 +455,10 @@ static int spl2sw_probe(struct platform_device *pdev)
 
 		/* Initialize the net device. */
 		ret = spl2sw_init_netdev(pdev, mac_addr, &ndev);
-		if (ret)
+		if (ret) {
+			of_node_put(eth_ports_np);
 			goto out_unregister_dev;
+		}
 
 		ndev->irq = irq;
 		comm->ndev[i] = ndev;
@@ -470,11 +473,15 @@ static int spl2sw_probe(struct platform_device *pdev)
 
 		/* Set MAC address */
 		ret = spl2sw_mac_addr_add(mac);
-		if (ret)
+		if (ret) {
+			of_node_put(eth_ports_np);
 			goto out_unregister_dev;
+		}
 
 		spl2sw_mac_rx_mode_set(mac);
 	}
+
+	of_node_put(eth_ports_np);
 
 	/* Find first valid net device. */
 	for (i = 0; i < MAX_NETDEV_NUM; i++) {
