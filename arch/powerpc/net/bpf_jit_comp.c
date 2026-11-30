@@ -564,6 +564,11 @@ bool bpf_jit_supports_subprog_tailcalls(void)
 	return IS_ENABLED(CONFIG_PPC64);
 }
 
+bool bpf_jit_supports_callx(void)
+{
+	return IS_ENABLED(CONFIG_PPC64_ELF_ABI_V2);
+}
+
 bool bpf_jit_supports_timed_may_goto(void)
 {
 	return IS_ENABLED(CONFIG_PPC64);

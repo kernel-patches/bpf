@@ -1746,6 +1746,27 @@ emit_clear:
 			break;
 
 		/*
+		 * Indirect call to a BPF subprogram
+		 * Supported only on PPC64 ELF ABI v2 (gated via
+		 * bpf_jit_supports_callx()).
+		 *
+		 * Note: The verifier guarantees that the target is a JITed BPF
+		 * subprog, whose prologue does not depend on r12 (the ELFv2
+		 * global entry point convention): r2 is reloaded from
+		 * paca->kernel_toc, or isn't used with PCREL. So the target
+		 * only needs to be in CTR, and r12 need not be set up.
+		 */
+		case BPF_JMP | BPF_CALL | BPF_X:
+			ctx->seen |= SEEN_FUNC;
+
+			EMIT(PPC_RAW_MTCTR(dst_reg));
+			EMIT(PPC_RAW_BCTRL());
+
+			/* Move return value from r3 to BPF_REG_0 */
+			EMIT(PPC_RAW_MR(bpf_to_ppc(BPF_REG_0), _R3));
+			break;
+
+		/*
 		 * Call kernel helper or bpf function
 		 */
 		case BPF_JMP | BPF_CALL:
