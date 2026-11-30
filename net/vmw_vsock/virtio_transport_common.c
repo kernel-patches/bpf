@@ -1411,9 +1411,9 @@ static void virtio_transport_close_timeout(struct work_struct *work)
 		(void)virtio_transport_reset(vsk, NULL);
 
 		virtio_transport_do_close(vsk, false);
+	} else {
+		virtio_transport_cancel_close_work(vsk, false);
 	}
-
-	vsk->close_work_scheduled = false;
 
 	release_sock(sk);
 	sock_put(sk);
