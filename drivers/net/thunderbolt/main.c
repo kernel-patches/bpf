@@ -368,15 +368,22 @@ static void tbnet_free_buffers(struct tbnet_ring *ring)
 
 static void tbnet_tear_down(struct tbnet *net, bool send_logout)
 {
-	netif_carrier_off(net->dev);
-	netif_stop_queue(net->dev);
+	bool connected;
+	int ret;
 
-	stop_login(net);
+	disable_delayed_work_sync(&net->login_work);
+	disable_work_sync(&net->connected_work);
 
 	mutex_lock(&net->connection_lock);
 
+	connected = netif_carrier_ok(net->dev) && net->login_sent &&
+		    net->login_received;
+
+	netif_carrier_off(net->dev);
+	netif_stop_queue(net->dev);
+
 	if (net->login_sent && net->login_received) {
-		int ret, retries = TBNET_LOGOUT_RETRIES;
+		int retries = TBNET_LOGOUT_RETRIES;
 
 		while (send_logout && retries-- > 0) {
 			netdev_dbg(net->dev, "sending logout request %u\n",
@@ -385,7 +392,9 @@ static void tbnet_tear_down(struct tbnet *net, bool send_logout)
 			if (ret != -ETIMEDOUT)
 				break;
 		}
+	}
 
+	if (connected) {
 		/* Tear the paths down before stopping the rings.  This mirrors
 		 * tbnet_connected_work(), which enables the paths last so the
 		 * Rx ring is primed before packets can arrive.  Stopping a
@@ -418,6 +427,9 @@ static void tbnet_tear_down(struct tbnet *net, bool send_logout)
 	net->login_received = false;
 
 	netdev_dbg(net->dev, "network traffic stopped\n");
+
+	enable_work(&net->connected_work);
+	enable_delayed_work(&net->login_work);
 
 	mutex_unlock(&net->connection_lock);
 }
@@ -645,7 +657,8 @@ static void tbnet_connected_work(struct work_struct *work)
 		return;
 
 	mutex_lock(&net->connection_lock);
-	connected = net->login_sent && net->login_received;
+	connected = net->login_sent && net->login_received &&
+		   netif_running(net->dev) && netif_device_present(net->dev);
 	mutex_unlock(&net->connection_lock);
 
 	if (!connected)
