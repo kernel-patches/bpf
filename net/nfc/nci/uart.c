@@ -37,6 +37,7 @@
 
 static struct nci_uart *nci_uart_drivers[NCI_UART_DRIVER_MAX];
 static DEFINE_MUTEX(nci_uart_drivers_lock);
+static DEFINE_MUTEX(nci_uart_selection_lock);
 
 static inline struct sk_buff *nci_uart_dequeue(struct nci_uart *nu)
 {
@@ -331,16 +332,17 @@ static void nci_uart_tty_receive(struct tty_struct *tty, const u8 *data,
 static int nci_uart_tty_ioctl(struct tty_struct *tty, unsigned int cmd,
 			      unsigned long arg)
 {
-	struct nci_uart *nu = tty->disc_data;
 	int err = 0;
 
 	switch (cmd) {
 	case NCIUARTSETDRIVER:
-		if (!nu)
-			return nci_uart_set_driver(tty, (unsigned int)arg);
+		mutex_lock(&nci_uart_selection_lock);
+		if (tty->disc_data)
+			err = -EBUSY;
 		else
-			return -EBUSY;
-		break;
+			err = nci_uart_set_driver(tty, (unsigned int)arg);
+		mutex_unlock(&nci_uart_selection_lock);
+		return err;
 	default:
 		err = n_tty_ioctl_helper(tty, cmd, arg);
 		break;
