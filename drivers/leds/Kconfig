@@ -75,6 +75,7 @@ config LEDS_88PM860X
 config LEDS_AN30259A
 	tristate "LED support for Panasonic AN30259A"
 	depends on LEDS_CLASS && I2C && OF
+	select REGMAP_I2C
 	help
 	  This option enables support for the AN30259A 3-channel
 	  LED driver.
