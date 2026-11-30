@@ -48,6 +48,7 @@ static const struct net_device_ops ngbevf_netdev_ops = {
 	.ndo_start_xmit         = wx_xmit_frame,
 	.ndo_validate_addr      = eth_validate_addr,
 	.ndo_set_mac_address    = wx_set_mac_vf,
+	.ndo_get_stats64        = wx_get_stats64,
 };
 
 static void ngbevf_set_num_queues(struct wx *wx)
@@ -176,6 +177,10 @@ static int ngbevf_probe(struct pci_dev *pdev,
 	wx = netdev_priv(netdev);
 	wx->netdev = netdev;
 	wx->pdev = pdev;
+	/* Record the role before the hardware is touched: pci_dev::is_virtfn
+	 * is not set for a VF that the guest enumerated itself.
+	 */
+	wx->is_vf = true;
 
 	wx->msg_enable = netif_msg_init(-1, NETIF_MSG_DRV |
 					NETIF_MSG_PROBE | NETIF_MSG_LINK);
