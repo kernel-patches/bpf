@@ -127,8 +127,9 @@ void wx_get_ethtool_stats(struct net_device *netdev,
 			  struct ethtool_stats *stats, u64 *data)
 {
 	struct wx *wx = netdev_priv(netdev);
+	struct wx_tx_ring_stats tx_stats;
+	struct wx_rx_ring_stats rx_stats;
 	struct wx_ring *ring;
-	unsigned int start;
 	int i, j, k;
 	char *p;
 
@@ -163,11 +164,9 @@ void wx_get_ethtool_stats(struct net_device *netdev,
 			continue;
 		}
 
-		do {
-			start = u64_stats_fetch_begin(&ring->syncp);
-			data[i] = ring->stats.packets;
-			data[i + 1] = ring->stats.bytes;
-		} while (u64_stats_fetch_retry(&ring->syncp, start));
+		wx_ring_get_tx_stats(ring, &tx_stats);
+		data[i] = tx_stats.queue.packets;
+		data[i + 1] = tx_stats.queue.bytes;
 		i += 2;
 	}
 	for (j = 0; j < WX_NUM_RX_QUEUES; j++) {
@@ -178,11 +177,9 @@ void wx_get_ethtool_stats(struct net_device *netdev,
 			continue;
 		}
 
-		do {
-			start = u64_stats_fetch_begin(&ring->syncp);
-			data[i] = ring->stats.packets;
-			data[i + 1] = ring->stats.bytes;
-		} while (u64_stats_fetch_retry(&ring->syncp, start));
+		wx_ring_get_rx_stats(ring, &rx_stats);
+		data[i] = rx_stats.queue.packets;
+		data[i + 1] = rx_stats.queue.bytes;
 		i += 2;
 	}
 	rcu_read_unlock();

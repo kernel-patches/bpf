@@ -2920,13 +2920,13 @@ void wx_update_stats(struct wx *wx)
 	u64 hw_csum_rx_good = 0, hw_csum_rx_error = 0;
 	u64 restart_queue = 0, tx_busy = 0;
 	int num_rx_queues, num_tx_queues;
+	u64 rsc_count = 0, rsc_flush = 0;
+	bool update_hw_stats;
 	u32 i;
 
-	if (test_bit(WX_STATE_DOWN, wx->state) ||
-	    test_bit(WX_STATE_RESETTING, wx->state))
-		return;
-
 	spin_lock(&wx->hw_stats_lock);
+	update_hw_stats = !test_bit(WX_STATE_DOWN, wx->state) &&
+			  !test_bit(WX_STATE_RESETTING, wx->state);
 
 	num_rx_queues = READ_ONCE(wx->num_rx_queues);
 	num_tx_queues = READ_ONCE(wx->num_tx_queues);
@@ -2934,48 +2934,55 @@ void wx_update_stats(struct wx *wx)
 	/* gather some stats to the wx struct that are per queue */
 	for (i = 0; i < num_rx_queues; i++) {
 		struct wx_ring *rx_ring = rcu_dereference(wx->rx_ring[i]);
+		struct wx_rx_ring_stats ring_stats;
 
 		if (!rx_ring)
 			continue;
-		non_eop_descs += rx_ring->rx_stats.non_eop_descs;
-		alloc_rx_buff_failed += rx_ring->rx_stats.alloc_rx_buff_failed;
-		hw_csum_rx_good += rx_ring->rx_stats.csum_good_cnt;
-		hw_csum_rx_error += rx_ring->rx_stats.csum_err;
+
+		wx_ring_get_rx_stats(rx_ring, &ring_stats);
+
+		non_eop_descs += ring_stats.rx.non_eop_descs;
+		alloc_rx_buff_failed += ring_stats.rx.alloc_rx_buff_failed;
+		hw_csum_rx_good += ring_stats.rx.csum_unnecessary_cnt;
+		hw_csum_rx_error += ring_stats.rx.csum_err;
+		rsc_count += ring_stats.rx.rsc_count;
+		rsc_flush += ring_stats.rx.rsc_flush;
 	}
-	wx->non_eop_descs = non_eop_descs;
-	wx->alloc_rx_buff_failed = alloc_rx_buff_failed;
-	wx->hw_csum_rx_error = hw_csum_rx_error;
-	wx->hw_csum_rx_good = hw_csum_rx_good;
+	wx->non_eop_descs =
+		wx->qstats_base_rx_stats.non_eop_descs + non_eop_descs;
+	wx->alloc_rx_buff_failed =
+		wx->qstats_base_rx_stats.alloc_rx_buff_failed +
+		alloc_rx_buff_failed;
+	wx->hw_csum_rx_error =
+		wx->qstats_base_rx_stats.csum_err + hw_csum_rx_error;
+	wx->hw_csum_rx_good =
+		wx->qstats_base_rx_stats.csum_unnecessary_cnt + hw_csum_rx_good;
 
-	if (test_bit(WX_FLAG_RSC_ENABLED, wx->flags)) {
-		u64 rsc_count = 0;
-		u64 rsc_flush = 0;
-
-		for (i = 0; i < num_rx_queues; i++) {
-			struct wx_ring *rx_ring = rcu_dereference(wx->rx_ring[i]);
-
-			if (!rx_ring)
-				continue;
-
-			rsc_count += rx_ring->rx_stats.rsc_count;
-			rsc_flush += rx_ring->rx_stats.rsc_flush;
-		}
-		wx->rsc_count = rsc_count;
-		wx->rsc_flush = rsc_flush;
-	}
+	/* The ring counters are folded into this value when they are freed,
+	 * so keep it current even while RSC is turned off and no ring can
+	 * add to it.
+	 */
+	wx->rsc_count = wx->qstats_base_rx_stats.rsc_count + rsc_count;
+	wx->rsc_flush = wx->qstats_base_rx_stats.rsc_flush + rsc_flush;
 
 	for (i = 0; i < num_tx_queues; i++) {
 		struct wx_ring *tx_ring = rcu_dereference(wx->tx_ring[i]);
+		struct wx_tx_ring_stats ring_stats;
 
 		if (!tx_ring)
 			continue;
 
-		restart_queue += tx_ring->tx_stats.restart_queue;
-		tx_busy += tx_ring->tx_stats.tx_busy;
+		wx_ring_get_tx_stats(tx_ring, &ring_stats);
+
+		restart_queue += ring_stats.tx.wake;
+		tx_busy += ring_stats.tx.tx_busy;
 	}
 	rcu_read_unlock();
-	wx->restart_queue = restart_queue;
-	wx->tx_busy = tx_busy;
+	wx->restart_queue = wx->qstats_base_tx_stats.wake + restart_queue;
+	wx->tx_busy = wx->qstats_base_tx_stats.tx_busy + tx_busy;
+
+	if (!update_hw_stats)
+		goto skip_hw_stats;
 
 	wx_update_xoff_rx_lfc(wx);
 
@@ -3016,6 +3023,7 @@ void wx_update_stats(struct wx *wx)
 		hwstats->qmprc += rd32_wrap(wx, WX_PX_MPRC(i),
 					    &wx->last_stats.qmprc[i]);
 
+skip_hw_stats:
 	spin_unlock(&wx->hw_stats_lock);
 }
 EXPORT_SYMBOL(wx_update_stats);
