@@ -5,6 +5,7 @@
 #include <net/ip6_checksum.h>
 #include <net/page_pool/helpers.h>
 #include <net/inet_ecn.h>
+#include <net/netdev_queues.h>
 #include <linux/workqueue.h>
 #include <linux/iopoll.h>
 #include <linux/sctp.h>
@@ -3192,6 +3193,95 @@ void wx_get_stats64(struct net_device *netdev,
 	stats->rx_crc_errors = hwstats->crcerrs;
 }
 EXPORT_SYMBOL(wx_get_stats64);
+
+static void wx_get_queue_stats_rx(struct net_device *dev, int idx,
+				  struct netdev_queue_stats_rx *stats)
+{
+	struct wx_rx_ring_stats ring_stats;
+	struct wx *wx = netdev_priv(dev);
+	struct wx_ring *ring;
+
+	/* The ring pointer is published and cleared with RCU primitives, so
+	 * a ring that a teardown has already cleared is simply skipped.
+	 */
+	if (idx < 0 || idx >= READ_ONCE(wx->num_rx_queues))
+		return;
+
+	rcu_read_lock();
+	ring = rcu_dereference(wx->rx_ring[idx]);
+	if (!ring)
+		goto out;
+
+	wx_ring_get_rx_stats(ring, &ring_stats);
+	stats->packets = ring_stats.queue.packets;
+	stats->bytes = ring_stats.queue.bytes;
+	stats->alloc_fail = ring_stats.rx.alloc_rx_buff_failed;
+	stats->csum_unnecessary = ring_stats.rx.csum_unnecessary_cnt;
+	stats->csum_bad = ring_stats.rx.csum_err;
+
+out:
+	rcu_read_unlock();
+}
+
+static void wx_get_queue_stats_tx(struct net_device *dev, int idx,
+				  struct netdev_queue_stats_tx *stats)
+{
+	struct wx_tx_ring_stats ring_stats;
+	struct wx *wx = netdev_priv(dev);
+	struct wx_ring *ring;
+
+	if (idx < 0 || idx >= READ_ONCE(wx->num_tx_queues))
+		return;
+
+	rcu_read_lock();
+	ring = rcu_dereference(wx->tx_ring[idx]);
+	if (!ring)
+		goto out;
+
+	wx_ring_get_tx_stats(ring, &ring_stats);
+	stats->packets = ring_stats.queue.packets;
+	stats->bytes = ring_stats.queue.bytes;
+	stats->stop = ring_stats.tx.stop;
+	stats->wake = ring_stats.tx.wake;
+
+out:
+	rcu_read_unlock();
+}
+
+static void wx_get_base_stats(struct net_device *dev,
+			      struct netdev_queue_stats_rx *rx,
+			      struct netdev_queue_stats_tx *tx)
+{
+	struct wx *wx = netdev_priv(dev);
+
+	/* Read the retained values the same way as wx_get_stats64(), so that
+	 * they cannot be updated while they are being gathered.
+	 */
+	spin_lock(&wx->hw_stats_lock);
+	rx->bytes = wx->qstats_base_rx.bytes;
+	rx->packets = wx->qstats_base_rx.packets;
+	rx->alloc_fail = wx->qstats_base_rx_stats.alloc_rx_buff_failed;
+	rx->csum_unnecessary =
+		wx->qstats_base_rx_stats.csum_unnecessary_cnt;
+	rx->csum_bad = wx->qstats_base_rx_stats.csum_err;
+	tx->bytes = wx->qstats_base_tx.bytes;
+	tx->packets = wx->qstats_base_tx.packets;
+	tx->stop = wx->qstats_base_tx_stats.stop;
+	tx->wake = wx->qstats_base_tx_stats.wake;
+	spin_unlock(&wx->hw_stats_lock);
+}
+
+static const struct netdev_stat_ops wx_stat_ops = {
+	.get_queue_stats_rx  = wx_get_queue_stats_rx,
+	.get_queue_stats_tx  = wx_get_queue_stats_tx,
+	.get_base_stats      = wx_get_base_stats,
+};
+
+void wx_set_stat_ops(struct net_device *netdev)
+{
+	netdev->stat_ops = &wx_stat_ops;
+}
+EXPORT_SYMBOL(wx_set_stat_ops);
 
 int wx_set_features(struct net_device *netdev, netdev_features_t features)
 {
