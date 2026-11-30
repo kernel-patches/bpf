@@ -1274,21 +1274,11 @@ struct xfrm_state *xfrm_input_state_lookup(struct net *net, u32 mark,
 	xfrm_hash_ptrs_get(net, &state_ptrs);
 
 	x = __xfrm_state_lookup(&state_ptrs, mark, 0, false, daddr, spi, proto, family);
-	if (x) {
+	if (x && hlist_unhashed_lockless(&x->state_cache_input)) {
 		spin_lock(&net->xfrm.xfrm_state_lock);
-		if (x->km.state != XFRM_STATE_VALID) {
-			/*
-			 * The state is about to be destroyed.
-			 *
-			 * Don't add it to the cache but still
-			 * return it to the caller.
-			 */
-		} else if (hlist_unhashed(&x->state_cache_input)) {
+		if (x->km.state == XFRM_STATE_VALID &&
+		    hlist_unhashed(&x->state_cache_input))
 			hlist_add_head_rcu(&x->state_cache_input, state_cache_input);
-		} else {
-			hlist_del_rcu(&x->state_cache_input);
-			hlist_add_head_rcu(&x->state_cache_input, state_cache_input);
-		}
 		spin_unlock(&net->xfrm.xfrm_state_lock);
 	}
 
