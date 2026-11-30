@@ -97,6 +97,7 @@ config RESET_EIC7700
 	bool "Reset controller driver for ESWIN SoCs"
 	depends on ARCH_ESWIN || COMPILE_TEST
 	default ARCH_ESWIN
+	select REGMAP_MMIO
 	help
 	  This enables the reset controller driver for ESWIN SoCs. This driver is
 	  specific to ESWIN SoCs and should only be enabled if using such hardware.
