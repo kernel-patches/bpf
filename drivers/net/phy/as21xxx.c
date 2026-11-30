@@ -473,6 +473,10 @@ static int aeon_ipc_send_msg(struct phy_device *phydev,
 	if (data_len > AEON_IPC_DATA_MAX)
 		return -EINVAL;
 
+	/* Data is transferred in 16-bit words, so the length must be even. */
+	if (data_len % sizeof(u16))
+		return -EINVAL;
+
 	mutex_lock(&priv->ipc_lock);
 
 	for (i = 0; i < data_len / sizeof(u16); i++) {
