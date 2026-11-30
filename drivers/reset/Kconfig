@@ -167,6 +167,7 @@ config RESET_IMX8MP_AUDIOMIX
 	depends on ARCH_MXC || COMPILE_TEST
 	select AUXILIARY_BUS
 	default CLK_IMX8MP
+	select REGMAP_MMIO
 	help
 	  This enables the reset controller driver for i.MX8MP AudioMix
 
