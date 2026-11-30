@@ -3516,6 +3516,7 @@ slave_start:
 				dev->flags = dev_flags;
 				if (!SRIOV_VALID_STATE(dev->flags)) {
 					mlx4_err(dev, "Invalid SRIOV state\n");
+					err = -EINVAL;
 					goto err_sriov;
 				}
 				err = mlx4_reset(dev);
