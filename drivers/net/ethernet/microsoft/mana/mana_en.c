@@ -441,6 +441,9 @@ netdev_tx_t __mana_start_xmit(struct sk_buff *skb, struct net_device *ndev,
 		ipv6 = true;
 
 	if (skb_is_gso(skb)) {
+		bool is_uso = skb_shinfo(skb)->gso_type & SKB_GSO_UDP_L4;
+		u8 l4_proto = is_uso ? IPPROTO_UDP : IPPROTO_TCP;
+		__sum16 *l4_check;
 		int num_sge;
 
 		gso_hs = mana_get_gso_hs(skb);
@@ -465,7 +468,13 @@ netdev_tx_t __mana_start_xmit(struct sk_buff *skb, struct net_device *ndev,
 		pkg.tx_oob.s_oob.is_outer_ipv6 = ipv6;
 
 		pkg.tx_oob.s_oob.comp_iphdr_csum = 1;
-		pkg.tx_oob.s_oob.comp_tcp_csum = 1;
+		if (is_uso) {
+			pkg.tx_oob.s_oob.comp_udp_csum = 1;
+			l4_check = &udp_hdr(skb)->check;
+		} else {
+			pkg.tx_oob.s_oob.comp_tcp_csum = 1;
+			l4_check = &tcp_hdr(skb)->check;
+		}
 		pkg.tx_oob.s_oob.trans_off = skb_transport_offset(skb);
 
 		pkg.wqe_req.client_data_unit = skb_shinfo(skb)->gso_size;
@@ -473,16 +482,14 @@ netdev_tx_t __mana_start_xmit(struct sk_buff *skb, struct net_device *ndev,
 		if (ipv4) {
 			ip_hdr(skb)->tot_len = 0;
 			ip_hdr(skb)->check = 0;
-			tcp_hdr(skb)->check =
-				~csum_tcpudp_magic(ip_hdr(skb)->saddr,
-						   ip_hdr(skb)->daddr, 0,
-						   IPPROTO_TCP, 0);
+			*l4_check = ~csum_tcpudp_magic(ip_hdr(skb)->saddr,
+						       ip_hdr(skb)->daddr, 0,
+						       l4_proto, 0);
 		} else {
 			ipv6_hdr(skb)->payload_len = 0;
-			tcp_hdr(skb)->check =
-				~csum_ipv6_magic(&ipv6_hdr(skb)->saddr,
-						 &ipv6_hdr(skb)->daddr, 0,
-						 IPPROTO_TCP, 0);
+			*l4_check = ~csum_ipv6_magic(&ipv6_hdr(skb)->saddr,
+						     &ipv6_hdr(skb)->daddr, 0,
+						     l4_proto, 0);
 		}
 	} else if (skb->ip_summed == CHECKSUM_PARTIAL) {
 		csum_type = mana_checksum_info(skb);
@@ -4064,6 +4071,7 @@ static int mana_probe_port(struct mana_context *ac, int port_idx,
 	ndev->hw_features = NETIF_F_SG | NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM;
 	ndev->hw_features |= NETIF_F_RXCSUM;
 	ndev->hw_features |= NETIF_F_TSO | NETIF_F_TSO6;
+	ndev->hw_features |= NETIF_F_GSO_UDP_L4;
 	ndev->hw_features |= NETIF_F_RXHASH;
 	ndev->features = ndev->hw_features | NETIF_F_HW_VLAN_CTAG_TX |
 			 NETIF_F_HW_VLAN_CTAG_RX;
