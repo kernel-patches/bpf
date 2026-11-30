@@ -1240,9 +1240,11 @@ struct bpf_run_ctx bpf_async_run_ctx;
 static void bpf_run_async_cb(struct bpf_prog *prog, bpf_callback_t callback_fn,
 			     struct bpf_map *map, void *key, void *value)
 {
-	struct bpf_run_ctx *old_ctx = bpf_set_run_ctx(&bpf_async_run_ctx);
+	struct bpf_run_ctx *old_ctx = READ_ONCE(current->bpf_ctx);
 	struct bpf_timed_may_goto saved;
 
+	/* All CPUs share bpf_async_run_ctx, so link it without writing to it */
+	WRITE_ONCE(current->bpf_ctx, &bpf_async_run_ctx);
 	bpf_timed_may_goto_save(prog, &saved);
 	callback_fn((u64)(long)map, (u64)(long)key, (u64)(long)value, 0, 0);
 	bpf_timed_may_goto_restore(prog, &saved);
