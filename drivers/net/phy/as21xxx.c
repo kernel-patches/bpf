@@ -1196,6 +1196,12 @@ static int as21xxx_match_phy_device(struct phy_device *phydev,
 				   PHY_VENDOR_AEONSEMI))
 		return genphy_match_phy_device(phydev, phydrv);
 
+	/* phy_remove() leaves the PHY in reset and only phy_probe() releases
+	 * it, so release it here to be able to read the ID on rebind. No-op
+	 * if there is no reset or it is already released.
+	 */
+	phy_device_reset(phydev, 0);
+
 	/* Read PHY ID to handle firmware loaded or HW reset */
 	ret = phy_read_mmd(phydev, MDIO_MMD_PCS, MII_PHYSID1);
 	if (ret < 0)
