@@ -25,6 +25,7 @@
 #include <linux/hung_task.h>
 #include <linux/rwsem.h>
 #include <linux/sys_info.h>
+#include <linux/xarray.h>
 
 #include <trace/events/sched.h>
 
@@ -75,6 +76,7 @@ static int __read_mostly did_panic;
 static bool hung_task_call_panic;
 
 static struct task_struct *watchdog_task;
+static DEFINE_XARRAY(reported_tasks);
 
 /*
  * A bitmask to control what kinds of system info to be printed when
@@ -112,9 +114,8 @@ static struct notifier_block panic_block = {
 	.notifier_call = hung_task_panic,
 };
 
-static bool task_is_hung(struct task_struct *t, unsigned long timeout)
+static bool task_check_state(const struct task_struct *t)
 {
-	unsigned long switch_count = t->nvcsw + t->nivcsw;
 	unsigned int state = READ_ONCE(t->__state);
 
 	/*
@@ -124,6 +125,16 @@ static bool task_is_hung(struct task_struct *t, unsigned long timeout)
 	 */
 	if (!(state & TASK_UNINTERRUPTIBLE) ||
 	    (state & (TASK_WAKEKILL | TASK_NOLOAD | TASK_FROZEN)))
+		return false;
+
+	return true;
+}
+
+static bool task_is_hung(struct task_struct *t, unsigned long timeout)
+{
+	unsigned long switch_count = t->nvcsw + t->nivcsw;
+
+	if (!task_check_state(t))
 		return false;
 
 	/*
@@ -143,6 +154,60 @@ static bool task_is_hung(struct task_struct *t, unsigned long timeout)
 		return false;
 
 	return true;
+}
+
+static bool task_likely_reported(const struct task_struct *t)
+{
+	unsigned long switch_count;
+
+	if (!task_check_state(t))
+		return false;
+
+	switch_count = READ_ONCE(t->nvcsw) + READ_ONCE(t->nivcsw);
+	return switch_count && switch_count == t->last_switch_count;
+}
+
+bool hung_task_check_reported(const struct task_struct *t)
+{
+	bool reported;
+
+	if (current != watchdog_task || !in_task())
+		return false;
+
+	reported = xa_load(&reported_tasks, (unsigned long)t) && task_likely_reported(t);
+	if (reported)
+		pr_info("task %s:%d has been reported by hung task detector.\n",
+			t->comm, t->pid);
+	return reported;
+}
+
+static bool sys_info_blocked_tasks(unsigned long mask)
+{
+	return mask & SYS_INFO_BLOCKED_TASKS;
+}
+
+static void track_task(struct task_struct *t, unsigned long si_mask)
+{
+	if (!sys_info_blocked_tasks(si_mask))
+		return;
+
+	/* Allocation failure leaves this stack eligible for a second dump. */
+	if (!xa_insert(&reported_tasks, (unsigned long)t, t, GFP_NOWAIT))
+		get_task_struct(t);
+}
+
+static void release_tracked_tasks(unsigned long si_mask)
+{
+	struct task_struct *t;
+	unsigned long index;
+
+	if (!sys_info_blocked_tasks(si_mask))
+		return;
+
+	xa_for_each(&reported_tasks, index, t)
+		put_task_struct(t);
+
+	xa_destroy(&reported_tasks);
 }
 
 #ifdef CONFIG_DETECT_HUNG_TASK_BLOCKER
@@ -240,12 +305,13 @@ static inline void debug_show_blocker(struct task_struct *task, unsigned long ti
  * @t: Pointer to the detected hung task.
  * @timeout: Timeout threshold for detecting hung tasks
  * @this_round_count: Count of hung tasks detected in the current iteration
+ * @si_mask: Sys info mask to track reported tasks
  *
  * Print structured information about the specified hung task, if warnings
  * are enabled or if the panic batch threshold is exceeded.
  */
 static void hung_task_info(struct task_struct *t, unsigned long timeout,
-			   unsigned long this_round_count)
+			   unsigned long this_round_count, unsigned long si_mask)
 {
 	trace_sched_process_hang(t);
 
@@ -275,6 +341,7 @@ static void hung_task_info(struct task_struct *t, unsigned long timeout,
 			" disables this message.\n");
 		sched_show_task(t);
 		debug_show_blocker(t, timeout);
+		track_task(t, si_mask);
 
 		if (!hung_task_warnings_budget && !hung_task_call_panic)
 			pr_info("hung_task: further per-task details suppressed until warning budget is reset (see sysctl kernel.hung_task_warnings)\n");
@@ -351,7 +418,7 @@ static void check_hung_uninterruptible_tasks(unsigned long timeout)
 			 */
 			atomic_long_inc(&sysctl_hung_task_detect_count);
 			this_round_count++;
-			hung_task_info(t, timeout, this_round_count);
+			hung_task_info(t, timeout, this_round_count, si_mask);
 		}
 	}
  unlock:
@@ -375,6 +442,7 @@ static void check_hung_uninterruptible_tasks(unsigned long timeout)
 	}
 
 	sys_info(si_mask);
+	release_tracked_tasks(si_mask);
 
 	if (hung_task_call_panic)
 		panic("hung_task: blocked tasks");
