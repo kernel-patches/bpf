@@ -464,6 +464,9 @@ static int aeon_ipc_send_msg(struct phy_device *phydev,
 	int ret;
 	int i;
 
+	if (data_len && !data)
+		return -EINVAL;
+
 	/* IPC have a max of 8 register to transfer data,
 	 * make sure we never exceed this.
 	 */
@@ -486,13 +489,13 @@ static int aeon_ipc_send_msg(struct phy_device *phydev,
 		goto out;
 	}
 
-	if (!data)
-		goto out;
-
 	if ((ret_sts & AEON_IPC_STS_STATUS) == AEON_IPC_STS_STATUS_ERROR) {
 		ret = -EINVAL;
 		goto out;
 	}
+
+	if (!ret_data)
+		goto out;
 
 	/* Prevent IPC from stack smashing the kernel.
 	 * We can't trust IPC to return a good value and we always
