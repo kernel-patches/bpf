@@ -3029,7 +3029,7 @@ static __always_inline u32 rhtab_hashfn_long(const void *data, u32 len, u32 seed
 {
 	u64 k = *(const unsigned long *)data;
 
-	return (u32)(k ^ (k >> 32)) ^ seed;
+	return jhash_2words((u32)k, (u32)(k >> 32), seed);
 }
 
 static const struct rhashtable_params rhtab_params_long = {
