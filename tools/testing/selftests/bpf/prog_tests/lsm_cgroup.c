@@ -11,6 +11,10 @@
 #include "cgroup_helpers.h"
 #include "network_helpers.h"
 
+#ifndef IPPROTO_MPTCP
+#define IPPROTO_MPTCP 262
+#endif
+
 static struct btf *btf;
 
 static __u32 query_prog_cnt(int cgroup_fd, const char *attach_func)
@@ -64,6 +68,7 @@ static void test_lsm_cgroup_functional(void)
 	DECLARE_LIBBPF_OPTS(bpf_prog_attach_opts, attach_opts);
 	DECLARE_LIBBPF_OPTS(bpf_link_update_opts, update_opts);
 	int cgroup_fd = -1, cgroup_fd2 = -1, cgroup_fd3 = -1;
+	struct network_helper_opts mptcp_opts = { .proto = IPPROTO_MPTCP };
 	int listen_fd, client_fd, accepted_fd;
 	struct lsm_cgroup *skel = NULL;
 	int post_create_prog_fd2 = -1;
@@ -74,8 +79,9 @@ static void test_lsm_cgroup_functional(void)
 	int bind_prog_fd = -1;
 	int bind_link_fd = -1;
 	int clone_prog_fd = -1;
-	int err, fd, prio;
+	int err, fd, prio, val;
 	socklen_t socklen;
+	char cc[16];
 
 	cgroup_fd3 = test__join_cgroup("/sock_policy_empty");
 	if (!ASSERT_GE(cgroup_fd3, 0, "create empty cgroup"))
@@ -227,6 +233,30 @@ static void test_lsm_cgroup_functional(void)
 		  "getsockopt");
 	ASSERT_EQ(prio, 234, "sk_priority");
 
+	/* Set by the inet_csk_clone prog on the child, not on the listener. */
+	val = 0;
+	socklen = sizeof(val);
+	ASSERT_OK(getsockopt(accepted_fd, SOL_SOCKET, SO_KEEPALIVE, &val, &socklen),
+		  "getsockopt");
+	ASSERT_EQ(val, 1, "keepalive");
+
+	val = 0;
+	socklen = sizeof(val);
+	ASSERT_OK(getsockopt(accepted_fd, SOL_IPV6, IPV6_TCLASS, &val, &socklen),
+		  "getsockopt");
+	ASSERT_EQ(val, 0x28, "child tclass");
+
+	val = -1;
+	socklen = sizeof(val);
+	ASSERT_OK(getsockopt(listen_fd, SOL_IPV6, IPV6_TCLASS, &val, &socklen),
+		  "getsockopt");
+	ASSERT_EQ(val, 0, "listener tclass");
+
+	socklen = sizeof(cc);
+	ASSERT_OK(getsockopt(accepted_fd, SOL_TCP, TCP_CONGESTION, cc, &socklen),
+		  "getsockopt");
+	ASSERT_STREQ(cc, "reno", "cc");
+
 	/* These are replaced and never called. */
 	ASSERT_EQ(skel->bss->called_socket_post_create, 0, "called_create");
 	ASSERT_EQ(skel->bss->called_socket_bind, 0, "called_bind");
@@ -262,6 +292,19 @@ static void test_lsm_cgroup_functional(void)
 	 * accepted_fd
 	 */
 	ASSERT_EQ(skel->bss->called_socket_alloc, 7, "called_alloc");
+
+	close(listen_fd);
+	close(client_fd);
+	close(accepted_fd);
+
+	/* The passive MPTCP subflow has no msk yet in inet_csk_clone. */
+	listen_fd = start_server_str(AF_INET6, SOCK_STREAM, "::1", 0, &mptcp_opts);
+	ASSERT_GE(listen_fd, 0, "start_server mptcp");
+	client_fd = connect_to_fd(listen_fd, 0);
+	ASSERT_GE(client_fd, 0, "connect_to_fd mptcp");
+	accepted_fd = accept(listen_fd, NULL, NULL);
+	ASSERT_GE(accepted_fd, 0, "accept mptcp");
+	ASSERT_EQ(skel->bss->called_socket_clone, 2, "called_clone mptcp");
 
 	close(listen_fd);
 	close(client_fd);

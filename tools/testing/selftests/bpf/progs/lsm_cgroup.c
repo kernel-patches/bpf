@@ -168,9 +168,17 @@ int BPF_PROG(socket_alloc, struct sock *sk, int family, gfp_t priority)
 SEC("lsm_cgroup/inet_csk_clone")
 int BPF_PROG(socket_clone, struct sock *newsk, const struct request_sock *req)
 {
+	char cc[] = "reno";
+	int sndbuf = 65536;
+	int tclass = 0x28;
 	int prio = 234;
+	int one = 1;
 
 	if (!newsk)
+		return 1;
+
+	/* MPTCP calls the hook for the msk too. */
+	if (newsk->sk_protocol != IPPROTO_TCP)
 		return 1;
 
 	/* Accepted request sockets get a different priority. */
@@ -182,6 +190,16 @@ int BPF_PROG(socket_clone, struct sock *newsk, const struct request_sock *req)
 	if (bpf_getsockopt(newsk, SOL_SOCKET, SO_PRIORITY, &prio, sizeof(prio)))
 		return 1;
 	if (prio != 234)
+		return 1;
+
+	/* The child is set up. */
+	if (bpf_setsockopt(newsk, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one)))
+		return 1;
+	if (bpf_setsockopt(newsk, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf)))
+		return 1;
+	if (bpf_setsockopt(newsk, SOL_TCP, TCP_CONGESTION, cc, sizeof(cc)))
+		return 1;
+	if (bpf_setsockopt(newsk, SOL_IPV6, IPV6_TCLASS, &tclass, sizeof(tclass)))
 		return 1;
 
 	/* Can access cgroup local storage. */
