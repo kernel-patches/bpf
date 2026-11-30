@@ -124,6 +124,7 @@ config LEDS_AW200XX
 	tristate "LED support for Awinic AW20036/AW20054/AW20072/AW20108"
 	depends on LEDS_CLASS
 	depends on I2C
+	select REGMAP_I2C
 	help
 	  This option enables support for the Awinic AW200XX LED controllers.
 	  It is a matrix LED driver programmed via an I2C interface. Devices have
