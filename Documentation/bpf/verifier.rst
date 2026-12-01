@@ -1032,7 +1032,8 @@ The landing pad of the call releases nothing, and nothing is added at run time.
 A call hands over a pointer in one of ``R1`` - ``R5`` that the callee reads and
 that cannot be NULL. It does not hand over an iterator, a dynptr, a reference
 that was made from another one, or one that another one was made from. It hands
-nothing over to a recursive function or to a callback.
+nothing over to a recursive function or to a callback, nor while a frame on the
+stack is cancelled already, see `Cleanup pads`_.
 
 The program is still rejected if the callee has no location for the pointer at
 one of its sites, if a landing pad of the callee would release under a lock of
@@ -1102,8 +1103,8 @@ program has an ``unwind_goto`` after a call, the ``cancel_goto`` follows it::
                          pad: r0 = 0
                               exit
 
-A cancellation enters no landing pad of the program, so the program cannot
-catch it.
+A cancellation enters a landing pad of the program only if that pad cannot
+catch it, see `Cleanup pads`_.
 
 Where a callee leaves with ``unwind_exit`` and the caller has no
 ``unwind_goto`` after the call, the verifier adds one, with a landing pad that
@@ -1130,6 +1131,106 @@ a global function without one          nothing: ``R0`` is the value that the
 A global function is different because its callers are checked without it and
 only see a number as its return value. A compiler that wants an object to get
 through a global function gives the call there a landing pad of its own.
+
+Cleanup pads
+------------
+
+A *cleanup pad* is a landing pad of the program that can only clean up and
+continue unwinding. It runs a destructor of C++ or drop glue of Rust. Two rules
+decide it, see ``bpf_find_cleanup_pads()``. From the first insn of the pad,
+
+- no path in the function reaches an insn that returns to the caller: ``exit``,
+  a tail call, ``LD_ABS`` or ``LD_IND``,
+- some path reaches ``unwind_exit``.
+
+A cancellation runs the cleanup pads of the frames that it leaves. The same
+code then serves the program's own unwinding and a cancellation, so the frame
+remembers which of the two is under way in a hidden word of its stack, the
+"cancelled" word::
+
+  what the program has      what the verifier makes of it
+
+    call foo                  call foo
+    unwind_goto pad           unwind_goto stub
+    ...                       cancel_goto entry
+    pad: call dtor            ...
+         unwind_exit          pad:   call dtor
+                                     gotol rest
+                              stub:  cancelled = 0    <- own unwinding
+                                     gotol pad
+                              entry: cancelled = 1    <- cancellation
+                                     r0 = 0
+                                     gotol pad
+                              rest:  if cancelled == 0 goto +N
+                                     release what the frame still holds
+                                     cancel_exit
+                                     unwind_exit
+
+The entry puts 0 into ``R0``, where the program's own unwinding has the object
+that it threw. The code at ``rest``, the remainder of the pad, replaces its
+``unwind_exit``. A frame that the program unwinds still leaves with
+``unwind_exit``. A cancelled frame leaves with ``cancel_exit`` and the value of
+the cancellation, whatever is in ``R0``. So no landing pad of the program in a
+caller can catch the cancellation, and it continues in the same way with each
+caller.
+
+Nothing on the normal path writes the "cancelled" word. A function in which a
+cancellation enters a cleanup pad pays for its hidden words in stack, and a
+function that had no stack gets one. A function also pays one store per call,
+which clears the word at its entry, if its normal path falls into a cleanup pad
+or jumps to it, or if a cleanup pad jumps back before its call.
+
+The verifier checks a cleanup pad a second time, for the cancelled frame: with
+0 in ``R0``, and with what the frame holds when its callee is cancelled, see
+``enter_cleanup_pad()``. An error on that path rejects the program.
+
+The remainder releases what the frame still holds after the cleanup pad. Only
+``R0`` is live at the ``unwind_exit`` of the pad. So the entry keeps the
+pointers that the frame holds in ``R6`` - ``R9`` or in stack slots in hidden
+*save words*, at most 8, see ``visit_saves()``. Only a pointer is saved. The
+cleanup pad itself has to release irq flags, an iterator or a dynptr in the
+stack of a caller, and a lock whose address only a register holds. If the
+states at a call do not agree on what the frame holds, the entry of that call
+saves nothing, and the remainder releases only what has a location at the
+``unwind_exit``.
+
+A cleanup pad can have sites of its own. If the pad runs for the program's own
+unwinding, a cancellation starts there as anywhere else. If the pad already
+runs for a cancellation, the frame leaves at that site through a landing pad.
+The rest of the cleanup pad does not run, and the program still returns the
+value of the first cancellation. A call that has a cleanup pad of its own is
+different: the frame continues in that pad. After a time-out the time stays
+up, so a loop in a cleanup pad ends at its first ``may_goto``. After a fault in
+arena, ``bpf_throw()`` or a recursion that is too deep, a cleanup pad is not
+cut short this way.
+
+A program can count on a cleanup pad where a cancellation reaches it: the pad
+is entered, or the program is rejected. The log then has a line with "the
+kernel would enter", which names the cleanup pad where the verifier knows which
+one it is. The program is rejected in these cases:
+
+- The stack of the function has no room for the hidden words.
+- The verifier cannot release what the frame still holds after the cleanup pad,
+  or at a site that the frame reaches in the pad or in a function that the pad
+  calls. A cancelled frame gets no hidden slots of its own.
+- The cleanup pad changes what a caller holds in a way that the landing pad of
+  the caller cannot follow. It unlocks a lock or leaves an RCU section of the
+  caller on some paths only, writes to its irq flags, or releases what a
+  function on the stack needs a hidden slot for.
+
+The destructors of a frame do not run on a cancellation in these cases, and in
+no other:
+
+- The program's landing pad can return, or never reaches ``unwind_exit``: a
+  catch clause, and the landing pad of a ``noexcept`` function, which ends in
+  ``std::terminate()``. Destructors that such a landing pad runs before that
+  do not run either.
+- The function cannot be cancelled.
+- The frame is the one in which the cancellation starts: the frame of the loop,
+  of the access to arena, of the recursion check or of ``bpf_throw()``.
+  Inlining decides which frame that is.
+- The call of a frame above it has no ``unwind_goto``, because the callee is
+  ``noexcept`` or ``nounwind`` or was inlined.
 
 After an error
 ==============
@@ -1702,6 +1803,8 @@ budget              a limit on the cost of one step
 cancel              the kernel ends the program before it returns by itself, and
                     each frame releases what it holds
 checked             the bytes of a packet that are known to be before its end
+cleanup pad         a landing pad of the program that can only clean up and
+                    continue unwinding
 control_deps        xregs whose value flows to a jump that can skip an unproven
                     insn
 correlated          two branches: one tests a result that the other one stored
