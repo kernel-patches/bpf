@@ -21,6 +21,22 @@
 
 #include "regs.h"
 
+#define SIT9531X_NUM_PLLS		4
+#define SIT9531X_MAX_INPUTS		8
+#define SIT9531X_MAX_OUTPUTS		12
+/*
+ * Output rates of the datasheet, Table 6: continuous up to 800 MHz, above it
+ * 61.44 MHz times 15, 20, 24, 30, 32, 40 or 48.
+ */
+#define SIT9531X_OUT_FREQ_CONT_MAX_HZ	800000000ULL
+#define SIT9531X_OUT_FREQ_STEP_HZ	61440000ULL
+/*
+ * INTSYNC, the inter-PLL sync line, is two pins: an input pin on the PLL that
+ * locks to it, numbered after the inputs and the xtal, and an output pin on the
+ * PLL that drives it, numbered after the outputs.
+ */
+#define SIT9531X_INTSYNC_PIN_ID		(SIT9531X_MAX_INPUTS + 1)
+#define SIT9531X_INTSYNC_OUT_PIN_ID	SIT9531X_MAX_OUTPUTS
 /* TSTART: no I2C access is valid until 10 ms after the supplies are up */
 #define SIT9531X_START_US		10000
 
@@ -41,6 +57,26 @@ struct sit9531x_chip_info {
 };
 
 /*
+ * enum sit9531x_signal_mode - input signal electrical mode
+ * @SIT9531X_MODE_SE: single-ended
+ * @SIT9531X_MODE_DE: differential
+ */
+enum sit9531x_signal_mode {
+	SIT9531X_MODE_SE = 0,
+	SIT9531X_MODE_DE,
+};
+
+/*
+ * struct sit9531x_ref - input reference state
+ * @freq: configured frequency in Hz
+ * @sig_mode: signal mode of the input pair
+ */
+struct sit9531x_ref {
+	u64		freq;
+	enum sit9531x_signal_mode	sig_mode;
+};
+
+/*
  * struct sit9531x_dev - SiT9531x device instance
  * @dev: parent device
  * @client: I2C client backing @regmap
@@ -50,6 +86,7 @@ struct sit9531x_chip_info {
  * @page_lock: held across a page select and its transfer; nests inside
  *   @multiop_lock
  * @page: current page, -1 when unknown
+ * @ref: input reference states
  * @xtal_freq: crystal frequency in Hz
  * @reset_gpio: optional reset line, NULL if absent
  */
@@ -64,10 +101,26 @@ struct sit9531x_dev {
 	struct mutex			page_lock;
 	int				page;
 
+	struct sit9531x_ref	ref[SIT9531X_MAX_INPUTS + 1]; /* +1 for xtal */
 	u32			xtal_freq;
 
 	struct gpio_desc	*reset_gpio;
 };
+
+/*
+ * Input index 2n is the P lane and 2n + 1 the N lane of pair n; index
+ * SIT9531X_MAX_INPUTS is the XO.
+ */
+
+static inline u8 sit9531x_input_pair(u8 index)
+{
+	return index >> 1;
+}
+
+static inline bool sit9531x_input_is_n(u8 index)
+{
+	return index & 1;
+}
 
 int sit9531x_read_u8(struct sit9531x_dev *sitdev, unsigned int reg, u8 *val);
 
