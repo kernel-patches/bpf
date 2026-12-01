@@ -25846,6 +25846,7 @@ M:	Joseph Telaak <joseph@telaak.dev>
 L:	netdev@vger.kernel.org
 S:	Maintained
 F:	Documentation/devicetree/bindings/net/siflower,sf19a2890-gmac.yaml
+F:	drivers/net/ethernet/stmicro/stmmac/dwmac-sf19a2890.c
 
 SILEAD TOUCHSCREEN DRIVER
 M:	Hans de Goede <hansg@kernel.org>
