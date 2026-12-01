@@ -691,18 +691,26 @@ static int mana_get_tx_queue(struct net_device *ndev, struct sk_buff *skb,
 static u16 mana_select_queue(struct net_device *ndev, struct sk_buff *skb,
 			     struct net_device *sb_dev)
 {
+	int num_txq = READ_ONCE(ndev->real_num_tx_queues);
 	int txq;
 
-	if (ndev->real_num_tx_queues == 1)
+	if (num_txq == 1)
 		return 0;
 
 	txq = sk_tx_queue_get(skb->sk);
 
-	if (txq < 0 || skb->ooo_okay || txq >= ndev->real_num_tx_queues) {
-		if (skb_rx_queue_recorded(skb))
+	if (txq < 0 || skb->ooo_okay || txq >= num_txq) {
+		if (skb_rx_queue_recorded(skb)) {
+			/* The queue was recorded by another device, which may
+			 * have many more queues than this port, so wrap it
+			 * into range like skb_tx_hash() does.
+			 */
 			txq = skb_get_rx_queue(skb);
-		else
+			if (unlikely(txq >= num_txq))
+				txq %= num_txq;
+		} else {
 			txq = mana_get_tx_queue(ndev, skb, txq);
+		}
 	}
 
 	return txq;
