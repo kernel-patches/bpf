@@ -1100,8 +1100,8 @@ static int sxgbe_open(struct net_device *dev)
 	}
 
 	/* Request the IRQ lines */
-	ret = devm_request_irq(priv->device, priv->irq, sxgbe_common_interrupt,
-			       IRQF_SHARED, dev->name, dev);
+	ret = request_irq(priv->irq, sxgbe_common_interrupt,
+			  IRQF_SHARED, dev->name, dev);
 	if (unlikely(ret < 0)) {
 		netdev_err(dev, "%s: ERROR: allocating the IRQ %d (error: %d)\n",
 			   __func__, priv->irq, ret);
@@ -1112,39 +1112,36 @@ static int sxgbe_open(struct net_device *dev)
 	 * register a dedicated handler
 	 */
 	if (priv->lpi_irq != dev->irq) {
-		ret = devm_request_irq(priv->device, priv->lpi_irq,
-				       sxgbe_common_interrupt,
-				       IRQF_SHARED, dev->name, dev);
+		ret = request_irq(priv->lpi_irq, sxgbe_common_interrupt,
+				  IRQF_SHARED, dev->name, dev);
 		if (unlikely(ret < 0)) {
 			netdev_err(dev, "%s: ERROR: allocating the LPI IRQ %d (%d)\n",
 				   __func__, priv->lpi_irq, ret);
-			goto init_error;
+			goto lpi_irq_error;
 		}
 	}
 
 	/* Request TX DMA irq lines */
 	SXGBE_FOR_EACH_QUEUE(SXGBE_TX_QUEUES, queue_num) {
-		ret = devm_request_irq(priv->device,
-				       (priv->txq[queue_num])->irq_no,
-				       sxgbe_tx_interrupt, 0,
-				       dev->name, priv->txq[queue_num]);
+		ret = request_irq((priv->txq[queue_num])->irq_no,
+				  sxgbe_tx_interrupt, 0,
+				  dev->name, priv->txq[queue_num]);
 		if (unlikely(ret < 0)) {
 			netdev_err(dev, "%s: ERROR: allocating TX IRQ %d (error: %d)\n",
 				   __func__, priv->irq, ret);
-			goto init_error;
+			goto tx_irq_error;
 		}
 	}
 
 	/* Request RX DMA irq lines */
 	SXGBE_FOR_EACH_QUEUE(SXGBE_RX_QUEUES, queue_num) {
-		ret = devm_request_irq(priv->device,
-				       (priv->rxq[queue_num])->irq_no,
-				       sxgbe_rx_interrupt, 0,
-				       dev->name, priv->rxq[queue_num]);
+		ret = request_irq((priv->rxq[queue_num])->irq_no,
+				  sxgbe_rx_interrupt, 0,
+				  dev->name, priv->rxq[queue_num]);
 		if (unlikely(ret < 0)) {
 			netdev_err(dev, "%s: ERROR: allocating TX IRQ %d (error: %d)\n",
 				   __func__, priv->irq, ret);
-			goto init_error;
+			goto rx_irq_error;
 		}
 	}
 
@@ -1185,6 +1182,17 @@ static int sxgbe_open(struct net_device *dev)
 
 	return 0;
 
+rx_irq_error:
+	while (queue_num--)
+		free_irq(priv->rxq[queue_num]->irq_no, priv->rxq[queue_num]);
+	queue_num = SXGBE_TX_QUEUES;
+tx_irq_error:
+	while (queue_num--)
+		free_irq(priv->txq[queue_num]->irq_no, priv->txq[queue_num]);
+	if (priv->lpi_irq != dev->irq)
+		free_irq(priv->lpi_irq, dev);
+lpi_irq_error:
+	free_irq(priv->irq, dev);
 init_error:
 	free_dma_desc_resources(priv);
 init_phy_error:
@@ -1205,6 +1213,7 @@ phy_error:
 static int sxgbe_release(struct net_device *dev)
 {
 	struct sxgbe_priv_data *priv = netdev_priv(dev);
+	int queue_num;
 
 	if (priv->eee_enabled)
 		timer_delete_sync(&priv->eee_ctrl_timer);
@@ -1228,6 +1237,15 @@ static int sxgbe_release(struct net_device *dev)
 
 	/* disable MTL queue */
 	sxgbe_disable_mtl_engine(priv);
+
+	/* Free the IRQ lines */
+	SXGBE_FOR_EACH_QUEUE(SXGBE_RX_QUEUES, queue_num)
+		free_irq(priv->rxq[queue_num]->irq_no, priv->rxq[queue_num]);
+	SXGBE_FOR_EACH_QUEUE(SXGBE_TX_QUEUES, queue_num)
+		free_irq(priv->txq[queue_num]->irq_no, priv->txq[queue_num]);
+	if (priv->lpi_irq != dev->irq)
+		free_irq(priv->lpi_irq, dev);
+	free_irq(priv->irq, dev);
 
 	/* Release and free the Rx/Tx resources */
 	free_dma_desc_resources(priv);
