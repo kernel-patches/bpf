@@ -102,8 +102,10 @@ struct nfcmrvl_private *nfcmrvl_nci_register_dev(enum nfcmrvl_phy phy,
 	u32 protocols;
 
 	priv = kzalloc_obj(*priv);
-	if (!priv)
+	if (!priv) {
+		gpiod_put(pdata->reset_gpio);
 		return ERR_PTR(-ENOMEM);
+	}
 
 	priv->drv_data = drv_data;
 	priv->if_ops = ops;
@@ -114,7 +116,7 @@ struct nfcmrvl_private *nfcmrvl_nci_register_dev(enum nfcmrvl_phy phy,
 
 	if (!priv->config.reset_gpio) {
 		priv->config.reset_gpio =
-			devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
+			gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
 		if (IS_ERR(priv->config.reset_gpio)) {
 			priv->config.reset_gpio = NULL;
 			nfc_err(dev, "failed to get reset gpio\n");
@@ -171,6 +173,7 @@ error_fw_dnld_deinit:
 error_free_dev:
 	nci_free_device(priv->ndev);
 error_free:
+	gpiod_put(priv->config.reset_gpio);
 	kfree(priv);
 	return ERR_PTR(rc);
 }
@@ -185,6 +188,8 @@ void nfcmrvl_nci_unregister_dev(struct nfcmrvl_private *priv)
 		nfcmrvl_fw_dnld_abort(priv);
 
 	nfcmrvl_fw_dnld_deinit(priv);
+
+	gpiod_put(priv->config.reset_gpio);
 
 	nci_free_device(ndev);
 	kfree(priv);

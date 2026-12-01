@@ -62,8 +62,7 @@ static const struct nfcmrvl_if_ops uart_ops = {
 };
 
 static int nfcmrvl_uart_parse_dt(struct device_node *node,
-				 struct nfcmrvl_platform_data *pdata,
-				 struct device *dev)
+				 struct nfcmrvl_platform_data *pdata)
 {
 	struct device_node *matched_node;
 	struct gpio_desc *reset_gpio;
@@ -86,11 +85,11 @@ static int nfcmrvl_uart_parse_dt(struct device_node *node,
 	pdata->flow_control = of_property_read_bool(matched_node, "flow-control");
 	pdata->break_control = of_property_read_bool(matched_node, "break-control");
 
-	reset_gpio = devm_fwnode_gpiod_get_optional(dev,
-						    of_fwnode_handle(matched_node),
-						    "reset", GPIOD_OUT_HIGH,
-						    "nfcmrvl_reset_n");
-	if (IS_ERR(reset_gpio)) {
+	reset_gpio = fwnode_gpiod_get(of_fwnode_handle(matched_node), "reset",
+				      GPIOD_OUT_HIGH, "nfcmrvl_reset_n");
+	if (reset_gpio == ERR_PTR(-ENOENT)) {
+		reset_gpio = NULL;
+	} else if (IS_ERR(reset_gpio)) {
 		of_node_put(matched_node);
 		return PTR_ERR(reset_gpio);
 	}
@@ -119,7 +118,7 @@ static int nfcmrvl_nci_uart_open(struct nci_uart *nu)
 	 */
 
 	if (dev && dev->parent && dev->parent->of_node)
-		if (nfcmrvl_uart_parse_dt(dev->parent->of_node, &config, dev) == 0)
+		if (nfcmrvl_uart_parse_dt(dev->parent->of_node, &config) == 0)
 			pdata = &config;
 
 	if (!pdata) {
