@@ -198,7 +198,6 @@ config IP6_NF_FILTER
 	tristate "Packet filtering"
 	default m if NETFILTER_ADVANCED=n || IP6_NF_IPTABLES_LEGACY
 	depends on IP6_NF_IPTABLES_LEGACY
-	tristate
 	help
 	  Packet filtering defines a table `filter', which has a series of
 	  rules for simple packet filtering at local input, forwarding and
