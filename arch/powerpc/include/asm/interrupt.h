@@ -397,7 +397,7 @@ void __noreturn unrecoverable_exception(struct pt_regs *regs);
 void replay_system_reset(void);
 void replay_soft_interrupts(void);
 
-static inline void interrupt_cond_local_irq_enable(struct pt_regs *regs)
+static inline notrace void interrupt_cond_local_irq_enable(struct pt_regs *regs)
 {
 	if (!regs_irqs_disabled(regs))
 		local_irq_enable();

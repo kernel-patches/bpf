@@ -24,7 +24,7 @@
 #define __atomic_release_fence()					\
 	__asm__ __volatile__(PPC_RELEASE_BARRIER "" : : : "memory")
 
-static __inline__ int arch_atomic_read(const atomic_t *v)
+static __inline__ notrace int arch_atomic_read(const atomic_t *v)
 {
 	int t;
 
@@ -37,7 +37,7 @@ static __inline__ int arch_atomic_read(const atomic_t *v)
 	return t;
 }
 
-static __inline__ void arch_atomic_set(atomic_t *v, int i)
+static __inline__ notrace void arch_atomic_set(atomic_t *v, int i)
 {
 	/* -mprefixed can generate offsets beyond range, fall back hack */
 	if (IS_ENABLED(CONFIG_PPC_KERNEL_PREFIXED))
@@ -47,7 +47,7 @@ static __inline__ void arch_atomic_set(atomic_t *v, int i)
 }
 
 #define ATOMIC_OP(op, asm_op, suffix, sign, ...)			\
-static __inline__ void arch_atomic_##op(int a, atomic_t *v)		\
+static __inline__ notrace void arch_atomic_##op(int a, atomic_t *v)	\
 {									\
 	int t;								\
 									\
@@ -62,7 +62,7 @@ static __inline__ void arch_atomic_##op(int a, atomic_t *v)		\
 }									\
 
 #define ATOMIC_OP_RETURN_RELAXED(op, asm_op, suffix, sign, ...)		\
-static inline int arch_atomic_##op##_return_relaxed(int a, atomic_t *v)	\
+static inline notrace int arch_atomic_##op##_return_relaxed(int a, atomic_t *v)	\
 {									\
 	int t;								\
 									\
@@ -79,7 +79,7 @@ static inline int arch_atomic_##op##_return_relaxed(int a, atomic_t *v)	\
 }
 
 #define ATOMIC_FETCH_OP_RELAXED(op, asm_op, suffix, sign, ...)		\
-static inline int arch_atomic_fetch_##op##_relaxed(int a, atomic_t *v)	\
+static inline notrace int arch_atomic_fetch_##op##_relaxed(int a, atomic_t *v)	\
 {									\
 	int res, t;							\
 									\
@@ -136,7 +136,7 @@ ATOMIC_OPS(xor, xor, "", K)
  * Atomically adds @a to @v, so long as it was not @u.
  * Returns the old value of @v.
  */
-static __inline__ int arch_atomic_fetch_add_unless(atomic_t *v, int a, int u)
+static __inline__ notrace int arch_atomic_fetch_add_unless(atomic_t *v, int a, int u)
 {
 	int t;
 
@@ -164,7 +164,7 @@ static __inline__ int arch_atomic_fetch_add_unless(atomic_t *v, int a, int u)
  * The function returns the old value of *v minus 1, even if
  * the atomic variable, v, was not decremented.
  */
-static __inline__ int arch_atomic_dec_if_positive(atomic_t *v)
+static __inline__ notrace int arch_atomic_dec_if_positive(atomic_t *v)
 {
 	int t;
 
@@ -190,7 +190,7 @@ static __inline__ int arch_atomic_dec_if_positive(atomic_t *v)
 
 #define ATOMIC64_INIT(i)	{ (i) }
 
-static __inline__ s64 arch_atomic64_read(const atomic64_t *v)
+static __inline__ notrace s64 arch_atomic64_read(const atomic64_t *v)
 {
 	s64 t;
 
@@ -203,7 +203,7 @@ static __inline__ s64 arch_atomic64_read(const atomic64_t *v)
 	return t;
 }
 
-static __inline__ void arch_atomic64_set(atomic64_t *v, s64 i)
+static __inline__ notrace void arch_atomic64_set(atomic64_t *v, s64 i)
 {
 	/* -mprefixed can generate offsets beyond range, fall back hack */
 	if (IS_ENABLED(CONFIG_PPC_KERNEL_PREFIXED))
@@ -213,7 +213,7 @@ static __inline__ void arch_atomic64_set(atomic64_t *v, s64 i)
 }
 
 #define ATOMIC64_OP(op, asm_op)						\
-static __inline__ void arch_atomic64_##op(s64 a, atomic64_t *v)		\
+static __inline__ notrace void arch_atomic64_##op(s64 a, atomic64_t *v)	\
 {									\
 	s64 t;								\
 									\
@@ -228,7 +228,7 @@ static __inline__ void arch_atomic64_##op(s64 a, atomic64_t *v)		\
 }
 
 #define ATOMIC64_OP_RETURN_RELAXED(op, asm_op)				\
-static inline s64							\
+static inline notrace s64						\
 arch_atomic64_##op##_return_relaxed(s64 a, atomic64_t *v)		\
 {									\
 	s64 t;								\
@@ -246,7 +246,7 @@ arch_atomic64_##op##_return_relaxed(s64 a, atomic64_t *v)		\
 }
 
 #define ATOMIC64_FETCH_OP_RELAXED(op, asm_op)				\
-static inline s64							\
+static inline notrace s64						\
 arch_atomic64_fetch_##op##_relaxed(s64 a, atomic64_t *v)		\
 {									\
 	s64 res, t;							\
@@ -295,7 +295,7 @@ ATOMIC64_OPS(xor, xor)
 #undef ATOMIC64_OP_RETURN_RELAXED
 #undef ATOMIC64_OP
 
-static __inline__ void arch_atomic64_inc(atomic64_t *v)
+static __inline__ notrace void arch_atomic64_inc(atomic64_t *v)
 {
 	s64 t;
 
@@ -310,7 +310,7 @@ static __inline__ void arch_atomic64_inc(atomic64_t *v)
 }
 #define arch_atomic64_inc arch_atomic64_inc
 
-static __inline__ s64 arch_atomic64_inc_return_relaxed(atomic64_t *v)
+static __inline__ notrace s64 arch_atomic64_inc_return_relaxed(atomic64_t *v)
 {
 	s64 t;
 
@@ -326,7 +326,7 @@ static __inline__ s64 arch_atomic64_inc_return_relaxed(atomic64_t *v)
 	return t;
 }
 
-static __inline__ void arch_atomic64_dec(atomic64_t *v)
+static __inline__ notrace void arch_atomic64_dec(atomic64_t *v)
 {
 	s64 t;
 
@@ -341,7 +341,7 @@ static __inline__ void arch_atomic64_dec(atomic64_t *v)
 }
 #define arch_atomic64_dec arch_atomic64_dec
 
-static __inline__ s64 arch_atomic64_dec_return_relaxed(atomic64_t *v)
+static __inline__ notrace s64 arch_atomic64_dec_return_relaxed(atomic64_t *v)
 {
 	s64 t;
 
@@ -364,7 +364,7 @@ static __inline__ s64 arch_atomic64_dec_return_relaxed(atomic64_t *v)
  * Atomically test *v and decrement if it is greater than 0.
  * The function returns the old value of *v minus 1.
  */
-static __inline__ s64 arch_atomic64_dec_if_positive(atomic64_t *v)
+static __inline__ notrace s64 arch_atomic64_dec_if_positive(atomic64_t *v)
 {
 	s64 t;
 
@@ -394,7 +394,7 @@ static __inline__ s64 arch_atomic64_dec_if_positive(atomic64_t *v)
  * Atomically adds @a to @v, so long as it was not @u.
  * Returns the old value of @v.
  */
-static __inline__ s64 arch_atomic64_fetch_add_unless(atomic64_t *v, s64 a, s64 u)
+static __inline__ notrace s64 arch_atomic64_fetch_add_unless(atomic64_t *v, s64 a, s64 u)
 {
 	s64 t;
 
@@ -424,7 +424,7 @@ static __inline__ s64 arch_atomic64_fetch_add_unless(atomic64_t *v, s64 a, s64 u
  * Atomically increments @v by 1, so long as @v is non-zero.
  * Returns non-zero if @v was non-zero, and zero otherwise.
  */
-static __inline__ int arch_atomic64_inc_not_zero(atomic64_t *v)
+static __inline__ notrace int arch_atomic64_inc_not_zero(atomic64_t *v)
 {
 	s64 t1, t2;
 

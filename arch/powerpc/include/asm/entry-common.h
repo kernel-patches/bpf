@@ -31,7 +31,7 @@ unsigned long search_kernel_restart_table(unsigned long addr);
 
 DECLARE_STATIC_KEY_FALSE(interrupt_exit_not_reentrant);
 
-static inline bool is_implicit_soft_masked(struct pt_regs *regs)
+static inline notrace bool is_implicit_soft_masked(struct pt_regs *regs)
 {
 	if (user_mode(regs))
 		return false;
@@ -42,28 +42,28 @@ static inline bool is_implicit_soft_masked(struct pt_regs *regs)
 	return search_kernel_soft_mask_table(regs->nip);
 }
 
-static inline void srr_regs_clobbered(void)
+static inline notrace void srr_regs_clobbered(void)
 {
 	local_paca->srr_valid = 0;
 	local_paca->hsrr_valid = 0;
 }
 #else
-static inline unsigned long search_kernel_restart_table(unsigned long addr)
+static inline notrace unsigned long search_kernel_restart_table(unsigned long addr)
 {
 	return 0;
 }
 
-static inline bool is_implicit_soft_masked(struct pt_regs *regs)
+static inline notrace bool is_implicit_soft_masked(struct pt_regs *regs)
 {
 	return false;
 }
 
-static inline void srr_regs_clobbered(void)
+static inline notrace void srr_regs_clobbered(void)
 {
 }
 #endif
 
-static inline void nap_adjust_return(struct pt_regs *regs)
+static inline notrace void nap_adjust_return(struct pt_regs *regs)
 {
 #ifdef CONFIG_PPC_970_NAP
 	/*
@@ -103,7 +103,7 @@ static __always_inline void booke_load_dbcr0(void)
 #endif
 }
 
-static inline void booke_restore_dbcr0(void)
+static inline notrace void booke_restore_dbcr0(void)
 {
 #ifdef CONFIG_PPC_ADV_DEBUG_REGS
 	unsigned long dbcr0 = current->thread.debug.dbcr0;
@@ -115,7 +115,7 @@ static inline void booke_restore_dbcr0(void)
 #endif
 }
 
-static inline void check_return_regs_valid(struct pt_regs *regs)
+static inline notrace void check_return_regs_valid(struct pt_regs *regs)
 {
 #ifdef CONFIG_PPC_BOOK3S_64
 	unsigned long trap, srr0, srr1;
@@ -195,7 +195,7 @@ static inline void check_return_regs_valid(struct pt_regs *regs)
 #endif
 }
 
-static inline void arch_interrupt_enter_prepare(struct pt_regs *regs)
+static inline notrace void arch_interrupt_enter_prepare(struct pt_regs *regs)
 {
 #ifdef CONFIG_PPC64
 	irq_soft_mask_set(IRQS_ALL_DISABLED);
@@ -255,7 +255,7 @@ static inline void arch_interrupt_enter_prepare(struct pt_regs *regs)
  * However arch_interrupt_nmi_exit_prepare does return directly to regs, because
  * NMIs do not do "exit work" or replay soft-masked interrupts.
  */
-static inline void arch_interrupt_exit_prepare(struct pt_regs *regs)
+static inline notrace void arch_interrupt_exit_prepare(struct pt_regs *regs)
 {
 	if (user_mode(regs)) {
 		BUG_ON(regs_is_unrecoverable(regs));
@@ -271,7 +271,7 @@ static inline void arch_interrupt_exit_prepare(struct pt_regs *regs)
 	hard_irq_disable();
 }
 
-static inline void arch_interrupt_async_enter_prepare(struct pt_regs *regs)
+static inline notrace void arch_interrupt_async_enter_prepare(struct pt_regs *regs)
 {
 #ifdef CONFIG_PPC64
 	/* Ensure arch_interrupt_enter_prepare does not enable MSR[EE] */
@@ -289,7 +289,7 @@ static inline void arch_interrupt_async_enter_prepare(struct pt_regs *regs)
 #endif
 }
 
-static inline void arch_interrupt_async_exit_prepare(struct pt_regs *regs)
+static inline notrace void arch_interrupt_async_exit_prepare(struct pt_regs *regs)
 {
 	arch_interrupt_exit_prepare(regs);
 }
@@ -303,7 +303,7 @@ struct interrupt_nmi_state {
 #endif
 };
 
-static inline bool nmi_disables_ftrace(struct pt_regs *regs)
+static inline notrace bool nmi_disables_ftrace(struct pt_regs *regs)
 {
 	/* Allow DEC and PMI to be traced when they are soft-NMI */
 	if (IS_ENABLED(CONFIG_PPC_BOOK3S_64)) {
@@ -320,7 +320,7 @@ static inline bool nmi_disables_ftrace(struct pt_regs *regs)
 	return true;
 }
 
-static inline void arch_interrupt_nmi_enter_prepare(struct pt_regs *regs,
+static inline notrace void arch_interrupt_nmi_enter_prepare(struct pt_regs *regs,
 						    struct interrupt_nmi_state *state)
 {
 #ifdef CONFIG_PPC64
@@ -358,7 +358,7 @@ static inline void arch_interrupt_nmi_enter_prepare(struct pt_regs *regs,
 #endif
 }
 
-static inline void arch_interrupt_nmi_exit_prepare(struct pt_regs *regs,
+static inline notrace void arch_interrupt_nmi_exit_prepare(struct pt_regs *regs,
 						   struct interrupt_nmi_state *state)
 {
 	/*
@@ -480,7 +480,7 @@ static __always_inline void arch_enter_from_user_mode(struct pt_regs *regs)
 
 #define arch_enter_from_user_mode arch_enter_from_user_mode
 
-static inline void arch_exit_to_user_mode_prepare(struct pt_regs *regs,
+static inline notrace void arch_exit_to_user_mode_prepare(struct pt_regs *regs,
 						  unsigned long ti_work)
 {
 	unsigned long mathflags;

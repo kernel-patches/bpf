@@ -12,7 +12,7 @@ extern unsigned int __start___lwsync_fixup, __stop___lwsync_fixup;
 extern void do_lwsync_fixups(unsigned long value, void *fixup_start,
 			     void *fixup_end);
 
-static inline void eieio(void)
+static inline notrace void eieio(void)
 {
 	if (IS_ENABLED(CONFIG_BOOKE))
 		__asm__ __volatile__ ("mbar" : : : "memory");
@@ -20,12 +20,12 @@ static inline void eieio(void)
 		__asm__ __volatile__ ("eieio" : : : "memory");
 }
 
-static inline void isync(void)
+static inline notrace void isync(void)
 {
 	__asm__ __volatile__ ("isync" : : : "memory");
 }
 
-static inline void ppc_after_tlbiel_barrier(void)
+static inline notrace void ppc_after_tlbiel_barrier(void)
 {
 	asm volatile("ptesync": : :"memory");
 	/*

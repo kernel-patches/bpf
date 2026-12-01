@@ -255,17 +255,17 @@ static __always_inline void set_trap(struct pt_regs *regs, unsigned long val)
 	regs->trap = (regs->trap & TRAP_FLAGS_MASK) | (val & ~TRAP_FLAGS_MASK);
 }
 
-static inline bool trap_is_scv(struct pt_regs *regs)
+static inline notrace bool trap_is_scv(struct pt_regs *regs)
 {
 	return (IS_ENABLED(CONFIG_PPC_BOOK3S_64) && TRAP(regs) == 0x3000);
 }
 
-static inline bool trap_is_unsupported_scv(struct pt_regs *regs)
+static inline notrace bool trap_is_unsupported_scv(struct pt_regs *regs)
 {
 	return IS_ENABLED(CONFIG_PPC_BOOK3S_64) && TRAP(regs) == 0x7ff0;
 }
 
-static inline bool trap_is_syscall(struct pt_regs *regs)
+static inline notrace bool trap_is_syscall(struct pt_regs *regs)
 {
 	return (trap_is_scv(regs) || TRAP(regs) == 0xc00);
 }
@@ -305,23 +305,23 @@ static inline void regs_set_return_value(struct pt_regs *regs, unsigned long rc)
 	regs->gpr[3] = rc;
 }
 
-static inline bool cpu_has_msr_ri(void)
+static inline notrace bool cpu_has_msr_ri(void)
 {
 	return !IS_ENABLED(CONFIG_BOOKE);
 }
 
-static inline bool regs_is_unrecoverable(struct pt_regs *regs)
+static inline notrace bool regs_is_unrecoverable(struct pt_regs *regs)
 {
 	return unlikely(cpu_has_msr_ri() && !(regs->msr & MSR_RI));
 }
 
-static inline void regs_set_recoverable(struct pt_regs *regs)
+static inline notrace void regs_set_recoverable(struct pt_regs *regs)
 {
 	if (cpu_has_msr_ri())
 		regs_set_return_msr(regs, regs->msr | MSR_RI);
 }
 
-static inline void regs_set_unrecoverable(struct pt_regs *regs)
+static inline notrace void regs_set_unrecoverable(struct pt_regs *regs)
 {
 	if (cpu_has_msr_ri())
 		regs_set_return_msr(regs, regs->msr & ~MSR_RI);

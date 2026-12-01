@@ -63,7 +63,7 @@
 
 /* Macro for generating the ***_bits() functions */
 #define DEFINE_BITOP(fn, op, prefix)		\
-static inline void fn(unsigned long mask,	\
+static inline notrace void fn(unsigned long mask,	\
 		volatile unsigned long *_p)	\
 {						\
 	unsigned long old;			\
@@ -94,7 +94,7 @@ static __always_inline bool is_rlwinm_mask_valid(unsigned long x)
 }
 
 #define DEFINE_CLROP(fn, prefix)					\
-static inline void fn(unsigned long mask, volatile unsigned long *_p)	\
+static inline notrace void fn(unsigned long mask, volatile unsigned long *_p)	\
 {									\
 	unsigned long old;						\
 	unsigned long *p = (unsigned long *)_p;				\
@@ -126,22 +126,22 @@ static inline void fn(unsigned long mask, volatile unsigned long *_p)	\
 DEFINE_CLROP(clear_bits, "")
 DEFINE_CLROP(clear_bits_unlock, PPC_RELEASE_BARRIER)
 
-static inline void arch_set_bit(int nr, volatile unsigned long *addr)
+static inline notrace void arch_set_bit(int nr, volatile unsigned long *addr)
 {
 	set_bits(BIT_MASK(nr), addr + BIT_WORD(nr));
 }
 
-static inline void arch_clear_bit(int nr, volatile unsigned long *addr)
+static inline notrace void arch_clear_bit(int nr, volatile unsigned long *addr)
 {
 	clear_bits(BIT_MASK(nr), addr + BIT_WORD(nr));
 }
 
-static inline void arch_clear_bit_unlock(int nr, volatile unsigned long *addr)
+static inline notrace void arch_clear_bit_unlock(int nr, volatile unsigned long *addr)
 {
 	clear_bits_unlock(BIT_MASK(nr), addr + BIT_WORD(nr));
 }
 
-static inline void arch_change_bit(int nr, volatile unsigned long *addr)
+static inline notrace void arch_change_bit(int nr, volatile unsigned long *addr)
 {
 	change_bits(BIT_MASK(nr), addr + BIT_WORD(nr));
 }
@@ -149,7 +149,7 @@ static inline void arch_change_bit(int nr, volatile unsigned long *addr)
 /* Like DEFINE_BITOP(), with changes to the arguments to 'op' and the output
  * operands. */
 #define DEFINE_TESTOP(fn, op, prefix, postfix, eh)	\
-static inline unsigned long fn(			\
+static inline notrace unsigned long fn(		\
 		unsigned long mask,			\
 		volatile unsigned long *_p)		\
 {							\
@@ -175,7 +175,8 @@ DEFINE_TESTOP(test_and_set_bits_lock, or, "",
 DEFINE_TESTOP(test_and_change_bits, xor, PPC_ATOMIC_ENTRY_BARRIER,
 	      PPC_ATOMIC_EXIT_BARRIER, 0)
 
-static inline unsigned long test_and_clear_bits(unsigned long mask, volatile unsigned long *_p)
+static inline notrace unsigned long
+test_and_clear_bits(unsigned long mask, volatile unsigned long *_p)
 {
 	unsigned long old, t;
 	unsigned long *p = (unsigned long *)_p;
@@ -208,32 +209,32 @@ static inline unsigned long test_and_clear_bits(unsigned long mask, volatile uns
 	return (old & mask);
 }
 
-static inline int arch_test_and_set_bit(unsigned long nr,
+static inline notrace int arch_test_and_set_bit(unsigned long nr,
 					volatile unsigned long *addr)
 {
 	return test_and_set_bits(BIT_MASK(nr), addr + BIT_WORD(nr)) != 0;
 }
 
-static inline int arch_test_and_set_bit_lock(unsigned long nr,
+static inline notrace int arch_test_and_set_bit_lock(unsigned long nr,
 					     volatile unsigned long *addr)
 {
 	return test_and_set_bits_lock(BIT_MASK(nr),
 				addr + BIT_WORD(nr)) != 0;
 }
 
-static inline int arch_test_and_clear_bit(unsigned long nr,
+static inline notrace int arch_test_and_clear_bit(unsigned long nr,
 					  volatile unsigned long *addr)
 {
 	return test_and_clear_bits(BIT_MASK(nr), addr + BIT_WORD(nr)) != 0;
 }
 
-static inline int arch_test_and_change_bit(unsigned long nr,
+static inline notrace int arch_test_and_change_bit(unsigned long nr,
 					   volatile unsigned long *addr)
 {
 	return test_and_change_bits(BIT_MASK(nr), addr + BIT_WORD(nr)) != 0;
 }
 
-static inline bool arch_xor_unlock_is_negative_byte(unsigned long mask,
+static inline notrace bool arch_xor_unlock_is_negative_byte(unsigned long mask,
 		volatile unsigned long *p)
 {
 	unsigned long old, t;
@@ -254,7 +255,7 @@ static inline bool arch_xor_unlock_is_negative_byte(unsigned long mask,
 
 #include <asm-generic/bitops/non-atomic.h>
 
-static inline void arch___clear_bit_unlock(int nr, volatile unsigned long *addr)
+static inline notrace void arch___clear_bit_unlock(int nr, volatile unsigned long *addr)
 {
 	__asm__ __volatile__(PPC_RELEASE_BARRIER "" ::: "memory");
 	__clear_bit(nr, addr);

@@ -343,7 +343,7 @@ static inline uint8_t rtas_error_initiator(const struct rtas_error_log *elog)
 
 #define rtas_error_type(x)	((x)->byte3)
 
-static inline
+static inline notrace
 uint32_t rtas_error_extended_log_length(const struct rtas_error_log *elog)
 {
 	return be32_to_cpu(elog->extended_log_length);
@@ -354,13 +354,13 @@ uint32_t rtas_error_extended_log_length(const struct rtas_error_log *elog)
 #define RTAS_V6EXT_COMPANY_ID_IBM	(('I' << 24) | ('B' << 16) | ('M' << 8))
 
 static
-inline uint8_t rtas_ext_event_log_format(struct rtas_ext_event_log_v6 *ext_log)
+inline notrace uint8_t rtas_ext_event_log_format(struct rtas_ext_event_log_v6 *ext_log)
 {
 	return ext_log->byte2 & 0x0F;
 }
 
 static
-inline uint32_t rtas_ext_event_company_id(struct rtas_ext_event_log_v6 *ext_log)
+inline notrace uint32_t rtas_ext_event_company_id(struct rtas_ext_event_log_v6 *ext_log)
 {
 	return be32_to_cpu(ext_log->company_id);
 }
@@ -389,13 +389,13 @@ inline uint32_t rtas_ext_event_company_id(struct rtas_ext_event_log_v6 *ext_log)
 #define PSERIES_ELOG_SECT_ID_MCE		(('M' << 8) | 'C')
 
 static
-inline uint16_t pseries_errorlog_id(struct pseries_errorlog *sect)
+inline notrace uint16_t pseries_errorlog_id(struct pseries_errorlog *sect)
 {
 	return be16_to_cpu(sect->id);
 }
 
 static
-inline uint16_t pseries_errorlog_length(struct pseries_errorlog *sect)
+inline notrace uint16_t pseries_errorlog_length(struct pseries_errorlog *sect)
 {
 	return be16_to_cpu(sect->length);
 }
