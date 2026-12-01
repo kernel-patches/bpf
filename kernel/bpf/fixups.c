@@ -613,18 +613,17 @@ static int emit_unwind_exit(struct bpf_verifier_env *env, int s, struct bpf_insn
 }
 
 /*
- * The landing pad of a site in subprog @s. The only exit of a pad is its last insn. Nothing in a
- * pad is hardened against a cpu that mispredicts: only a program that is loaded with CAP_PERFMON
- * gets one, see frame_cannot_unwind().
- * The main program returns what the exception callback makes of the value. The pad has no index
- * yet: bpf_insert_sites() sets the offset of the call. The callback is not called a second time:
- * its unwind_exit gets to the exit of the pad like its exit does, and so does its cancel_exit.
- * unwind_goto and cancel_goto say so, to bpf_unwind_target() and bpf_cancel_target(): a return
- * address in a program without an entry is a lost unwind_exit or cancel_exit. Only a callback that
- * can leave that way gets the insn, and such a program needs a JIT that knows it already. A pad of
- * any other program is plain BPF: the interpreter and the other JITs run it.
- * bpf_mark_subprogs_that_unwind() ran, so it is known which callback that is.
- * Returns the number of insns, BPF_PAD_MAX_INSNS + 2 at most.
+ * Emit the landing pad of @plan, a site in subprog @s. In a program with an exception callback, a
+ * pad of the main program passes its value to the callback and returns what the callback returns:
+ *
+ *	the releases, r1 = value	bpf_pad_insns()
+ *	call exception_cb		bpf_insert_sites() sets the offset
+ *	unwind_goto 1f			if the callback can leave with unwind_exit
+ *	cancel_goto 1f			if the callback can leave with cancel_exit
+ * 1:	exit
+ *
+ * A pad has no nospec barrier: only a program that is loaded with CAP_PERFMON gets one, see
+ * frame_cannot_unwind(). Returns the number of insns, at most BPF_PAD_MAX_INSNS + 4.
  */
 static int emit_pad(struct bpf_verifier_env *env, int s, const struct bpf_pad_plan *plan,
 		    struct bpf_insn *buf, struct bpf_insn_aux_data *aux)
@@ -781,7 +780,10 @@ static struct bpf_pad_plan *unvisited_plan(struct bpf_verifier_env *env, int i,
 	return plan;
 }
 
-/* The landing pads that go after a subprog: their insns, and where each pad ends */
+/*
+ * The insns that go after the last insn of a subprog: its stubs, see collect_stubs(), then its
+ * landing pads. 'ends' has the end of each pad in 'insns'.
+ */
 struct pad_buf {
 	struct bpf_insn *insns;
 	int *ends;
@@ -792,6 +794,7 @@ struct pad_buf {
 	int max_cnt;	/* the room of 'insns' */
 	int nr;		/* pads */
 	int cnt;	/* insns */
+	int stubs;	/* insns of the stubs, which come before the first pad */
 };
 
 /* Make room in @pads for @n more insns. The buffer is kept from one subprog to the next. */
@@ -817,7 +820,7 @@ static int reserve_pad_insns(struct pad_buf *pads, int n)
  */
 static int add_pad(struct pad_buf *pads, const struct bpf_insn *new, int n, bool share)
 {
-	int k, start = 0;
+	int k, start = pads->stubs;
 	void *mem;
 	u64 key = 0;
 
@@ -856,57 +859,354 @@ static int add_pad(struct pad_buf *pads, const struct bpf_insn *new, int n, bool
 }
 
 /*
- * The landing pads of the sites of subprog @s go after its last insn. Sites whose pads have the
- * same insns share one. @new and @new_aux have room for a pad. Returns the pads in @pads, which
- * has the memory of the subprog before, and the number of their insns.
+ * A unit is the code that one kind of site at one insn leads to. A site can have two records of
+ * what the frame holds: 'plan' for a frame that is not cancelled when it gets there, 'cancelled'
+ * for a frame that is, in a cleanup pad (BPF_SITE_CANCELLED). With one record the unit is its
+ * landing pad. With both, the "cancelled" word of the frame selects the pad, unless the pads have
+ * the same insns:
+ *
+ *	ax = cancelled
+ *	if ax == 0 goto 1f
+ *	the pad of 'cancelled'
+ * 1:	the pad of 'plan'
+ */
+struct pad_unit {
+	struct bpf_pad_plan *plan;
+	struct bpf_pad_plan *cancelled;
+};
+
+/* The most insns that a unit has */
+#define PAD_UNIT_MAX_INSNS	(2 * (BPF_PAD_MAX_INSNS + 4) + 3)
+
+/*
+ * Do the two records of @unit give the same landing pad? Both pads are emitted into @buf to
+ * compare them, and their aux data goes to @scratch. A pad that frees an object of the program
+ * is never the same as another: the type of the object is not in the insns.
+ */
+static bool unit_pads_are_same(struct bpf_verifier_env *env, int s, const struct pad_unit *unit,
+			       struct bpf_insn *buf, struct bpf_insn_aux_data *scratch)
+{
+	int len, other;
+
+	if (!bpf_pad_can_be_shared(unit->plan) || !bpf_pad_can_be_shared(unit->cancelled))
+		return false;
+	len = emit_pad(env, s, unit->cancelled, buf, scratch);
+	other = emit_pad(env, s, unit->plan, buf + len, scratch + len);
+	return other == len && !memcmp(buf, buf + len, len * sizeof(*buf));
+}
+
+/* Does the insn at @i have a unit for sites of @base? If so, it is in @unit. */
+static bool site_unit(struct bpf_verifier_env *env, int i, enum bpf_site_kind base,
+		      struct pad_unit *unit)
+{
+	const struct bpf_insn_aux_data *aux = &env->insn_aux_data[i];
+
+	unit->cancelled = NULL;
+	unit->plan = bpf_pad_plan(aux, base);
+	if (unit->plan && !plan_has_pad(env, i, unit->plan))
+		unit->plan = NULL;
+	if (base >= BPF_SITE_CANCEL_ENTRY)
+		return unit->plan;
+	unit->cancelled = bpf_pad_plan(aux, base | BPF_SITE_CANCELLED);
+	if (unit->cancelled && !plan_has_pad(env, i, unit->cancelled))
+		unit->cancelled = NULL;
+	return unit->plan || unit->cancelled;
+}
+
+/*
+ * Emit @unit, the code for a site of kind @base in subprog @s: landing pads, see struct pad_unit,
+ * except for two kinds.
+ *
+ * BPF_SITE_CANCEL_ENTRY is the entry of a cleanup pad, where the cancel_goto of the call leads:
+ *
+ *	bpf_pad_cancel_entry_insns()	cancelled = 1, r0 = 0
+ *	gotol pad			bpf_insert_sites() sets the offset
+ *
+ * BPF_SITE_REMAINDER is where an unwind_exit that a cancelled frame can reach jumps instead:
+ *
+ *	ax = cancelled
+ *	if ax == 0 goto 1f
+ *	the pad of the record		releases what the frame still holds, cancel_exit
+ * 1:	unwind_exit			the program's own unwinding leaves as before
+ *
+ * @aux gets the aux data of the insns, @scratch is for unit_pads_are_same(). Returns the number
+ * of insns, at most PAD_UNIT_MAX_INSNS.
+ */
+static int emit_unit(struct bpf_verifier_env *env, int s, enum bpf_site_kind base,
+		     const struct pad_unit *unit, struct bpf_insn *buf,
+		     struct bpf_insn_aux_data *aux, struct bpf_insn_aux_data *scratch)
+{
+	int cancelled_off = env->subprog_info[s].cancelled_off;
+	int n = 0, len;
+
+	if (base == BPF_SITE_CANCEL_ENTRY) {
+		n += bpf_pad_cancel_entry_insns(env, unit->plan, s, buf + n);
+		buf[n++] = BPF_JMP32_A(0);
+		return n;
+	}
+	if (base != BPF_SITE_REMAINDER &&
+	    (!(unit->plan && unit->cancelled) || unit_pads_are_same(env, s, unit, buf, scratch)))
+		return emit_pad(env, s, unit->plan ?: unit->cancelled, buf, aux);
+	buf[n++] = BPF_LDX_MEM(BPF_DW, BPF_REG_AX, BPF_REG_FP, cancelled_off);
+	buf[n++] = BPF_JMP_IMM(BPF_JEQ, BPF_REG_AX, 0, 0);
+	len = emit_pad(env, s, unit->cancelled ?: unit->plan, buf + n, aux + n);
+	buf[n - 1].off = len;
+	n += len;
+	if (base == BPF_SITE_REMAINDER) {
+		buf[n++] = BPF_RAW_INSN(BPF_JMP | BPF_EXIT, 0, BPF_UNWIND_EXIT, 0, 0);
+		return n;
+	}
+	return n + emit_pad(env, s, unit->plan, buf + n, aux + n);
+}
+
+/* Copy what the insns of a pad need in their aux data: a map, the type of an object to free */
+static void copy_pad_aux(struct bpf_insn_aux_data *to, const struct bpf_insn_aux_data *from)
+{
+	to->map_index = from->map_index;
+	to->map_off = from->map_off;
+	to->kptr_struct_meta = from->kptr_struct_meta;
+}
+
+/* Can @unit share its insns with an equal unit? Not an entry: it jumps to its own cleanup pad. */
+static bool unit_can_be_shared(enum bpf_site_kind base, const struct pad_unit *unit)
+{
+	return base != BPF_SITE_CANCEL_ENTRY &&
+	       (!unit->plan || bpf_pad_can_be_shared(unit->plan)) &&
+	       (!unit->cancelled || bpf_pad_can_be_shared(unit->cancelled));
+}
+
+/*
+ * Emit the stubs of subprog @s as the first insns of @pads. A stub clears the "cancelled" word
+ * where the program's own unwinding takes a frame into a landing pad of the program, so that pad
+ * code does not take the frame for a cancelled one:
+ *
+ *		call foo
+ *		unwind_goto stub	the program has: unwind_goto pad
+ *		...
+ *	stub:	cancelled = 0
+ *		gotol pad		fill_stub() sets the offset
+ *
+ * A function that has the word and is not mixed gets one stub for each landing pad that is not
+ * dead code. That includes a pad that is no cleanup pad: a typed catch that does not match joins
+ * pad code. An unwind_goto after a call in pad code keeps its target. A cancelled frame can make
+ * that call, and with its word cleared it would leave with unwind_exit, which a caller can catch.
+ *
+ * 'clear_stub' of each unwind_goto keeps the decision. Returns how many of them got a stub.
+ */
+static int collect_stubs(struct bpf_verifier_env *env, int s, struct pad_buf *pads)
+{
+	const struct bpf_subprog_info *sub = &env->subprog_info[s];
+	struct bpf_insn_aux_data *aux = env->insn_aux_data;
+	int i, to, users = 0, len = sub[1].start - sub->start;
+	const struct bpf_insn *insn;
+	/* per insn of the subprog: 1 + the start of the stub that jumps to the insn, or 0 */
+	u32 *stub_of;
+
+	if (!sub->cancelled_off || sub->cleanup_pads_mixed)
+		return 0;
+	stub_of = kvcalloc(len, sizeof(*stub_of), BPF_VERIFIER_GFP);
+	if (!stub_of)
+		return -ENOMEM;
+	for (i = sub->start + 1; i < sub[1].start; i++) {
+		insn = &env->prog->insnsi[i];
+		if (!bpf_is_unwind_goto(insn))
+			continue;
+		to = i + 1 + bpf_jmp_offset(insn);
+		if (!aux[to].seen)
+			continue;
+		if (aux[i - 1].cleanup_pad_code) {
+			aux[i].clear_stub = BPF_CLEAR_STUB_NONE;
+			continue;
+		}
+		/* a stub must not be where the main pass saw a cancelled frame take the jump */
+		if (verifier_bug_if(aux[i].cancelled_takes, env,
+				    "unwind_goto at insn %d of func#%d gets a stub in pad code",
+				    i, s)) {
+			users = -EFAULT;
+			break;
+		}
+		if (!stub_of[to - sub->start]) {
+			if (reserve_pad_insns(pads, 2)) {
+				users = -ENOMEM;
+				break;
+			}
+			pads->insns[pads->cnt++] = BPF_ST_MEM(BPF_DW, BPF_REG_FP,
+							      sub->cancelled_off, 0);
+			pads->insns[pads->cnt++] = BPF_JMP32_A(0);
+			stub_of[to - sub->start] = pads->cnt - 1;
+		}
+		aux[i].clear_stub = stub_of[to - sub->start];
+		users++;
+	}
+	kvfree(stub_of);
+	pads->stubs = pads->cnt;
+	return users;
+}
+
+/*
+ * The stubs of subprog @s are in the program, from insn @pads on. Make the stub of the program's
+ * unwind_goto at insn @i jump to the target of that insn. insert_unwind_gotos() then makes the
+ * insn jump to the stub.
+ */
+static int fill_stub(struct bpf_verifier_env *env, int s, int i, int pads)
+{
+	const struct bpf_subprog_info *sub = &env->subprog_info[s];
+	struct bpf_insn clear = BPF_ST_MEM(BPF_DW, BPF_REG_FP, sub->cancelled_off, 0);
+	u32 clear_stub = env->insn_aux_data[i].clear_stub;
+	struct bpf_insn *stub;
+	int at, off;
+
+	if (!clear_stub || clear_stub == BPF_CLEAR_STUB_NONE)
+		return 0;
+	at = pads + clear_stub - 1;
+	if (verifier_bug_if(!sub->cancelled_off || sub->cleanup_pads_mixed || at + 2 > sub[1].start ||
+			    !bpf_is_unwind_goto(&env->prog->insnsi[i]), env,
+			    "insn %d of func#%d has a stub", i, s))
+		return -EFAULT;
+	stub = &env->prog->insnsi[at];
+	off = i + 1 + bpf_jmp_offset(&env->prog->insnsi[i]) - (at + 2);
+	/* a stub is the store and a jump that has no offset yet, or the offset of this target */
+	if (verifier_bug_if(memcmp(stub, &clear, sizeof(clear)) ||
+			    stub[1].code != (BPF_JMP32 | BPF_JA) ||
+			    (stub[1].imm && stub[1].imm != off), env,
+			    "the stub of insn %d is not at insn %d", i, at))
+		return -EFAULT;
+	stub[1].imm = off;
+	return 0;
+}
+
+/*
+ * Collect in @pads what goes after the last insn of subprog @s: its stubs, then one unit per site,
+ * see struct pad_unit. Units with the same insns are shared. 'pad' of each record gets the start
+ * of its unit, and @stubbed the number of unwind_gotos that have a stub. @new and @new_aux are
+ * scratch for one unit. Returns the number of insns.
  */
 static int collect_pads(struct bpf_verifier_env *env, int s, struct bpf_insn *new,
-			struct bpf_insn_aux_data *new_aux, struct pad_buf *pads)
+			struct bpf_insn_aux_data *new_aux, struct pad_buf *pads, int *stubbed)
 {
-	int last = env->subprog_info[s + 1].start - 1, i, n, pad;
+	const struct bpf_subprog_info *sub = &env->subprog_info[s];
 	struct bpf_insn_aux_data *aux = env->insn_aux_data;
 	struct bpf_pad_plan *plan, *shared = NULL;
+	int i, n, pad, base, last = sub[1].start - 1;
+	struct pad_unit unit;
+	bool unwinds, cancelled;
 
-	pads->nr = pads->cnt = 0;
-	for (i = env->subprog_info[s].start; i <= last; i++) {
+	pads->nr = pads->cnt = pads->stubs = 0;
+	n = collect_stubs(env, s, pads);
+	if (n < 0)
+		return n;
+	*stubbed = n;
+	for (i = sub->start; i <= last; i++) {
+		if (aux[i].pad_plans && bpf_must_abort())
+			return -EINTR;
 		if (aux[i].loop_guard && !unvisited_plan(env, i, BPF_SITE_GUARD))
 			return -ENOMEM;
 		/*
-		 * Nothing is held there: the same. There are many such accesses. They get no insn,
-		 * a bit in the entry that they have in the exception table tells, and the pad of
-		 * the first one serves all of the function, see bpf_arena_fault().
+		 * The accesses to arena at which nothing is held get no unwind_goto. A bit in their
+		 * exception table entries sends a fault to the pad of the first of them, see
+		 * bpf_arena_fault(). An access that a cancelled frame can reach too gets an
+		 * unwind_goto: it needs a unit of two pads.
 		 */
-		aux[i].fault_unwinds = aux[i].fault_empty && !aux[i].fault_skips;
-		if (aux[i].fault_unwinds && !shared) {
-			shared = unvisited_plan(env, i, BPF_SITE_FAULT);
-			if (!shared)
+		plan = bpf_pad_plan(&aux[i], BPF_SITE_FAULT | BPF_SITE_CANCELLED);
+		cancelled = plan && bpf_site_is_used(env, i, plan);
+		unwinds = aux[i].fault_empty && !aux[i].fault_skips;
+		aux[i].fault_unwinds = unwinds && !cancelled;
+		if (unwinds && (cancelled || !shared)) {
+			plan = unvisited_plan(env, i, BPF_SITE_FAULT);
+			if (!plan)
 				return -ENOMEM;
+			shared = cancelled ? shared : plan;
 		}
-		for (plan = aux[i].pad_plans; plan; plan = plan->next) {
-			if (!plan_has_pad(env, i, plan))
+		for (base = 0; aux[i].pad_plans && base <= BPF_SITE_REMAINDER; base++) {
+			if (!site_unit(env, i, base, &unit))
 				continue;
 			/* bpf_pads_settle() settled every site that the program keeps */
-			if (verifier_bug_if(!plan->used || plan->conflict, env,
-					    "the landing pad of insn %d was not settled", i))
+			if (verifier_bug_if((unit.plan && (!unit.plan->used || unit.plan->conflict)) ||
+					    (unit.cancelled &&
+					     (!unit.cancelled->used || unit.cancelled->conflict)),
+					    env, "the landing pad of insn %d was not settled", i))
 				return -EFAULT;
-			n = emit_pad(env, s, plan, new, new_aux);
-			pad = add_pad(pads, new, n, bpf_pad_can_be_shared(plan));
+			/* these units read or write the "cancelled" word */
+			if (verifier_bug_if((unit.cancelled || base >= BPF_SITE_CANCEL_ENTRY) &&
+					    !sub->cancelled_off,
+					    env, "func#%d has no hidden word for insn %d", s, i))
+				return -EFAULT;
+			/*
+			 * An entry tests the "cancelled" word only if its call is in pad code or
+			 * the function is mixed. Decide it while 'cleanup_pad_code' matches the
+			 * insns, for both emissions of the entry.
+			 */
+			if (base == BPF_SITE_CANCEL_ENTRY)
+				unit.plan->untested = !sub->cleanup_pads_mixed &&
+						      !aux[i].cleanup_pad_code;
+			/*
+			 * The main pass saw a cancelled frame reach this entry. Without the test
+			 * the entry would overwrite what the first entry of the frame saved.
+			 */
+			if (verifier_bug_if(base == BPF_SITE_CANCEL_ENTRY && unit.plan->untested &&
+					    unit.plan->cancelled_visit, env,
+					    "the entry behind insn %d of func#%d does not test K",
+					    i, s))
+				return -EFAULT;
+			/*
+			 * A pad for cancelled frames and a remainder rely on the "cancelled"
+			 * word. They have to be in pad code, where a stub or an entry has written
+			 * the word, unless the function clears it at its first insn.
+			 */
+			if (verifier_bug_if(!bpf_subprog_clears_cancelled(sub) &&
+					    !aux[i].cleanup_pad_code &&
+					    (unit.cancelled || base == BPF_SITE_REMAINDER),
+					    env, "insn %d of func#%d reads K outside of pad code",
+					    i, s))
+				return -EFAULT;
+			n = emit_unit(env, s, base, &unit, new, new_aux, new_aux);
+			pad = add_pad(pads, new, n, unit_can_be_shared(base, &unit));
 			if (pad < 0)
 				return pad;
-			plan->pad = pad;
+			if (unit.plan)
+				unit.plan->pad = pad;
+			if (unit.cancelled)
+				unit.cancelled->pad = pad;
 		}
 	}
 	return pads->cnt;
 }
 
-/* The plan of the site of @kind at insn @i if it has unwind_goto or cancel_goto after it */
-static const struct bpf_pad_plan *goto_plan(struct bpf_verifier_env *env, int i,
-					    enum bpf_site_kind kind)
+/*
+ * Where the unit of the site of kind @base at insn @i starts, counted from the first insn that is
+ * appended to the subprog. -1 if there is none, or if an access to arena uses the shared pad.
+ */
+static int unit_pad(struct bpf_verifier_env *env, int i, enum bpf_site_kind base)
 {
-	const struct bpf_insn_aux_data *aux = &env->insn_aux_data[i];
-	const struct bpf_pad_plan *plan = bpf_pad_plan(aux, kind);
+	struct pad_unit unit;
 
-	return plan && bpf_site_is_used(env, i, plan) && !aux->fault_unwinds ? plan : NULL;
+	if (!site_unit(env, i, base, &unit) ||
+	    (base == BPF_SITE_FAULT && env->insn_aux_data[i].fault_unwinds))
+		return -1;
+	return (unit.plan ?: unit.cancelled)->pad;
+}
+
+/*
+ * Set @stub to where the stub of the program's unwind_goto at insn @i of subprog @s starts,
+ * counted like unit_pad(), or to -1 if the insn keeps its target. It is a verifier bug if
+ * collect_stubs() decided nothing for an insn whose target is not dead code, in a function that
+ * gets stubs: a frame would enter pad code with a stale "cancelled" word.
+ */
+static int goto_stub(struct bpf_verifier_env *env, int s, int i, int *stub)
+{
+	const struct bpf_subprog_info *sub = &env->subprog_info[s];
+	const struct bpf_insn_aux_data *aux = env->insn_aux_data;
+	bool wanted = sub->cancelled_off && !sub->cleanup_pads_mixed;
+	u32 clear_stub = aux[i].clear_stub;
+	bool seen;
+
+	seen = aux[i + 1 + bpf_jmp_offset(&env->prog->insnsi[i])].seen;
+	if (verifier_bug_if(wanted ? seen && !clear_stub : clear_stub, env,
+			    "unwind_goto at insn %d of func#%d has %s stub", i, s,
+			    clear_stub ? "a" : "no"))
+		return -EFAULT;
+	*stub = clear_stub && clear_stub != BPF_CLEAR_STUB_NONE ? clear_stub - 1 : -1;
+	return 0;
 }
 
 /*
@@ -920,54 +1220,62 @@ static const struct bpf_pad_plan *goto_plan(struct bpf_verifier_env *env, int i,
  *	cancel_goto cancel_pad	unwind_goto pad		unwind_goto P	of the program
  *				cancel_goto cancel_pad	cancel_goto cancel_pad
  *
- * unwind_goto of the program takes the form that has 32 bits there: a jump that is taken around
- * its target would put two insns between it and cancel_goto. Where no state got to that unwind_goto
- * it is dead code, and a trap is going to stand in its place, or nothing at all: cancel_goto goes
- * in front of it, behind the call.
+ * At a call with a cleanup pad, cancel_goto leads to the entry of that pad, and P leads to its
+ * stub if it has one. If no state reached P, it is dead code and cancel_goto goes before it.
+ *
+ * Both insns are exception table entries of the insn before them. They are appended to that insn,
+ * so nothing gets between them and a jump to the next insn skips them. Both have a 32 bit offset,
+ * also P here: with 16 bits the patch list puts jumps after an insn whose target is too far.
  */
-static int insert_unwind_gotos(struct bpf_verifier_env *env, const int *added)
+static int insert_unwind_gotos(struct bpf_verifier_env *env, const int *added, const int *stubbed)
 {
 	struct bpf_insn unwind_goto = BPF_RAW_INSN(BPF_JMP32 | BPF_JCOND, 0, BPF_UNWIND_GOTO, 0, 0);
 	struct bpf_insn cancel_goto = BPF_RAW_INSN(BPF_JMP32 | BPF_JCOND, 0, BPF_CANCEL_GOTO, 0, 0);
 	struct bpf_patch_list *pl = &env->patch_list;
-	const struct bpf_pad_plan *plan, *cancel_plan;
+	int i, s, pads, err, pad, cancel_pad, stub, stubs;
 	const struct bpf_subprog_info *sub;
 	const struct bpf_insn_patch *p;
 	struct bpf_insn *insn;
-	int i, s, pads, err;
+	bool seen;
 
 	for (s = 0; s < env->subprog_cnt; s++) {
 		sub = &env->subprog_info[s];
 		pads = sub[1].start - added[s];
+		stubs = 0;
 		for (i = sub->start; added[s] && i < pads; i++) {
-			plan = goto_plan(env, i, BPF_SITE_CALL) ?: goto_plan(env, i, BPF_SITE_FAULT);
-			cancel_plan = goto_plan(env, i, BPF_SITE_CANCEL_CALL);
-			if (!plan && !cancel_plan)
+			/* so far every unwind_goto before the pads is the program's own */
+			insn = &env->prog->insnsi[i + 1];
+			stub = -1;
+			err = bpf_is_unwind_goto(insn) ? goto_stub(env, s, i + 1, &stub) : 0;
+			if (err)
+				return err;
+			pad = cancel_pad = -1;
+			if (env->insn_aux_data[i].pad_plans) {
+				pad = unit_pad(env, i, BPF_SITE_CALL);
+				if (pad < 0)
+					pad = unit_pad(env, i, BPF_SITE_FAULT);
+				cancel_pad = unit_pad(env, i, BPF_SITE_CANCEL_ENTRY);
+				/* cancel_goto leads to an entry or to a generated pad */
+				if (verifier_bug_if(cancel_pad >= 0 &&
+						    unit_pad(env, i, BPF_SITE_CANCEL_CALL) >= 0, env,
+						    "cancel_goto of insn %d has two pads", i))
+					return -EFAULT;
+				if (cancel_pad < 0)
+					cancel_pad = unit_pad(env, i, BPF_SITE_CANCEL_CALL);
+			}
+			if (pad < 0 && cancel_pad < 0 && stub < 0)
 				continue;
 			if (bpf_must_abort())
 				return -EINTR;
-			insn = &env->prog->insnsi[i + 1];
-			if (cancel_plan && bpf_is_unwind_goto(insn) &&
-			    env->insn_aux_data[i + 1].seen) {
-				/* the program has unwind_goto there: no plan for unwind_exit */
-				unwind_goto.imm = 0;
-				insn = __bpf_patch_list_add(pl, env->prog, i + 1, &unwind_goto, 1);
-				if (IS_ERR(insn))
-					return PTR_ERR(insn);
-				bpf_patch_list_jump(pl, insn,
-						    i + 2 + bpf_jmp_offset(&env->prog->insnsi[i + 1]),
-						    0);
-				err = bpf_patch_list_append(env, i + 1, &cancel_goto, 1);
-				if (err)
-					return err;
-				p = &pl->patches[pl->cnt - 1];
-				bpf_patch_list_jump(pl, &pl->insns[p->start + p->len - 1],
-						    pads + cancel_plan->pad, 0);
-				env->insn_aux_data[i].cancel_goto_follows = true;
-				continue;
-			}
+			/*
+			 * Is the program's unwind_goto live code? A state reaches the insn when the
+			 * callee returns, not only when the callee leaves with unwind_exit or a
+			 * cancellation enters the cleanup pad. cancel_goto goes after a live
+			 * unwind_goto, and right after the call otherwise.
+			 */
+			seen = bpf_is_unwind_goto(insn) && env->insn_aux_data[i + 1].seen;
 			/* what is appended to the site is not dead code, the next insn may be */
-			if (plan) {
+			if (pad >= 0) {
 				err = bpf_patch_list_append(env, i, &unwind_goto, 1);
 				if (err)
 					return err;
@@ -975,18 +1283,41 @@ static int insert_unwind_gotos(struct bpf_verifier_env *env, const int *added)
 				env->insn_aux_data[i].unwind_goto_follows = true;
 				p = &pl->patches[pl->cnt - 1];
 				bpf_patch_list_jump(pl, &pl->insns[p->start + p->len - 1],
-						    pads + plan->pad, 0);
+						    pads + pad, 0);
 			}
-			if (cancel_plan) {
+			if (cancel_pad >= 0 && !seen) {
 				err = bpf_patch_list_append(env, i, &cancel_goto, 1);
 				if (err)
 					return err;
 				env->insn_aux_data[i].cancel_goto_follows = true;
 				p = &pl->patches[pl->cnt - 1];
 				bpf_patch_list_jump(pl, &pl->insns[p->start + p->len - 1],
-						    pads + cancel_plan->pad, 0);
+						    pads + cancel_pad, 0);
 			}
+			if (stub < 0 && !(cancel_pad >= 0 && seen))
+				continue;
+			/* the program's unwind_goto in its 32 bit form, to its stub or target */
+			unwind_goto.imm = 0;
+			insn = __bpf_patch_list_add(pl, env->prog, i + 1, &unwind_goto, 1);
+			if (IS_ERR(insn))
+				return PTR_ERR(insn);
+			bpf_patch_list_jump(pl, insn, stub >= 0 ? pads + stub :
+					    i + 2 + bpf_jmp_offset(&env->prog->insnsi[i + 1]), 0);
+			stubs += stub >= 0;
+			if (cancel_pad < 0 || !seen)
+				continue;
+			err = bpf_patch_list_append(env, i + 1, &cancel_goto, 1);
+			if (err)
+				return err;
+			p = &pl->patches[pl->cnt - 1];
+			bpf_patch_list_jump(pl, &pl->insns[p->start + p->len - 1],
+					    pads + cancel_pad, 0);
+			env->insn_aux_data[i].cancel_goto_follows = true;
 		}
+		if (verifier_bug_if(stubs != stubbed[s], env,
+				    "%d unwind_goto of func#%d go to a stub, %d have one",
+				    stubs, s, stubbed[s]))
+			return -EFAULT;
 	}
 	return bpf_patch_list_commit(env);
 }
@@ -1001,15 +1332,16 @@ static int retarget_may_gotos(struct bpf_verifier_env *env, const int *added)
 {
 	struct bpf_patch_list *pl = &env->patch_list;
 	const struct bpf_subprog_info *sub;
-	const struct bpf_pad_plan *plan;
 	struct bpf_insn *insn;
-	int i, s;
+	int i, s, pad;
 
 	for (s = 0; s < env->subprog_cnt; s++) {
 		sub = &env->subprog_info[s];
 		for (i = sub->start; added[s] && i < sub[1].start - added[s]; i++) {
-			plan = bpf_pad_plan(&env->insn_aux_data[i], BPF_SITE_MAY_GOTO);
-			if (!plan || !bpf_site_is_used(env, i, plan))
+			if (!env->insn_aux_data[i].pad_plans)
+				continue;
+			pad = unit_pad(env, i, BPF_SITE_MAY_GOTO);
+			if (pad < 0)
 				continue;
 			if (bpf_must_abort())
 				return -EINTR;
@@ -1017,7 +1349,7 @@ static int retarget_may_gotos(struct bpf_verifier_env *env, const int *added)
 			insn = __bpf_patch_list_add(pl, env->prog, i, &env->prog->insnsi[i], 1);
 			if (IS_ERR(insn))
 				return PTR_ERR(insn);
-			bpf_patch_list_jump(pl, insn, sub[1].start - added[s] + plan->pad, 0);
+			bpf_patch_list_jump(pl, insn, sub[1].start - added[s] + pad, 0);
 		}
 	}
 	return bpf_patch_list_commit(env);
@@ -1049,9 +1381,10 @@ static int insert_slot_stores(struct bpf_verifier_env *env, struct bpf_insn *buf
 
 	for (s = 0; s < env->subprog_cnt; s++) {
 		sub = &env->subprog_info[s];
-		if (!sub->slots || !added[s])
+		/* a mixed function clears its "cancelled" word at the entry too */
+		if ((!sub->slots && !bpf_subprog_clears_cancelled(sub)) || !added[s])
 			continue;
-		nr = bpf_pad_slot_notes(env, s, notes);
+		nr = sub->slots ? bpf_pad_slot_notes(env, s, notes) : 0;
 		if (nr < 0)
 			return nr;
 		entry = sub->start + is_arena_sp_adj(&env->prog->insnsi[sub->start]);
@@ -1060,7 +1393,7 @@ static int insert_slot_stores(struct bpf_verifier_env *env, struct bpf_insn *buf
 			/* the patches are queued in the order of the insns */
 			n = 0;
 			if (i == entry && i > sub->start)
-				n = bpf_pad_entry_insns(notes, nr, buf);
+				n = bpf_pad_entry_insns(sub, notes, nr, buf);
 			/* the stores after a call follow the program's unwind_goto */
 			call = i - 1 - (i > sub->start && bpf_is_unwind_goto(insn - 1));
 			if (call >= (int)sub->start && !bpf_is_unwind_goto(insn))
@@ -1073,7 +1406,8 @@ static int insert_slot_stores(struct bpf_verifier_env *env, struct bpf_insn *buf
 			last = n ? bpf_patch_list_add(env, i, buf, n + 1) : NULL;
 			if (IS_ERR(last))
 				return PTR_ERR(last);
-			n = i == entry && i == sub->start ? bpf_pad_entry_insns(notes, nr, buf) : 0;
+			n = i == entry && i == sub->start ?
+			    bpf_pad_entry_insns(sub, notes, nr, buf) : 0;
 			err = n ? bpf_patch_list_insert(env, i, buf, n) : 0;
 			if (err)
 				return err;
@@ -1104,21 +1438,24 @@ static int insert_slot_stores(struct bpf_verifier_env *env, struct bpf_insn *buf
  */
 int bpf_insert_sites(struct bpf_verifier_env *env)
 {
+	struct bpf_insn unwind_goto = BPF_RAW_INSN(BPF_JMP32 | BPF_JCOND, 0, BPF_UNWIND_GOTO, 0, 0);
 	struct bpf_insn patch[2] = { BPF_RAW_INSN(BPF_JMP | BPF_JCOND, 0, 0, 0, 0) };
-	struct bpf_insn_aux_data *aux = env->insn_aux_data, *pad_aux;
+	struct bpf_insn_aux_data *aux = env->insn_aux_data, *pad_aux, *unit_aux;
 	struct bpf_insn *new, *insn;
-	const struct bpf_pad_plan *plan;
 	struct pad_buf pads = {};
 	struct bpf_subprog_info *sub;
-	int i, s, cnt, err = 0;
-	int *added;
+	int i, k, s, n, cnt, base, err = 0;
+	struct pad_unit unit;
+	int *added, *stubbed;
 
-	/* how many insns the pads after the subprog have */
+	/* per subprog: the insns appended to it, and how many of its unwind_gotos have a stub */
 	added = kvzalloc_objs(int, env->subprog_cnt, BPF_VERIFIER_GFP);
-	new = kvzalloc_objs(*new, max(BPF_PAD_MAX_INSNS + 2, BPF_PAD_MAX_SLOT_INSNS),
+	stubbed = kvzalloc_objs(int, env->subprog_cnt, BPF_VERIFIER_GFP);
+	new = kvzalloc_objs(*new, max(PAD_UNIT_MAX_INSNS, BPF_PAD_MAX_SLOT_INSNS + 1),
 			    BPF_VERIFIER_GFP);
-	pad_aux = kvzalloc_objs(*pad_aux, BPF_PAD_MAX_INSNS + 2, BPF_VERIFIER_GFP);
-	if (!added || !new || !pad_aux) {
+	pad_aux = kvzalloc_objs(*pad_aux, PAD_UNIT_MAX_INSNS, BPF_VERIFIER_GFP);
+	unit_aux = kvzalloc_objs(*unit_aux, PAD_UNIT_MAX_INSNS, BPF_VERIFIER_GFP);
+	if (!added || !stubbed || !new || !pad_aux || !unit_aux) {
 		err = -ENOMEM;
 		goto out;
 	}
@@ -1129,7 +1466,7 @@ int bpf_insert_sites(struct bpf_verifier_env *env)
 				     env->subprog_info[0].can_cancel;
 	for (s = 0; s < env->subprog_cnt && !err; s++) {
 		sub = &env->subprog_info[s];
-		cnt = collect_pads(env, s, new, pad_aux, &pads);
+		cnt = collect_pads(env, s, new, pad_aux, &pads, &stubbed[s]);
 		if (cnt < 0) {
 			err = cnt;
 			break;
@@ -1142,19 +1479,33 @@ int bpf_insert_sites(struct bpf_verifier_env *env)
 		}
 		added[s] = cnt;
 		for (i = sub->start; i < sub[1].start; i++) {
-			if (!aux[i].loop_guard)
+			if (aux[i].loop_guard) {
+				/* A jump to itself is a back edge. It goes through may_goto too. */
+				patch[1] = env->prog->insnsi[i];
+				insn = bpf_patch_list_add(env, i, patch, 2);
+				if (IS_ERR(insn)) {
+					err = PTR_ERR(insn);
+					goto out;
+				}
+				/* however far the pad is, see bpf_patch_list_jump() */
+				bpf_patch_list_jump(&env->patch_list, insn - 1, sub[1].start,
+						    cnt - unit_pad(env, i, BPF_SITE_GUARD));
+			}
+			if (!aux[i].clear_stub || aux[i].clear_stub == BPF_CLEAR_STUB_NONE)
 				continue;
-			/* A jump to itself is a back edge. It goes through may_goto too. */
-			patch[1] = env->prog->insnsi[i];
-			insn = bpf_patch_list_add(env, i, patch, 2);
+			/*
+			 * The program's unwind_goto gets its 32 bit form before the pads go in.
+			 * fill_stub() then reads its target, which has to be the landing pad. With
+			 * 16 bits the patch list can make the insn jump to a gotol of its own.
+			 */
+			insn = __bpf_patch_list_add(&env->patch_list, env->prog, i, &unwind_goto,
+						    1);
 			if (IS_ERR(insn)) {
 				err = PTR_ERR(insn);
 				goto out;
 			}
-			/* however far the pad is, see bpf_patch_list_jump() */
-			plan = bpf_pad_plan(&aux[i], BPF_SITE_GUARD);
-			bpf_patch_list_jump(&env->patch_list, insn - 1, sub[1].start,
-					    cnt - plan->pad);
+			bpf_patch_list_jump(&env->patch_list, insn,
+					    i + 1 + bpf_jmp_offset(&env->prog->insnsi[i]), 0);
 		}
 		if (cnt)
 			err = bpf_patch_list_append(env, i - 1, pads.insns, cnt);
@@ -1167,17 +1518,41 @@ int bpf_insert_sites(struct bpf_verifier_env *env)
 	for (s = 0; s < env->subprog_cnt; s++) {
 		sub = &env->subprog_info[s];
 		for (i = sub->start; added[s] && i < sub[1].start - added[s]; i++) {
-			for (plan = aux[i].pad_plans; plan; plan = plan->next) {
-				if (!plan_has_pad(env, i, plan))
+			err = aux[i].pad_plans && bpf_must_abort() ? -EINTR :
+			      fill_stub(env, s, i, sub[1].start - added[s]);
+			if (err)
+				goto out;
+			for (base = 0; aux[i].pad_plans && base <= BPF_SITE_REMAINDER; base++) {
+				if (!site_unit(env, i, base, &unit))
 					continue;
-				cnt = sub[1].start - added[s] + plan->pad;
-				emit_pad(env, s, plan, new, &aux[cnt]);
-				if (plan->kind == BPF_SITE_FAULT && aux[i].fault_unwinds)
+				cnt = sub[1].start - added[s] + (unit.plan ?: unit.cancelled)->pad;
+				n = emit_unit(env, s, base, &unit, new, unit_aux, pad_aux);
+				/*
+				 * Emit the unit a second time, for its aux data. It has to give the
+				 * insns that are in the program. The aux data is copied after that
+				 * check: a unit that differs could be longer than the one there.
+				 */
+				if (verifier_bug_if(cnt + n > sub[1].start ||
+						    memcmp(new, &env->prog->insnsi[cnt],
+							   n * sizeof(*new)), env,
+						    "the pad of insn %d is not the one at insn %d",
+						    i, cnt)) {
+					err = -EFAULT;
+					goto out;
+				}
+				for (k = 0; k < n; k++)
+					copy_pad_aux(&aux[cnt + k], &unit_aux[k]);
+				memset(unit_aux, 0, n * sizeof(*unit_aux));
+				insn = &env->prog->insnsi[i];
+				if (base == BPF_SITE_FAULT && aux[i].fault_unwinds)
 					sub->fault_pad = cnt;
-				/* no call is made, see check_kfunc_call() */
-				if (bpf_site_base(plan->kind) == BPF_SITE_THROW)
-					env->prog->insnsi[i] = BPF_RAW_INSN(BPF_JMP32 | BPF_JA, 0, 0, 0,
-									    cnt - i - 1);
+				/* bpf_throw() is not called. The remainder replaces unwind_exit. */
+				if (base == BPF_SITE_THROW || base == BPF_SITE_REMAINDER)
+					*insn = BPF_JMP32_A(cnt - i - 1);
+				/* the entry jumps to the target of the program's unwind_goto */
+				if (base == BPF_SITE_CANCEL_ENTRY)
+					env->prog->insnsi[cnt + n - 1].imm =
+						i + 2 + bpf_jmp_offset(insn + 1) - (cnt + n);
 			}
 		}
 		/* a pad calls no subprog but the exception callback, see emit_pad() */
@@ -1187,12 +1562,14 @@ int bpf_insert_sites(struct bpf_verifier_env *env)
 					    i - 1;
 	}
 	err = insert_slot_stores(env, new, added);
-	err = err ?: insert_unwind_gotos(env, added);
+	err = err ?: insert_unwind_gotos(env, added, stubbed);
 	err = err ?: retarget_may_gotos(env, added);
 out:
 	kvfree(added);
+	kvfree(stubbed);
 	kvfree(new);
 	kvfree(pad_aux);
+	kvfree(unit_aux);
 	kvfree(pads.insns);
 	kvfree(pads.ends);
 	kvfree(pads.index.slots);

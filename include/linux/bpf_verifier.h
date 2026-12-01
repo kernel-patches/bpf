@@ -649,6 +649,13 @@ struct bpf_pad_plan {
 	u8 asked_slots;
 	u8 nr_ents;
 	bool ordered;			/* see order_ents() */
+	/* BPF_SITE_CANCEL_ENTRY: its entry need not test the "cancelled" word: collect_pads() */
+	bool untested;
+	/*
+	 * BPF_SITE_CANCEL_ENTRY: a frame that was cancelled already reached the entry, so its call
+	 * is in pad code. collect_pads() checks that against the control flow graph.
+	 */
+	bool cancelled_visit;
 	struct bpf_pad_ent *ents;	/* oldest first. The pad releases the last one first. */
 	/* before[i]: bits of the entries that entry i must stand before, see put_before() */
 	u8 before[BPF_PAD_MAX_ENTS];
@@ -737,6 +744,9 @@ struct bpf_pad_note {
 	 */
 	u8 entry: 1;
 };
+
+/* 'clear_stub' of an unwind_goto that gets no stub */
+#define BPF_CLEAR_STUB_NONE	U32_MAX
 
 /* The plans and the notes of an insn in the snapshot of a pass, see bpf_pads_move() */
 struct bpf_pads_moved {
@@ -1403,6 +1413,11 @@ struct bpf_insn_aux_data {
 	u64 fault_unwinds:1; /* in the final program a fault goes to 'fault_pad' of the subprog */
 	u64 unwind_goto_follows:1; /* the verifier added an unwind_goto after the insn */
 	u64 cancel_goto_follows:1; /* the verifier added a cancel_goto after the insn */
+	/*
+	 * An unwind_goto of the program: a cancelled frame took its jump, so its call is in pad
+	 * code. collect_stubs() checks that the control flow graph says the same.
+	 */
+	u64 cancelled_takes:1;
 	);
 
 	/* what one pass gives to the next pass, see bpf_flow_new_pass() */
@@ -1429,6 +1444,11 @@ struct bpf_insn_aux_data {
 	/* it can read or write the frame of a caller, in a call with a known callee */
 	u32 reads_outer:1;
 	u32 writes_outer:1;
+	/*
+	 * An unwind_goto of the program: 1 + the offset of its stub in the pads of the subprog, see
+	 * collect_stubs(). BPF_CLEAR_STUB_NONE: no stub, its call is in pad code. 0: not decided.
+	 */
+	u32 clear_stub;
 	/*
 	 * Per-instruction summary of stack slots in the current frame
 	 * that this instruction may write, may read, and that are live before it.
@@ -1585,8 +1605,9 @@ struct bpf_subprog_info {
 	 */
 	s16 value_off;
 	/*
-	 * The "cancelled" word of a function in which a cancellation enters a cleanup pad: 0 from
-	 * the first insn of the function on, 1 once the frame is cancelled.
+	 * The "cancelled" word: 1 in a frame that runs a cleanup pad for a cancellation, 0 in one
+	 * that runs it for the program's own unwinding. Only the stubs and the entries of the
+	 * function write it, or the first insn of a mixed function.
 	 */
 	s16 cancelled_off;
 	/*
@@ -1781,6 +1802,15 @@ static inline void bpf_subprog_set_stuck(struct bpf_subprog_info *sub, enum bpf_
 	sub->stuck = true;
 	sub->stuck_by = by;
 	sub->stuck_insn = insn_idx;
+}
+
+/*
+ * Does the first insn of @sub clear its "cancelled" word? Only in a mixed function, see
+ * bpf_pad_entry_insns(). In any other function the stubs and the entries write the word.
+ */
+static inline bool bpf_subprog_clears_cancelled(const struct bpf_subprog_info *sub)
+{
+	return sub->cancelled_off && sub->cleanup_pads_mixed;
 }
 
 /* The stack depth of @sub with its hidden slots and words */
@@ -2603,7 +2633,10 @@ void bpf_pads_note_causes(struct bpf_verifier_env *env);
 bool bpf_pad_can_be_shared(const struct bpf_pad_plan *plan);
 int bpf_hidden_slots_fit(struct bpf_verifier_env *env);
 int bpf_pad_slot_notes(struct bpf_verifier_env *env, int s, const struct bpf_pad_note **notes);
-int bpf_pad_entry_insns(const struct bpf_pad_note **notes, int nr, struct bpf_insn *buf);
+int bpf_pad_entry_insns(const struct bpf_subprog_info *sub, const struct bpf_pad_note **notes,
+			int nr, struct bpf_insn *buf);
+int bpf_pad_cancel_entry_insns(struct bpf_verifier_env *env, const struct bpf_pad_plan *plan,
+			       int subprog, struct bpf_insn *buf);
 int bpf_pad_insns_before(const struct bpf_subprog_info *sub, const struct bpf_pad_note **notes,
 			 int nr, const struct bpf_pad_note *note, struct bpf_insn *buf);
 int bpf_pad_insns_after(const struct bpf_subprog_info *sub, const struct bpf_pad_note **notes,

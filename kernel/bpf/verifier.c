@@ -20069,6 +20069,9 @@ static int check_cond_jmp_op(struct bpf_verifier_env *env,
 			err = enter_cleanup_pad(env);
 			if (err)
 				return err;
+		} else if (bpf_frame_is_cancelled(cur_func(env))) {
+			/* A cancelled frame takes it: no stub for it, see collect_stubs(). */
+			cur_aux(env)->cancelled_takes = true;
 		}
 		*insn_idx += insn->off;
 		return 0;
@@ -22715,47 +22718,18 @@ static int check_unwound_arrival(struct bpf_verifier_env *env)
 }
 
 /*
- * The kernel unwound what the call before this insn called, and the program has unwind_goto here
- * whose landing pad ONLY RESUMES, see bpf_find_cleanup_pads(): it runs what the program wants done
- * when a frame is left, a destructor of C++ or Rust, and cannot end the unwinding. So it is not
- * passed by. cancel_goto behind the call goes to the ENTRY that the verifier emits, and from there
- * to the pad.
+ * The callee of the call before this insn was cancelled, and the program has an unwind_goto here
+ * that leads to a cleanup pad: a landing pad of the program that can only clean up and continue
+ * unwinding, such as a C++ destructor, see bpf_find_cleanup_pads(). A cancellation runs such a
+ * pad. At run time the cancel_goto after the call goes to an entry that sets the "cancelled" word
+ * of the frame, puts 0 into R0 and jumps to the pad, see the head comment of kernel/bpf/pads.c.
  *
- *	call foo			call foo
- *	unwind_goto pad			unwind_goto pad
- *	...				cancel_goto entry
- * pad:	r6 = r0				...
- *	call dtor		   pad:	r6 = r0
- *	r0 = r6				call dtor
- *	unwind_exit			r0 = r6
- *					gotol rest
- *					...
- *				 entry: ax = K
- *					if ax != 0 goto +1
- *					K = 1
- *					r0 = 0
- *					gotol pad
- *				  rest:	ax = K
- *					if ax == 0 goto +3
- *					r0 = V
- *					r2 = 0
- *					cancel_exit
- *					unwind_exit
- *
- * The current frame is FORCED from here on, and never anything else again:
- *   - The pad is verified once more, with what the frame holds when the kernel unwinds the callee,
- *     and with 0 in R0. An error on that way is an error of the program like any other.
- *   - A forced state and one of the normal path are never joined: the mark is in the join key.
- *   - No insn that returns to the caller can be reached from the pad, so the only ways out are
- *     unwind_exit of the program and the sites of the frame, see leave_cancelled_frame() and
- *     unwind_frame(). Both leave with cancel_exit and the value of the kernel. The program cannot
- *     go on, and it cannot change what it ends with.
- *   - What unwinds in the pad itself does not change that either. unwind_exit of a callee is
- *     taken where the program has unwind_goto for it, and the kernel that unwinds a callee
- *     enters the landing pad of that call as it did this one: K is set, and it stays set.
- *
- * At run time K says the same as the mark: a hidden word of the frame that is 0 from the entry of
- * the function on and that only the entry of a pad sets, see bpf_pad_entry_insns().
+ * Here the frame is marked BPF_FRAME_CANCELLED and gets 0 in R0, and the caller takes the jump. So
+ * the cleanup pad is verified a second time, for the cancelled frame. The mark is never cleared,
+ * and the verifier does not merge two states that differ in it. No insn that returns to the caller
+ * can be reached from a cleanup pad, so the frame leaves at the unwind_exit of the pad, see
+ * leave_cancelled_frame(), or at a site inside the pad, see unwind_frame(). Both leave with
+ * cancel_exit and the value of the cancellation.
  *
  * Returns PROCESS_BPF_EXIT if the state ends.
  */

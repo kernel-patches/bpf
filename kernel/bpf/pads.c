@@ -112,14 +112,37 @@
  *
  * A landing pad of the program is a CLEANUP PAD if it can only clean up and continue unwinding,
  * like a C++ destructor or Rust drop glue, see bpf_find_cleanup_pads(). A cancellation runs the
- * cleanup pads of the frames that it leaves.
+ * cleanup pads of the frames that it leaves. The frame remembers in a hidden word, the "cancelled"
+ * word, whether the kernel cancels it or the program unwinds it:
+ *
+ *	what the program has	    what the verifier makes of it
+ *	  call foo		      call foo
+ *	  unwind_goto pad	      unwind_goto stub
+ *	  ...			      cancel_goto entry
+ *	  pad: call dtor	      ...
+ *	       unwind_exit	      pad:   call dtor
+ *					     gotol rest
+ *				      stub:  cancelled = 0	<- foo left with unwind_exit
+ *					     gotol pad
+ *				      entry: cancelled = 1	<- foo was cancelled
+ *					     r0 = 0
+ *					     gotol pad
+ *				      rest:  if cancelled == 0 goto +N
+ *					     release what the frame still holds
+ *					     cancel_exit
+ *					     unwind_exit
  *
  * In the main pass, enter_cleanup_pad() in verifier.c marks the frame as cancelled and verifies the
  * cleanup pad a second time for it, with 0 in R0. A cancelled frame never returns to its caller. It
- * leaves at the unwind_exit of the pad, which is a site for it (BPF_SITE_REMAINDER), or at
+ * leaves at the unwind_exit of the pad, through the remainder at 'rest' (BPF_SITE_REMAINDER), or at
  * a site inside the pad, where its states have a record and a pad of their own
  * (BPF_SITE_CANCELLED). A cleanup pad that a cancellation can reach is entered, or the program is
  * rejected.
+ *
+ * Only the stub and the entry write the "cancelled" word, and only pad code reads it, see
+ * find_pad_code(). A call in pad code can be made by a frame that is cancelled already, so its
+ * unwind_goto gets no stub, and its entry tests the word before it stores. A mixed function, in
+ * which an insn is pad code and on the normal path as well, clears the word at its first insn.
  *
  * A frame can be in fewer sections than it was called in. Its pad enters the sections that the
  * frame left, so that the caller is in the sections of its call wherever the callee is cancelled.
@@ -1505,6 +1528,8 @@ struct bpf_pad_plan *bpf_pad_enter(struct bpf_verifier_env *env,
 	if (!plan)
 		return ERR_PTR(-ENOMEM);
 	plan->visited = true;
+	/* the frame is cancelled already, so the entry has to test: collect_pads() checks */
+	plan->cancelled_visit |= bpf_frame_is_cancelled(frame);
 	if (plan->conflict)
 		return plan;
 	if (env->has_throw && frame->regs[BPF_REG_0].type != SCALAR_VALUE)
@@ -3121,11 +3146,15 @@ int bpf_pad_slot_notes(struct bpf_verifier_env *env, int s, const struct bpf_pad
 }
 
 /*
- * The entry of a function: all words of its hidden slots are 0. The frame holds nothing of its own,
- * and a pad reads all slots, also at a site that is before the calls that fill them. But for the
- * slot of a reference that the call hands over: it takes the argument register.
+ * Emit the stores at the start of a function. All words of its hidden slots are cleared: the frame
+ * holds nothing yet, and a pad reads all slots, also at a site before the calls that fill them. The
+ * slot of a reference that the call hands over takes the argument register instead. A mixed
+ * function also clears its "cancelled" word here, see find_pad_code(): there code that reads the
+ * word can be reached from the first insn without passing a stub or an entry. Returns the number of
+ * insns.
  */
-int bpf_pad_entry_insns(const struct bpf_pad_note **notes, int nr, struct bpf_insn *buf)
+int bpf_pad_entry_insns(const struct bpf_subprog_info *sub, const struct bpf_pad_note **notes,
+			int nr, struct bpf_insn *buf)
 {
 	int i, k, n = 0;
 
@@ -3139,6 +3168,50 @@ int bpf_pad_entry_insns(const struct bpf_pad_note **notes, int nr, struct bpf_in
 			buf[n++] = BPF_ST_MEM(BPF_DW, BPF_REG_FP, notes[i]->off - k * BPF_REG_SIZE,
 					      0);
 	}
+	if (bpf_subprog_clears_cancelled(sub))
+		buf[n++] = BPF_ST_MEM(BPF_DW, BPF_REG_FP, sub->cancelled_off, 0);
+	return n;
+}
+
+/*
+ * Emit the entry of a cleanup pad, see enter_cleanup_pad() in verifier.c, except its last insn,
+ * which jumps to the cleanup pad. Returns the number of insns.
+ *
+ *	ax = K				behind a call in pad code:
+ *	if ax != 0 goto 1f		the kernel unwinds the frame already
+ *	K = 1
+ *	*(u64 *)(r10 - W) = r0		in a program with bpf_throw(): the value
+ * 1:	r0 = 0
+ *
+ * The first entry of a frame decides: K stays 1 until the frame is left, and the value that the
+ * program ends with is the one that the unwinding began with, whatever unwinds on the way. The
+ * pad gets 0 in R0, where unwind_exit of the program leaves what the program threw: the value of
+ * the kernel is none of its business, and a pad that takes R0 for an object of the program finds
+ * none.
+ * Only a call in pad code can be the second entry of a frame: a frame that the kernel unwinds runs
+ * nothing else, see bpf_find_cleanup_pads(). So only the entry of such a call tests K. Behind any
+ * other call the entry is the first one, 'untested' of its plan, and stores without the two insns
+ * of the test: it must not read the word, which nothing has written on that way. In a mixed
+ * function no call is known to be such a one, every entry tests, and the entry of the function
+ * clears K for them.
+ * Returns the number of insns.
+ */
+int bpf_pad_cancel_entry_insns(struct bpf_verifier_env *env, const struct bpf_pad_plan *plan,
+			       int subprog, struct bpf_insn *buf)
+{
+	const struct bpf_subprog_info *sub = &env->subprog_info[subprog];
+	int n = 0;
+
+	if (!plan->untested) {
+		buf[n++] = BPF_LDX_MEM(BPF_DW, BPF_REG_AX, BPF_REG_FP, sub->cancelled_off);
+		buf[n++] = BPF_JMP_IMM(BPF_JNE, BPF_REG_AX, 0, 0);
+	}
+	buf[n++] = BPF_ST_MEM(BPF_DW, BPF_REG_FP, sub->cancelled_off, 1);
+	if (env->has_throw)
+		buf[n++] = BPF_STX_MEM(BPF_DW, BPF_REG_FP, BPF_REG_0, sub->value_off);
+	if (!plan->untested)
+		buf[1].off = n - 2;
+	buf[n++] = BPF_MOV64_IMM(BPF_REG_0, 0);
 	return n;
 }
 
@@ -3752,8 +3825,9 @@ static int take_value_word(struct bpf_verifier_env *env, struct bpf_subprog_info
 }
 
 /*
- * @sub gets the hidden word K, and in a program with bpf_throw() the word for the value: the entry
- * of a landing pad stores both. Returns 1 if the stack has no room.
+ * Give @sub the hidden words that the entries of its cleanup pads store to, see
+ * bpf_pad_cancel_entry_insns(): the "cancelled" word, the save words, and in a program with
+ * bpf_throw() the value word. Returns 0, 1 if the stack has no room, or a negative errno.
  */
 static int take_cancelled_words(struct bpf_verifier_env *env, struct bpf_subprog_info *sub)
 {
