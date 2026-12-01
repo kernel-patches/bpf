@@ -1188,6 +1188,7 @@ static int u32_change(struct net *net, struct sk_buff *in_skb,
 	}
 #endif
 
+	refcount_inc(&ht->refcnt);
 	err = u32_set_parms(net, tp, n, tb, tca[TCA_RATE],
 			    flags, n->flags, extack);
 
@@ -1216,6 +1217,7 @@ static int u32_change(struct net *net, struct sk_buff *in_skb,
 		rcu_assign_pointer(*ins, n);
 		tp_c->knodes++;
 		*arg = n;
+		refcount_dec(&ht->refcnt);
 		return 0;
 	}
 
@@ -1235,6 +1237,7 @@ errfree:
 	kfree(n);
 erridr:
 	idr_remove(&ht->handle_idr, handle);
+	refcount_dec(&ht->refcnt);
 	return err;
 }
 
