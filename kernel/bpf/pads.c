@@ -4728,10 +4728,7 @@ static bool insn_returns(const struct bpf_insn *insn)
 {
 	if (insn->code == (BPF_JMP | BPF_EXIT))
 		return !bpf_is_unwind_exit(insn);
-	if (bpf_helper_call(insn) && insn->imm == BPF_FUNC_tail_call)
-		return true;
-	return BPF_CLASS(insn->code) == BPF_LD &&
-	       (BPF_MODE(insn->code) == BPF_ABS || BPF_MODE(insn->code) == BPF_IND);
+	return bpf_insn_has_hidden_exit(insn);
 }
 
 /*
@@ -4757,16 +4754,11 @@ static bool insn_returns(const struct bpf_insn *insn)
  * call, or the function has no exit. In any other function a frame gets from the normal path into
  * pad code in two ways only: by the jump of an unwind_goto, and through an entry.
  *
- * A function is MIXED, 'cleanup_pads_mixed', if one of its insns is pad code and on the normal path
- * as well: a pad that the normal path falls into or jumps to, a pad that goes back in front of its
- * call, or to the first insn of its function, any pad of a function that has no exit. In every
- * other function the two share no insn, and a frame gets from the normal path into pad code in two
- * ways only: by the jump of unwind_goto, when a callee left with unwind_exit, and through the entry
- * of a pad, when the kernel unwound the callee.
- *
- * The exit that stands for the return of a tail call or of LD_ABS is no edge here, as it is none
- * where the pads are judged: it can be unwind_exit of the code that resumes, and a tail call on
- * the normal path would make every such function mixed.
+ * Two edges are not followed. One goes from a tail call, LD_ABS or LD_IND to the exit insn that
+ * stands for its return, which is often the unwind_exit of the cleanup pads. The other goes from
+ * the call of a subprog that does not return, see bpf_compute_might_return(), to the insn after it,
+ * where a compiler often puts the cleanup pad of that call. A trap stands there if that code is
+ * dead, see bpf_opt_hard_wire_dead_code_branches().
  */
 static int find_pad_code(struct bpf_verifier_env *env)
 {
@@ -4801,6 +4793,15 @@ static int find_pad_code(struct bpf_verifier_env *env)
 			if (!test_bit(i, pad) && !test_bit(i, normal))
 				continue;
 			insn = &insns[i];
+			s = bpf_pseudo_call(insn) ? bpf_find_subprog(env, i + 1 + insn->imm) : -1;
+			if (s >= 0 && !env->subprog_info[s].might_return) {
+				/* the callee does not return: only its landing pad follows */
+				t = i + 1 < len && bpf_is_unwind_goto(insn + 1) ?
+				    i + 2 + bpf_jmp_offset(insn + 1) : -1;
+				if (t >= 0 && test_bit(i, pad) && !__test_and_set_bit(t, pad))
+					changed = true;
+				continue;
+			}
 			succ = bpf_insn_successors(env, i);
 			cnt = insn_returns(insn) ? min(succ->cnt, 1) : succ->cnt;
 			for (t = 0; t < cnt; t++) {

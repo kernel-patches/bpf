@@ -832,6 +832,113 @@ err_free:
 	return ret;
 }
 
+/*
+ * Might @subprog return to its caller? It does if a path from its first insn reaches an exit insn
+ * or an insn with a hidden exit, see bpf_insn_has_hidden_exit(). A path ends at unwind_exit, at a
+ * call of bpf_throw() or __bpf_trap(), and at a call of a subprog that does not return. After such
+ * a call the path continues only at the target of an unwind_goto of the program, where unwind_exit
+ * of the callee comes back. A cancellation adds no path: it enters only cleanup pads, which do not
+ * return.
+ *
+ * bpf_check_cfg() is more lenient. There the insn after such a call stays reachable, so that what
+ * a compiler leaves after a call that does not return is not rejected as unreachable code.
+ */
+static int subprog_might_return(struct bpf_verifier_env *env, int subprog,
+				unsigned long *seen, int *stack)
+{
+	struct bpf_subprog_info *sub = &env->subprog_info[subprog];
+	struct bpf_insn *insns = env->prog->insnsi;
+	int top = 0, t, i, callee, pad;
+	struct bpf_iarray *succ;
+
+	bitmap_clear(seen, sub->start, sub[1].start - sub->start);
+	t = sub->start;
+	__set_bit(t, seen);
+	stack[top++] = t;
+	while (top) {
+		struct bpf_insn *insn;
+
+		t = stack[--top];
+		insn = &insns[t];
+		if (bpf_is_unwind_exit(insn))
+			continue;
+		if (insn->code == (BPF_JMP | BPF_EXIT) || bpf_insn_has_hidden_exit(insn))
+			return 1;
+		if (bpf_is_trap_kfunc(insn))
+			continue;
+		if (bpf_pseudo_call(insn)) {
+			callee = bpf_find_subprog(env, t + insn->imm + 1);
+			if (verifier_bug_if(callee < 0, env, "no callee of insn %d", t))
+				return -EFAULT;
+			if (!env->subprog_info[callee].might_return) {
+				if (!bpf_is_unwind_goto(&insns[t + 1]))
+					continue;
+				/* unwind_exit of the callee leads to the program's landing pad */
+				pad = t + 1 + bpf_jmp_offset(&insns[t + 1]) + 1;
+				if (!__test_and_set_bit(pad, seen))
+					stack[top++] = pad;
+				continue;
+			}
+		}
+		/* a call of bpf_throw() has no successor */
+		succ = bpf_insn_successors(env, t);
+		for (i = 0; i < succ->cnt; i++) {
+			if (__test_and_set_bit(succ->items[i], seen))
+				continue;
+			stack[top++] = succ->items[i];
+		}
+	}
+	return 0;
+}
+
+/*
+ * Compute 'might_return' of every subprog. No subprog returns until a path shows that it does, and
+ * the subprogs are walked until nothing changes. Callees come first, so only a cycle of calls takes
+ * more than one walk. A subprog that stays unmarked never returns: it only throws, for example, or
+ * calls itself on every path.
+ */
+int bpf_compute_might_return(struct bpf_verifier_env *env)
+{
+	struct bpf_subprog_info *si = env->subprog_info;
+	int *stack, i, subprog, ret = 0;
+	unsigned long *seen;
+	bool changed;
+
+	seen = bitmap_zalloc(env->prog->len, BPF_VERIFIER_GFP);
+	stack = kvmalloc_objs(*stack, env->prog->len, BPF_VERIFIER_GFP);
+	if (!seen || !stack) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
+	for (i = 0; i < env->subprog_cnt; i++)
+		si[i].might_return = false;
+	do {
+		changed = false;
+		/* a cycle of calls takes a round for each link */
+		ret = bpf_add_cost_and_check(env, env->cfg.cur_postorder, BPF_COST_SCAN);
+		if (ret)
+			goto out;
+		for (i = 0; i < env->subprog_cnt; i++) {
+			subprog = env->subprog_topo_order[i];
+			if (si[subprog].might_return)
+				continue;
+			ret = subprog_might_return(env, subprog, seen, stack);
+			if (ret < 0)
+				goto out;
+			if (ret) {
+				si[subprog].might_return = true;
+				changed = true;
+			}
+		}
+	} while (changed);
+	ret = 0;
+out:
+	bitmap_free(seen);
+	kvfree(stack);
+	return ret;
+}
+
 struct dfs_state {
 	u32 traversed:1;
 	u32 next_succ:31;
