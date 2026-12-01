@@ -4950,6 +4950,10 @@ static int inet6_addr_modify(struct net *net, struct inet6_ifaddr *ifp,
 
 	ASSERT_RTNL_NET(net);
 
+	if ((ifp->flags & IFA_F_TEMPORARY) &&
+	    (cfg->ifa_flags & IFA_F_PERMANENT))
+		return -EINVAL;
+
 	if (cfg->ifa_flags & IFA_F_MANAGETEMPADDR &&
 	    (ifp->flags & IFA_F_TEMPORARY || ifp->prefix_len != 64))
 		return -EINVAL;
