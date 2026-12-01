@@ -22444,6 +22444,9 @@ static bool site_is_certain(struct bpf_verifier_env *env, const struct bpf_pad_p
 {
 	int s;
 
+	/* A cancelled frame came through an entry, which the program may not keep. */
+	if (bpf_site_is_cancelled(plan->kind))
+		return false;
 	switch (plan->kind) {
 	case BPF_SITE_GUARD:
 		return !bpf_flow_guard_is_guess(env, insn_idx);

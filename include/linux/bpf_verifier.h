@@ -469,15 +469,33 @@ enum bpf_site_kind {
 	BPF_SITE_MAY_GOTO,	/* a may_goto of the program, see check_may_goto_site() */
 	/* a call whose callee was cancelled, with or without an unwind_goto of the program */
 	BPF_SITE_CANCEL_CALL,
+	/*
+	 * A flag on top of a kind: the frame that reaches the site is cancelled already. Such
+	 * frames have a plan and a landing pad of their own at the site.
+	 */
+	BPF_SITE_CANCELLED = 0x10,
 };
+
+static inline enum bpf_site_kind bpf_site_base(enum bpf_site_kind kind)
+{
+	return kind & ~BPF_SITE_CANCELLED;
+}
+
+static inline bool bpf_site_is_cancelled(enum bpf_site_kind kind)
+{
+	return kind & BPF_SITE_CANCELLED;
+}
 
 /* The site is a call whose callee did not return: it left with unwind_exit or was cancelled */
 static inline bool bpf_site_is_call(enum bpf_site_kind kind)
 {
-	return kind == BPF_SITE_CALL || kind == BPF_SITE_CANCEL_CALL;
+	return bpf_site_base(kind) == BPF_SITE_CALL || bpf_site_base(kind) == BPF_SITE_CANCEL_CALL;
 }
 
-/* The kernel cancels the frame at a site of @kind */
+/*
+ * The kernel cancels the frame at a site of @kind. That includes a call in a frame that is
+ * cancelled already whose callee left with unwind_exit.
+ */
 static inline bool bpf_site_is_cancel(enum bpf_site_kind kind)
 {
 	return kind != BPF_SITE_CALL;
@@ -2460,7 +2478,8 @@ static inline bool bpf_pad_passes_on(const struct bpf_verifier_env *env, int sub
 static inline bool bpf_site_has_value(const struct bpf_verifier_env *env, int subprog,
 				      enum bpf_site_kind kind)
 {
-	if (bpf_pad_rethrows(env, subprog, kind))
+	/* a frame that is cancelled already has the value in its value word */
+	if (bpf_site_is_cancelled(kind) || bpf_pad_rethrows(env, subprog, kind))
 		return false;
 	return env->has_throw && (bpf_site_is_call(kind) || kind == BPF_SITE_THROW);
 }
