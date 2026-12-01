@@ -385,6 +385,8 @@ struct bpf_reference_state {
 	u32 diag_id;	/* finds the acquire in the report of a leak, it is not renumbered */
 	/* the insn that brought it into its frame: insn_idx, or a call that returned with it */
 	int origin;
+	/* 1 + the save word of the frame that has the pointer, 0 if none, see bpf_pad_enter() */
+	u8 saved;
 	union {
 		/* For REF_TYPE_PTR. Compared and hashed as 8 bytes, see same_refs(): no holes. */
 		struct {
@@ -544,6 +546,7 @@ enum bpf_pad_conflict {
 	BPF_CONFLICT_CALLER_SAVED,
 	BPF_CONFLICT_NO_VALUE,
 	BPF_CONFLICT_NO_ROOM,
+	BPF_CONFLICT_SAVES_DIFFER,
 };
 
 /* How a subprog was found to be one that cannot be cancelled, see 'stuck' of bpf_subprog_info */
@@ -567,6 +570,8 @@ enum bpf_stuck_by {
 #define BPF_PAD_MAX_INSNS	(BPF_PAD_MAX_ENTS * (2 * BPF_PAD_MAX_ARGS + 2) + \
 				 BPF_PAD_NR_SECTIONS * BPF_PAD_MAX_SECTIONS + 5)
 #define BPF_PAD_MAX_CANDS	6
+/* The most save words of a function, see 'save_off' of struct bpf_subprog_info */
+#define BPF_PAD_MAX_SAVES	BPF_PAD_MAX_ENTS
 /*
  * The most insns that keep hidden slots up to date at one call: nine for each of at most
  * BPF_PAD_MAX_ENTS slots, five that compare and clear it and four that find a free one. Three per
@@ -580,6 +585,8 @@ enum bpf_place_loc {
 	BPF_PLACE_SPILL,	/* 8 bytes of the stack of the frame */
 	BPF_PLACE_MAP_VALUE,	/* the address of the only value of a map */
 	BPF_PLACE_IMM,		/* not a pointer: the constant 'delta', the flags of a release */
+	/* save word 'at' of a cancelled frame, a BPF_PLACE_SPILL after take_cancelled_words() */
+	BPF_PLACE_SAVED,
 };
 
 /* A location: where a landing pad finds the pointer that a release takes */
@@ -594,7 +601,15 @@ struct bpf_pad_place {
 /* The registers and the stack slots of a frame that are 0 */
 struct bpf_pad_nulls {
 	u16 regs;
+	u16 unsaved;		/* the save words in which the entry stored no pointer */
 	DECLARE_BITMAP(slots, MAX_BPF_STACK_SLOTS);
+};
+
+/* The kind of pointer that a save word holds in all frames of a function: what releases it */
+struct bpf_pad_save {
+	struct bpf_insn release;
+	u32 obj_type;
+	bool set;
 };
 
 /* One release of a landing pad: a resource of the frame, the call and where its arguments are */
@@ -606,6 +621,8 @@ struct bpf_pad_ent {
 	u8 class;		/* enum bpf_pad_class */
 	bool rcu;		/* an iterator that RCU protects: it is destroyed first */
 	bool always;		/* all states hold it */
+	/* BPF_SITE_CANCEL_ENTRY: 1 + the save word where the entry keeps the pointer, 0 if none */
+	u8 word;
 	/* per argument of the call: the locations that all states share. The pad uses the first. */
 	u8 nr_cands[BPF_PAD_MAX_ARGS];
 	struct bpf_pad_place cand[BPF_PAD_MAX_ARGS][BPF_PAD_MAX_CANDS];
@@ -647,8 +664,12 @@ struct bpf_pad_plan {
 	u8 no_irq_place;		/* the same for irq flags in the stack of a caller */
 	/* the groups that it asked hidden slots for, bits by enum bpf_pad_group: settle_slots() */
 	u8 asked_slots;
+	/* BPF_SITE_CANCEL_ENTRY: why the entry cannot save pointers, an enum bpf_pad_conflict */
+	u8 no_saves;
 	u8 nr_ents;
 	bool ordered;			/* see order_ents() */
+	/* BPF_SITE_CANCEL_ENTRY: 'ents' are what the frame holds at the call, see visit_saves() */
+	bool saves;
 	/* BPF_SITE_CANCEL_ENTRY: its entry need not test the "cancelled" word: collect_pads() */
 	bool untested;
 	/*
@@ -831,7 +852,12 @@ struct bpf_func_state {
 	bool in_rcu_callback_fn;
 	/* parent_id of the args that are gone when this frame returns */
 	u32 frame_id;
-	u32 cancelled;	/* the marks BPF_FRAME_CANCELLED and BPF_FRAME_BELOW */
+	u16 cancelled;	/* the marks BPF_FRAME_CANCELLED and BPF_FRAME_BELOW */
+	/*
+	 * Bit per save word: the entry stored a pointer there when the frame was cancelled. The
+	 * other words are 0. A word keeps its pointer when the cleanup pad releases the object.
+	 */
+	u16 saved_mask;
 	/*
 	 * Bit f: the frame, or a subprog that returned to it, released a lock or irq flags of
 	 * frame f. If the frame returns, a store after its call clears the hidden slot. If not,
@@ -1425,6 +1451,11 @@ struct bpf_insn_aux_data {
 	u32 acquires:1; /* a reference or a lock */
 	u32 releases:1;
 	u32 fault_full:1; /* an access to arena: its plan records every state */
+	/*
+	 * An unwind_goto of the program: the entry of its cleanup pad saves no pointers, because
+	 * the states at the call did not agree in an earlier pass, see settle_entries()
+	 */
+	u32 entry_saves_nothing:1;
 
 	/* below flags are initialized once */
 	u32 bb_end:1; /* last instruction of a basic block */
@@ -1615,6 +1646,11 @@ struct bpf_subprog_info {
 	 * flags that the subprog saves or a pointer that it releases, see bpf_pad_note_return()
 	 */
 	s16 pend_off;
+	/* the first save word, the others are above it, see bpf_pad_enter() */
+	s16 save_off;
+	u8 save_words;
+	/* what each save word holds in a cancelled frame, in this pass */
+	struct bpf_pad_save saves[BPF_PAD_MAX_SAVES];
 	u32 insns_total;
 	u32 insns_self;
 	/* offsets in range [stack_depth .. fastcall_stack_off)
@@ -2013,6 +2049,8 @@ struct bpf_verifier_env {
 	bool ref_conflict;
 	bool handed_back;		/* what was handed over was taken back, see try_more() */
 	bool pass_again;		/* the pass is repeated, see pass_needs_restart() */
+	bool saves_again;		/* because what an entry saves changed: settle_entries() */
+	bool ask_hidden_slots;		/* per subprog from now on, see bpf_hidden_slots_fit() */
 	bool fallthrough_first;		/* see find_failing_path() */
 	bool run_has_guess;		/* see run_path_sensitive() */
 	u32 failing_path_budget_shift;	/* see func_failing_path_budget() */
@@ -2042,7 +2080,10 @@ struct bpf_verifier_env {
 	unsigned long cb_pads[8];
 	u8 cb_pad_cnt;
 	bool pads_late;			/* a global subprog unwinds: see settle_late_unwinds() */
+	bool saves_late;		/* what an entry saves changed, see settle_entries() */
 	bool faults_late;		/* a site is not what it seemed: see check_arena_site() */
+	bool hidden_slots_unasked;	/* see bpf_hidden_slots_fit() */
+	bool slots_late;		/* no room for hidden words: bpf_hidden_slots_settle() */
 	bool pad_releases;		/* see release_frame_resources() */
 	bool calls_joined;		/* see flow_may_add_instance() */
 	bool extra_values;		/* a state can have constants that no run has */
@@ -2611,8 +2652,8 @@ size_t bpf_pad_plans_free(struct bpf_insn_aux_data *aux);
 void bpf_pads_new_round(struct bpf_verifier_env *env);
 void bpf_pads_move(struct bpf_verifier_env *env, struct bpf_pads_moved *moved, bool save);
 size_t bpf_pads_free_moved(struct bpf_pads_moved *moved, u32 cnt);
-struct bpf_pad_plan *bpf_pad_enter(struct bpf_verifier_env *env,
-				   const struct bpf_verifier_state *st, int call_idx);
+struct bpf_pad_plan *bpf_pad_enter(struct bpf_verifier_env *env, struct bpf_verifier_state *st,
+				   int call_idx);
 struct bpf_pad_plan *bpf_pad_visit(struct bpf_verifier_env *env,
 				   const struct bpf_verifier_state *st, int insn_idx,
 				   enum bpf_site_kind kind);
@@ -2632,11 +2673,13 @@ bool bpf_pads_conflict(struct bpf_verifier_env *env, const struct bpf_insn_aux_d
 void bpf_pads_note_causes(struct bpf_verifier_env *env);
 bool bpf_pad_can_be_shared(const struct bpf_pad_plan *plan);
 int bpf_hidden_slots_fit(struct bpf_verifier_env *env);
+int bpf_hidden_slots_settle(struct bpf_verifier_env *env);
 int bpf_pad_slot_notes(struct bpf_verifier_env *env, int s, const struct bpf_pad_note **notes);
 int bpf_pad_entry_insns(const struct bpf_subprog_info *sub, const struct bpf_pad_note **notes,
 			int nr, struct bpf_insn *buf);
 int bpf_pad_cancel_entry_insns(struct bpf_verifier_env *env, const struct bpf_pad_plan *plan,
-			       int subprog, struct bpf_insn *buf);
+			       int subprog, struct bpf_insn *buf, struct bpf_insn_aux_data *aux);
+int bpf_pad_check_saves(struct bpf_verifier_env *env, int s);
 int bpf_pad_insns_before(const struct bpf_subprog_info *sub, const struct bpf_pad_note **notes,
 			 int nr, const struct bpf_pad_note *note, struct bpf_insn *buf);
 int bpf_pad_insns_after(const struct bpf_subprog_info *sub, const struct bpf_pad_note **notes,

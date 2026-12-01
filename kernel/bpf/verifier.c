@@ -1572,6 +1572,7 @@ static struct bpf_reference_state *acquire_reference_state(struct bpf_verifier_e
 		return NULL;
 	state->refs[new_ofs].insn_idx = insn_idx;
 	state->refs[new_ofs].origin = insn_idx;
+	state->refs[new_ofs].saved = 0;
 
 	return &state->refs[new_ofs];
 }
@@ -6460,10 +6461,14 @@ static int try_max_stack_depth(struct bpf_verifier_env *env, bool with_slots)
  * check_max_stack_depth() fails without the hidden words as well: that error is not about them,
  * and check_after_pass() reports it.
  */
-int bpf_hidden_slots_fit(struct bpf_verifier_env *env)
+static int hidden_slots_fit(struct bpf_verifier_env *env)
 {
-	int err = try_max_stack_depth(env, true);
+	int err;
 
+	err = bpf_add_cost_and_check(env, env->prog->len + env->subprog_cnt, BPF_COST_COPY);
+	if (err)
+		return err;
+	err = try_max_stack_depth(env, true);
 	if (!err)
 		return 1;
 	if (err != -ENOMEM)
@@ -6471,6 +6476,39 @@ int bpf_hidden_slots_fit(struct bpf_verifier_env *env)
 	if (err == -ENOMEM)
 		return err;
 	return !!err;
+}
+
+/*
+ * Returns 1 if the stack has room for the hidden words that a subprog just got, 0 if not.
+ * bpf_pads_settle() asks once per subprog, and a whole check_max_stack_depth() each time costs too
+ * much. So the answer is 1 at first, and bpf_hidden_slots_settle() checks all subprogs at once.
+ * Only if that fails, the pass is repeated with a real check per subprog.
+ */
+int bpf_hidden_slots_fit(struct bpf_verifier_env *env)
+{
+	if (env->ask_hidden_slots)
+		return hidden_slots_fit(env);
+	env->hidden_slots_unasked = true;
+	return 1;
+}
+
+/*
+ * Check the hidden words that bpf_hidden_slots_fit() accepted without a check. Returns 1 if the
+ * stack has no room for them. The pass is then repeated.
+ */
+int bpf_hidden_slots_settle(struct bpf_verifier_env *env)
+{
+	int err;
+
+	if (!env->hidden_slots_unasked)
+		return 0;
+	env->hidden_slots_unasked = false;
+	err = hidden_slots_fit(env);
+	if (err)
+		return min(err, 0);
+	env->ask_hidden_slots = true;
+	env->slots_late = true;
+	return 1;
 }
 
 static int __check_buffer_access(struct bpf_verifier_env *env,
@@ -12337,6 +12375,7 @@ int bpf_flow_return(struct bpf_verifier_env *env, struct bpf_verifier_state *cal
 	for (i = nheld; i < exit->acquired_refs; i++) {
 		caller->refs[i] = exit->refs[i];
 		caller->refs[i].origin = call_idx;
+		caller->refs[i].saved = 0;
 	}
 	caller->held = exit->held;
 
@@ -22744,7 +22783,10 @@ static int enter_cleanup_pad(struct bpf_verifier_env *env)
 	plan = bpf_pad_enter(env, st, call_idx);
 	if (IS_ERR(plan))
 		return PTR_ERR(plan);
-	/* an error that bpf_pads_settle() raises, as for a site that is not certain */
+	/*
+	 * The state ends here. bpf_pads_settle() raises the error, or repeats the pass with an
+	 * entry that saves nothing.
+	 */
 	if (plan->conflict)
 		return PROCESS_BPF_EXIT;
 	/*
@@ -23285,7 +23327,7 @@ process_bpf_exit:
 static bool pass_needs_restart(struct bpf_verifier_env *env)
 {
 	return (env->restart && bpf_flow_loops_lost_bound(env)) || env->guards_late ||
-	       env->pads_late || env->faults_late;
+	       env->pads_late || env->saves_late || env->faults_late || env->slots_late;
 }
 
 /*
@@ -24975,6 +25017,8 @@ static int check_funcs(struct bpf_verifier_env *env, struct bpf_snapshot *initia
 		initial->subprogs[i].releases_args |= env->subprog_info[i].releases_args;
 		initial->subprogs[i].asks_args = env->subprog_info[i].asks_args;
 	}
+	/* The last run changed what the entry of a cleanup pad saves, see bpf_pads_settle(). */
+	env->saves_again = env->pass_again && env->saves_late;
 	env->pass_again = false;
 	restore_snapshot(env, initial);
 	kvfree(env->callx_edges);

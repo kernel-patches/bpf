@@ -875,8 +875,8 @@ struct pad_unit {
 	struct bpf_pad_plan *cancelled;
 };
 
-/* The most insns that a unit has */
-#define PAD_UNIT_MAX_INSNS	(2 * (BPF_PAD_MAX_INSNS + 4) + 3)
+/* The most insns of a unit. An entry has up to four per save word. */
+#define PAD_UNIT_MAX_INSNS	(2 * (BPF_PAD_MAX_INSNS + 4) + 3 + 4 * BPF_PAD_MAX_SAVES)
 
 /*
  * Do the two records of @unit give the same landing pad? Both pads are emitted into @buf to
@@ -940,7 +940,7 @@ static int emit_unit(struct bpf_verifier_env *env, int s, enum bpf_site_kind bas
 	int n = 0, len;
 
 	if (base == BPF_SITE_CANCEL_ENTRY) {
-		n += bpf_pad_cancel_entry_insns(env, unit->plan, s, buf + n);
+		n += bpf_pad_cancel_entry_insns(env, unit->plan, s, buf + n, aux + n);
 		buf[n++] = BPF_JMP32_A(0);
 		return n;
 	}
@@ -1092,6 +1092,10 @@ static int collect_pads(struct bpf_verifier_env *env, int s, struct bpf_insn *ne
 	bool unwinds, cancelled;
 
 	pads->nr = pads->cnt = pads->stubs = 0;
+	/* the entries and the remainders have to agree on the save words */
+	n = sub->save_words ? bpf_pad_check_saves(env, s) : 0;
+	if (n)
+		return n;
 	n = collect_stubs(env, s, pads);
 	if (n < 0)
 		return n;
