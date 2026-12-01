@@ -15115,7 +15115,11 @@ int t4_sge_ctxt_rd(struct adapter *adap, unsigned int mbox, unsigned int cid,
 	struct fw_ldst_cmd c;
 	int ret;
 
-	if (ctype == CTXT_FLM)
+	if (ctype == CTXT_EGRESS)
+		ret = FW_LDST_ADDRSPC_SGE_EGRC;
+	else if (ctype == CTXT_INGRESS)
+		ret = FW_LDST_ADDRSPC_SGE_INGC;
+	else if (ctype == CTXT_FLM)
 		ret = FW_LDST_ADDRSPC_SGE_FLMC;
 	else
 		ret = FW_LDST_ADDRSPC_SGE_CONMC;
