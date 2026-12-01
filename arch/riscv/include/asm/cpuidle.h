@@ -10,7 +10,7 @@
 #include <asm/barrier.h>
 #include <asm/processor.h>
 
-static inline void cpu_do_idle(void)
+static inline void notrace cpu_do_idle(void)
 {
 	/*
 	 * Add mb() here to ensure that all
