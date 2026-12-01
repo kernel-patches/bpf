@@ -177,6 +177,10 @@ struct netdevsim {
 
 	struct notifier_block nb;
 	struct netdev_net_notifier nn;
+
+	bool fail_shaper_set;
+	bool fail_shaper_del;
+	bool fail_shaper_group;
 };
 
 struct netdevsim *nsim_create(struct nsim_dev *nsim_dev,
