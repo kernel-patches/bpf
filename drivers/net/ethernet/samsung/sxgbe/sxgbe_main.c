@@ -408,14 +408,14 @@ static int init_tx_ring(struct device *dev, u8 queue_no,
 		return -ENOMEM;
 
 	/* allocate memory for TX skbuff array */
-	tx_ring->tx_skbuff_dma = devm_kzalloc_objs(dev, dma_addr_t, tx_rsize);
+	tx_ring->tx_skbuff_dma = kzalloc_objs(dma_addr_t, tx_rsize);
 	if (!tx_ring->tx_skbuff_dma)
 		goto dmamem_err;
 
-	tx_ring->tx_skbuff = devm_kzalloc_objs(dev, struct sk_buff *, tx_rsize);
+	tx_ring->tx_skbuff = kzalloc_objs(struct sk_buff *, tx_rsize);
 
 	if (!tx_ring->tx_skbuff)
-		goto dmamem_err;
+		goto skbuff_dma_err;
 
 	/* assign queue number */
 	tx_ring->queue_no = queue_no;
@@ -426,6 +426,8 @@ static int init_tx_ring(struct device *dev, u8 queue_no,
 
 	return 0;
 
+skbuff_dma_err:
+	kfree(tx_ring->tx_skbuff_dma);
 dmamem_err:
 	dma_free_coherent(dev, tx_rsize * sizeof(struct sxgbe_tx_norm_desc),
 			  tx_ring->dma_tx, tx_ring->dma_tx_phy);
@@ -545,6 +547,8 @@ static void free_tx_ring(struct device *dev, struct sxgbe_tx_queue *tx_ring,
 {
 	dma_free_coherent(dev, tx_rsize * sizeof(struct sxgbe_tx_norm_desc),
 			  tx_ring->dma_tx, tx_ring->dma_tx_phy);
+	kfree(tx_ring->tx_skbuff_dma);
+	kfree(tx_ring->tx_skbuff);
 }
 
 /**
