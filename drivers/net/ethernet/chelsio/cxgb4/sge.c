@@ -1529,13 +1529,18 @@ static netdev_tx_t cxgb4_eth_xmit(struct sk_buff *skb, struct net_device *dev)
 #endif /* CHELSIO_TLS_DEVICE */
 
 	qidx = skb_get_queue_mapping(skb);
+	chip_ver = CHELSIO_CHIP_VERSION(adap->params.chip);
+
+	/* A PTP packet is timestamped only if it fits in an immediate work
+	 * request: the timestamp is read back through adap->ptp_tx_skb, which
+	 * the SGL path would orphan and keep mapped.
+	 */
+	if (ptp_enabled && (skb_is_gso(skb) || !is_eth_imm(skb, chip_ver)))
+		ptp_enabled = false;
+
 	if (ptp_enabled) {
-		if (!(adap->ptp_tx_skb)) {
-			skb_shinfo(skb)->tx_flags |= SKBTX_IN_PROGRESS;
-			adap->ptp_tx_skb = skb_get(skb);
-		} else {
+		if (adap->ptp_tx_skb)
 			goto out_free;
-		}
 		q = &adap->sge.ptptxq;
 	} else {
 		q = &adap->sge.ethtxq[qidx + pi->first_qset];
@@ -1550,7 +1555,6 @@ static netdev_tx_t cxgb4_eth_xmit(struct sk_buff *skb, struct net_device *dev)
 		goto out_free;
 #endif /* CONFIG_CHELSIO_T4_FCOE */
 
-	chip_ver = CHELSIO_CHIP_VERSION(adap->params.chip);
 	flits = calc_tx_flits(skb, chip_ver);
 	ndesc = flits_to_desc(flits);
 	credits = txq_avail(&q->q) - ndesc;
@@ -1579,6 +1583,12 @@ static netdev_tx_t cxgb4_eth_xmit(struct sk_buff *skb, struct net_device *dev)
 		memset(sgl_sdesc->addr, 0, sizeof(sgl_sdesc->addr));
 		q->mapping_err++;
 		goto out_free;
+	}
+
+	/* Claim the PTP Tx slot only once nothing can fail any more */
+	if (ptp_enabled) {
+		skb_shinfo(skb)->tx_flags |= SKBTX_IN_PROGRESS;
+		adap->ptp_tx_skb = skb_get(skb);
 	}
 
 	wr_mid = FW_WR_LEN16_V(DIV_ROUND_UP(flits, 2));
@@ -3509,7 +3519,15 @@ static noinline int t4_systim_to_hwstamp(struct adapter *adapter,
 
 	data = skb->data + sizeof(*cpl);
 	skb_pull(skb, 2 * sizeof(u64) + sizeof(struct cpl_rx_mps_pkt));
-	offset = ETH_HLEN + IPV4_HLEN(skb->data) + UDP_HLEN;
+
+	if (skb->len < ETH_HLEN)
+		return RX_PTP_PKT_ERR;
+
+	/* IEEE 802.3 PTP carries the PTP message right after the MAC header */
+	if (((struct ethhdr *)skb->data)->h_proto == htons(ETH_P_1588))
+		offset = ETH_HLEN;
+	else
+		offset = ETH_HLEN + IPV4_HLEN(skb->data) + UDP_HLEN;
 	if (skb->len < offset + OFF_PTP_SEQUENCE_ID + sizeof(short))
 		return RX_PTP_PKT_ERR;
 

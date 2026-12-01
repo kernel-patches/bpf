@@ -3071,10 +3071,10 @@ static int cxgb_hwtstamp_set(struct net_device *dev,
 		break;
 	case HWTSTAMP_FILTER_PTP_V1_L4_EVENT:
 	case HWTSTAMP_FILTER_PTP_V2_L4_EVENT:
-		cxgb4_ptprx_timestamping(pi, pi->port_id, PTP_TS_L4);
+		cxgb4_ptprx_timestamping(pi, pi->lport, PTP_TS_L4);
 		break;
 	case HWTSTAMP_FILTER_PTP_V2_EVENT:
-		cxgb4_ptprx_timestamping(pi, pi->port_id, PTP_TS_L2_L4);
+		cxgb4_ptprx_timestamping(pi, pi->lport, PTP_TS_L2_L4);
 		break;
 	case HWTSTAMP_FILTER_ALL:
 	case HWTSTAMP_FILTER_PTP_V1_L4_SYNC:
@@ -3089,7 +3089,7 @@ static int cxgb_hwtstamp_set(struct net_device *dev,
 
 	if (config->tx_type == HWTSTAMP_TX_OFF &&
 	    config->rx_filter == HWTSTAMP_FILTER_NONE) {
-		if (cxgb4_ptp_txtype(adapter, pi->port_id) >= 0)
+		if (cxgb4_ptp_txtype(adapter, pi->lport) >= 0)
 			pi->ptp_enable = false;
 	}
 
