@@ -302,6 +302,7 @@ static void cxgb4_pci_shutdown_one(struct pci_dev *pdev)
 static const struct pci_device_id cxgb4_pci_tbl[] = {
 #define CH_PCI_DEVICE_ID_FUNCTION CXGB4_UNIFIED_PF
 #define CH_PCI_DEVICE_ID_FUNCTION2 0x0
+#define CH_PCI_DEVICE_ID_T7
 
 #define CH_PCI_ID_TABLE_ENTRY(devid) \
 	{ PCI_VDEVICE(CHELSIO, (devid)), CXGB4_UNIFIED_PF }
