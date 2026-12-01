@@ -43,8 +43,13 @@
 #define SIT9531X_STATUS_POLL_MS		500
 /* TSTART: no I2C access is valid until 10 ms after the supplies are up */
 #define SIT9531X_START_US		10000
+/*
+ * Consecutive polls with no answer after which the poll period stops doubling:
+ * eight periods, 4 s.
+ */
+#define SIT9531X_POLL_STRETCH_MAX	3
 
-/* selected_ref value when the active source is not a registered input */
+/* routed_ref value when the PLL is fed no registered input */
 #define SIT9531X_REF_INVALID		0xFF
 
 /* SiTime IEEE OUI for EUI-64 generation */
@@ -82,14 +87,21 @@ enum sit9531x_signal_mode {
  * struct sit9531x_ref - input reference state
  * @freq: configured frequency in Hz
  * @enabled: input receiver is on
- * @pll_mask: PLLs this input feeds (bit 0 = PLLA)
+ * @off_pending: receiver gate-off to retry while no PLL claims the input
+ * @pll_mask: PLLs that list this input and select by priority, or that may
+ *   use it on manual input select (bit 0 = PLLA)
+ * @los: clock monitor reports loss of signal
+ * @qual_fail: clock monitor reports frequency drift while the input has signal
  * @sig_mode: signal mode of the input pair, read from CLKINx_INPUT_MODE at
  *   probe and on resume
  */
 struct sit9531x_ref {
 	u64		freq;
 	bool		enabled;
+	bool		off_pending;
 	u8		pll_mask;
+	bool		los;
+	bool		qual_fail;
 	enum sit9531x_signal_mode	sig_mode;
 };
 
@@ -121,28 +133,87 @@ struct sit9531x_out {
  * @stale: last state read failed; the fields hold the previous sample and
  *   are not reported
  * @mode: 0 = sync (outer loop enabled), 1 = free-run
- * @selected_ref: logical index of the selected reference (INTSYNC:
- *   SIT9531X_INTSYNC_PIN_ID), or SIT9531X_REF_INVALID for a reserved code
+ * @routed_ref: input the device routes to the PLL, as a logical index
+ *   (INTSYNC: SIT9531X_INTSYNC_PIN_ID); SIT9531X_REF_INVALID if none
  * @inner_lol: inner loop loss of lock
  * @ho_freeze: holdover freeze active
  * @ho_valid: holdover memory holds a valid estimate
  * @manual_input: PLL uses its manual input select (pins or
  *   GPIO_INPUT_FUNC_CTRL5..8), which table writes do not change; reported
  *   as MANUAL
+ * @manual_ref: logical input of a manual PLL: the register choice, else the
+ *   input it last tracked; SIT9531X_REF_INVALID if unknown; its receiver
+ *   stays claimed for the PLL
+ * @manual_any: manual PLL whose input the driver cannot tell from the
+ *   registers (select pins or the indirect choice); every receiver stays
+ *   claimed for it
+ * @ho_release_pending: forced holdover not yet released
+ * @ho_kept: forced holdover left set by the driver for an empty table
+ * @live_top: highest-priority listed source with signal at the last poll,
+ *   or SIT9531X_PRIO_SRC_NONE; a change while the PLL tracks no source
+ *   rewrites the table
+ * @reselect_armed: the next poll rewrites the table of a PLL in holdover
+ *   while a listed source has signal; set at probe, on resume, when a PLL
+ *   that tracked a reference is found frozen and when @stall_polls reaches
+ *   SIT9531X_RESELECT_STALL_POLLS doubled @stall_shift times
+ * @tracked: a poll saw the PLL track a reference since its table was last
+ *   latched
+ * @stall_polls: polls that found the PLL frozen with @live_top unchanged
+ *   since its table was last latched; cleared at each latch, when a poll sees
+ *   the PLL track or finds @live_top changed, at probe and on resume
+ * @stall_shift: doublings of the stall count, one per re-select it arms, up
+ *   to SIT9531X_RESELECT_STALL_SHIFT_MAX; cleared when a poll sees the PLL
+ *   track, when @live_top changes, at probe and on resume
+ * @table_pending: priority table partly written or not latched; the PLL
+ *   stays in forced holdover
+ * @table_back: table reported and to be rewritten while @table_pending
+ * @key_pending: debug key of the PLL page not locked again
+ * @prio_srcs: cached priority table, a source code per slot
+ * @prio_last: first slot of each source plus one, 0 if absent
  * @prio_mask: bit per canonical source in the priority table read back
  *   from hardware
+ * @lane_code: code the table last listed each canonical source by; a
+ *   differential pair may be listed by its N-lane code, and a table write
+ *   keeps it
+ * @lane_known: bit per canonical source that has a @lane_code
+ * @cfg_prio: configured priority of each canonical source, listed or not;
+ *   the table is built from it
+ * @cfg_known: bit per canonical source that has a @cfg_prio
+ * @seen_srcs: table last written or read into @cfg_prio; a read-back that
+ *   differs reloads @cfg_prio from hardware
+ * @seen_valid: @seen_srcs holds a table
  */
 struct sit9531x_chan {
 	bool		active;
 	bool		locked;
 	bool		stale;
 	u8		mode;
-	u8		selected_ref;
+	u8		routed_ref;
 	bool		inner_lol;
 	bool		ho_freeze;
 	bool		ho_valid;
 	bool		manual_input;
+	u8		manual_ref;
+	bool		manual_any;
+	bool		ho_release_pending;
+	bool		ho_kept;
+	u8		live_top;
+	bool		reselect_armed;
+	bool		tracked;
+	u16		stall_polls;
+	u8		stall_shift;
+	bool		table_pending;
+	u8		table_back[SIT9531X_PRIO_MAX_SLOTS];
+	bool		key_pending;
+	u8		prio_srcs[SIT9531X_PRIO_MAX_SLOTS];
+	u8		prio_last[SIT9531X_PRIO_NUM_SRC];
 	u16		prio_mask;
+	u8		lane_code[SIT9531X_PRIO_NUM_SRC];
+	u16		lane_known;
+	u8		cfg_prio[SIT9531X_PRIO_NUM_SRC];
+	u16		cfg_known;
+	u8		seen_srcs[SIT9531X_PRIO_MAX_SLOTS];
+	bool		seen_valid;
 };
 
 /*
@@ -162,6 +233,8 @@ struct sit9531x_chan {
  * @xtal_freq: crystal frequency in Hz
  * @kworker: poll worker
  * @work: poll work
+ * @poll_fails: consecutive failed polls, up to SIT9531X_POLL_STRETCH_MAX;
+ *   each doubles the period
  * @clock_id: clock identifier, from the die ID or the I2C bus and address
  * @clock_id_node: entry in the list of the clock ids of the bound parts
  * @reset_gpio: optional reset line, NULL if absent
@@ -189,6 +262,7 @@ struct sit9531x_dev {
 
 	struct kthread_worker		*kworker;
 	struct kthread_delayed_work	work;
+	u8				poll_fails;
 
 	u64			clock_id;
 	struct list_head	clock_id_node;
@@ -203,6 +277,20 @@ int sit9531x_write_u8(struct sit9531x_dev *sitdev, unsigned int reg,
 		      u8 val);
 int sit9531x_read_pll_u8(struct sit9531x_dev *sitdev, u8 pll_idx,
 			 u8 offset, u8 *val);
+int sit9531x_write_pll_u8(struct sit9531x_dev *sitdev, u8 pll_idx,
+			  u8 offset, u8 val);
+int sit9531x_update_pll_u8(struct sit9531x_dev *sitdev, u8 pll_idx,
+			   u8 offset, u8 mask, u8 val);
+
+int sit9531x_input_disable(struct sit9531x_dev *sitdev, u8 index);
+int sit9531x_input_enable(struct sit9531x_dev *sitdev, u8 index);
+
+bool sit9531x_input_prio_present(struct sit9531x_dev *sitdev,
+				 u8 pll_idx, u8 input_idx);
+int sit9531x_input_prio_remove(struct sit9531x_dev *sitdev, u8 pll_idx,
+			       u8 input_idx);
+int sit9531x_input_prio_add(struct sit9531x_dev *sitdev, u8 pll_idx,
+			    u8 input_idx);
 
 static inline u8 sit9531x_pll_page(u8 pll_idx)
 {
@@ -224,6 +312,17 @@ static inline bool sit9531x_input_is_n(u8 index)
 	return index & 1;
 }
 
+static inline u8 sit9531x_input_hw_src(u8 index)
+{
+	if (index == SIT9531X_MAX_INPUTS)
+		return SIT9531X_PRIO_SRC_OCXO;
+	if (index == SIT9531X_INTSYNC_PIN_ID)
+		return SIT9531X_PRIO_SRC_INTSYNC;
+	if (sit9531x_input_is_n(index))
+		return SIT9531X_PRIO_SRC_N_BASE + sit9531x_input_pair(index);
+	return sit9531x_input_pair(index);
+}
+
 static inline u8 sit9531x_hw_src_input(u8 src)
 {
 	if (src < SIT9531X_NUM_INPUT_PAIRS)
@@ -243,6 +342,12 @@ static inline bool sit9531x_prio_src_usable(u8 src)
 	return sit9531x_hw_src_input(src) != SIT9531X_REF_INVALID;
 }
 
+static inline const struct sit9531x_ref *
+sit9531x_ref_state_get(const struct sit9531x_dev *sitdev, u8 index)
+{
+	return &sitdev->ref[index];
+}
+
 static inline const struct sit9531x_out *
 sit9531x_out_state_get(const struct sit9531x_dev *sitdev, u8 index)
 {
@@ -253,6 +358,12 @@ static inline const struct sit9531x_chan *
 sit9531x_chan_state_get(const struct sit9531x_dev *sitdev, u8 pll_idx)
 {
 	return &sitdev->chan[pll_idx];
+}
+
+static inline bool sit9531x_chan_tracking(const struct sit9531x_chan *chan)
+{
+	return chan->locked && !chan->inner_lol && !chan->mode &&
+	       !chan->ho_freeze && !chan->stale;
 }
 
 #endif /* _SIT9531X_CORE_H */

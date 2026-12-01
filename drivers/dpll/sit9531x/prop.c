@@ -24,6 +24,22 @@
 /* Multiples of SIT9531X_OUT_FREQ_STEP_HZ an output runs above 800 MHz */
 static const u8 sit9531x_out_freq_mult[] = { 15, 20, 24, 30, 32, 40, 48 };
 
+/*
+ * An input pin is registered with all four PLLs and takes a state request
+ * on those found on automatic input selection at probe.
+ */
+static u32 sit9531x_prop_input_caps(const struct sit9531x_dev *sitdev)
+{
+	u8 i;
+
+	for (i = 0; i < SIT9531X_NUM_PLLS; i++) {
+		if (!sit9531x_chan_state_get(sitdev, i)->manual_input)
+			return DPLL_PIN_CAPABILITIES_STATE_CAN_CHANGE;
+	}
+
+	return 0;
+}
+
 static void sit9531x_input_pin_label(struct sit9531x_dev *sitdev,
 				     struct sit9531x_pin_props *props, u8 id)
 {
@@ -149,7 +165,7 @@ sit9531x_pin_props_get(struct sit9531x_dev *sitdev,
 		/* INTSYNC destination: a reference the PLL can lock to. */
 		props->dpll_props.type = DPLL_PIN_TYPE_INT_OSCILLATOR;
 		props->dpll_props.capabilities =
-			DPLL_PIN_CAPABILITIES_STATE_CAN_CHANGE;
+			sit9531x_prop_input_caps(sitdev);
 		curr_freq = 0;
 	} else if (sync_out) {
 		/* INTSYNC source: driving it is not a reference selection */
@@ -164,7 +180,7 @@ sit9531x_pin_props_get(struct sit9531x_dev *sitdev,
 	} else if (dir == DPLL_PIN_DIRECTION_INPUT) {
 		props->dpll_props.type = DPLL_PIN_TYPE_EXT;
 		props->dpll_props.capabilities =
-			DPLL_PIN_CAPABILITIES_STATE_CAN_CHANGE;
+			sit9531x_prop_input_caps(sitdev);
 		curr_freq = sitdev->ref[index].freq;
 	} else {
 		props->dpll_props.type = DPLL_PIN_TYPE_EXT;
