@@ -1424,6 +1424,8 @@ struct bpf_insn_aux_data {
 	u32 jump_target:1;
 	/* an unwind_goto of the program that leads to a cleanup pad, see bpf_find_cleanup_pads() */
 	u32 cleanup_pad:1;
+	/* pad code: a cleanup pad of its function reaches the insn, see bpf_find_cleanup_pads() */
+	u32 cleanup_pad_code:1;
 	/* it can read or write the frame of a caller, in a call with a known callee */
 	u32 reads_outer:1;
 	u32 writes_outer:1;
@@ -1713,6 +1715,8 @@ struct bpf_subprog_info {
 	bool arg_refs_differ: 1;
 	/* it has an unwind_goto that leads to a cleanup pad, see bpf_find_cleanup_pads() */
 	bool has_cleanup_pads: 1;
+	/* "mixed": an insn of it is pad code and on the normal path, see bpf_find_cleanup_pads() */
+	bool cleanup_pads_mixed: 1;
 	/* a cancellation enters one of its cleanup pads, see bpf_mark_subprogs_that_unwind() */
 	bool enters_cleanup_pads: 1;
 	/* where it is cancelled or unwinds, callees included: bits by enum bpf_site_kind */
