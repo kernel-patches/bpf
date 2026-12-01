@@ -225,6 +225,7 @@ static inline bool in_sleepable_context(struct bpf_verifier_env *env);
 static bool in_rcu_callback(struct bpf_verifier_env *env);
 static const char *non_sleepable_context_description(struct bpf_verifier_env *env);
 static int check_arena_site(struct bpf_verifier_env *env, const struct bpf_reg_state *reg);
+static int enter_cleanup_pad(struct bpf_verifier_env *env);
 static int check_may_goto_site(struct bpf_verifier_env *env);
 static void stuck_frame_calls(struct bpf_verifier_env *env, int subprog);
 
@@ -12129,6 +12130,13 @@ static int call_func_on_its_own(struct bpf_verifier_env *env, int subprog, int i
 	init_func_state(env, callee, BPF_MAIN_FUNC, 0, subprog);
 	/* the frame that says so is not there when the function is verified */
 	callee->in_rcu_callback_fn = in_rcu_callback(env);
+	/*
+	 * Keep a call out of a cancelled frame apart from the other calls of the function: a
+	 * cleanup pad passes other arguments, such as 0 in R0 where the program threw an object.
+	 */
+	for (i = 0; i <= state->curframe; i++)
+		if (state->frame[i]->cancelled)
+			callee->cancelled = BPF_FRAME_BELOW;
 	for (i = BPF_REG_1; i <= BPF_REG_5; i++)
 		if (live & BIT(i))
 			callee->regs[i] = caller->regs[i];
@@ -12217,14 +12225,22 @@ static int exit_func_on_its_own(struct bpf_verifier_env *env, int exit_idx)
  * @kernel. Record @callee at the site that the call becomes, see check_unwound_arrival(). There is
  * no site if @callee left with unwind_exit and the program has an unwind_goto after the call.
  */
-static int check_unwound_return(struct bpf_verifier_env *env, int call_idx, int callee,
-				bool kernel)
+static int check_unwound_return(struct bpf_verifier_env *env, const struct bpf_func_state *caller,
+				int call_idx, int callee, bool kernel)
 {
-	if (kernel)
-		return bpf_pad_note_callee(env, call_idx, callee, BPF_SITE_CANCEL_CALL);
+	enum bpf_site_kind cancelled = bpf_frame_is_cancelled(caller) ? BPF_SITE_CANCELLED : 0;
+	int err = 0;
+
+	if (kernel) {
+		/* The cancellation can enter the cleanup pad of the call. */
+		if (env->insn_aux_data[call_idx + 1].cleanup_pad)
+			err = bpf_pad_note_callee(env, call_idx, callee, BPF_SITE_CANCEL_ENTRY);
+		return err ?: bpf_pad_note_callee(env, call_idx, callee,
+						  BPF_SITE_CANCEL_CALL | cancelled);
+	}
 	if (bpf_is_unwind_goto(&env->prog->insnsi[call_idx + 1]))
 		return 0;
-	return bpf_pad_note_callee(env, call_idx, callee, BPF_SITE_CALL);
+	return bpf_pad_note_callee(env, call_idx, callee, BPF_SITE_CALL | cancelled);
 }
 
 static void mark_ptr_or_null_regs(struct bpf_verifier_state *vstate, u32 regno, bool is_null);
@@ -12287,7 +12303,7 @@ int bpf_flow_return(struct bpf_verifier_env *env, struct bpf_verifier_state *cal
 		return BPF_EXIT_NEEDS_CALLER;
 	}
 	if (exit->unwound) {
-		err = check_unwound_return(env, call_idx, callee->subprogno,
+		err = check_unwound_return(env, frame, call_idx, callee->subprogno,
 					   bpf_unwound_cancelled(exit->unwound));
 		if (err)
 			return err;
@@ -12553,7 +12569,7 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 
 			if (!(kernel ? sub->did_cancel : sub->did_unwind) || !sub->bail_unwinds)
 				continue;
-			err = check_unwound_return(env, *insn_idx, subprog, kernel);
+			err = check_unwound_return(env, caller, *insn_idx, subprog, kernel);
 			if (err)
 				return err;
 			branch = push_stack(env, *insn_idx + 1, *insn_idx, false);
@@ -13056,7 +13072,8 @@ static int prepare_func_exit(struct bpf_verifier_env *env, int *insn_idx)
 		/* unwind_frame() has already marked a state that it brings here. */
 		bool kernel = bpf_unwound_cancelled(state->unwound);
 
-		err = check_unwound_return(env, callee->callsite, callee->subprogno, kernel);
+		err = check_unwound_return(env, caller, callee->callsite, callee->subprogno,
+					   kernel);
 		if (err)
 			return err;
 		state->unwound = bpf_unwound_mark(kernel, callee->in_callback_fn);
@@ -14119,6 +14136,11 @@ unwound:
 			verbose(env, "tail_call in a subprog would lead to reference leak\n");
 			return -EINVAL;
 		}
+		/* No cleanup pad reaches a tail call, see bpf_find_cleanup_pads(). */
+		if (verifier_bug_if(bpf_frame_is_cancelled(cur_func(env)), env,
+				    "a frame that the kernel unwinds makes a tail call at insn %d",
+				    env->insn_idx))
+			return -EFAULT;
 		if (env->cur_state->curframe) {
 			struct bpf_verifier_state *branch;
 
@@ -16766,7 +16788,9 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 
 	/* bpf_throw() is never called. The frame is cancelled here, see unwind_frame(). */
 	if (meta.func_id == special_kfunc_list[KF_bpf_throw]) {
-		err = check_unwound_value(env, BPF_REG_1, "R1");
+		/* A frame that is cancelled already has its value, so the cookie is dropped. */
+		err = bpf_frame_is_cancelled(cur_func(env)) ? 0 :
+		      check_unwound_value(env, BPF_REG_1, "R1");
 		err = err ?: push_unwind_edge(env, BPF_SITE_THROW);
 		return err ?: PROCESS_BPF_EXIT;
 	}
@@ -20031,13 +20055,21 @@ static int check_cond_jmp_op(struct bpf_verifier_env *env,
 	}
 
 	if (bpf_is_unwind_goto(insn)) {
+		bool kernel = env->cur_state->unwound == BPF_CANCELLED;
+
 		if (!env->cur_state->unwound)
 			return 0;
-		/* what the kernel unwinds does not get here, see check_unwound_arrival() */
-		if (verifier_bug_if(env->cur_state->unwound != BPF_UNWOUND, env,
+		/* After a cancelled callee a state takes unwind_goto only into a cleanup pad. */
+		if (verifier_bug_if(env->cur_state->unwound != BPF_UNWOUND &&
+				    !(kernel && cur_aux(env)->cleanup_pad), env,
 				    "unwind_goto at insn %d is taken for cancel_exit", *insn_idx))
 			return -EFAULT;
 		env->cur_state->unwound = false;
+		if (kernel) {
+			err = enter_cleanup_pad(env);
+			if (err)
+				return err;
+		}
 		*insn_idx += insn->off;
 		return 0;
 	}
@@ -20390,6 +20422,10 @@ static int check_ld_abs(struct bpf_verifier_env *env, struct bpf_insn *insn)
 		verifier_bug(env, "gen_ld_abs is null");
 		return -EFAULT;
 	}
+	/* LD_ABS returns when it fails, so no cleanup pad reaches it: bpf_find_cleanup_pads(). */
+	if (verifier_bug_if(bpf_frame_is_cancelled(cur_func(env)), env,
+			    "a frame that the kernel unwinds has LD_ABS at insn %d", env->insn_idx))
+		return -EFAULT;
 
 	/* check whether implicit source operand (register R6) is readable */
 	err = check_reg_arg(env, ctx_reg, SRC_OP);
@@ -21447,6 +21483,8 @@ static int check_arena_sp_insn(struct bpf_verifier_env *env, struct bpf_insn *in
 	return err ?: save_aux_ptr_type(env, PTR_TO_ARENA, false);
 }
 
+static int leave_cancelled_frame(struct bpf_verifier_env *env, const struct bpf_insn *insn);
+
 static int do_check_insn(struct bpf_verifier_env *env, bool *do_print_state)
 {
 	int err, i;
@@ -21552,6 +21590,8 @@ static int do_check_insn(struct bpf_verifier_env *env, bool *do_print_state)
 				env->insn_idx += insn->imm + 1;
 			return INSN_IDX_UPDATED;
 		} else if (opcode == BPF_EXIT) {
+			if (bpf_frame_is_cancelled(cur_func(env)))
+				return leave_cancelled_frame(env, insn);
 			if (bpf_is_unwind_exit(insn) && env->has_throw) {
 				err = check_unwound_value(env, BPF_REG_0, "R0");
 				if (err)
@@ -22010,16 +22050,19 @@ int bpf_flow_start_leftover(struct bpf_verifier_env *env)
 	return enter_callback(env, false, NULL);
 }
 
+static enum bpf_pad_conflict frame_cannot_unwind(struct bpf_verifier_env *env,
+						 const struct bpf_verifier_state *st);
+
 /*
- * @st came back from a call unwound and is at the insn behind the call. It does not go on there:
- * the frame is unwound in turn, at the call, see check_unwound_arrival(). What the kernel unwound
- * always, whatever the insn is. What left with unwind_exit of the program unless the program has
- * unwind_goto there, which is a jump for it.
+ * @st is at the insn after a call whose callee did not return. Does its frame leave in turn, at
+ * the call, see check_unwound_arrival()? If the callee left with unwind_exit, the state takes the
+ * program's unwind_goto when there is one. If the callee was cancelled, the state takes an
+ * unwind_goto only into a cleanup pad, in a frame that can be cancelled, see enter_cleanup_pad().
  */
-static bool unwound_in_turn(const struct bpf_verifier_env *env, const struct bpf_verifier_state *st)
+static bool unwound_in_turn(struct bpf_verifier_env *env, const struct bpf_verifier_state *st)
 {
 	if (st->unwound == BPF_CANCELLED)
-		return true;
+		return !env->insn_aux_data[env->insn_idx].cleanup_pad || frame_cannot_unwind(env, st);
 	return st->unwound == BPF_UNWOUND && !bpf_is_unwind_goto(&env->prog->insnsi[env->insn_idx]);
 }
 
@@ -22325,6 +22368,20 @@ static int check_arena_site(struct bpf_verifier_env *env, const struct bpf_reg_s
 		return 0;
 	}
 	sub->soft_unwinds = true;
+	/*
+	 * The states of a frame that is cancelled already have a record and a landing pad of their
+	 * own here, and each of them records. A missing landing pad is an error only if the program
+	 * keeps the entry that the frame came through, which bpf_pads_settle() knows.
+	 */
+	if (bpf_frame_is_cancelled(frame)) {
+		plan = bpf_pad_visit(env, st, env->insn_idx, BPF_SITE_FAULT | BPF_SITE_CANCELLED);
+		if (IS_ERR(plan))
+			return PTR_ERR(plan);
+		if (plan->conflict || frame->fault_edge)
+			return 0;
+		frame->fault_edge = true;
+		return push_unwind_edge(env, BPF_SITE_FAULT);
+	}
 	visits = frame_holds_resources(st) || aux->fault_full || bpf_pad_plan(aux, BPF_SITE_FAULT);
 	if (!visits) {
 		aux->fault_empty = true;
@@ -22456,6 +22513,7 @@ static bool site_is_certain(struct bpf_verifier_env *env, const struct bpf_pad_p
 				return true;
 		return false;
 	case BPF_SITE_CANCEL_CALL:
+	case BPF_SITE_CANCEL_ENTRY:
 		bpf_pad_for_each_callee(plan, s)
 			if (env->subprog_info[s].cancels_for_sure)
 				return true;
@@ -22485,16 +22543,22 @@ static int unwind_frame(struct bpf_verifier_env *env, struct bpf_verifier_state 
 	struct bpf_subprog_info *sub = &env->subprog_info[frame->subprogno];
 	struct bpf_verifier_state *cur = env->cur_state;
 	int cur_idx = env->insn_idx, err = 0;
-	bool kernel = bpf_site_is_cancel(kind), passes_on, late;
 	struct bpf_pad_plan *plan = NULL;
-	bool print_state, certain = true, stuck;
+	bool kernel, cancelled, passes_on, late;
+	bool print_state, certain, stuck;
 	enum bpf_pad_conflict conflict;
 	u32 cnt;
 
 	env->cur_state = st;
 	env->insn_idx = insn_idx;
+	/* A frame that is cancelled already has a record of its own at every kind of site. */
+	if (bpf_frame_is_cancelled(frame) && kind != BPF_SITE_REMAINDER)
+		kind |= BPF_SITE_CANCELLED;
+	cancelled = bpf_site_is_cancelled(kind);
+	kernel = bpf_site_is_cancel(kind);
+	certain = !cancelled;
 	passes_on = bpf_pad_passes_on(env, frame->subprogno, kind);
-	if (kind != BPF_SITE_FAULT) {
+	if (bpf_site_base(kind) != BPF_SITE_FAULT) {
 		/* Keep the suspects for an error that only bpf_pads_settle() raises. */
 		env->insn_aux_data[insn_idx].suspect_loops |= st->suspect_loops;
 		plan = bpf_pad_visit(env, st, insn_idx, kind);
@@ -22502,6 +22566,11 @@ static int unwind_frame(struct bpf_verifier_env *env, struct bpf_verifier_state 
 		if (err)
 			goto out;
 		conflict = frame_cannot_unwind(env, st);
+		/*
+		 * The frame entered a cleanup pad before its function turned out to be one that
+		 * cannot be cancelled. The pass is repeated and enters no cleanup pad in it.
+		 */
+		env->faults_late |= conflict && cancelled;
 		/*
 		 * The frame cannot be cancelled. If the site can be skipped, that replaces any
 		 * other reason: no landing pad runs in this frame, see bpf_pads_settle().
@@ -22521,6 +22590,10 @@ static int unwind_frame(struct bpf_verifier_env *env, struct bpf_verifier_state 
 		 * and a call above them either, but in a subprog that cannot unwind, and whether
 		 * it is one may be found later in the pass. Then this error was none, see
 		 * do_check_all().
+		 * It is an error also where a landing pad of the program that the kernel entered
+		 * has a part in it: what came back to the call left a frame below through such
+		 * a pad, or the state got here out of one, in a function that the pad calls.
+		 * The kernel enters the pad or the program is rejected.
 		 */
 		if (plan->conflict && certain && (bpf_pad_must_unwind(env, plan) || !stuck)) {
 			bpf_pad_log(env, insn_idx, plan);
@@ -22533,8 +22606,9 @@ static int unwind_frame(struct bpf_verifier_env *env, struct bpf_verifier_state 
 		 * The frame of the call cannot be cancelled, and its callees were cancelled only at
 		 * sites that can be skipped. Mark them 'stuck', which stuck_frame_calls() missed.
 		 */
-		if (stuck && bpf_site_is_call(kind) && !bpf_pad_must_unwind(env, plan))
+		if (stuck && !cancelled && bpf_site_is_call(kind) && !bpf_pad_must_unwind(env, plan))
 			err = bpf_pad_skip_faults(env, plan, insn_idx);
+		/* @st ends here. If that is an error, bpf_pads_settle() raises it. */
 		if (plan->conflict)
 			goto out;
 	}
@@ -22543,7 +22617,11 @@ static int unwind_frame(struct bpf_verifier_env *env, struct bpf_verifier_state 
 	err = release_frame_resources(env, bpf_pad_plan(&env->insn_aux_data[insn_idx], kind));
 	if (err)
 		goto out;
-	if (passes_on) {
+	if (cancelled && env->has_throw) {
+		/* The pad loads the value that the entry stored, see bpf_pad_enter(). */
+		mark_reg_unknown(env, frame->regs, BPF_REG_0);
+		bpf_equations_forget_xreg(env, st, bpf_xreg(st->curframe, BPF_REG_0));
+	} else if (passes_on) {
 		/* R0 stays as the callee left it, unless a release invalidated it. */
 	} else if (!bpf_site_has_value(env, frame->subprogno, kind)) {
 		bpf_mark_reg_known_scalar(&frame->regs[BPF_REG_0], bpf_cancelled_retval(env));
@@ -22641,6 +22719,106 @@ static int check_unwound_arrival(struct bpf_verifier_env *env)
 			    kernel ? BPF_SITE_CANCEL_CALL : BPF_SITE_CALL);
 }
 
+/*
+ * The kernel unwound what the call before this insn called, and the program has unwind_goto here
+ * whose landing pad ONLY RESUMES, see bpf_find_cleanup_pads(): it runs what the program wants done
+ * when a frame is left, a destructor of C++ or Rust, and cannot end the unwinding. So it is not
+ * passed by. cancel_goto behind the call goes to the ENTRY that the verifier emits, and from there
+ * to the pad.
+ *
+ *	call foo			call foo
+ *	unwind_goto pad			unwind_goto pad
+ *	...				cancel_goto entry
+ * pad:	r6 = r0				...
+ *	call dtor		   pad:	r6 = r0
+ *	r0 = r6				call dtor
+ *	unwind_exit			r0 = r6
+ *					gotol rest
+ *					...
+ *				 entry: ax = K
+ *					if ax != 0 goto +1
+ *					K = 1
+ *					r0 = 0
+ *					gotol pad
+ *				  rest:	ax = K
+ *					if ax == 0 goto +3
+ *					r0 = V
+ *					r2 = 0
+ *					cancel_exit
+ *					unwind_exit
+ *
+ * The current frame is FORCED from here on, and never anything else again:
+ *   - The pad is verified once more, with what the frame holds when the kernel unwinds the callee,
+ *     and with 0 in R0. An error on that way is an error of the program like any other.
+ *   - A forced state and one of the normal path are never joined: the mark is in the join key.
+ *   - No insn that returns to the caller can be reached from the pad, so the only ways out are
+ *     unwind_exit of the program and the sites of the frame, see leave_cancelled_frame() and
+ *     unwind_frame(). Both leave with cancel_exit and the value of the kernel. The program cannot
+ *     go on, and it cannot change what it ends with.
+ *   - What unwinds in the pad itself does not change that either. unwind_exit of a callee is
+ *     taken where the program has unwind_goto for it, and the kernel that unwinds a callee
+ *     enters the landing pad of that call as it did this one: K is set, and it stays set.
+ *
+ * At run time K says the same as the mark: a hidden word of the frame that is 0 from the entry of
+ * the function on and that only the entry of a pad sets, see bpf_pad_entry_insns().
+ *
+ * Returns PROCESS_BPF_EXIT if the state ends.
+ */
+static int enter_cleanup_pad(struct bpf_verifier_env *env)
+{
+	struct bpf_verifier_state *st = env->cur_state;
+	struct bpf_func_state *frame = cur_func(env);
+	struct bpf_subprog_info *sub = &env->subprog_info[frame->subprogno];
+	int call_idx = env->insn_idx - 1;
+	struct bpf_pad_plan *plan;
+
+	plan = bpf_pad_enter(env, st, call_idx);
+	if (IS_ERR(plan))
+		return PTR_ERR(plan);
+	/* an error that bpf_pads_settle() raises, as for a site that is not certain */
+	if (plan->conflict)
+		return PROCESS_BPF_EXIT;
+	/*
+	 * The frame is going to leave with cancel_exit. Record for its callers what unwind_frame()
+	 * records, from what is known of the callee: where the frame leaves adds nothing to it.
+	 */
+	if (sub->bail_unwinds && !frame_is_top(st)) {
+		sub->must_cancel |= bpf_pad_must_unwind(env, plan);
+		sub->cancels_for_sure |= site_is_certain(env, plan, call_idx);
+	}
+	/* Logged at level 1, so that the log of an error says that this path is a cancellation. */
+	if (env->log.level & BPF_LOG_LEVEL)
+		verbose(env, "from %d to the landing pad at %d of func#%d: the kernel unwinds\n",
+			call_idx, env->insn_idx + 1 + env->prog->insnsi[env->insn_idx].off,
+			frame->subprogno);
+	frame->cancelled |= BPF_FRAME_CANCELLED;
+	/* A copy that left the frame at an access to arena before no longer stands for it. */
+	frame->fault_edge = false;
+	bpf_diag_mod_begin(env, &frame->regs[BPF_REG_0], NULL, BPF_DIAG_MOD_WRITE);
+	bpf_mark_reg_known_scalar(&frame->regs[BPF_REG_0], 0);
+	bpf_diag_mod_end(env);
+	bpf_equations_forget_xreg(env, st, bpf_xreg(st->curframe, BPF_REG_0));
+	return 0;
+}
+
+/*
+ * A cancelled frame, see enter_cleanup_pad(), gets to the unwind_exit of its cleanup pad. The insn
+ * is a site, BPF_SITE_REMAINDER: a generated pad releases what the frame still holds and leaves
+ * with cancel_exit and the value of the cancellation. The insn becomes a jump to code that tests
+ * the "cancelled" word first, because a frame that the program unwinds gets to the same insn. If
+ * the verifier cannot generate the pad, the program is rejected, see bpf_pads_settle().
+ */
+static int leave_cancelled_frame(struct bpf_verifier_env *env, const struct bpf_insn *insn)
+{
+	int err;
+
+	if (verifier_bug_if(!bpf_is_unwind_exit(insn), env,
+			    "a frame that the kernel unwinds returns at insn %d", env->insn_idx))
+		return -EFAULT;
+	err = unwind_frame(env, env->cur_state, env->insn_idx, BPF_SITE_REMAINDER);
+	return err ?: PROCESS_BPF_EXIT;
+}
+
 /* Deliver the states that the insn pushed: to their next insn, or out of their frame at a site. */
 static int flow_drain(struct bpf_verifier_env *env)
 {
@@ -22673,8 +22851,11 @@ static int check_recursion_guard(struct bpf_verifier_env *env)
 
 	if (!sub->recursive || env->insn_idx != sub->start)
 		return 0;
-	/* It got here by a jump, which goes past the check: at its entry a frame holds nothing. */
-	if (frame_holds_resources(env->cur_state))
+	/*
+	 * A frame that holds something or is cancelled is not at its entry. It got here by a jump
+	 * to the first insn, which does not run the check.
+	 */
+	if (frame_holds_resources(env->cur_state) || bpf_frame_is_cancelled(cur_func(env)))
 		return 0;
 	return push_unwind_edge(env, BPF_SITE_RECURSION);
 }

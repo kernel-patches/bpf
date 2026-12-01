@@ -470,6 +470,13 @@ enum bpf_site_kind {
 	/* a call whose callee was cancelled, with or without an unwind_goto of the program */
 	BPF_SITE_CANCEL_CALL,
 	/*
+	 * Such a call whose unwind_goto leads to a cleanup pad. The frame does not leave: its
+	 * cancel_goto leads to the entry of the cleanup pad, see enter_cleanup_pad().
+	 */
+	BPF_SITE_CANCEL_ENTRY,
+	/* an unwind_exit of the program in a cancelled frame: the remainder replaces it */
+	BPF_SITE_REMAINDER,
+	/*
 	 * A flag on top of a kind: the frame that reaches the site is cancelled already. Such
 	 * frames have a plan and a landing pad of their own at the site.
 	 */
@@ -481,15 +488,17 @@ static inline enum bpf_site_kind bpf_site_base(enum bpf_site_kind kind)
 	return kind & ~BPF_SITE_CANCELLED;
 }
 
+/* The frame that reaches the site is cancelled already */
 static inline bool bpf_site_is_cancelled(enum bpf_site_kind kind)
 {
-	return kind & BPF_SITE_CANCELLED;
+	return (kind & BPF_SITE_CANCELLED) || kind == BPF_SITE_REMAINDER;
 }
 
 /* The site is a call whose callee did not return: it left with unwind_exit or was cancelled */
 static inline bool bpf_site_is_call(enum bpf_site_kind kind)
 {
-	return bpf_site_base(kind) == BPF_SITE_CALL || bpf_site_base(kind) == BPF_SITE_CANCEL_CALL;
+	return bpf_site_base(kind) == BPF_SITE_CALL || bpf_site_base(kind) == BPF_SITE_CANCEL_CALL ||
+	       kind == BPF_SITE_CANCEL_ENTRY;
 }
 
 /*
@@ -807,6 +816,7 @@ struct bpf_func_state {
 	bool in_rcu_callback_fn;
 	/* parent_id of the args that are gone when this frame returns */
 	u32 frame_id;
+	u32 cancelled;	/* the marks BPF_FRAME_CANCELLED and BPF_FRAME_BELOW */
 	/*
 	 * Bit f: the frame, or a subprog that returned to it, released a lock or irq flags of
 	 * frame f. If the frame returns, a store after its call clears the hidden slot. If not,
@@ -902,6 +912,22 @@ struct bpf_equations {
 	bool needs_refine;	/* widened: the equations are not applied, see bpf_flow_next() */
 	u32 clean_sym_cnt;	/* after the last bpf_equations_clean() */
 };
+
+/* The marks in 'cancelled' of struct bpf_func_state */
+enum {
+	/* The frame is cancelled and runs a cleanup pad, see enter_cleanup_pad(). Never cleared. */
+	BPF_FRAME_CANCELLED = 1,
+	/*
+	 * The first frame of a function that is verified separately, for a call out of a frame
+	 * that has a mark. It only keeps the function apart from its other calls.
+	 */
+	BPF_FRAME_BELOW = 2,
+};
+
+static inline bool bpf_frame_is_cancelled(const struct bpf_func_state *frame)
+{
+	return frame->cancelled & BPF_FRAME_CANCELLED;
+}
 
 /* 'unwound' of struct bpf_verifier_state: how the callee left when it did not return */
 enum {
@@ -1666,10 +1692,19 @@ struct bpf_subprog_info {
 	/* scratch of bpf_pads_note_causes(): its insns are searched for causes of the error */
 	bool below_conflict: 1;
 	/*
+	 * scratch of bpf_pads_note_causes(): a cancelled frame of it got no landing pad because
+	 * of a reference, see ask_below_cleanup_pads()
+	 */
+	bool cleanup_pad_ref_conflict: 1;
+	/*
 	 * In this pass the verifier merged states in a callee of it that differ in which
 	 * references the arguments of the call had, see bpf_pad_states_meet()
 	 */
 	bool arg_refs_differ: 1;
+	/* it has an unwind_goto that leads to a cleanup pad, see bpf_find_cleanup_pads() */
+	bool has_cleanup_pads: 1;
+	/* a cancellation enters one of its cleanup pads, see bpf_mark_subprogs_that_unwind() */
+	bool enters_cleanup_pads: 1;
 	/* where it is cancelled or unwinds, callees included: bits by enum bpf_site_kind */
 	u16 left_at;
 	/* in this pass it cannot have hidden slots for these groups, bits by enum bpf_pad_group */
@@ -1688,6 +1723,8 @@ struct bpf_subprog_info {
 	u8 owns_args;
 	/* its hidden slots and words take that many words of 8 bytes below its stack */
 	u8 hidden_words;
+	/* take_value_word() found no room for the value word, in this bpf_pads_settle() */
+	bool no_value_word: 1;
 	/* stack_depth includes the hidden words, see bpf_stack_take_hidden_words() */
 	bool hidden_in_depth: 1;
 	u8 code_stack_args;
@@ -2525,6 +2562,8 @@ size_t bpf_pad_plans_free(struct bpf_insn_aux_data *aux);
 void bpf_pads_new_round(struct bpf_verifier_env *env);
 void bpf_pads_move(struct bpf_verifier_env *env, struct bpf_pads_moved *moved, bool save);
 size_t bpf_pads_free_moved(struct bpf_pads_moved *moved, u32 cnt);
+struct bpf_pad_plan *bpf_pad_enter(struct bpf_verifier_env *env,
+				   const struct bpf_verifier_state *st, int call_idx);
 struct bpf_pad_plan *bpf_pad_visit(struct bpf_verifier_env *env,
 				   const struct bpf_verifier_state *st, int insn_idx,
 				   enum bpf_site_kind kind);
