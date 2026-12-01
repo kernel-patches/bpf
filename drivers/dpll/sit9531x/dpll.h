@@ -23,12 +23,14 @@ struct sit9531x_dpll_pin {
 	struct list_head		list;
 	struct sit9531x_dpll		*dpll;
 	struct dpll_pin			*dpll_pin;
+	const struct dpll_pin_ops	*ops;	/* as registered */
 	dpll_tracker			tracker;
 	struct fwnode_handle		*fwnode;
 	char				label[8];	/* "IN0", "OUT3" */
 	enum dpll_pin_direction		dir;
 	u8				id;		/* hardware index */
 	enum dpll_pin_state		pin_state;
+	enum dpll_pin_operstate		operstate;
 	bool				seen;	/* baseline taken by the poll */
 };
 
