@@ -130,8 +130,8 @@ struct sit9531x_out {
  * @active: PLL reached its active state; an unused PLL never does and its
  *   loss-of-lock bit stays clear
  * @locked: PLL is active and its outer loop reports lock
- * @stale: last state read failed; the fields hold the previous sample and
- *   are not reported
+ * @stale: last state read failed; the fields hold an earlier sample, or
+ *   part of a new one, and are not reported
  * @mode: 0 = sync (outer loop enabled), 1 = free-run
  * @routed_ref: input the device routes to the PLL, as a logical index
  *   (INTSYNC: SIT9531X_INTSYNC_PIN_ID); SIT9531X_REF_INVALID if none
@@ -287,6 +287,10 @@ int sit9531x_input_enable(struct sit9531x_dev *sitdev, u8 index);
 
 bool sit9531x_input_prio_present(struct sit9531x_dev *sitdev,
 				 u8 pll_idx, u8 input_idx);
+int sit9531x_input_prio_set(struct sit9531x_dev *sitdev, u8 pll_idx,
+			    u8 input_idx, u8 prio);
+int sit9531x_input_prio_get(struct sit9531x_dev *sitdev, u8 pll_idx,
+			    u8 input_idx, u8 *prio);
 int sit9531x_input_prio_remove(struct sit9531x_dev *sitdev, u8 pll_idx,
 			       u8 input_idx);
 int sit9531x_input_prio_add(struct sit9531x_dev *sitdev, u8 pll_idx,

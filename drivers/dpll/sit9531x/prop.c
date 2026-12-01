@@ -25,8 +25,8 @@
 static const u8 sit9531x_out_freq_mult[] = { 15, 20, 24, 30, 32, 40, 48 };
 
 /*
- * An input pin is registered with all four PLLs and takes a state request
- * on those found on automatic input selection at probe.
+ * An input pin is registered with all four PLLs and takes a state or
+ * priority request on those found on automatic input selection at probe.
  */
 static u32 sit9531x_prop_input_caps(const struct sit9531x_dev *sitdev)
 {
@@ -34,7 +34,8 @@ static u32 sit9531x_prop_input_caps(const struct sit9531x_dev *sitdev)
 
 	for (i = 0; i < SIT9531X_NUM_PLLS; i++) {
 		if (!sit9531x_chan_state_get(sitdev, i)->manual_input)
-			return DPLL_PIN_CAPABILITIES_STATE_CAN_CHANGE;
+			return DPLL_PIN_CAPABILITIES_PRIORITY_CAN_CHANGE |
+			       DPLL_PIN_CAPABILITIES_STATE_CAN_CHANGE;
 	}
 
 	return 0;
