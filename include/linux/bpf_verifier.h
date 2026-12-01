@@ -626,6 +626,9 @@ struct bpf_pad_plan {
 	bool visited;
 	bool used;			/* the program keeps the site, see bpf_pads_mark_used() */
 	bool failed;			/* a state made the conflict an error of the pass */
+	/* for bpf_pad_log(): a state came from a cancelled frame or below one, and one did not */
+	bool from_cleanup_pad;
+	bool from_normal;
 	/*
 	 * How many sections of each class the frame has entered since its call. Less than 0: it
 	 * has left that many sections of its callers, and the pad enters them again.
@@ -642,6 +645,8 @@ struct bpf_pad_plan {
 	/* enum bpf_pad_conflict: no location has a pointer. No error if a hidden slot has it. */
 	u8 no_place;
 	u8 no_irq_place;		/* the same for irq flags in the stack of a caller */
+	/* the groups that it asked hidden slots for, bits by enum bpf_pad_group: settle_slots() */
+	u8 asked_slots;
 	u8 nr_ents;
 	bool ordered;			/* see order_ents() */
 	struct bpf_pad_ent *ents;	/* oldest first. The pad releases the last one first. */
@@ -1578,6 +1583,11 @@ struct bpf_subprog_info {
 	 */
 	s16 value_off;
 	/*
+	 * The "cancelled" word of a function in which a cancellation enters a cleanup pad: 0 from
+	 * the first insn of the function on, 1 once the frame is cancelled.
+	 */
+	s16 cancelled_off;
+	/*
 	 * The pending word: an argument waits there over the call of a subprog, the address of irq
 	 * flags that the subprog saves or a pointer that it releases, see bpf_pad_note_return()
 	 */
@@ -1709,6 +1719,11 @@ struct bpf_subprog_info {
 	u16 left_at;
 	/* in this pass it cannot have hidden slots for these groups, bits by enum bpf_pad_group */
 	u8 no_slots: 4;
+	/*
+	 * Of those, the groups that it lost because a state in a cleanup pad for a cancellation
+	 * released something of a caller. For the log, see bpf_pad_log().
+	 */
+	u8 no_slots_cleanup_pad: 4;
 	/* the groups that it has hidden slots for. Each bpf_pads_settle() decides again. */
 	u8 slots: 4;
 	/*

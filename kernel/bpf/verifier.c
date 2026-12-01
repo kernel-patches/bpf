@@ -22586,14 +22586,9 @@ static int unwind_frame(struct bpf_verifier_env *env, struct bpf_verifier_state 
 		stuck = plan->conflict == BPF_CONFLICT_CANNOT_UNWIND ||
 			plan->conflict == BPF_CONFLICT_NO_EXIT;
 		/*
-		 * There is no other way out. Not for may_goto of the program, an access to arena
-		 * and a call above them either, but in a subprog that cannot unwind, and whether
-		 * it is one may be found later in the pass. Then this error was none, see
-		 * do_check_all().
-		 * It is an error also where a landing pad of the program that the kernel entered
-		 * has a part in it: what came back to the call left a frame below through such
-		 * a pad, or the state got here out of one, in a function that the pad calls.
-		 * The kernel enters the pad or the program is rejected.
+		 * A missing landing pad is an error, unless the frame cannot be cancelled and the
+		 * site can be skipped. If the function turns out later in the pass to be one that
+		 * cannot be cancelled, do_check_all() drops the error.
 		 */
 		if (plan->conflict && certain && (bpf_pad_must_unwind(env, plan) || !stuck)) {
 			bpf_pad_log(env, insn_idx, plan);
