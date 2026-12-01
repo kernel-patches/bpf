@@ -4497,9 +4497,18 @@ static int adap_init0_config(struct adapter *adapter, int reset)
 
 	ret = request_firmware(&cf, fw_config_file, adapter->pdev_dev);
 	if (ret < 0) {
+		int cfg_addr = t4_flash_cfg_addr(adapter);
+
+		if (cfg_addr < 0) {
+			ret = cfg_addr;
+			dev_warn(adapter->pdev_dev,
+				 "no room in flash for a configuration file, error %d\n",
+				 -ret);
+			goto bye;
+		}
 		config_name = "On FLASH";
 		mtype = FW_MEMTYPE_CF_FLASH;
-		maddr = t4_flash_cfg_addr(adapter);
+		maddr = cfg_addr;
 	} else {
 		u32 params[7], val[7];
 
@@ -6198,23 +6207,6 @@ static void free_some_resources(struct adapter *adapter)
 #define VLAN_FEAT (NETIF_F_SG | NETIF_F_IP_CSUM | TSO_FLAGS | \
 		   NETIF_F_GRO | NETIF_F_IPV6_CSUM | NETIF_F_HIGHDMA)
 #define SEGMENT_SIZE 128
-
-static int t4_get_chip_type(struct adapter *adap, int ver)
-{
-	u32 pl_rev = REV_G(t4_read_reg(adap, PL_REV_A));
-
-	switch (ver) {
-	case CHELSIO_T4:
-		return CHELSIO_CHIP_CODE(CHELSIO_T4, pl_rev);
-	case CHELSIO_T5:
-		return CHELSIO_CHIP_CODE(CHELSIO_T5, pl_rev);
-	case CHELSIO_T6:
-		return CHELSIO_CHIP_CODE(CHELSIO_T6, pl_rev);
-	default:
-		break;
-	}
-	return -EINVAL;
-}
 
 #ifdef CONFIG_PCI_IOV
 static void cxgb4_mgmt_setup(struct net_device *dev)

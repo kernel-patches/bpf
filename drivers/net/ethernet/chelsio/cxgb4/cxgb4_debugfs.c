@@ -1081,7 +1081,7 @@ static const struct seq_operations devlog_seq_ops = {
 static int devlog_open(struct inode *inode, struct file *file)
 {
 	struct adapter *adap = inode->i_private;
-	struct devlog_params *dparams = &adap->params.devlog;
+	struct devlog_params *dparams = &adap->params.devlogs;
 	struct devlog_info *dinfo;
 	unsigned int index;
 	u32 fseqno;
@@ -2663,7 +2663,7 @@ static int sge_qinfo_show(struct seq_file *seq, void *v)
 	struct sge *s = &adap->sge;
 
 	eth_entries = DIV_ROUND_UP(adap->sge.ethqsets, 4);
-	ctrl_entries = DIV_ROUND_UP(MAX_CTRL_QUEUES, 4);
+	ctrl_entries = DIV_ROUND_UP(cxgb4_num_ctrlq(adap), 4);
 
 	if (r)
 		seq_putc(seq, '\n');
@@ -3104,7 +3104,7 @@ skip_uld:
 	if (r < ctrl_entries) {
 		const struct sge_ctrl_txq *tx = &s->ctrlq[r * 4];
 
-		n = min(4, adap->params.nports - 4 * r);
+		n = min_t(int, 4, cxgb4_num_ctrlq(adap) - 4 * r);
 
 		S("QType:", "Control");
 		T("TxQ ID:", q.cntxt_id);
@@ -3203,7 +3203,7 @@ static int sge_queue_entries(struct adapter *adap)
 lld_only:
 	return DIV_ROUND_UP(adap->sge.ethqsets, 4) + mirror_rxq_entries +
 	       eohw_entries + eosw_entries + tot_uld_entries +
-	       DIV_ROUND_UP(MAX_CTRL_QUEUES, 4) + 1;
+	       DIV_ROUND_UP(cxgb4_num_ctrlq(adap), 4) + 1;
 }
 
 static void *sge_queue_start(struct seq_file *seq, loff_t *pos)
