@@ -223,7 +223,7 @@
 #include <asm/sections.h>
 #include <asm/sysreg.h>
 
-static inline u64 __pure read_tcr(void)
+static inline u64 __pure notrace read_tcr(void)
 {
 	u64  tcr;
 

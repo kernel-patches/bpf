@@ -7,7 +7,7 @@
 
 #ifndef __ASSEMBLER__
 
-static inline void cpu_relax(void)
+static inline void notrace cpu_relax(void)
 {
 	asm volatile("yield" ::: "memory");
 }
