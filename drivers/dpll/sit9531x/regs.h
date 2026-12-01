@@ -23,6 +23,7 @@
 #define SIT9531X_PAGE_OUTSYS0		0x03
 #define SIT9531X_PAGE_OUTSYS1		0x04
 #define SIT9531X_PAGE_PLLA			0x0A
+#define SIT9531X_PAGE_PLLA_EXT		0x1A
 
 /* Reg 0x03 holds an unrelated revision byte, not part of the variant ID */
 #define SIT9531X_REG_VARIANT_ID		SIT9531X_REG(0x00, 0x02)
@@ -45,6 +46,10 @@
 /* PLL holdover freeze status */
 #define SIT9531X_REG_HO_FREEZE_STATUS	SIT9531X_REG(0x00, 0x0A)
 #define SIT9531X_REG_HO_FREEZE_NOTIF	SIT9531X_REG(0x00, 0x0B)
+
+/* INTSYNC (inter-PLL synchronization) global enable */
+#define SIT9531X_REG_INTSYNC_GLOBAL		SIT9531X_REG(0x00, 0x40)
+#define SIT9531X_INTSYNC_EN_BIT		6
 
 /*
  * Priority table: six registers per PLL from 0x16 + 6 * PLL, holding slots
@@ -246,6 +251,9 @@
 
 #define SIT9531X_PLL_REG_ACTIVE		0x02
 #define SIT9531X_PLL_ACTIVE_BIT		BIT(0)  /* PLL reached active state */
+
+/* PLL EXT page INTSYNC configuration registers */
+#define SIT9531X_PLL_EXT_PAGE(_idx)	(SIT9531X_PAGE_PLLA_EXT + (_idx))
 
 #define SIT9531X_PLL_STATUS_OUTER_DIS	BIT(5)
 

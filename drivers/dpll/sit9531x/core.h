@@ -168,6 +168,8 @@ struct sit9531x_out {
  * @locked: PLL is active and its outer loop reports lock
  * @stale: last state read failed; the fields hold an earlier sample, or
  *   part of a new one, and are not reported
+ * @intsync_dropped: driver turned INTSYNC off after this sample; a lock to
+ *   INTSYNC in it is not trusted
  * @mode: 0 = sync (outer loop enabled), 1 = free-run
  * @routed_ref: input the device routes to the PLL, as a logical index
  *   (INTSYNC: SIT9531X_INTSYNC_PIN_ID); SIT9531X_REF_INVALID if none
@@ -228,6 +230,7 @@ struct sit9531x_chan {
 	bool		active;
 	bool		locked;
 	bool		stale;
+	bool		intsync_dropped;
 	u8		mode;
 	u8		routed_ref;
 	bool		inner_lol;
@@ -284,12 +287,22 @@ struct sit9531x_chan {
  * @clock_id_node: entry in the list of the clock ids of the bound parts
  * @reset_gpio: optional reset line, NULL if absent
  * @irq: optional INTRB IRQ, 0 if not wired
+ * @intsync_src: PLL sourcing INTSYNC, or -1
+ * @intsync_partial: @intsync_src holds part of the source pattern, or the whole
+ *   pattern under a clear global enable; not reported as the source. A
+ *   readback keeps it over a scan that finds the whole pattern enabled on the
+ *   same PLL, as the page reads the same whether the pattern was latched or not
+ * @intsync_conflict: more than one PLL page holds the source pattern
+ * @intsync_foreign: global enable set with no page holding the pattern
+ * @intsync_stale: @intsync_src must be read back before use
+ * @intsync_ntf_pending: the poll must send a source pin notification
  * @irq_ack_fails: consecutive failed INTRB acknowledgements
  * @fvco_band_warned: bit per PLL warned for Fref * DIVN outside its VCO
  *   band; written under @multiop_lock
  * @loops_open: output loops not yet re-locked
  * @bank_pending: output divider bank update still to be issued
  * @outsys_key_pending: output-system debug key not closed
+ * @intsync_key_pending: bit per PLL whose EXT page debug key is not closed
  * @flush_ctrl_pending: @flush_ctrl still to be written back
  * @flush_ctrl: trigger register value to restore
  * @flush_arm_pending: bit per PLL whose flush enable is still to be restored
@@ -325,9 +338,17 @@ struct sit9531x_dev {
 	struct gpio_desc	*reset_gpio;
 	int			irq;
 
+	s8			intsync_src;
+	bool			intsync_partial;
+	bool			intsync_conflict;
+	bool			intsync_foreign;
+	bool			intsync_stale;
+	bool			intsync_ntf_pending;
+
 	bool			loops_open;
 	bool			bank_pending;
 	bool			outsys_key_pending;
+	u8			intsync_key_pending;
 	bool			flush_ctrl_pending;
 	u8			flush_ctrl;
 	u8			flush_arm_pending;
@@ -373,6 +394,24 @@ int sit9531x_output_phase_read(struct sit9531x_dev *sitdev, u8 out_idx,
 			       s64 *phase_ps, bool *beyond);
 int sit9531x_output_phase_adjust_set(struct sit9531x_dev *sitdev,
 				     u8 out_idx, s32 phase_ps);
+
+/*
+ * Return the PLL driving INTSYNC with a complete source configuration, or -1.
+ * Caller must hold sitdev->multiop_lock.
+ */
+static inline s8 sit9531x_intsync_owner(const struct sit9531x_dev *sitdev)
+{
+	return sitdev->intsync_partial ? -1 : sitdev->intsync_src;
+}
+
+int sit9531x_intsync_enable(struct sit9531x_dev *sitdev, u8 src_pll_idx,
+			    bool *rollback_failed, bool *touched);
+int sit9531x_intsync_disable(struct sit9531x_dev *sitdev, u8 src_pll_idx,
+			     bool *owner_kept, bool *touched);
+int sit9531x_intsync_src_detect(struct sit9531x_dev *sitdev);
+int sit9531x_intsync_readback(struct sit9531x_dev *sitdev);
+int sit9531x_intsync_refresh(struct sit9531x_dev *sitdev);
+bool sit9531x_intsync_driven(const struct sit9531x_dev *sitdev);
 
 int sit9531x_chan_routed_ref_read(struct sit9531x_dev *sitdev, u8 pll_idx,
 				  u8 *ref);
