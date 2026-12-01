@@ -2259,7 +2259,7 @@ static int b44_register_phy_one(struct b44 *bp)
 
 	err = mdiobus_register(mii_bus);
 	if (err) {
-		dev_err(sdev->dev, "failed to register MII bus\n");
+		dev_err_probe(sdev->dev, err, "failed to register MII bus\n");
 		goto err_out_mdiobus;
 	}
 

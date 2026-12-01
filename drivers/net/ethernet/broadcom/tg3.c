@@ -1558,7 +1558,7 @@ static int tg3_mdio_init(struct tg3 *tp)
 
 	i = mdiobus_register(tp->mdio_bus);
 	if (i) {
-		dev_warn(&tp->pdev->dev, "mdiobus_reg failed (0x%x)\n", i);
+		dev_err_probe(&tp->pdev->dev, i, "mdiobus_reg failed\n");
 		mdiobus_free(tp->mdio_bus);
 		return i;
 	}

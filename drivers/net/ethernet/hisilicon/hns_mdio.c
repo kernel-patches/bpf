@@ -597,7 +597,7 @@ static int hns_mdio_probe(struct platform_device *pdev)
 	}
 
 	if (ret) {
-		dev_err(&pdev->dev, "Cannot register as MDIO bus!\n");
+		dev_err_probe(&pdev->dev, ret, "Cannot register as MDIO bus!\n");
 		platform_set_drvdata(pdev, NULL);
 		return ret;
 	}

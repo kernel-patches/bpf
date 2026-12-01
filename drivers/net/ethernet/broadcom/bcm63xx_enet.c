@@ -1826,7 +1826,7 @@ static int bcm_enet_probe(struct platform_device *pdev)
 
 		ret = mdiobus_register(bus);
 		if (ret) {
-			dev_err(&pdev->dev, "unable to register mdio bus\n");
+			dev_err_probe(&pdev->dev, ret, "unable to register mdio bus\n");
 			goto out_free_mdio;
 		}
 	} else {

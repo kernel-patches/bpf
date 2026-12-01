@@ -419,7 +419,7 @@ static int unimac_mdio_probe(struct platform_device *pdev)
 
 	ret = of_mdiobus_register(bus, np);
 	if (ret) {
-		dev_err(&pdev->dev, "MDIO bus registration failed\n");
+		dev_err_probe(&pdev->dev, ret, "MDIO bus registration failed\n");
 		goto out_mdio_free;
 	}
 

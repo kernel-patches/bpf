@@ -264,7 +264,7 @@ static int mdio_mux_iproc_probe(struct platform_device *pdev)
 	bus->dev.of_node = pdev->dev.of_node;
 	rc = mdiobus_register(bus);
 	if (rc) {
-		dev_err(&pdev->dev, "mdiomux registration failed\n");
+		dev_err_probe(&pdev->dev, rc, "mdiomux registration failed\n");
 		goto out_clk;
 	}
 

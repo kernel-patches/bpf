@@ -105,7 +105,7 @@ u32 spl2sw_mdio_init(struct spl2sw_common *comm)
 
 	ret = of_mdiobus_register(mii_bus, mdio_np);
 	if (ret) {
-		dev_err(&comm->pdev->dev, "Failed to register mdiobus!\n");
+		dev_err_probe(&comm->pdev->dev, ret, "Failed to register mdiobus!\n");
 		goto out;
 	}
 

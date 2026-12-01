@@ -2366,7 +2366,7 @@ mt7530_setup_mdio(struct mt7530_priv *priv)
 
 	ret = devm_of_mdiobus_register(dev, bus, mnp);
 	if (ret) {
-		dev_err(dev, "failed to register MDIO bus: %d\n", ret);
+		dev_err_probe(dev, ret, "failed to register MDIO bus\n");
 		if (priv->irq_domain && !mnp)
 			mt7530_free_mdio_irq(priv);
 	}

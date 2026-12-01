@@ -862,7 +862,7 @@ static int xemaclite_mdio_setup(struct net_local *lp, struct device *dev)
 	rc = of_mdiobus_register(bus, np);
 	of_node_put(np);
 	if (rc) {
-		dev_err(dev, "Failed to register mdio bus.\n");
+		dev_err_probe(dev, rc, "Failed to register mdio bus.\n");
 		goto err_register;
 	}
 
