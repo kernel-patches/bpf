@@ -121,7 +121,7 @@ static void wd_end_reporting(void)
 	WRITE_ONCE(__wd_reporting, 0);
 }
 
-static inline void wd_smp_lock(unsigned long *flags)
+static inline notrace void wd_smp_lock(unsigned long *flags)
 {
 	/*
 	 * Avoid locking layers if possible.
@@ -138,7 +138,7 @@ static inline void wd_smp_lock(unsigned long *flags)
 	}
 }
 
-static inline void wd_smp_unlock(unsigned long *flags)
+static inline notrace void wd_smp_unlock(unsigned long *flags)
 {
 	clear_bit_unlock(0, &__wd_smp_lock);
 	raw_local_irq_restore(*flags);

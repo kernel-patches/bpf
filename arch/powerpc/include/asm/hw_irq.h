@@ -61,7 +61,7 @@
 
 #ifndef __ASSEMBLER__
 
-static inline void __hard_irq_enable(void)
+static inline notrace void __hard_irq_enable(void)
 {
 	if (IS_ENABLED(CONFIG_BOOKE))
 		wrtee(MSR_EE);
@@ -73,7 +73,7 @@ static inline void __hard_irq_enable(void)
 		mtmsr(mfmsr() | MSR_EE);
 }
 
-static inline void __hard_irq_disable(void)
+static inline notrace void __hard_irq_disable(void)
 {
 	if (IS_ENABLED(CONFIG_BOOKE))
 		wrtee(0);
@@ -85,7 +85,7 @@ static inline void __hard_irq_disable(void)
 		mtmsr(mfmsr() & ~MSR_EE);
 }
 
-static inline void __hard_EE_RI_disable(void)
+static inline notrace void __hard_EE_RI_disable(void)
 {
 	if (IS_ENABLED(CONFIG_BOOKE))
 		wrtee(0);
@@ -97,7 +97,7 @@ static inline void __hard_EE_RI_disable(void)
 		mtmsr(mfmsr() & ~(MSR_EE | MSR_RI));
 }
 
-static inline void __hard_RI_enable(void)
+static inline notrace void __hard_RI_enable(void)
 {
 	if (IS_ENABLED(CONFIG_BOOKE))
 		return;
@@ -184,39 +184,39 @@ static inline notrace unsigned long irq_soft_mask_andc_return(unsigned long mask
 	return flags;
 }
 
-static inline unsigned long arch_local_save_flags(void)
+static inline notrace unsigned long arch_local_save_flags(void)
 {
 	return irq_soft_mask_return();
 }
 
-static inline void arch_local_irq_disable(void)
+static inline notrace void arch_local_irq_disable(void)
 {
 	irq_soft_mask_set(IRQS_DISABLED);
 }
 
 extern void arch_local_irq_restore(unsigned long);
 
-static inline void arch_local_irq_enable(void)
+static inline notrace void arch_local_irq_enable(void)
 {
 	arch_local_irq_restore(IRQS_ENABLED);
 }
 
-static inline unsigned long arch_local_irq_save(void)
+static inline notrace unsigned long arch_local_irq_save(void)
 {
 	return irq_soft_mask_or_return(IRQS_DISABLED);
 }
 
-static inline bool arch_irqs_disabled_flags(unsigned long flags)
+static inline notrace bool arch_irqs_disabled_flags(unsigned long flags)
 {
 	return flags & IRQS_DISABLED;
 }
 
-static inline bool arch_irqs_disabled(void)
+static inline notrace bool arch_irqs_disabled(void)
 {
 	return arch_irqs_disabled_flags(arch_local_save_flags());
 }
 
-static inline void set_pmi_irq_pending(void)
+static inline notrace void set_pmi_irq_pending(void)
 {
 	/*
 	 * Invoked from PMU callback functions to set PMI bit in the paca.
@@ -228,7 +228,7 @@ static inline void set_pmi_irq_pending(void)
 	get_paca()->irq_happened |= PACA_IRQ_PMI;
 }
 
-static inline void clear_pmi_irq_pending(void)
+static inline notrace void clear_pmi_irq_pending(void)
 {
 	/*
 	 * Invoked from PMU callback functions to clear the pending PMI bit
@@ -240,7 +240,7 @@ static inline void clear_pmi_irq_pending(void)
 	get_paca()->irq_happened &= ~PACA_IRQ_PMI;
 }
 
-static inline bool pmi_irq_pending(void)
+static inline notrace bool pmi_irq_pending(void)
 {
 	/*
 	 * Invoked from PMU callback functions to check if there is a pending
@@ -310,7 +310,7 @@ static inline bool pmi_irq_pending(void)
 	}								\
 } while(0)
 
-static inline bool __lazy_irq_pending(u8 irq_happened)
+static inline notrace bool __lazy_irq_pending(u8 irq_happened)
 {
 	return !!(irq_happened & ~PACA_IRQ_HARD_DIS);
 }
@@ -318,7 +318,7 @@ static inline bool __lazy_irq_pending(u8 irq_happened)
 /*
  * Check if a lazy IRQ is pending. Should be called with IRQs hard disabled.
  */
-static inline bool lazy_irq_pending(void)
+static inline notrace bool lazy_irq_pending(void)
 {
 	return __lazy_irq_pending(get_paca()->irq_happened);
 }
@@ -328,7 +328,7 @@ static inline bool lazy_irq_pending(void)
  * Should be called with IRQs hard disabled.
  * For use in RI disabled code or other constrained situations.
  */
-static inline bool lazy_irq_pending_nocheck(void)
+static inline notrace bool lazy_irq_pending_nocheck(void)
 {
 	return __lazy_irq_pending(local_paca->irq_happened);
 }
@@ -342,7 +342,7 @@ bool power_pmu_wants_prompt_pmi(void);
  * is a different soft-masked interrupt pending that requires hard
  * masking.
  */
-static inline bool should_hard_irq_enable(struct pt_regs *regs)
+static inline notrace bool should_hard_irq_enable(struct pt_regs *regs)
 {
 	if (IS_ENABLED(CONFIG_PPC_IRQ_SOFT_MASK_DEBUG)) {
 		WARN_ON(irq_soft_mask_return() != IRQS_ALL_DISABLED);
@@ -381,7 +381,7 @@ static inline bool should_hard_irq_enable(struct pt_regs *regs)
  * Do the hard enabling, only call this if should_hard_irq_enable is true.
  * This allows PMI interrupts to profile irq handlers.
  */
-static inline void do_hard_irq_enable(void)
+static inline notrace void do_hard_irq_enable(void)
 {
 	/*
 	 * Asynch interrupts come in with IRQS_ALL_DISABLED,
@@ -393,7 +393,7 @@ static inline void do_hard_irq_enable(void)
 	__hard_irq_enable();
 }
 
-static inline bool regs_irqs_disabled(struct pt_regs *regs)
+static inline notrace bool regs_irqs_disabled(struct pt_regs *regs)
 {
 	return (regs->softe & IRQS_DISABLED);
 }
@@ -406,7 +406,7 @@ extern void irq_set_pending_from_srr1(unsigned long srr1);
 
 extern void force_external_irq_replay(void);
 
-static inline void irq_soft_mask_regs_set_state(struct pt_regs *regs, unsigned long val)
+static inline notrace void irq_soft_mask_regs_set_state(struct pt_regs *regs, unsigned long val)
 {
 	regs->softe = val;
 }
@@ -417,12 +417,12 @@ static inline notrace unsigned long irq_soft_mask_return(void)
 	return 0;
 }
 
-static inline unsigned long arch_local_save_flags(void)
+static inline notrace unsigned long arch_local_save_flags(void)
 {
 	return mfmsr();
 }
 
-static inline void arch_local_irq_restore(unsigned long flags)
+static inline notrace void arch_local_irq_restore(unsigned long flags)
 {
 	if (IS_ENABLED(CONFIG_BOOKE))
 		wrtee(flags);
@@ -430,7 +430,7 @@ static inline void arch_local_irq_restore(unsigned long flags)
 		mtmsr(flags);
 }
 
-static inline unsigned long arch_local_irq_save(void)
+static inline notrace unsigned long arch_local_irq_save(void)
 {
 	unsigned long flags = arch_local_save_flags();
 
@@ -444,29 +444,29 @@ static inline unsigned long arch_local_irq_save(void)
 	return flags;
 }
 
-static inline void arch_local_irq_disable(void)
+static inline notrace void arch_local_irq_disable(void)
 {
 	__hard_irq_disable();
 }
 
-static inline void arch_local_irq_enable(void)
+static inline notrace void arch_local_irq_enable(void)
 {
 	__hard_irq_enable();
 }
 
-static inline bool arch_irqs_disabled_flags(unsigned long flags)
+static inline notrace bool arch_irqs_disabled_flags(unsigned long flags)
 {
 	return (flags & MSR_EE) == 0;
 }
 
-static inline bool arch_irqs_disabled(void)
+static inline notrace bool arch_irqs_disabled(void)
 {
 	return arch_irqs_disabled_flags(arch_local_save_flags());
 }
 
 #define hard_irq_disable()		local_irq_disable()
 
-static inline bool regs_irqs_disabled(struct pt_regs *regs)
+static inline notrace bool regs_irqs_disabled(struct pt_regs *regs)
 {
 	return !(regs->msr & MSR_EE);
 }
@@ -476,21 +476,21 @@ static __always_inline bool should_hard_irq_enable(struct pt_regs *regs)
 	return false;
 }
 
-static inline void do_hard_irq_enable(void)
+static inline notrace void do_hard_irq_enable(void)
 {
 	BUILD_BUG();
 }
 
-static inline void clear_pmi_irq_pending(void) { }
-static inline void set_pmi_irq_pending(void) { }
-static inline bool pmi_irq_pending(void) { return false; }
+static inline notrace void clear_pmi_irq_pending(void) { }
+static inline notrace void set_pmi_irq_pending(void) { }
+static inline notrace bool pmi_irq_pending(void) { return false; }
 
-static inline void irq_soft_mask_regs_set_state(struct pt_regs *regs, unsigned long val)
+static inline notrace void irq_soft_mask_regs_set_state(struct pt_regs *regs, unsigned long val)
 {
 }
 #endif /* CONFIG_PPC64 */
 
-static inline unsigned long mtmsr_isync_irqsafe(unsigned long msr)
+static inline notrace unsigned long mtmsr_isync_irqsafe(unsigned long msr)
 {
 #ifdef CONFIG_PPC64
 	if (arch_irqs_disabled()) {
