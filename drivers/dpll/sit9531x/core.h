@@ -27,6 +27,8 @@
 #define SIT9531X_MAX_INPUTS		8
 #define SIT9531X_NUM_INPUT_PAIRS	(SIT9531X_MAX_INPUTS / 2)
 #define SIT9531X_MAX_OUTPUTS		12
+/* Output phase-adjust range advertised to the core, +/-1 ms in ps */
+#define SIT9531X_OUT_PHASE_ADJ_MAX_PS	1000000000
 /*
  * Output rates of the datasheet, Table 6: continuous up to 800 MHz, above it
  * 61.44 MHz times 15, 20, 24, 30, 32, 40 or 48.
@@ -128,6 +130,17 @@ struct sit9531x_ref {
  * @routed: mapped to @pll_idx by the loaded configuration; an output
  *   unrouted at probe has no pin
  * @pll_idx: PLL driving this output (0-3)
+ * @phase_stale: programmed delay may differ from @phase_adj
+ * @phase_none: the last delay read found no valid Fvco on the PLL, so the
+ *   output has no delay value and the getter leaves the attribute out; a
+ *   delay or rate request that finds an Fvco clears it
+ * @phase_armed: non-zero in-range delay programmed; a rate change re-times it
+ * @phase_adj: realized delay in whole VCO cycles plus 30 ps steps, in the
+ *   form nearer to zero; an out-of-range profile delay is held as the
+ *   positive decode
+ * @retime_pending: delay not yet applied, after a rate change or with its
+ *   small-change update still to be issued; the poll applies @retime_ps
+ * @retime_ps: delay to apply while @retime_pending
  */
 struct sit9531x_out {
 	u64		freq;
@@ -140,6 +153,12 @@ struct sit9531x_out {
 	u8		hiz_state;
 	bool		routed;
 	u8		pll_idx;
+	s64		phase_adj;
+	bool		phase_armed;
+	bool		phase_stale;
+	bool		phase_none;
+	bool		retime_pending;
+	s32		retime_ps;
 };
 
 /*
@@ -181,6 +200,8 @@ struct sit9531x_out {
  * @stall_shift: doublings of the stall count, one per re-select it arms, up
  *   to SIT9531X_RESELECT_STALL_SHIFT_MAX; cleared when a poll sees the PLL
  *   track, when @live_top changes, at probe and on resume
+ * @flush_pending: output divider realignment flush not yet triggered after
+ *   a rate or delay commit
  * @table_pending: priority table partly written or not latched; the PLL
  *   stays in forced holdover
  * @table_back: table reported and to be rewritten while @table_pending
@@ -219,6 +240,7 @@ struct sit9531x_chan {
 	bool		tracked;
 	u16		stall_polls;
 	u8		stall_shift;
+	bool		flush_pending;
 	bool		table_pending;
 	u8		table_back[SIT9531X_PRIO_MAX_SLOTS];
 	bool		key_pending;
@@ -262,6 +284,10 @@ struct sit9531x_chan {
  * @loops_open: output loops not yet re-locked
  * @bank_pending: output divider bank update still to be issued
  * @outsys_key_pending: output-system debug key not closed
+ * @flush_ctrl_pending: @flush_ctrl still to be written back
+ * @flush_ctrl: trigger register value to restore
+ * @flush_arm_pending: bit per PLL whose flush enable is still to be restored
+ * @flush_armed: of those, the PLLs the profile arms
  */
 struct sit9531x_dev {
 	struct device			*dev;
@@ -296,6 +322,10 @@ struct sit9531x_dev {
 	bool			loops_open;
 	bool			bank_pending;
 	bool			outsys_key_pending;
+	bool			flush_ctrl_pending;
+	u8			flush_ctrl;
+	u8			flush_arm_pending;
+	u8			flush_armed;
 };
 
 int sit9531x_read_u8(struct sit9531x_dev *sitdev, unsigned int reg,
@@ -332,6 +362,11 @@ int sit9531x_output_freq_set(struct sit9531x_dev *sitdev, u8 out_idx,
 			     u8 pll_idx, u64 frequency);
 int sit9531x_output_freq_get(struct sit9531x_dev *sitdev, u8 out_idx,
 			     u64 *frequency);
+
+int sit9531x_output_phase_read(struct sit9531x_dev *sitdev, u8 out_idx,
+			       s64 *phase_ps, bool *beyond);
+int sit9531x_output_phase_adjust_set(struct sit9531x_dev *sitdev,
+				     u8 out_idx, s32 phase_ps);
 
 static inline u8 sit9531x_pll_page(u8 pll_idx)
 {
