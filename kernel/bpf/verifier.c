@@ -12099,6 +12099,8 @@ static void hand_over_refs(struct bpf_verifier_env *env, struct bpf_verifier_sta
 		if (idx < 0)
 			continue;
 		callee->arg_refs[i] = idx < U8_MAX ? idx + 1 : 0;
+		if (!bpf_pad_reg_is_handle(&caller->regs[BPF_REG_1 + i], &state->refs[idx]))
+			callee->args_off |= BIT(i);
 		if (!(owns & BIT(i)))
 			continue;
 		ref = state->refs[idx];
@@ -24442,16 +24444,12 @@ static int log_failing_path(struct bpf_verifier_env *env, struct bpf_snapshot *i
 }
 
 /*
- * No pass is going to keep more apart, and the last one that had an error had a conflict that a
- * function which releases what its call could hand over asks for: 'asks_args', see note_causes()
- * in pads.c. From the next pass on the function owns such a reference while the call lasts, see
- * hand_over_refs(), and its landing pads release what the frame of the call has no place for.
- * That is no partition. It changes which frame releases, in every pass that follows, and a
- * program that loads without it could load with other landing pads, or not at all: a callee
- * that keeps no copy has no place either. So it is tried where the program would be rejected
- * and nowhere else: what loads without it loads as it did.
- * A function only ever owns more, so this comes to an end.
- * Returns true if a function owns more than before.
+ * Called when the load would end in a reject. A function asks for an argument ('asks_args', see
+ * note_causes() in pads.c) if it releases a reference that its caller holds and the last pass with
+ * an error failed at the landing pad of its call. From the next pass on the function owns that
+ * reference from its entry, see hand_over_refs(). A hand-over can cost a location, where the
+ * caller has one for the pointer and the callee has none, so it is tried only here: a program that
+ * loads without it loads as before. Returns true if a function owns more than before.
  */
 static bool hand_over_more(struct bpf_verifier_env *env, struct bpf_snapshot *initial)
 {
@@ -24467,6 +24465,55 @@ static bool hand_over_more(struct bpf_verifier_env *env, struct bpf_snapshot *in
 			bpf_pad_log_handed_over(env, s, args);
 	}
 	return more;
+}
+
+/*
+ * The answer would be REJECT. What is tried then, each step where the one before it has nothing
+ * more to give:
+ *   - Calls hand over what the last pass with an error asks for, see hand_over_more(). That
+ *     stores nothing at run time.
+ *   - A call clears the hidden slot of a reference that its callee releases, see
+ *     took_ref_of_caller() in pads.c. These are stores on the normal path, so hand-over comes
+ *     first. Once on, it stays on for the load.
+ *   - What was handed over is taken back, once: a callee that holds what it was handed can be
+ *     what stands in the way, where its landing pad would release under a lock of the caller.
+ *     The caller releases then, out of its hidden slots, and from there on calls hand over
+ *     again what the passes ask for.
+ * The last two are only for a load in which a callee released a reference that its call had in
+ * a register, and whose last pass with an error had a landing pad that has no place for a
+ * reference, cannot tell whether it is held, or can call nothing that releases what the frame
+ * holds: any other program is rejected as it was. They happen once per load, and a function
+ * only ever owns more in between, so this comes to an end.
+ * Each step costs at most about as many passes as the round before it took: a round starts from
+ * what is kept apart and ends as soon as the program loads. A program whose calls hand over
+ * again after the take-back pays those rounds a second time.
+ * Returns true if the passes are to go on.
+ */
+static bool try_more(struct bpf_verifier_env *env, struct bpf_snapshot *initial)
+{
+	bool owned = false;
+	int s;
+
+	if (hand_over_more(env, initial))
+		return true;
+	if (!env->ref_conflict || !env->could_take_refs)
+		return false;
+	if (!env->takes_refs) {
+		env->takes_refs = true;
+		if (env->log.level & BPF_LOG_LEVEL2)
+			verbose(env, "calls clear the hidden slots of what their callees release\n");
+		return true;
+	}
+	if (env->handed_back)
+		return false;
+	env->handed_back = true;
+	for (s = 1; s < env->subprog_cnt; s++) {
+		owned |= initial->subprogs[s].owns_args;
+		initial->subprogs[s].owns_args = 0;
+	}
+	if (owned && (env->log.level & BPF_LOG_LEVEL2))
+		verbose(env, "no call hands a reference over\n");
+	return owned;
 }
 
 /*
@@ -24502,9 +24549,9 @@ static bool hand_over_more(struct bpf_verifier_env *env, struct bpf_snapshot *in
  * is real, the log has the basic block of an error. Below level 2 the later passes and the
  * path-sensitive runs write no log. The one that gives the log runs once more.
  *
- * Where the answer would be REJECT and the last pass with an error had a conflict that a call
- * which hands a reference to its callee can settle, the callee owns the reference from the next
- * pass on, see hand_over_more(), and the passes go on with what is kept apart.
+ * Before the answer is REJECT, try_more() lets calls hand references over to their callees and
+ * clear hidden slots for what their callees release. If it finds something to try, the passes
+ * continue with what is kept apart.
  */
 static int do_check_all(struct bpf_verifier_env *env)
 {
@@ -24614,7 +24661,7 @@ static int do_check_all(struct bpf_verifier_env *env)
 			continue;
 reject:
 		/* There is more to try: the passes continue, with the limit of the load. */
-		if (!limit && hand_over_more(env, initial)) {
+		if (!limit && try_more(env, initial)) {
 			path_err = 0;
 			guess = logged = false;
 			env->max_cost = load_max_cost;
