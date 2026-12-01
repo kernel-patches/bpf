@@ -77,7 +77,8 @@ static int set_tcb_field(struct adapter *adap, struct filter_entry *f,
 	req->word_cookie = htons(TCB_WORD_V(word) | TCB_COOKIE_V(ftid));
 	req->mask = cpu_to_be64(mask);
 	req->val = cpu_to_be64(val);
-	set_wr_txq(skb, CPL_PRIORITY_CONTROL, f->fs.val.iport & 0x3);
+	set_wr_txq(skb, CPL_PRIORITY_CONTROL,
+		   cxgb4_tid_ctrlq_idx(adap, f->fs.val.iport, ftid));
 	t4_ofld_send(adap, skb);
 	return 0;
 }
@@ -956,7 +957,8 @@ int set_filter_wr(struct adapter *adapter, int fidx)
 	 * When we get the Work Request Reply we'll clear the pending status.
 	 */
 	f->pending = 1;
-	set_wr_txq(skb, CPL_PRIORITY_CONTROL, f->fs.val.iport & 0x3);
+	set_wr_txq(skb, CPL_PRIORITY_CONTROL,
+		   cxgb4_tid_ctrlq_idx(adapter, f->fs.val.iport, f->tid));
 	t4_ofld_send(adapter, skb);
 	return 0;
 }
@@ -1565,7 +1567,9 @@ static int cxgb4_set_hash_filter(struct net_device *dev,
 	}
 
 	f->pending = 1;
-	set_wr_txq(skb, CPL_PRIORITY_SETUP, f->fs.val.iport & 0x3);
+	/* TID is not known yet, use the port's first control queue */
+	set_wr_txq(skb, CPL_PRIORITY_SETUP,
+		   cxgb4_tid_ctrlq_idx(adapter, f->fs.val.iport, 0));
 	t4_ofld_send(adapter, skb);
 	return 0;
 
@@ -1852,7 +1856,8 @@ static int cxgb4_del_hash_filter(struct net_device *dev, int filter_id,
 		netdev_err(dev, "%s: could not allocate skb ..\n", __func__);
 		return -ENOMEM;
 	}
-	set_wr_txq(skb, CPL_PRIORITY_CONTROL, f->fs.val.iport & 0x3);
+	set_wr_txq(skb, CPL_PRIORITY_CONTROL,
+		   cxgb4_tid_ctrlq_idx(adapter, f->fs.val.iport, f->tid));
 	req = (struct cpl_set_tcb_field *)__skb_put(skb, wrlen);
 	INIT_ULPTX_WR(req, wrlen, 0, 0);
 	wr = (struct work_request_hdr *)req;
