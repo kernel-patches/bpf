@@ -121,10 +121,12 @@ struct dpll_pin_ops {
 	int (*prio_set)(const struct dpll_pin *pin, void *pin_priv,
 			const struct dpll_device *dpll, void *dpll_priv,
 			const u32 prio, struct netlink_ext_ack *extack);
+	/* -ENODATA: no value, DPLL_A_PIN_PHASE_OFFSET is left out */
 	int (*phase_offset_get)(const struct dpll_pin *pin, void *pin_priv,
 				const struct dpll_device *dpll, void *dpll_priv,
 				s64 *phase_offset,
 				struct netlink_ext_ack *extack);
+	/* -ENODATA: no value, DPLL_A_PIN_PHASE_ADJUST is left out */
 	int (*phase_adjust_get)(const struct dpll_pin *pin, void *pin_priv,
 				const struct dpll_device *dpll, void *dpll_priv,
 				s32 *phase_adjust,
