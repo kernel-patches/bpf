@@ -569,8 +569,7 @@ int flex_array_far_load(void *ctx)
 
 /* The join has the offsets from the start of the array to 1 << 40. */
 SEC("tp_btf/exit_mmap")
-__success __arch_x86_64
-__jited("	leaq	0xa00000(%rbx), %r11")
+__success
 __naked void flex_array_far_join(void)
 {
 	asm volatile ("						\
