@@ -14,6 +14,8 @@
 #include <linux/btf_ids.h>
 #include <asm/rqspinlock.h>
 
+extern int sysctl_bpf_ringbuf_wakeup_threshold;
+
 #define RINGBUF_CREATE_FLAG_MASK (BPF_F_NUMA_NODE | BPF_F_RB_OVERWRITE)
 
 /* non-mmap()'able part of bpf_ringbuf (everything up to consumer page) */
@@ -29,6 +31,8 @@ struct bpf_ringbuf {
 	wait_queue_head_t waitq;
 	struct irq_work work;
 	u64 mask;
+	atomic_t pending_cnt;
+	u32 wakeup_threshold;
 	struct page **pages;
 	int nr_pages;
 	bool overwrite_mode;
@@ -179,6 +183,7 @@ static struct bpf_ringbuf *bpf_ringbuf_alloc(size_t data_sz, int numa_node, bool
 
 	raw_res_spin_lock_init(&rb->spinlock);
 	atomic_set(&rb->busy, 0);
+	atomic_set(&rb->pending_cnt, 0);
 	init_waitqueue_head(&rb->waitq);
 	init_irq_work(&rb->work, bpf_ringbuf_notify);
 
@@ -187,6 +192,7 @@ static struct bpf_ringbuf *bpf_ringbuf_alloc(size_t data_sz, int numa_node, bool
 	rb->producer_pos = 0;
 	rb->pending_pos = 0;
 	rb->overwrite_mode = overwrite_mode;
+	rb->wakeup_threshold = sysctl_bpf_ringbuf_wakeup_threshold;
 
 	return rb;
 }
@@ -573,15 +579,29 @@ static void bpf_ringbuf_commit(void *sample, u64 flags, bool discard)
 	xchg(&hdr->len, new_len);
 
 	/* if consumer caught up and is waiting for our record, notify about
-	 * new data availability
+	 * new data availability. With coalescing, we batch wakeups when
+	 * consumer is idle to reduce bpfrb context switches under bursty
+	 * VFS traffic (Falcon).
 	 */
 	rec_pos = (void *)hdr - (void *)rb->data;
 	cons_pos = smp_load_acquire(&rb->consumer_pos) & rb->mask;
 
-	if (flags & BPF_RB_FORCE_WAKEUP)
+	if (flags & BPF_RB_FORCE_WAKEUP) {
+		atomic_set(&rb->pending_cnt, 0);
 		irq_work_queue(&rb->work);
-	else if (cons_pos == rec_pos && !(flags & BPF_RB_NO_WAKEUP))
-		irq_work_queue(&rb->work);
+	} else if (!(flags & BPF_RB_NO_WAKEUP)) {
+		if (cons_pos == rec_pos) {
+			int pending = atomic_inc_return(&rb->pending_cnt);
+			if (pending == 1) {
+				irq_work_queue(&rb->work);
+			} else if (pending >= rb->wakeup_threshold) {
+				atomic_set(&rb->pending_cnt, 0);
+				irq_work_queue(&rb->work);
+			}
+		} else {
+			atomic_set(&rb->pending_cnt, 0);
+		}
+	}
 }
 
 BPF_CALL_2(bpf_ringbuf_submit, void *, sample, u64, flags)
