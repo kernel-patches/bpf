@@ -33,6 +33,9 @@
  */
 #define SIT9531X_OUT_FREQ_CONT_MAX_HZ	800000000ULL
 #define SIT9531X_OUT_FREQ_STEP_HZ	61440000ULL
+#define SIT9531X_OUT_FREQ_MAX_HZ	(SIT9531X_OUT_FREQ_STEP_HZ * 48)
+/* Datasheet Table 6: a single-ended (LVCMOS) output runs up to 250 MHz */
+#define SIT9531X_OUT_FREQ_CMOS_MAX_HZ	250000000ULL
 /*
  * INTSYNC, the inter-PLL sync line, is two pins: an input pin on the PLL that
  * locks to it, numbered after the inputs and the xtal, and an output pin on the
@@ -240,6 +243,10 @@ struct sit9531x_chan {
  * @reset_gpio: optional reset line, NULL if absent
  * @irq: optional INTRB IRQ, 0 if not wired
  * @irq_ack_fails: consecutive failed INTRB acknowledgements
+ * @fvco_band_warned: bit per PLL warned for Fref * DIVN outside its VCO
+ *   band; written under @multiop_lock
+ * @loops_open: output loops not yet re-locked
+ * @bank_pending: output divider bank update still to be issued
  */
 struct sit9531x_dev {
 	struct device			*dev;
@@ -253,6 +260,7 @@ struct sit9531x_dev {
 	int				page;
 
 	u8			irq_ack_fails;
+	u8			fvco_band_warned;
 	struct sit9531x_ref	ref[SIT9531X_MAX_INPUTS + 1]; /* +1 for xtal */
 	struct sit9531x_out	out[SIT9531X_MAX_OUTPUTS];
 	struct sit9531x_chan	chan[SIT9531X_NUM_PLLS];
@@ -269,6 +277,9 @@ struct sit9531x_dev {
 
 	struct gpio_desc	*reset_gpio;
 	int			irq;
+
+	bool			loops_open;
+	bool			bank_pending;
 };
 
 int sit9531x_read_u8(struct sit9531x_dev *sitdev, unsigned int reg,
@@ -295,6 +306,11 @@ int sit9531x_input_prio_remove(struct sit9531x_dev *sitdev, u8 pll_idx,
 			       u8 input_idx);
 int sit9531x_input_prio_add(struct sit9531x_dev *sitdev, u8 pll_idx,
 			    u8 input_idx);
+
+int sit9531x_output_freq_set(struct sit9531x_dev *sitdev, u8 out_idx,
+			     u8 pll_idx, u64 frequency);
+int sit9531x_output_freq_get(struct sit9531x_dev *sitdev, u8 out_idx,
+			     u64 *frequency);
 
 static inline u8 sit9531x_pll_page(u8 pll_idx)
 {
