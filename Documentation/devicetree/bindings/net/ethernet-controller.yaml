@@ -22,12 +22,17 @@ properties:
       Specifies maximum speed in Mbit/s supported by the device.
 
   nvmem-cells:
-    maxItems: 1
+    minItems: 1
+    maxItems: 2
     description:
-      Reference to an nvmem node for the MAC address
+      Reference to an nvmem node for the MAC address, then optionally to a
+      cell that the device's own binding describes
 
   nvmem-cell-names:
-    const: mac-address
+    minItems: 1
+    items:
+      - const: mac-address
+      - description: Named by the device's own binding
 
   phy-connection-type:
     description:
