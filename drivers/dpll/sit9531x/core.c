@@ -610,6 +610,33 @@ bool sit9531x_input_prio_present(struct sit9531x_dev *sitdev, u8 pll_idx,
 }
 
 /*
+ * @input_idx is in hardware encoding (see sit9531x_input_hw_src()). A source
+ * the PLL has never listed reports the last slot index, 10. Caller must hold
+ * sitdev->multiop_lock.
+ */
+int sit9531x_input_prio_get(struct sit9531x_dev *sitdev, u8 pll_idx,
+			    u8 input_idx, u8 *prio)
+{
+	const struct sit9531x_chan *chan;
+
+	lockdep_assert_held(&sitdev->multiop_lock);
+
+	if (pll_idx >= SIT9531X_NUM_PLLS)
+		return -EINVAL;
+	input_idx = sit9531x_prio_src_canon(sitdev, input_idx);
+	if (input_idx >= SIT9531X_PRIO_NUM_SRC)
+		return -EINVAL;
+
+	chan = &sitdev->chan[pll_idx];
+	if (chan->cfg_known & BIT(input_idx))
+		*prio = chan->cfg_prio[input_idx];
+	else
+		*prio = SIT9531X_PRIO_MAX_SLOTS - 1;
+
+	return 0;
+}
+
+/*
  * Take the configured priorities from the hardware table: a listed source gets
  * the first slot it occupies.
  */
@@ -726,6 +753,7 @@ static void sit9531x_prio_mask_build(struct sit9531x_dev *sitdev, u8 pll_idx,
 
 static int sit9531x_prio_table_read(struct sit9531x_dev *sitdev, u8 pll_idx,
 				    u8 *srcs);
+static int sit9531x_chan_lock_fetch(struct sit9531x_dev *sitdev, u8 pll_idx);
 static int sit9531x_chan_state_fetch(struct sit9531x_dev *sitdev, u8 pll_idx);
 
 static u8 sit9531x_prio_top_live(const struct sit9531x_dev *sitdev,
@@ -764,14 +792,14 @@ static u8 sit9531x_prio_table_code(const struct sit9531x_dev *sitdev,
 }
 
 /*
- * Pick the active selection to latch. The PLL keeps the selected source
- * unless the best live source changed; an @idle PLL, found without a
- * reference by the poll, takes the best live source. The pick is the code
- * the table lists the source by.
+ * Pick the active selection to latch. The PLL keeps the source it tracks, or
+ * the selected one it acquires, unless the best live source changed; an @idle
+ * PLL, found without a reference by the poll, takes the best live source. The
+ * pick is the code by which the table lists the source.
  */
 static u8 sit9531x_prio_activesel_pick(struct sit9531x_dev *sitdev,
 				       const u8 *old, const u8 *srcs, u8 cur,
-				       bool idle)
+				       u8 routed, bool idle)
 {
 	u8 top, code, i;
 
@@ -779,6 +807,13 @@ static u8 sit9531x_prio_activesel_pick(struct sit9531x_dev *sitdev,
 	if (top != SIT9531X_PRIO_SRC_NONE &&
 	    (idle || top != sit9531x_prio_top_live(sitdev, old)))
 		return sit9531x_prio_table_code(sitdev, srcs, top);
+
+	if (sit9531x_prio_src_usable(routed) &&
+	    sit9531x_prio_src_live(sitdev, routed)) {
+		code = sit9531x_prio_table_code(sitdev, srcs, routed);
+		if (code != SIT9531X_PRIO_SRC_NONE)
+			return code;
+	}
 
 	cur = sit9531x_prio_src_canon(sitdev, cur & SIT9531X_PRIO_NIBBLE_MASK);
 
@@ -817,6 +852,16 @@ static int sit9531x_prio_table_commit(struct sit9531x_dev *sitdev, u8 pll_idx,
 
 	memcpy(back, chan->table_pending ? chan->table_back : chan->prio_srcs,
 	       sizeof(back));
+
+	/*
+	 * Sample the lock state and the routed source for the pick before the
+	 * forced holdover changes them.
+	 */
+	if (!empty) {
+		rc = sit9531x_chan_lock_fetch(sitdev, pll_idx);
+		if (rc)
+			return rc;
+	}
 
 	/*
 	 * Treat a forced holdover as set by this driver only when the table is
@@ -873,15 +918,23 @@ static int sit9531x_prio_table_commit(struct sit9531x_dev *sitdev, u8 pll_idx,
 
 	if (!empty) {
 		u8 sel = sit9531x_prio_slot_get(val, slot + 1);
+		u8 routed = SIT9531X_PRIO_SRC_NONE;
 		bool idle;
 
+		/*
+		 * The pick needs the signal state now, not as of the last poll;
+		 * the routed source and the lock state were sampled before this
+		 * write forced holdover.
+		 */
 		rc = sit9531x_input_mon_fetch(sitdev);
 		if (rc)
 			goto rollback;
+		if (chan->routed_ref != SIT9531X_REF_INVALID)
+			routed = sit9531x_input_hw_src(chan->routed_ref);
 		idle = reselect && (!chan->locked || chan->inner_lol ||
 				    chan->mode || chan->ho_freeze);
 		sel = sit9531x_prio_activesel_pick(sitdev, chan->prio_srcs,
-						   srcs, sel, idle);
+						   srcs, sel, routed, idle);
 		val = sit9531x_prio_slot_set(val, slot + 1, sel);
 	}
 
@@ -1041,6 +1094,59 @@ static int sit9531x_prio_table_apply(struct sit9531x_dev *sitdev, u8 pll_idx,
 		return 0;
 
 	return sit9531x_prio_table_commit(sitdev, pll_idx, srcs, false);
+}
+
+/*
+ * Check if the device holds the table the configured priorities give for
+ * @members.
+ */
+static bool sit9531x_prio_table_held(struct sit9531x_dev *sitdev, u8 pll_idx,
+				     u16 members)
+{
+	u8 srcs[SIT9531X_PRIO_MAX_SLOTS];
+
+	sit9531x_prio_table_build(sitdev, pll_idx, members, srcs);
+
+	return !memcmp(srcs, sitdev->chan[pll_idx].prio_srcs, sizeof(srcs));
+}
+
+/*
+ * @input_idx is in hardware encoding (0-11, see sit9531x_input_hw_src()). A
+ * source not in the table keeps the priority for when it is connected. Caller
+ * must hold sitdev->multiop_lock.
+ */
+int sit9531x_input_prio_set(struct sit9531x_dev *sitdev, u8 pll_idx,
+			    u8 input_idx, u8 prio)
+{
+	struct sit9531x_chan *chan;
+	u16 old_known;
+	u8 old_prio;
+	int rc;
+
+	lockdep_assert_held(&sitdev->multiop_lock);
+
+	if (pll_idx >= SIT9531X_NUM_PLLS)
+		return -EINVAL;
+	input_idx = sit9531x_prio_src_canon(sitdev, input_idx);
+	if (input_idx >= SIT9531X_PRIO_NUM_SRC)
+		return -EINVAL;
+
+	chan = &sitdev->chan[pll_idx];
+	old_prio = chan->cfg_prio[input_idx];
+	old_known = chan->cfg_known;
+	chan->cfg_prio[input_idx] = prio;
+	chan->cfg_known |= BIT(input_idx);
+
+	if (!(chan->prio_mask & BIT(input_idx)))
+		return 0;
+
+	rc = sit9531x_prio_table_apply(sitdev, pll_idx, chan->prio_mask);
+	if (rc && !sit9531x_prio_table_held(sitdev, pll_idx, chan->prio_mask)) {
+		chan->cfg_prio[input_idx] = old_prio;
+		chan->cfg_known = old_known;
+	}
+
+	return rc;
 }
 
 /*
@@ -1333,14 +1439,13 @@ relock:
 }
 
 /*
- * Read the PLL's run, lock and holdover state, mode, selection and priority
- * table.
+ * Read the PLL's run, lock and holdover-freeze state and, while it tracks a
+ * reference, the routed source. Caller must hold sitdev->multiop_lock.
  */
-static int sit9531x_chan_state_fetch(struct sit9531x_dev *sitdev, u8 pll_idx)
+static int sit9531x_chan_lock_fetch(struct sit9531x_dev *sitdev, u8 pll_idx)
 {
-	u8 status, outer_lol, inner_lol, ho_freeze, pll_status_1;
 	struct sit9531x_chan *chan = &sitdev->chan[pll_idx];
-	u8 srcs[SIT9531X_PRIO_MAX_SLOTS];
+	u8 status, outer_lol, inner_lol, ho_freeze;
 	u8 routed = SIT9531X_REF_INVALID;
 	bool active, tracking;
 	int rc;
@@ -1386,6 +1491,34 @@ static int sit9531x_chan_state_fetch(struct sit9531x_dev *sitdev, u8 pll_idx)
 			return rc;
 	}
 
+	/* STATUS_1_GENERIC reports loss of lock, so invert it. */
+	chan->active = active;
+	chan->locked = active && !(outer_lol & BIT(pll_idx));
+	chan->mode = !!(status & SIT9531X_PLL_STATUS_OUTER_DIS);
+	chan->routed_ref = routed;
+	if (chan->manual_input && routed != SIT9531X_REF_INVALID)
+		chan->manual_ref = routed;
+	chan->inner_lol = !!(inner_lol & BIT(pll_idx));
+	chan->ho_freeze = !!(ho_freeze & BIT(pll_idx));
+
+	return 0;
+}
+
+/*
+ * Read the PLL's run, lock and holdover state, mode, selection and priority
+ * table.
+ */
+static int sit9531x_chan_state_fetch(struct sit9531x_dev *sitdev, u8 pll_idx)
+{
+	struct sit9531x_chan *chan = &sitdev->chan[pll_idx];
+	u8 srcs[SIT9531X_PRIO_MAX_SLOTS];
+	u8 pll_status_1;
+	int rc;
+
+	rc = sit9531x_chan_lock_fetch(sitdev, pll_idx);
+	if (rc)
+		return rc;
+
 	rc = sit9531x_read_pll_u8(sitdev, pll_idx, SIT9531X_PLL_REG_STATUS_1,
 				  &pll_status_1);
 	if (rc)
@@ -1408,15 +1541,6 @@ static int sit9531x_chan_state_fetch(struct sit9531x_dev *sitdev, u8 pll_idx)
 			sit9531x_prio_cfg_seed(sitdev, pll_idx, srcs);
 	}
 
-	/* STATUS_1_GENERIC reports loss of lock, so invert it. */
-	chan->active = active;
-	chan->locked = active && !(outer_lol & BIT(pll_idx));
-	chan->mode = !!(status & SIT9531X_PLL_STATUS_OUTER_DIS);
-	chan->routed_ref = routed;
-	if (chan->manual_input && routed != SIT9531X_REF_INVALID)
-		chan->manual_ref = routed;
-	chan->inner_lol = !!(inner_lol & BIT(pll_idx));
-	chan->ho_freeze = !!(ho_freeze & BIT(pll_idx));
 	chan->ho_valid = !!(pll_status_1 & SIT9531X_PLL_STATUS_1_HO_VALID);
 	chan->stale = false;
 
@@ -2333,8 +2457,8 @@ static void sit9531x_dpll_pins_unregister(struct sit9531x_dpll *sitdpll)
 		sit9531x_dpll_pin_unregister(pin);
 
 	/*
-	 * Detached under multiop_lock, as every list change is; the poll is
-	 * already canceled or not yet queued.
+	 * Detached under multiop_lock, which callbacks walking the list hold;
+	 * the poll is already canceled or not yet queued.
 	 */
 	mutex_lock(&sitdev->multiop_lock);
 	list_splice_init(&sitdpll->pins, &dead);
@@ -2387,13 +2511,24 @@ static int sit9531x_dpll_pins_register(struct sit9531x_dpll *sitdpll)
 			goto error;
 		}
 
+		/*
+		 * Taken before the pin is published; see
+		 * sit9531x_dpll_pin_baseline().
+		 */
+		mutex_lock(&sitdpll->dev->multiop_lock);
+		sit9531x_dpll_pin_baseline(pin);
+		mutex_unlock(&sitdpll->dev->multiop_lock);
+
 		rc = sit9531x_dpll_pin_register(pin, index);
 		if (rc) {
 			kfree(pin);
 			goto error;
 		}
 
-		/* List changes are made under multiop_lock */
+		/*
+		 * Earlier pins are already reachable from netlink, and the
+		 * walks over this list run under multiop_lock.
+		 */
 		mutex_lock(&sitdpll->dev->multiop_lock);
 		list_add(&pin->list, &sitdpll->pins);
 		mutex_unlock(&sitdpll->dev->multiop_lock);
