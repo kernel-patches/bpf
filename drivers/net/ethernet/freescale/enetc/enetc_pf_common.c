@@ -360,7 +360,7 @@ static int enetc_imdio_create(struct enetc_pf *pf)
 
 	err = mdiobus_register(bus);
 	if (err) {
-		dev_err(dev, "cannot register internal MDIO bus (%d)\n", err);
+		dev_err_probe(dev, err, "cannot register internal MDIO bus\n");
 		goto free_mdio_bus;
 	}
 

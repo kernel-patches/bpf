@@ -3896,7 +3896,7 @@ static int mv88e6xxx_mdio_register(struct mv88e6xxx_chip *chip,
 
 	err = of_mdiobus_register(bus, np);
 	if (err) {
-		dev_err(chip->dev, "Cannot register MDIO bus (%d)\n", err);
+		dev_err_probe(chip->dev, err, "Cannot register MDIO bus\n");
 		mv88e6xxx_g2_irq_mdio_free(chip, bus);
 		goto out;
 	}

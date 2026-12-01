@@ -1221,7 +1221,7 @@ static int au1000_probe(struct platform_device *pdev)
 
 	err = mdiobus_register(aup->mii_bus);
 	if (err) {
-		dev_err(&pdev->dev, "failed to register MDIO bus\n");
+		dev_err_probe(&pdev->dev, err, "failed to register MDIO bus\n");
 		goto err_mdiobus_reg;
 	}
 

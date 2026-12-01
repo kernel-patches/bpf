@@ -272,7 +272,7 @@ int fbnic_mdiobus_create(struct fbnic_dev *fbd)
 
 	err = devm_mdiobus_register(fbd->dev, bus);
 	if (err) {
-		dev_err(fbd->dev, "Failed to create MDIO bus: %d\n", err);
+		dev_err_probe(fbd->dev, err, "Failed to create MDIO bus\n");
 		return err;
 	}
 

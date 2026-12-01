@@ -369,7 +369,7 @@ static int ipq4019_mdio_probe(struct platform_device *pdev)
 
 	ret = of_mdiobus_register(bus, pdev->dev.of_node);
 	if (ret) {
-		dev_err(&pdev->dev, "Cannot register MDIO bus!\n");
+		dev_err_probe(&pdev->dev, ret, "Cannot register MDIO bus!\n");
 		return ret;
 	}
 

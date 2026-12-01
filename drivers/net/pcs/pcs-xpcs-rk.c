@@ -424,7 +424,7 @@ static int xpcs_rk_init_bus(struct dw_xpcs_rk *pxpcs)
 	 */
 	ret = devm_mdiobus_register(dev, bus);
 	if (ret) {
-		dev_err(dev, "Failed to create MDIO bus\n");
+		dev_err_probe(dev, ret, "Failed to create MDIO bus\n");
 		return ret;
 	}
 
