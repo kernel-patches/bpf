@@ -610,18 +610,48 @@ static int nsim_vlan_rx_kill_vid(struct net_device *dev, __be16 proto, u16 vid)
 	return 0;
 }
 
+static struct netdevsim *nsim_shaper_get(struct net_shaper_binding *binding)
+{
+	if (binding->type != NET_SHAPER_BINDING_TYPE_NETDEV)
+		return NULL;
+
+	return netdev_priv(binding->netdev);
+}
+
+static int nsim_shaper_inject_failure(bool fail, struct netlink_ext_ack *extack)
+{
+	if (!fail)
+		return 0;
+
+	NL_SET_ERR_MSG_MOD(extack, "User setup the operation to fail for testing purposes");
+
+	return -EINVAL;
+}
+
 static int nsim_shaper_set(struct net_shaper_binding *binding,
 			   const struct net_shaper *shaper,
 			   struct netlink_ext_ack *extack)
 {
-	return 0;
+	struct netdevsim *ns;
+
+	ns = nsim_shaper_get(binding);
+	if (!ns)
+		return 0;
+
+	return nsim_shaper_inject_failure(ns->fail_shaper_set, extack);
 }
 
 static int nsim_shaper_del(struct net_shaper_binding *binding,
 			   const struct net_shaper_handle *handle,
 			   struct netlink_ext_ack *extack)
 {
-	return 0;
+	struct netdevsim *ns;
+
+	ns = nsim_shaper_get(binding);
+	if (!ns)
+		return 0;
+
+	return nsim_shaper_inject_failure(ns->fail_shaper_del, extack);
 }
 
 static int nsim_shaper_group(struct net_shaper_binding *binding,
@@ -630,7 +660,13 @@ static int nsim_shaper_group(struct net_shaper_binding *binding,
 			     const struct net_shaper *root,
 			     struct netlink_ext_ack *extack)
 {
-	return 0;
+	struct netdevsim *ns;
+
+	ns = nsim_shaper_get(binding);
+	if (!ns)
+		return 0;
+
+	return nsim_shaper_inject_failure(ns->fail_shaper_group, extack);
 }
 
 static void nsim_shaper_cap(struct net_shaper_binding *binding,
@@ -1197,6 +1233,15 @@ struct netdevsim *nsim_create(struct nsim_dev *nsim_dev,
 					 &nsim_qreset_fops);
 	ns->vlan_dfs = debugfs_create_file("vlan", 0400, nsim_dev_port->ddir,
 					   ns, &nsim_vlan_fops);
+	if (nsim_dev_port_is_pf(nsim_dev_port)) {
+		debugfs_create_bool("fail_shaper_set", 0600, nsim_dev_port->ddir,
+				    &ns->fail_shaper_set);
+		debugfs_create_bool("fail_shaper_del", 0600, nsim_dev_port->ddir,
+				    &ns->fail_shaper_del);
+		debugfs_create_bool("fail_shaper_group", 0600,
+				    nsim_dev_port->ddir,
+				    &ns->fail_shaper_group);
+	}
 	return ns;
 
 err_free_netdev:
@@ -1211,6 +1256,9 @@ void nsim_destroy(struct netdevsim *ns)
 	struct netdevsim *peer;
 	u16 vid;
 
+	debugfs_lookup_and_remove("fail_shaper_set", ns->nsim_dev_port->ddir);
+	debugfs_lookup_and_remove("fail_shaper_del", ns->nsim_dev_port->ddir);
+	debugfs_lookup_and_remove("fail_shaper_group", ns->nsim_dev_port->ddir);
 	debugfs_remove(ns->vlan_dfs);
 	debugfs_remove(ns->qr_dfs);
 	debugfs_remove(ns->pp_dfs);
