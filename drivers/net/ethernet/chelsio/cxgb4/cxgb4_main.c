@@ -2925,13 +2925,17 @@ int cxgb4_create_server_filter(const struct net_device *dev, unsigned int stid,
 			f->fs.val.lip[i] = val[i];
 			f->fs.mask.lip[i] = ~0;
 		}
-		if (adap->params.tp.vlan_pri_map & PORT_F) {
+		/* The *_shift values are computed per chip in
+		 * t4_init_tp_params() and are < 0 when the field is not part
+		 * of the filter tuple.
+		 */
+		if (adap->params.tp.port_shift >= 0) {
 			f->fs.val.iport = port;
 			f->fs.mask.iport = mask;
 		}
 	}
 
-	if (adap->params.tp.vlan_pri_map & PROTOCOL_F) {
+	if (adap->params.tp.protocol_shift >= 0) {
 		f->fs.val.proto = IPPROTO_TCP;
 		f->fs.mask.proto = ~0;
 	}
