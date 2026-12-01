@@ -61,7 +61,14 @@ struct seq_tab *seq_open_tab(struct file *f, unsigned int rows,
 			     unsigned int width, unsigned int have_header,
 			     int (*show)(struct seq_file *seq, void *v, int i));
 
+#ifdef CONFIG_DEBUG_FS
 int t4_setup_debugfs(struct adapter *adap);
+#else
+static inline int t4_setup_debugfs(struct adapter *adap)
+{
+	return 0;
+}
+#endif
 void add_debugfs_files(struct adapter *adap,
 		       struct t4_debugfs_entry *files,
 		       unsigned int nfiles);
