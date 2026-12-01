@@ -371,6 +371,10 @@ int bpf_jit_build_body(struct bpf_prog *fp, u32 *image, u32 *fimage, struct code
 		    insn[i - 1].off == 0) {
 			src2_reg = bpf_to_ppc(insn[i - 1].src_reg);
 			src2_reg_h = src2_reg - 1;
+			if (BPF_SRC(code) == BPF_X && insn[i].src_reg == insn[i - 1].dst_reg) {
+				src_reg = src2_reg;
+				src_reg_h = src2_reg_h;
+			}
 			ctx->idx = addrs[i - 1] / 4;
 		}
 
