@@ -7,6 +7,7 @@
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <bpf/btf.h>
+#include "bpf/relo_core.h"
 #include "bpftool_helpers.h"
 
 static int duration = 0;
@@ -1147,8 +1148,54 @@ cleanup:
 	}
 }
 
+static void test_integer_type_names(void)
+{
+	static const struct {
+		const char *label;
+		int size;
+		int encoding;
+		int expected;
+	} cases[] = {
+		{ "same_size_and_signedness", 2, 0, 1 },
+		{ "different_size", 4, 0, 0 },
+		{ "different_signedness", 2, BTF_INT_SIGNED, 0 },
+	};
+	int i, local_int, local_proto, targ_int, targ_proto;
+	struct btf *btf;
+
+	btf = btf__new_empty();
+	if (!ASSERT_OK_PTR(btf, "btf_new"))
+		return;
+
+	local_int = btf__add_int(btf, "unsigned short", 2, 0);
+	if (!ASSERT_GT(local_int, 0, "local_int"))
+		goto out;
+	local_proto = btf__add_func_proto(btf, 0);
+	if (!ASSERT_GT(local_proto, 0, "local_proto") ||
+	    !ASSERT_OK(btf__add_func_param(btf, "mode", local_int), "local_param"))
+		goto out;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		targ_int = btf__add_int(btf, "short unsigned int", cases[i].size,
+					cases[i].encoding);
+		if (!ASSERT_GT(targ_int, 0, "targ_int"))
+			goto out;
+		targ_proto = btf__add_func_proto(btf, 0);
+		if (!ASSERT_GT(targ_proto, 0, "targ_proto") ||
+		    !ASSERT_OK(btf__add_func_param(btf, "mode", targ_int), "targ_param"))
+			goto out;
+
+		ASSERT_EQ(bpf_core_types_match(btf, local_proto, btf, targ_proto),
+			  cases[i].expected, cases[i].label);
+	}
+out:
+	btf__free(btf);
+}
+
 void test_core_reloc(void)
 {
+	if (test__start_subtest("integer_type_names"))
+		test_integer_type_names();
 	run_core_reloc_tests(false);
 }
 
