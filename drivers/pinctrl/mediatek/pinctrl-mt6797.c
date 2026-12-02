@@ -712,6 +712,8 @@ static const unsigned int mt6797_pull_type[] = {
 	[232 ... 237] = MTK_PULL_PU_PD_TYPE,		/* URXD1 - SPI1_CS */
 	[238 ... 241] = MTK_PULL_PD_TYPE,		/* SDA4 - SCL5 */
 	[242 ... 261] = MTK_PULL_PU_PD_TYPE,		/* SPI2_CK - JTRST_B */
+	/* Virtual GPIOs have no pull resistors */
+	[262 ... 273] = 0,
 };
 
 static const struct mtk_pin_reg_calc mt6797_reg_cals[PINCTRL_PIN_REG_MAX] = {
@@ -732,6 +734,14 @@ static const struct mtk_pin_reg_calc mt6797_reg_cals[PINCTRL_PIN_REG_MAX] = {
 	[PINCTRL_PIN_REG_RDSEL] = MTK_RANGE(mt6797_pin_rdsel_range),
 };
 
+static const struct mtk_eint_hw mt6797_eint_hw = {
+	.port_mask = 7,
+	.ports     = 6,
+	.ap_num    = 192,
+	.db_cnt    = 16,
+	.db_time   = debounce_time_mt6765,
+};
+
 static const char * const mt6797_pinctrl_register_base_names[] = {
 	"gpio", "iocfgl", "iocfgb", "iocfgr", "iocfgt",
 };
@@ -741,6 +751,7 @@ static const struct mtk_pin_soc mt6797_data = {
 	.pins = mtk_pins_mt6797,
 	.npins = ARRAY_SIZE(mtk_pins_mt6797),
 	.ngrps = ARRAY_SIZE(mtk_pins_mt6797),
+	.eint_hw = &mt6797_eint_hw,
 	.gpio_m = 0,
 	.base_names = mt6797_pinctrl_register_base_names,
 	.nbase_names = ARRAY_SIZE(mt6797_pinctrl_register_base_names),
@@ -763,6 +774,7 @@ static struct platform_driver mt6797_pinctrl_driver = {
 	.driver = {
 		.name = "mt6797-pinctrl",
 		.of_match_table = mt6797_pinctrl_of_match,
+		.pm = pm_sleep_ptr(&mtk_paris_pinctrl_pm_ops),
 	},
 	.probe = mtk_paris_pinctrl_probe,
 };
