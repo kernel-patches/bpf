@@ -26,6 +26,7 @@
 #include <linux/if_vlan.h>
 #include <linux/rcupdate_wait.h>
 #include <linux/ctype.h>
+#include <linux/jhash.h>
 #include <linux/splice.h>
 
 #include <net/sock.h>
@@ -65,6 +66,34 @@ static DEFINE_MUTEX(smc_server_lgr_pending);	/* serialize link group
 static DEFINE_MUTEX(smc_client_lgr_pending);	/* serialize link group
 						 * creation on client
 						 */
+
+/* Serialize the server-side establishment phase per peer, hashed on the
+ * fields of the proposal that smcr_lgr_match() compares: peer system id and
+ * both peer gids. The system id alone is all zero in a v2-only proposal.
+ * Keeps further connections of a peer out of smc_conn_create() until a new
+ * link group's first link is active, which is what smc_server_lgr_pending
+ * used to cover across the peer-paced CLC CONFIRM wait. See the changelog
+ * for what the key does not pin.
+ */
+#define SMC_SERVER_PEER_PENDING_BITS	6
+#define SMC_SERVER_PEER_PENDING_SIZE	BIT(SMC_SERVER_PEER_PENDING_BITS)
+static struct mutex smc_server_peer_pending[SMC_SERVER_PEER_PENDING_SIZE];
+
+static struct mutex *
+smc_server_peer_pending_lock(struct smc_clc_msg_proposal *pclc)
+{
+	struct smc_clc_v2_extension *v2_ext = NULL;
+	u32 key;
+
+	key = jhash(pclc->lcl.id_for_peer, SMC_SYSTEMID_LEN, 0);
+	key = jhash(pclc->lcl.gid, SMC_GID_SIZE, key);
+	if (smcr_indicated(pclc->hdr.typev2))
+		v2_ext = smc_get_clc_v2_ext(pclc);
+	if (v2_ext)
+		key = jhash(v2_ext->roce, SMC_GID_SIZE, key);
+
+	return &smc_server_peer_pending[key & (SMC_SERVER_PEER_PENDING_SIZE - 1)];
+}
 
 static struct workqueue_struct	*smc_tcp_ls_wq;	/* wq for tcp listen work */
 struct workqueue_struct	*smc_hs_wq;	/* wq for handshake work */
@@ -2463,6 +2492,7 @@ static void smc_listen_work(struct work_struct *work)
 	struct smc_clc_msg_accept_confirm *cclc;
 	struct smc_clc_msg_proposal_area *buf;
 	struct smc_clc_msg_proposal *pclc;
+	struct mutex *pending_lock = NULL;
 	struct smc_init_info *ini = NULL;
 	u8 proposal_version = SMC_V1;
 	u8 accept_version;
@@ -2522,6 +2552,12 @@ static void smc_listen_work(struct work_struct *work)
 	if (rc)
 		goto out_decl;
 
+	/* The key comes from the proposal, which has already been received and
+	 * validated, so the per-peer lock can be taken first. Lock order is
+	 * always per-peer lock before smc_server_lgr_pending.
+	 */
+	pending_lock = smc_server_peer_pending_lock(pclc);
+	mutex_lock(pending_lock);
 	mutex_lock(&smc_server_lgr_pending);
 	smc_rx_init(new_smc);
 	smc_tx_init(new_smc);
@@ -2529,18 +2565,25 @@ static void smc_listen_work(struct work_struct *work)
 	/* determine ISM or RoCE device used for connection */
 	rc = smc_listen_find_device(new_smc, pclc, ini);
 	if (rc)
-		goto out_unlock;
+		goto out_unlock_global;
 
 	/* send SMC Accept CLC message */
 	accept_version = ini->is_smcd ? ini->smcd_version : ini->smcr_version;
 	rc = smc_clc_send_accept(new_smc, ini->first_contact_local,
 				 accept_version, ini->negotiated_eid, ini);
 	if (rc)
-		goto out_unlock;
+		goto out_unlock_global;
 
-	/* SMC-D does not need this lock any more */
+	/* Link group creation is complete, so the global lock is not needed
+	 * across the wait for the peer's CLC CONFIRM below. The per-peer lock
+	 * still keeps further connections of this peer out of
+	 * smc_conn_create() until the first link becomes active.
+	 */
+	mutex_unlock(&smc_server_lgr_pending);
+
+	/* SMC-D does not need the per-peer lock past the ACCEPT either */
 	if (ini->is_smcd)
-		mutex_unlock(&smc_server_lgr_pending);
+		mutex_unlock(pending_lock);
 
 	/* receive SMC Confirm CLC message */
 	memset(buf, 0, sizeof(*buf));
@@ -2571,7 +2614,7 @@ static void smc_listen_work(struct work_struct *work)
 					    ini->first_contact_local, ini);
 		if (rc)
 			goto out_unlock;
-		mutex_unlock(&smc_server_lgr_pending);
+		mutex_unlock(pending_lock);
 	}
 	smc_conn_save_peer_info(new_smc, cclc);
 
@@ -2587,8 +2630,10 @@ static void smc_listen_work(struct work_struct *work)
 	smc_listen_out_connected(new_smc);
 	goto out_free;
 
-out_unlock:
+out_unlock_global:
 	mutex_unlock(&smc_server_lgr_pending);
+out_unlock:
+	mutex_unlock(pending_lock);
 out_decl:
 	smc_listen_decline(new_smc, rc, ini ? ini->first_contact_local : 0,
 			   proposal_version);
@@ -3434,7 +3479,10 @@ static struct pernet_operations smc_net_stat_ops = {
 
 static int __init smc_init(void)
 {
-	int rc;
+	int i, rc;
+
+	for (i = 0; i < SMC_SERVER_PEER_PENDING_SIZE; i++)
+		mutex_init(&smc_server_peer_pending[i]);
 
 	rc = register_pernet_subsys(&smc_net_ops);
 	if (rc)
