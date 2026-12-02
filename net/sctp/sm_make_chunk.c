@@ -3397,7 +3397,8 @@ static void sctp_asconf_param_success(struct sctp_association *asoc,
 		 */
 		local_bh_disable();
 		list_for_each_entry(saddr, &bp->address_list, list) {
-			if (sctp_cmp_addr_exact(&saddr->a, &addr))
+			if (sctp_cmp_addr_exact(&saddr->a, &addr) &&
+			    saddr->state != SCTP_ADDR_DEL)
 				saddr->state = SCTP_ADDR_SRC;
 		}
 		local_bh_enable();
@@ -3562,7 +3563,8 @@ int sctp_process_asconf_ack(struct sctp_association *asoc,
 		asconf_len -= length;
 	}
 
-	if (no_err && asoc->src_out_of_asoc_ok) {
+	if (no_err && asoc->src_out_of_asoc_ok &&
+	    !asoc->asconf_addr_del_pending) {
 		asoc->src_out_of_asoc_ok = 0;
 		sctp_transport_immediate_rtx(asoc->peer.primary_path);
 	}

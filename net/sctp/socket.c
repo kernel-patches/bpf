@@ -858,9 +858,9 @@ static int sctp_send_asconf_del_ip(struct sock		*sk,
 			continue;
 
 		/* Find one address in the association's bind address list
-		 * that is not in the packed array of addresses. This is to
-		 * make sure that we do not delete all the addresses in the
-		 * association.
+		 * that is not in the packed array of addresses and is not
+		 * being deleted. This is to make sure that we do not delete
+		 * all the addresses in the association.
 		 */
 		bp = &asoc->base.bind_addr;
 		laddr = sctp_find_unmatch_addr(bp, (union sctp_addr *)addrs,
