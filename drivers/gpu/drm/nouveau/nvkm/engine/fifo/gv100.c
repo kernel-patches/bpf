@@ -27,6 +27,7 @@
 #include "runq.h"
 
 #include <core/gpuobj.h>
+#include <subdev/bar.h>
 #include <subdev/mmu.h>
 
 #include <nvif/class.h>
@@ -116,7 +117,11 @@ gv100_engn = {
 void
 gv100_ectx_ce_bind(struct nvkm_engn *engn, struct nvkm_cctx *cctx, struct nvkm_chan *chan)
 {
-	const u64 bar2 = cctx ? nvkm_memory_bar2(cctx->vctx->inst->memory) : 0ULL;
+	u64 bar2 = 0;
+
+	if (cctx)
+		bar2 = cctx->vctx->bar2_vma ? cctx->vctx->bar2_vma->addr :
+		       nvkm_memory_bar2(cctx->vctx->inst->memory);
 
 	nvkm_kmap(chan->inst);
 	nvkm_wo32(chan->inst, 0x220, lower_32_bits(bar2));
@@ -128,6 +133,19 @@ gv100_ectx_ce_bind(struct nvkm_engn *engn, struct nvkm_cctx *cctx, struct nvkm_c
 int
 gv100_ectx_ce_ctor(struct nvkm_engn *engn, struct nvkm_vctx *vctx)
 {
+	struct nvkm_vmm *vmm;
+	int ret;
+
+	if (!vctx->inst->memory->func->bar2) {
+		vmm = nvkm_bar_bar2_vmm(engn->engine->subdev.device);
+		if (!vmm)
+			return -ENODEV;
+		ret = nvkm_vmm_get(vmm, 12, vctx->inst->size, &vctx->bar2_vma);
+		if (ret)
+			return ret;
+		return nvkm_memory_map(vctx->inst, 0, vmm, vctx->bar2_vma, NULL, 0);
+	}
+
 	if (nvkm_memory_bar2(vctx->inst->memory) == ~0ULL)
 		return -EFAULT;
 
