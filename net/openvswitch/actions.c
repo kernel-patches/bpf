@@ -819,6 +819,13 @@ static void ovs_fragment(struct net *net, struct vport *vport,
 		goto err;
 	}
 
+	if (skb_network_offset(skb) < 0 ||
+	    skb_network_offset(skb) > skb_headlen(skb)) {
+		OVS_NLERR(1, "Invalid L2 header length for fragmentation");
+		kfree_skb_reason(skb, SKB_DROP_REASON_PKT_TOO_SMALL);
+		return;
+	}
+
 	if (key->eth.type == htons(ETH_P_IP)) {
 		struct rtable ovs_rt = { 0 };
 		unsigned long orig_dst;
