@@ -222,7 +222,7 @@ allOf:
             '^pins':
               properties:
                 drive-strength:
-                  enum: [2, 4, 8, 12, 16]
+                  enum: [2, 4, 6, 8, 10, 12, 14, 16]
 
   - if:
       properties:
