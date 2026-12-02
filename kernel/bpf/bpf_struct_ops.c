@@ -1409,7 +1409,7 @@ static int bpf_struct_ops_map_link_update(struct bpf_link *link, struct bpf_map 
 	mutex_lock(&update_mutex);
 	old_map = st_link->map;
 	err = bpf_struct_ops_link_update_check(new_map, old_map, expected_old_map);
-	if (err)
+	if (err || new_map == old_map)
 		goto err_out;
 
 	old_st_map = container_of(old_map, struct bpf_struct_ops_map, map);
