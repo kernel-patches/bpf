@@ -344,6 +344,7 @@ static struct bpf_map *arena_map_alloc(union bpf_attr *attr)
 	struct vm_struct *kern_vm;
 	int numa_node = bpf_map_attr_numa_node(attr);
 	struct bpf_arena *arena;
+	struct range_tree_nodes range_nodes = {};
 	u64 vm_range;
 	int err = -ENOMEM;
 
@@ -393,7 +394,10 @@ static struct bpf_map *arena_map_alloc(union bpf_attr *attr)
 		goto err_free_arena;
 
 	range_tree_init(&arena->rt);
-	err = range_tree_set(&arena->rt, 0, attr->max_entries);
+	if (range_tree_nodes_prepare(&range_nodes))
+		goto err_free_scratch;
+	err = range_tree_set(&arena->rt, 0, attr->max_entries, &range_nodes);
+	range_tree_nodes_release(&range_nodes);
 	if (err)
 		goto err_free_scratch;
 	mutex_init(&arena->lock);
@@ -575,6 +579,7 @@ static vm_fault_t arena_vm_fault(struct vm_fault *vmf)
 	struct bpf_map *map = vmf->vma->vm_file->private_data;
 	struct bpf_arena *arena = container_of(map, struct bpf_arena, map);
 	struct mem_cgroup *new_memcg, *old_memcg;
+	struct range_tree_nodes range_nodes = {};
 	LLIST_HEAD(pages);
 	struct page *page, *new_page = NULL;
 	struct apply_range_data data;
@@ -587,28 +592,18 @@ static vm_fault_t arena_vm_fault(struct vm_fault *vmf)
 	kaddr = kbase + (u32)(vmf->address);
 
 	page = vmalloc_to_page((void *)kaddr);
-	if (!page && !(arena->map.map_flags & BPF_F_SEGV_ON_FAULT)) {
-		/*
-		 * Preallocate outside the lock so the allocation can reclaim;
-		 * __GFP_RETRY_MAYFAIL keeps the OOM killer out of it.
-		 */
-		bpf_map_memcg_enter(&arena->map, &old_memcg, &new_memcg);
-		new_page = alloc_pages_node(map->numa_node,
-					    GFP_KERNEL | __GFP_ZERO |
-					    __GFP_ACCOUNT | __GFP_NOWARN |
-					    __GFP_RETRY_MAYFAIL, 0);
-		bpf_map_memcg_exit(old_memcg, new_memcg);
-	}
+	if (!page && !(arena->map.map_flags & BPF_F_SEGV_ON_FAULT))
+		goto prepare;
 
+lock:
 	if (raw_res_spin_lock_irqsave(&arena->spinlock, flags)) {
 		/*
 		 * A failed lock means a possible deadlock was detected. Don't
 		 * return VM_FAULT_RETRY: this handler never took mmap_lock, but
 		 * the fault path would re-take it on retry and deadlock. Fail.
 		 */
-		if (new_page)
-			free_pages_nolock(new_page, 0);
-		return VM_FAULT_SIGBUS;
+		fault_ret = VM_FAULT_SIGBUS;
+		goto out_free;
 	}
 
 	page = vmalloc_to_page((void *)kaddr);
@@ -638,24 +633,16 @@ static vm_fault_t arena_vm_fault(struct vm_fault *vmf)
 		goto out_err_locked;
 	}
 
-	bpf_map_memcg_enter(&arena->map, &old_memcg, &new_memcg);
-
-	if (!new_page) {
-		/*
-		 * The probed page was freed meanwhile or preallocation failed;
-		 * try the non-blocking allocator, we cannot sleep here.
-		 */
-		new_page = bpf_alloc_page(map->numa_node, false);
-		if (!new_page) {
-			fault_ret = VM_FAULT_SIGBUS;
-			goto out_err_locked_memcg;
-		}
+	if (!new_page || !range_nodes.spare) {
+		/* The page found before locking was freed. Prepare and retry. */
+		raw_res_spin_unlock_irqrestore(&arena->spinlock, flags);
+		goto prepare;
 	}
 
-	ret = range_tree_clear(&arena->rt, vmf->pgoff, 1);
+	ret = range_tree_clear(&arena->rt, vmf->pgoff, 1, &range_nodes);
 	if (ret) {
 		fault_ret = VM_FAULT_SIGBUS;
-		goto out_err_locked_memcg;
+		goto out_err_locked;
 	}
 	llist_add(&new_page->pcp_llist, &pages);
 	data.arena = arena;
@@ -666,12 +653,12 @@ static vm_fault_t arena_vm_fault(struct vm_fault *vmf)
 	ret = apply_to_page_range(&init_mm, kaddr, PAGE_SIZE, apply_range_set_cb, &data);
 	if (ret) {
 		llist_del_first(&pages);
-		range_tree_set(&arena->rt, vmf->pgoff, 1);
+		WARN_ON_ONCE(range_tree_set(&arena->rt, vmf->pgoff, 1,
+					    &range_nodes));
 		fault_ret = VM_FAULT_SIGBUS;
-		goto out_err_locked_memcg;
+		goto out_err_locked;
 	}
 	flush_vmap_cache(kaddr, PAGE_SIZE);
-	bpf_map_memcg_exit(old_memcg, new_memcg);
 	/* new_page was consumed */
 	page = new_page;
 	new_page = NULL;
@@ -680,6 +667,7 @@ out:
 	raw_res_spin_unlock_irqrestore(&arena->spinlock, flags);
 	if (new_page)
 		free_pages_nolock(new_page, 0);
+	range_tree_nodes_release(&range_nodes);
 
 	/*
 	 * A free clears the kernel pte and then takes the page lock before it
@@ -697,13 +685,32 @@ out:
 	put_page(page);
 	return fault_ret;
 
-out_err_locked_memcg:
-	bpf_map_memcg_exit(old_memcg, new_memcg);
 out_err_locked:
 	raw_res_spin_unlock_irqrestore(&arena->spinlock, flags);
+out_free:
 	if (new_page)
 		free_pages_nolock(new_page, 0);
+	range_tree_nodes_release(&range_nodes);
 	return fault_ret;
+
+prepare:
+	/*
+	 * Preallocate outside the lock so the allocation can reclaim;
+	 * __GFP_RETRY_MAYFAIL keeps the OOM killer out of it.
+	 */
+	bpf_map_memcg_enter(&arena->map, &old_memcg, &new_memcg);
+	if (!new_page)
+		new_page = alloc_pages_node(map->numa_node,
+					    GFP_KERNEL | __GFP_ZERO |
+					    __GFP_ACCOUNT | __GFP_NOWARN |
+					    __GFP_RETRY_MAYFAIL, 0);
+	range_tree_nodes_prepare(&range_nodes);
+	bpf_map_memcg_exit(old_memcg, new_memcg);
+	if (!new_page || !range_nodes.spare) {
+		fault_ret = VM_FAULT_SIGBUS;
+		goto out_free;
+	}
+	goto lock;
 }
 
 static const struct vm_operations_struct arena_vm_ops = {
@@ -829,7 +836,8 @@ static u64 clear_lo32(u64 val)
 	return val & ~(u64)~0U;
 }
 
-static int arena_adjust_tree(struct bpf_arena *arena, long uaddr, long page_cnt, long *pgoff)
+static int arena_adjust_tree(struct bpf_arena *arena, long uaddr, long page_cnt, long *pgoff,
+			     struct range_tree_nodes *range_nodes)
 {
 	int ret;
 
@@ -838,7 +846,7 @@ static int arena_adjust_tree(struct bpf_arena *arena, long uaddr, long page_cnt,
 		ret = is_range_tree_set(&arena->rt, *pgoff, page_cnt);
 		if (ret)
 			return ret;
-		return range_tree_clear(&arena->rt, *pgoff, page_cnt);
+		return range_tree_clear(&arena->rt, *pgoff, page_cnt, range_nodes);
 	}
 
 	ret = range_tree_find(&arena->rt, page_cnt);
@@ -847,7 +855,7 @@ static int arena_adjust_tree(struct bpf_arena *arena, long uaddr, long page_cnt,
 
 	*pgoff = ret;
 
-	return range_tree_clear(&arena->rt, *pgoff, page_cnt);
+	return range_tree_clear(&arena->rt, *pgoff, page_cnt, range_nodes);
 }
 
 /*
@@ -861,6 +869,7 @@ static long arena_alloc_pages(struct bpf_arena *arena, long uaddr, long page_cnt
 	long page_cnt_max = (arena->user_vm_end - arena->user_vm_start) >> PAGE_SHIFT;
 	u64 kern_vm_start = bpf_arena_get_kern_vm_start(arena);
 	struct mem_cgroup *new_memcg, *old_memcg;
+	struct range_tree_nodes range_nodes = {};
 	struct apply_range_data data;
 	LLIST_HEAD(pages);
 	long mapped = 0;
@@ -886,6 +895,8 @@ static long arena_alloc_pages(struct bpf_arena *arena, long uaddr, long page_cnt
 			return 0;
 	}
 	bpf_map_memcg_enter(&arena->map, &old_memcg, &new_memcg);
+	if (range_tree_nodes_prepare(&range_nodes))
+		goto out_memcg;
 
 	ret = bpf_alloc_pages(node_id, page_cnt, &pages, sleepable);
 	if (ret)
@@ -900,7 +911,7 @@ static long arena_alloc_pages(struct bpf_arena *arena, long uaddr, long page_cnt
 	if (raw_res_spin_lock_irqsave(&arena->spinlock, flags))
 		goto out_free_pages;
 
-	ret = arena_adjust_tree(arena, uaddr, page_cnt, &pgoff);
+	ret = arena_adjust_tree(arena, uaddr, page_cnt, &pgoff, &range_nodes);
 	if (ret) {
 		raw_res_spin_unlock_irqrestore(&arena->spinlock, flags);
 		goto out_free_pages;
@@ -942,6 +953,7 @@ out_free_pages:
 	bpf_free_pages(&pages);
 
 out_memcg:
+	range_tree_nodes_release(&range_nodes);
 	bpf_map_memcg_exit(old_memcg, new_memcg);
 
 	return addr;
@@ -1019,6 +1031,7 @@ static int arena_free_range(struct bpf_arena *arena, long uaddr, long page_cnt)
 	u64 full_uaddr = clear_lo32(arena->user_vm_start) + uaddr;
 	long kaddr = bpf_arena_get_kern_vm_start(arena) + uaddr;
 	long pgoff = compute_pgoff(arena, uaddr);
+	struct range_tree_nodes range_nodes = {};
 	struct clear_range_data cdata;
 	struct llist_node *pos, *t;
 	LLIST_HEAD(free_pages);
@@ -1034,11 +1047,12 @@ static int arena_free_range(struct bpf_arena *arena, long uaddr, long page_cnt)
 		return ret;
 
 	/*
-	 * Take the free pages of the range too. It allocates, and can fail,
-	 * only when the whole range is free. Then there is nothing to do.
+	 * Take the free pages of the range too. Without a spare node this
+	 * fails only when the whole range is free. Then there is nothing to do.
 	 */
-	if (range_tree_clear(&arena->rt, pgoff, page_cnt)) {
+	if (range_tree_clear(&arena->rt, pgoff, page_cnt, &range_nodes)) {
 		raw_res_spin_unlock_irqrestore(&arena->spinlock, flags);
+		range_tree_nodes_release(&range_nodes);
 		return 0;
 	}
 
@@ -1050,6 +1064,7 @@ static int arena_free_range(struct bpf_arena *arena, long uaddr, long page_cnt)
 
 	/* drop the lock to do the tlb flush and zap pages */
 	raw_res_spin_unlock_irqrestore(&arena->spinlock, flags);
+	range_tree_nodes_release(&range_nodes);
 
 	/* wait for arena_vm_fault() that found the page before its pte was cleared */
 	llist_for_each_entry(page, free_pages.first, pcp_llist) {
@@ -1076,11 +1091,18 @@ static int arena_free_range(struct bpf_arena *arena, long uaddr, long page_cnt)
 		__free_page(page);
 	}
 
+	/*
+	 * The set needs a node when neither neighbour is free. Allocate it now
+	 * that the pages are back. If that fails, the range stays allocated.
+	 */
+	range_tree_nodes_prepare(&range_nodes);
+
 	/* The callers hold no other rqspinlock, so this one can only time out */
 	while (raw_res_spin_lock_irqsave(&arena->spinlock, flags))
 		cond_resched();
-	range_tree_set(&arena->rt, pgoff, page_cnt);
+	range_tree_set(&arena->rt, pgoff, page_cnt, &range_nodes);
 	raw_res_spin_unlock_irqrestore(&arena->spinlock, flags);
+	range_tree_nodes_release(&range_nodes);
 	return 0;
 }
 
@@ -1251,6 +1273,7 @@ static int arena_reserve_pages(struct bpf_arena *arena, long uaddr, u32 page_cnt
 {
 	long page_cnt_max = (arena->user_vm_end - arena->user_vm_start) >> PAGE_SHIFT;
 	struct mem_cgroup *new_memcg, *old_memcg;
+	struct range_tree_nodes range_nodes = {};
 	unsigned long flags;
 	long pgoff;
 	int ret;
@@ -1262,8 +1285,16 @@ static int arena_reserve_pages(struct bpf_arena *arena, long uaddr, u32 page_cnt
 	if (pgoff + page_cnt > page_cnt_max)
 		return -EINVAL;
 
-	if (raw_res_spin_lock_irqsave(&arena->spinlock, flags))
-		return -EBUSY;
+	bpf_map_memcg_enter(&arena->map, &old_memcg, &new_memcg);
+	if (range_tree_nodes_prepare(&range_nodes)) {
+		ret = -ENOMEM;
+		goto out_memcg;
+	}
+
+	if (raw_res_spin_lock_irqsave(&arena->spinlock, flags)) {
+		ret = -EBUSY;
+		goto out_free_node;
+	}
 
 	/* Cannot guard already allocated pages. */
 	ret = is_range_tree_set(&arena->rt, pgoff, page_cnt);
@@ -1273,11 +1304,13 @@ static int arena_reserve_pages(struct bpf_arena *arena, long uaddr, u32 page_cnt
 	}
 
 	/* "Allocate" the region to prevent it from being allocated. */
-	bpf_map_memcg_enter(&arena->map, &old_memcg, &new_memcg);
-	ret = range_tree_clear(&arena->rt, pgoff, page_cnt);
-	bpf_map_memcg_exit(old_memcg, new_memcg);
+	ret = range_tree_clear(&arena->rt, pgoff, page_cnt, &range_nodes);
 out:
 	raw_res_spin_unlock_irqrestore(&arena->spinlock, flags);
+out_free_node:
+	range_tree_nodes_release(&range_nodes);
+out_memcg:
+	bpf_map_memcg_exit(old_memcg, new_memcg);
 	return ret;
 }
 

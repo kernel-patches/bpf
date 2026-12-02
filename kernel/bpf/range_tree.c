@@ -20,26 +20,60 @@
  * in commit 6772fcc8890a ("xfs: convert xbitmap to interval tree").
  *
  * The implementation relies on external lock to protect rbtree-s.
- * The alloc/free of range_node-s is done via kmalloc_nolock().
+ * Callers allocate a spare range_node before taking that lock. Removed nodes
+ * are queued and freed after dropping the lock.
  *
  * bpf arena is using range_tree to represent unallocated slots.
  * At init time:
- *   range_tree_set(rt, 0, max);
+ *   range_tree_set(rt, 0, max, nodes);
  * Then:
  *   start = range_tree_find(rt, len);
  *   if (start >= 0)
- *     range_tree_clear(rt, start, len);
+ *     range_tree_clear(rt, start, len, nodes);
  * to find free range and mark slots as allocated and later:
- *   range_tree_set(rt, start, len);
+ *   range_tree_set(rt, start, len, nodes);
  * to mark as unallocated after use.
  */
 struct range_node {
 	struct rb_node rn_rbnode;
-	struct rb_node rb_range_size;
+	union {
+		struct rb_node rb_range_size;
+		/* Out of both trees, waiting to be freed */
+		struct range_node *next;
+	};
 	u32 rn_start;
 	u32 rn_last; /* inclusive */
 	u32 __rn_subtree_last;
 };
+
+/* Make sure @nodes holds a spare node. Call it without the tree lock held. */
+int range_tree_nodes_prepare(struct range_tree_nodes *nodes)
+{
+	if (!nodes->spare)
+		nodes->spare = kmalloc_nolock(sizeof(struct range_node),
+					      __GFP_ACCOUNT, NUMA_NO_NODE);
+	return nodes->spare ? 0 : -ENOMEM;
+}
+
+void range_tree_nodes_release(struct range_tree_nodes *nodes)
+{
+	struct range_node *node, *next;
+
+	kfree_nolock(nodes->spare);
+	for (node = nodes->to_free; node; node = next) {
+		next = node->next;
+		kfree_nolock(node);
+	}
+	nodes->spare = NULL;
+	nodes->to_free = NULL;
+}
+
+static void range_tree_node_defer_free(struct range_tree_nodes *nodes,
+				       struct range_node *node)
+{
+	node->next = nodes->to_free;
+	nodes->to_free = node;
+}
 
 static struct range_node *rb_to_range_node(struct rb_node *rb)
 {
@@ -133,7 +167,8 @@ range_it_iter_first(struct range_tree *rt, u32 start, u32 last)
 }
 
 /* Clear the range in this range tree */
-int range_tree_clear(struct range_tree *rt, u32 start, u32 len)
+int range_tree_clear(struct range_tree *rt, u32 start, u32 len,
+		     struct range_tree_nodes *nodes)
 {
 	u32 last = start + len - 1;
 	struct range_node *new_rn;
@@ -144,14 +179,13 @@ int range_tree_clear(struct range_tree *rt, u32 start, u32 len)
 			u32 old_last = rn->rn_last;
 
 			/*
-			 * Pre-allocate the right-half node before modifying
-			 * the tree. If allocation fails we return -ENOMEM
-			 * without altering the range tree.
+			 * Use the node allocated before the caller took the lock.
+			 * Without it, leave the tree unchanged.
 			 */
-			new_rn = kmalloc_nolock(sizeof(struct range_node),
-						__GFP_ACCOUNT, NUMA_NO_NODE);
-			if (!new_rn)
+			if (!nodes->spare)
 				return -ENOMEM;
+			new_rn = nodes->spare;
+			nodes->spare = NULL;
 
 			/* Overlaps with the entire clearing range */
 			range_it_remove(rn, rt);
@@ -176,7 +210,7 @@ int range_tree_clear(struct range_tree *rt, u32 start, u32 len)
 		} else {
 			/* in the middle of the clearing range */
 			range_it_remove(rn, rt);
-			kfree_nolock(rn);
+			range_tree_node_defer_free(nodes, rn);
 		}
 	}
 	return 0;
@@ -196,7 +230,8 @@ int is_range_tree_set(struct range_tree *rt, u32 start, u32 len)
 }
 
 /* Set the range in this range tree */
-int range_tree_set(struct range_tree *rt, u32 start, u32 len)
+int range_tree_set(struct range_tree *rt, u32 start, u32 len,
+		   struct range_tree_nodes *nodes)
 {
 	u32 last = start + len - 1;
 	struct range_node *new_rn = NULL;
@@ -212,16 +247,16 @@ int range_tree_set(struct range_tree *rt, u32 start, u32 len)
 	left = range_it_iter_first(rt, start - 1, start - 1);
 	right = range_it_iter_first(rt, last + 1, last + 1);
 	if (!left && !right) {
-		new_rn = kmalloc_nolock(sizeof(struct range_node),
-					__GFP_ACCOUNT, NUMA_NO_NODE);
-		if (!new_rn)
+		if (!nodes->spare)
 			return -ENOMEM;
+		new_rn = nodes->spare;
+		nodes->spare = NULL;
 	}
 
 	/* Clear out everything in the range we want to set. */
-	err = range_tree_clear(rt, start, len);
+	err = range_tree_clear(rt, start, len, nodes);
 	if (err)
-		goto out_free_new;
+		goto out_restore_spare;
 
 	if (left && right) {
 		/* Combine left and right adjacent ranges */
@@ -229,7 +264,7 @@ int range_tree_set(struct range_tree *rt, u32 start, u32 len)
 		range_it_remove(right, rt);
 		left->rn_last = right->rn_last;
 		range_it_insert(left, rt);
-		kfree_nolock(right);
+		range_tree_node_defer_free(nodes, right);
 	} else if (left) {
 		/* Combine with the left range */
 		range_it_remove(left, rt);
@@ -248,8 +283,9 @@ int range_tree_set(struct range_tree *rt, u32 start, u32 len)
 	}
 	return 0;
 
-out_free_new:
-	kfree_nolock(new_rn);
+out_restore_spare:
+	if (new_rn)
+		nodes->spare = new_rn;
 	return err;
 }
 
