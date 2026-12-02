@@ -401,6 +401,7 @@ nvkm_mmu_dtor(struct nvkm_subdev *subdev)
 
 	nvkm_vmm_unref(&mmu->vmm);
 
+	nvkm_mmu_ptc_dump(mmu);
 	nvkm_mmu_ptc_fini(mmu);
 	mutex_destroy(&mmu->mutex);
 

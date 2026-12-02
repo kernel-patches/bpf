@@ -97,7 +97,10 @@ gf100_bar_oneinit_bar(struct gf100_bar *bar, struct gf100_barN *bar_vm,
 	if (ret)
 		return ret;
 
-	bar_len = device->func->resource_size(device, bar_id);
+	if (bar_id == NVKM_BAR2_INST && bar->virtual_bar2_size)
+		bar_len = bar->virtual_bar2_size;
+	else
+		bar_len = device->func->resource_size(device, bar_id);
 	if (!bar_len)
 		return -ENOMEM;
 	if (bar_id == NVKM_BAR2_INST && bar->bar2_halve)
@@ -114,7 +117,7 @@ gf100_bar_oneinit_bar(struct gf100_bar *bar, struct gf100_barN *bar_vm,
 	/*
 	 * Bootstrap page table lookup.
 	 */
-	if (bar_id == NVKM_BAR2_INST) {
+	if (bar_id == NVKM_BAR2_INST && !bar->virtual_bar2_size) {
 		ret = nvkm_vmm_boot(bar_vm->vmm);
 		if (ret)
 			return ret;
