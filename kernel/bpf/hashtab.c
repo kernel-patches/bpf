@@ -3516,6 +3516,9 @@ static int __rhtab_map_lookup_and_delete_batch(struct bpf_map *map,
 	if (put_user(0, &uattr->batch.count))
 		return -EFAULT;
 
+	/* A batch can't return more elements than the map can hold. */
+	max_count = min(max_count, map->max_entries);
+
 	key_size = map->key_size;
 	value_size = map->value_size;
 
