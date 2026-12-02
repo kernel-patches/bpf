@@ -1607,6 +1607,91 @@ __bpf_kfunc void bpf_kfunc_call_test_sleepable(void)
 {
 }
 
+#define ARENA_EXT_MAGIC	0xa5e0a5e0ULL
+
+/* Pages that the module imports into an arena, one import at a time */
+static struct {
+	struct bpf_map *map;
+	u64 addr;
+	atomic_t released;
+} arena_ext;
+
+static void bpf_testmod_arena_ext_release(struct page **pages, u32 page_cnt, void *priv)
+{
+	u32 i;
+
+	for (i = 0; i < page_cnt; i++)
+		__free_page(pages[i]);
+	kvfree(pages);
+	atomic_inc(&arena_ext.released);
+}
+
+/* Like a paravirt transport: map pages that the module keeps into an arena */
+__bpf_kfunc int bpf_kfunc_arena_ext_map(void *p__map, void *addr__ign, u32 page_cnt)
+{
+	struct bpf_map *map = p__map;
+	struct page **pages;
+	u32 i;
+	int ret;
+
+	if (!page_cnt || page_cnt > 16)
+		return -EINVAL;
+	if (arena_ext.map)
+		return -EBUSY;
+
+	pages = kvcalloc(page_cnt, sizeof(*pages), GFP_KERNEL);
+	if (!pages)
+		return -ENOMEM;
+	for (i = 0; i < page_cnt; i++) {
+		pages[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
+		if (!pages[i]) {
+			ret = -ENOMEM;
+			goto err;
+		}
+		*(u64 *)page_address(pages[i]) = ARENA_EXT_MAGIC + i;
+	}
+
+	ret = bpf_arena_map_ext_pages(map, (u64)addr__ign, pages, page_cnt,
+				      bpf_testmod_arena_ext_release, &arena_ext);
+	if (ret)
+		goto err;
+	/* Until the pages are revoked, also when BPF frees them first */
+	bpf_map_inc(map);
+	arena_ext.map = map;
+	arena_ext.addr = (u64)addr__ign;
+	return 0;
+err:
+	while (i--)
+		__free_page(pages[i]);
+	kvfree(pages);
+	return ret;
+}
+
+__bpf_kfunc int bpf_kfunc_arena_ext_unmap(void *p__map, void *addr__ign)
+{
+	int ret;
+
+	ret = bpf_arena_unmap_ext_pages(p__map, (u64)addr__ign, &arena_ext);
+	if (p__map == arena_ext.map && (u64)addr__ign == arena_ext.addr) {
+		bpf_map_put(arena_ext.map);
+		arena_ext.map = NULL;
+	}
+	return ret;
+}
+
+__bpf_kfunc int bpf_kfunc_arena_ext_released(void)
+{
+	return atomic_read(&arena_ext.released);
+}
+
+static void bpf_testmod_arena_ext_exit(void)
+{
+	if (!arena_ext.map)
+		return;
+	bpf_arena_unmap_ext_pages(arena_ext.map, arena_ext.addr, &arena_ext);
+	bpf_map_put(arena_ext.map);
+}
+
 struct bpf_kfunc_rcu_tasks_trace_data {
 	struct rcu_head rcu;
 	int *done;
@@ -2014,6 +2099,9 @@ BTF_ID_FLAGS(func, bpf_kfunc_call_test_destructive, KF_DESTRUCTIVE)
 BTF_ID_FLAGS(func, bpf_kfunc_call_test_static_unused_arg)
 BTF_ID_FLAGS(func, bpf_kfunc_call_test_offset)
 BTF_ID_FLAGS(func, bpf_kfunc_call_test_sleepable, KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_kfunc_arena_ext_map, KF_ARENA_ARG2 | KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_kfunc_arena_ext_unmap, KF_ARENA_ARG2 | KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_kfunc_arena_ext_released)
 BTF_ID_FLAGS(func, bpf_kfunc_call_test_call_rcu_tasks_trace)
 BTF_ID_FLAGS(func, bpf_kfunc_init_sock, KF_SLEEPABLE)
 BTF_ID_FLAGS(func, bpf_kfunc_close_sock, KF_SLEEPABLE)
@@ -2684,6 +2772,8 @@ static void bpf_testmod_exit(void)
          */
 	while (refcount_read(&prog_test_struct.cnt) > 1)
 		msleep(20);
+
+	bpf_testmod_arena_ext_exit();
 
 	/* Clean up irqwork and tasklet */
 	irq_work_sync(&ctx_check_irq);
