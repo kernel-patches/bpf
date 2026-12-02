@@ -18,6 +18,7 @@
 #define  YT921X_SMI_READ			YT921X_SMI_RW
 
 #define YT921X_SWITCHID_NUM		4
+#define YT921X_AGEING_TIME_UNIT	5000U
 
 #define YT921X_RST			0x80000
 #define  YT921X_RST_HW				BIT(31)
@@ -503,9 +504,27 @@ static inline u16 yt921x_info_ports_mask(const struct yt921x_info *info)
 	return info->internal_mask | info->xmii_mask | info->serdes_mask;
 }
 
+enum yt92xx_mode {
+	YT92XX_MODE_YT921X,
+	YT92XX_MODE_MAX,
+};
+
+struct yt92xx_series {
+	const char *name;
+	unsigned int max_ports;
+	unsigned int num_lag_ids;
+	u32 ageing_time_min;
+	u32 ageing_time_max;
+	u32 dscp_prio_mapping_is_global;
+	u32 assisted_learning_on_cpu_port;
+	const struct dsa_switch_ops *switch_ops;
+	const struct phylink_mac_ops *mac_ops;
+};
+
 struct yt921x_priv {
 	struct dsa_switch ds;
 
+	const struct yt92xx_series *series;
 	const struct yt921x_info *info;
 	unsigned int meter_slot_ns;
 	unsigned int port_shape_slot_ns;
