@@ -682,7 +682,8 @@ int prp_fill_frame_info(__be16 proto, struct sk_buff *skb,
 	/* Supervision frame */
 	struct prp_rct *rct = skb_get_PRP_rct(skb);
 
-	if (rct &&
+	/* Host frames have no RCT yet, even if their payload looks like one. */
+	if (rct && frame->port_rcv->type != HSR_PT_MASTER &&
 	    prp_check_lsdu_size(skb, rct, frame->is_supervision)) {
 		frame->skb_hsr = NULL;
 		frame->skb_std = NULL;
