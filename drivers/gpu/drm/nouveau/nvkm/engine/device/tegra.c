@@ -315,10 +315,7 @@ nvkm_device_tegra_new(const struct nvkm_device_tegra_func *func,
 		goto free;
 	}
 
-	/**
-	 * The IOMMU bit defines the upper limit of the GPU-addressable space.
-	 */
-	ret = dma_set_mask(&pdev->dev, DMA_BIT_MASK(tdev->func->iommu_bit));
+	ret = dma_set_mask(&pdev->dev, DMA_BIT_MASK(func->dma_bits));
 	if (ret)
 		goto free;
 
