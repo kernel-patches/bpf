@@ -1169,6 +1169,9 @@ struct bpf_subprog_info {
 	struct bpf_iarray *jt; /* jump table shared by all gotox of this subprogram */
 	u32 deepest_insn; /* the insn that set stack_depth */
 	u32 first_exit; /* see bpf_flow_exit() */
+	u32 main; /* 1 + index in env->mains, 0 if it's not a main prog */
+	u8 prologue_len;
+	bool has_epilogue: 1;
 	u16 stack_depth; /* max. stack depth used by this function */
 	u16 stack_extra;
 	u16 arena_stack_depth; /* size of the frame in the stack in arena */
@@ -1206,7 +1209,7 @@ struct bpf_subprog_info {
 	bool changes_pkt_data: 1;
 	bool might_sleep: 1;
 	bool uses_arena_sp: 1;
-	/* a callback that takes a stack in arena, like the main program does */
+	/* the main program or a callback, it takes a stack in arena */
 	bool arena_stack_entry: 1;
 	u8 arg_slot_cnt:4;
 
@@ -1232,6 +1235,11 @@ struct bpf_subprog_info {
 	int bail_insn; /* an exit of it, for the main pass. -1 if there is none */
 	u16 stack_arg_cnt; /* incoming + max outgoing */
 	u16 max_out_stack_arg_cnt;
+};
+
+struct bpf_main_prog {
+	struct bpf_prog *prog;
+	u32 subprog; /* until dead code is removed */
 };
 
 static inline u16 bpf_in_stack_arg_cnt(const struct bpf_subprog_info *sub)
@@ -1378,6 +1386,8 @@ struct bpf_verifier_env {
 	struct bpf_prog *prog;		/* eBPF program being verified */
 	const struct bpf_verifier_ops *ops;
 	struct module *attach_btf_mod;	/* The owner module of prog->aux->attach_btf */
+	struct bpf_main_prog *mains;
+	u32 main_cnt;
 	struct bpf_verifier_stack_elem *head; /* stack of verifier states to be processed */
 	bool strict_alignment;		/* perform strict pointer alignment checks */
 	bool test_reg_invariants;	/* fail verification on register invariants violations */
@@ -2205,6 +2215,16 @@ static inline int bpf_head_guard_target(const struct bpf_verifier_env *env, int 
 	return aux->guard_at_header ? aux->guard_to : -1;
 }
 bool bpf_subprog_is_global(const struct bpf_verifier_env *env, int subprog);
+
+static inline bool bpf_subprog_is_main(const struct bpf_verifier_env *env, int subprog)
+{
+	return env->subprog_info[subprog].main;
+}
+
+static inline struct bpf_prog *bpf_subprog_main_prog(struct bpf_verifier_env *env, int subprog)
+{
+	return env->main_cnt > 1 ? env->mains[env->subprog_info[subprog].main - 1].prog : env->prog;
+}
 
 /* The first field that ends behind 'off'. The fields are sorted and do not overlap. */
 static inline u32 btf_record_first_field(const struct btf_record *rec, s64 off)

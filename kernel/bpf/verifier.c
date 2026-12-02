@@ -453,7 +453,7 @@ static int bpf_compute_subprog_ret_regs(struct bpf_verifier_env *env)
 	 */
 	for (subprog = 1; subprog < env->subprog_cnt; subprog++) {
 		type = subprog_ret_type(env, subprog);
-		if (!type || btf_type_is_void(type))
+		if (!type || btf_type_is_void(type) || bpf_subprog_is_main(env, subprog))
 			continue;
 		if (verifier_bug_if(IS_ERR(btf_resolve_size(btf, type, &size)), env,
 				    "cannot size return type of subprog %d", subprog))
@@ -3202,6 +3202,11 @@ static int add_subprogs(struct bpf_verifier_env *env)
 	 */
 	subprog[cnt].start = insn_cnt;
 
+	env->mains = kvzalloc_objs(*env->mains, 1, BPF_VERIFIER_GFP);
+	if (!env->mains)
+		return -ENOMEM;
+	subprog[0].main = env->main_cnt = 1;
+
 	if (ex_cb_insn) {
 		env->exception_callback_subprog = bpf_find_subprog(env, ex_cb_insn);
 		bpf_mark_subprog_exc_cb(env, env->exception_callback_subprog);
@@ -5533,7 +5538,7 @@ static int build_call_graph(struct bpf_verifier_env *env, struct bpf_call_graph 
 	bpf_call_graph_sort(cg, 0);
 
 	for (s = 0; s < cnt; s++)
-		if (!s || si[s].is_async_cb)
+		if (si[s].main || si[s].is_async_cb)
 			cg->marks[s] = CG_LIVE;
 	bpf_call_graph_mark_callees(cg, CG_LIVE);
 	for_each_marked_subprog(cg, s, CG_LIVE)
@@ -5720,6 +5725,10 @@ static void mark_arena_stack_entries(struct bpf_verifier_env *env, struct bpf_ca
 	bpf_call_graph_mark_callers(cg, CG_ARENA_SP, CG_CB);
 	for_each_marked_subprog(cg, s, CG_CB)
 		env->subprog_info[s].arena_stack_entry = cg->marks[s] & CG_ARENA_SP;
+	for (s = 0; s < env->subprog_cnt; s++)
+		if (bpf_subprog_is_main(env, s))
+			env->subprog_info[s].arena_stack_entry =
+				env->main_cnt == 1 || (cg->marks[s] & CG_ARENA_SP);
 }
 
 /* temporary state used for call frame depth calculation */
@@ -6007,7 +6016,7 @@ static int mark_recursive_subprogs(struct bpf_verifier_env *env)
 				 * The first insns of the main prog are for the kernel. A call from
 				 * an async callback is on no cycle.
 				 */
-				if (!j && bpf_pseudo_call(&insn[i])) {
+				if (si[j].main && bpf_pseudo_call(&insn[i])) {
 					verbose(env, "recursive call of the main program\n");
 					err = -EINVAL;
 					goto out;
@@ -6048,7 +6057,8 @@ static int mark_recursive_subprogs(struct bpf_verifier_env *env)
 		if (plain_callx && si[s].addr_taken)
 			si[s].plain_call = true;
 		si[s].bail_unwinds = si[s].can_unwind ||
-				     (s && !si[s].plain_call && !bpf_subprog_is_global(env, s) &&
+				     (!si[s].main && !si[s].plain_call &&
+				      !bpf_subprog_is_global(env, s) &&
 				      bpf_jit_supports_unwind() &&
 				      !bpf_prog_is_offloaded(env->prog->aux));
 	}
@@ -6059,7 +6069,7 @@ static int mark_recursive_subprogs(struct bpf_verifier_env *env)
 		if (!bpf_call_graph_recursive(&cg, s))
 			continue;
 		err = -EINVAL;
-		if (!s) {
+		if (si[s].main) {
 			verbose(env, "recursive call of the main program\n");
 			break;
 		}
@@ -11960,7 +11970,8 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 		 * while it is verified.
 		 */
 		if (!env->subprog_info[subprog].changes_pkt_data &&
-		    (state->frame[0]->subprogno || holds_pkt_pointers(env)))
+		    (!bpf_subprog_is_main(env, state->frame[0]->subprogno) ||
+		     holds_pkt_pointers(env)))
 			sub_aux->called_with_pkt_ptrs = true;
 
 		/*
@@ -15591,6 +15602,8 @@ static void prepare_subprog_args(struct bpf_verifier_env *env)
 
 	for (i = 1; i < env->subprog_cnt; i++) {
 		sub = &env->subprog_info[i];
+		if (sub->main)
+			continue;
 		if (!try_btf_prepare_func_args(env, i) && bpf_subprog_is_global(env, i))
 			/* Keep all argument registers live if the prototype is unavailable. */
 			sub->arg_slot_cnt = MAX_BPF_FUNC_REG_ARGS;
@@ -19629,7 +19642,7 @@ static int check_ld_imm(struct bpf_verifier_env *env, struct bpf_insn *insn)
 		 * to hold a real function address. Assume that no usable program
 		 * combines e.g. main and timer callback and just reject here.
 		 */
-		if (subprogno == 0) {
+		if (bpf_subprog_is_main(env, subprogno)) {
 			verbose(env, "callback function cannot be the main program\n");
 			return -EINVAL;
 		}
@@ -20573,7 +20586,7 @@ static int process_bpf_exit_full(struct bpf_verifier_env *env,
 	 * Exit from async callback implies return code restrictions
 	 * that depend on async scheduling mechanism.
 	 */
-	if (cur_frame->subprogno &&
+	if (!bpf_subprog_is_main(env, cur_frame->subprogno) &&
 	    !cur_frame->in_async_callback_fn &&
 	    !cur_frame->in_exception_callback_fn)
 		err = check_global_subprog_return_code(env);
@@ -21414,8 +21427,8 @@ static bool state_can_unwind(struct bpf_verifier_env *env, const struct bpf_veri
 		return false;
 	/* the kernel called it: either exit ends it */
 	top = !st->curframe && !st->callers_unknown &&
-	      (!frame->subprogno || frame->in_async_callback_fn);
-	if (top && !frame->subprogno && !zero_is_valid_retval(env))
+	      (sub->main || frame->in_async_callback_fn);
+	if (top && sub->main && !zero_is_valid_retval(env))
 		return false;
 	return top || sub->bail_unwinds || or_exit;
 }
@@ -23214,7 +23227,7 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog,
 	state->speculative = false;
 	state->in_sleepable = context == BPF_FUNC_CTX_SLEEPABLE;
 	/* nobody knows what the callers of a global function or of an extension hold */
-	state->callers_unknown = subprog || env->prog->type == BPF_PROG_TYPE_EXT;
+	state->callers_unknown = !sub->main || env->prog->type == BPF_PROG_TYPE_EXT;
 	env->no_rcu_read_lock = context == BPF_FUNC_CTX_NO_RCU_LOCK;
 	state->frame[0] = kzalloc_obj(struct bpf_func_state, BPF_VERIFIER_GFP);
 	if (!state->frame[0]) {
@@ -23229,7 +23242,7 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog,
 	state->last_insn_idx = -1;
 
 	regs = state->frame[state->curframe]->regs;
-	if (subprog || env->prog->type == BPF_PROG_TYPE_EXT) {
+	if (state->callers_unknown) {
 		const char *sub_name = bpf_subprog_name(env, subprog);
 		struct bpf_subprog_arg_info *arg;
 		struct bpf_reg_state *reg;
@@ -23321,11 +23334,11 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog,
 		 * it's matching expected signature, and otherwise mark BTF
 		 * info for main program as unreliable
 		 */
-		if (env->prog->aux->func_info_aux && !env->prog->aux->func_info_aux[0].unreliable) {
-			ret = btf_prepare_func_args(env, 0);
+		if (aux->func_info_aux && !aux->func_info_aux[subprog].unreliable) {
+			ret = btf_prepare_func_args(env, subprog);
 			if (ret || sub->arg_slot_cnt != 1 ||
 			    sub->args[0].arg_type != ARG_PTR_TO_CTX) {
-				env->prog->aux->func_info_aux[0].unreliable = true;
+				aux->func_info_aux[subprog].unreliable = true;
 				sub->arg_slot_cnt = 1;
 			}
 		}
@@ -23336,7 +23349,7 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog,
 	}
 
 	/* Acquire references for struct_ops program arguments tagged with "__ref" */
-	if (!subprog && env->prog->type == BPF_PROG_TYPE_STRUCT_OPS) {
+	if (sub->main && env->prog->type == BPF_PROG_TYPE_STRUCT_OPS) {
 		for (i = 0; i < aux->ctx_arg_info_size; i++) {
 			ret = aux->ctx_arg_info[i].refcounted ? acquire_reference(env, 0, 0) : 0;
 			if (ret < 0)
@@ -23571,7 +23584,7 @@ static int check_after_pass(struct bpf_verifier_env *env)
 		return err;
 	for (i = 0; i < env->subprog_cnt; i++, sub++) {
 		/* the caller would get r12 of the callee back */
-		if (env->uses_arena_sp && (!i || sub->arena_stack_entry) && sub->is_called) {
+		if (env->uses_arena_sp && (sub->main || sub->arena_stack_entry) && sub->is_called) {
 			verbose(env, "%s() uses R%d and is both called and a callback\n",
 				bpf_subprog_name(env, i), BPF_REG_ARENA_SP);
 			return -EINVAL;
@@ -23913,7 +23926,7 @@ static void add_insns_of_callees(struct bpf_verifier_env *env)
 	/* callees first */
 	for (i = 0; i < env->subprog_cnt; i++) {
 		s = env->subprog_topo_order[i];
-		if (!s || bpf_subprog_is_global(env, s))
+		if (si[s].main || bpf_subprog_is_global(env, s))
 			continue;
 		for (j = si[s].start; j < si[s + 1].start; j++) {
 			if (!bpf_pseudo_call(&insn[j]))
@@ -23943,7 +23956,7 @@ static void print_verification_stats(struct bpf_verifier_env *env)
 
 			if (!name || !name[0])
 				name = "<unknown>";
-			kind = i == 0 ? "main" :
+			kind = bpf_subprog_is_main(env, i) ? "main" :
 			       bpf_subprog_is_global(env, i) ? "global" : "static";
 			verbose(env, "subprog %d (%s) %s insns_self %d insns_total %d stack %d\n",
 				i, name, kind, env->subprog_info[i].insns_self,
@@ -26145,6 +26158,7 @@ err_free_env:
 	kvfree(env->idoms);
 	kvfree(env->subprog_info);
 	kvfree(env->subprog_topo_order);
+	kvfree(env->mains);
 	kvfree(env);
 	return ret;
 }

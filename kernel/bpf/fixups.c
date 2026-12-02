@@ -980,16 +980,18 @@ static struct bpf_insn *emit_arena_stack_percpu(struct bpf_verifier_env *env,
  */
 static int insert_arena_stack_get(struct bpf_verifier_env *env, int s)
 {
-	struct bpf_insn ld_aux[2] = { BPF_LD_IMM64(BPF_REG_1, (long)env->prog->aux) };
 	int local = bpf_jit_supports_local_atomics() ? BPF_ATOMIC_LOCAL : 0;
-	int ptr = s ? BPF_REG_6 : BPF_REG_2, cnt = s ? BPF_REG_7 : BPF_REG_3;
-	int size = s ? BPF_REG_8 : BPF_REG_4;
 	struct bpf_subprog_info *sub = &env->subprog_info[s];
+	bool cb = !sub->main;
+	struct bpf_prog *prog = cb ? env->prog : bpf_subprog_main_prog(env, s);
+	struct bpf_insn ld_aux[2] = { BPF_LD_IMM64(BPF_REG_1, (long)prog->aux) };
+	int ptr = cb ? BPF_REG_6 : BPF_REG_2, cnt = cb ? BPF_REG_7 : BPF_REG_3;
+	int size = cb ? BPF_REG_8 : BPF_REG_4;
 	struct bpf_insn *buf = env->insn_buf, *patch;
 	int jfree, jdone, jslow, slow, free, done, i;
 
 	/* the arguments wait in the frame, nothing is there yet */
-	if (s)
+	if (cb)
 		sub->stack_depth = max(sub->stack_depth, MAX_BPF_FUNC_REG_ARGS * BPF_REG_SIZE);
 
 	patch = emit_arena_stack_percpu(env, buf, ptr);
@@ -998,18 +1000,18 @@ static int insert_arena_stack_get(struct bpf_verifier_env *env, int s)
 				 CPU_STACK_OFF(busy));
 	jfree = patch++ - buf;
 	slow = patch - buf;
-	if (!s)
+	if (!cb)
 		*patch++ = BPF_MOV64_REG(BPF_REG_6, BPF_REG_1);
-	for (i = BPF_REG_1; s && i <= BPF_REG_5; i++)
+	for (i = BPF_REG_1; cb && i <= BPF_REG_5; i++)
 		*patch++ = BPF_STX_MEM(BPF_DW, BPF_REG_FP, i, -i * BPF_REG_SIZE);
 	*patch++ = ld_aux[0];
 	*patch++ = ld_aux[1];
 	*patch++ = BPF_MOV64_REG(BPF_REG_2, cnt);
 	*patch++ = BPF_EMIT_KERNEL_CALL(bpf_arena_stack_get);
 	*patch++ = BPF_MOV32_REG(BPF_REG_ARENA_SP, BPF_REG_0);
-	if (!s)
+	if (!cb)
 		*patch++ = BPF_MOV64_REG(BPF_REG_1, BPF_REG_6);
-	for (i = BPF_REG_1; s && i <= BPF_REG_5; i++)
+	for (i = BPF_REG_1; cb && i <= BPF_REG_5; i++)
 		*patch++ = BPF_LDX_MEM(BPF_DW, i, BPF_REG_FP, -i * BPF_REG_SIZE);
 	jdone = patch++ - buf;
 	*patch++ = BPF_MOV64_IMM(BPF_REG_0, 0);
@@ -1067,7 +1069,7 @@ int bpf_insert_arena_stack(struct bpf_verifier_env *env)
 			if (subprogs[cur].arena_stack_depth)
 				*patch++ = BPF_ALU32_IMM(BPF_ADD, BPF_REG_ARENA_SP,
 							 -(int)subprogs[cur].arena_stack_depth);
-			if (!cur || subprogs[cur].arena_stack_entry) {
+			if (subprogs[cur].arena_stack_entry) {
 				/* r1-r5 are free */
 				*patch++ = BPF_JMP32_IMM(BPF_JSET, BPF_REG_ARENA_SP,
 							 BPF_ARENA_STACK_SLOW, 5);
@@ -1091,7 +1093,7 @@ int bpf_insert_arena_stack(struct bpf_verifier_env *env)
 				return PTR_ERR(insn);
 		}
 		/* Not before the insn is rewritten: the list takes a copy of it. */
-		if (subprogs[cur].start == i && (!cur || subprogs[cur].arena_stack_entry)) {
+		if (subprogs[cur].start == i && subprogs[cur].arena_stack_entry) {
 			err = insert_arena_stack_get(env, cur);
 			if (err)
 				return err;
@@ -1257,35 +1259,31 @@ static int arena_member_fixup(struct bpf_verifier_env *env, int idx, struct bpf_
 	return cnt;
 }
 
-int bpf_convert_ctx_accesses(struct bpf_verifier_env *env)
+static int insert_prologue(struct bpf_verifier_env *env, int s)
 {
-	struct bpf_subprog_info *subprogs = env->subprog_info;
+	struct bpf_subprog_info *sub = &env->subprog_info[s];
+	struct bpf_prog *prog = bpf_subprog_main_prog(env, s);
 	const struct bpf_verifier_ops *ops = env->ops;
-	int i, cnt, size, ctx_field_size, ret, epilogue_cnt = 0, first = 0;
 	struct bpf_insn *epilogue_buf = env->epilogue_buf;
 	struct bpf_insn *insn_buf = env->insn_buf;
-	bool nospec, nospec_next = false;
-	struct bpf_insn *insn;
-	u32 target_size, size_default, off;
-	enum bpf_access_type type;
-	bool is_narrower_load;
-	int epilogue_idx = 0;
+	int cnt, ret, epilogue_cnt;
+
+	prog->insnsi[0] = env->prog->insnsi[sub->start];
 
 	if (ops->gen_epilogue) {
-		epilogue_cnt = ops->gen_epilogue(epilogue_buf, env->prog,
-						 -(subprogs[0].stack_depth + 8));
+		epilogue_cnt = ops->gen_epilogue(epilogue_buf, prog, -(sub->stack_depth + 8));
 		if (epilogue_cnt >= INSN_BUF_SIZE) {
 			verifier_bug(env, "epilogue is too long");
 			return -EFAULT;
 		} else if (epilogue_cnt) {
 			/* Save the ARG_PTR_TO_CTX for the epilogue to use */
-			subprogs[0].stack_depth += 8;
-			insn_buf[0] = BPF_STX_MEM(BPF_DW, BPF_REG_FP, BPF_REG_1,
-						  -subprogs[0].stack_depth);
-			ret = bpf_patch_list_insert(env, 0, insn_buf, 1);
+			sub->stack_depth += 8;
+			insn_buf[0] = BPF_STX_MEM(BPF_DW, BPF_REG_FP, BPF_REG_1, -sub->stack_depth);
+			ret = bpf_patch_list_insert(env, sub->start, insn_buf, 1);
 			if (ret)
 				return ret;
-			first++;
+			sub->prologue_len++;
+			sub->has_epilogue = true;
 
 			ret = add_kfunc_in_insns(env, epilogue_buf, epilogue_cnt - 1);
 			if (ret < 0)
@@ -1298,27 +1296,48 @@ int bpf_convert_ctx_accesses(struct bpf_verifier_env *env)
 			verifier_bug(env, "gen_prologue is null");
 			return -EFAULT;
 		}
-		cnt = ops->gen_prologue(insn_buf, env->seen_direct_write,
-					env->prog);
+		cnt = ops->gen_prologue(insn_buf, env->seen_direct_write, prog);
 		if (cnt >= INSN_BUF_SIZE) {
 			verifier_bug(env, "prologue is too long");
 			return -EFAULT;
 		} else if (cnt) {
-			env->prog->aux->has_prologue = true;
+			prog->aux->has_prologue = true;
 			/* the prologue ends with the first insn of the program */
-			if (verifier_bug_if(memcmp(&insn_buf[cnt - 1], env->prog->insnsi,
+			if (verifier_bug_if(memcmp(&insn_buf[cnt - 1], prog->insnsi,
 						   sizeof(*insn_buf)), env,
 					    "prologue doesn't end with the first insn"))
 				return -EFAULT;
-			ret = bpf_patch_list_insert(env, 0, insn_buf, cnt - 1);
+			ret = bpf_patch_list_insert(env, sub->start, insn_buf, cnt - 1);
 			if (ret)
 				return ret;
-			first += cnt - 1;
+			sub->prologue_len += cnt - 1;
 
 			ret = add_kfunc_in_insns(env, insn_buf, cnt - 1);
 			if (ret < 0)
 				return ret;
 		}
+	}
+	return 0;
+}
+
+int bpf_convert_ctx_accesses(struct bpf_verifier_env *env)
+{
+	struct bpf_subprog_info *subprogs = env->subprog_info;
+	const struct bpf_verifier_ops *ops = env->ops;
+	int i, s, cnt, size, ctx_field_size, ret, epilogue_cnt = 0;
+	struct bpf_insn *epilogue_buf = env->epilogue_buf;
+	struct bpf_insn *insn_buf = env->insn_buf;
+	bool nospec, nospec_next = false;
+	struct bpf_insn *insn;
+	u32 target_size, size_default, off;
+	enum bpf_access_type type;
+	bool is_narrower_load;
+	int epilogue_idx = 0;
+
+	for (s = 0; s < env->subprog_cnt; s++) {
+		ret = subprogs[s].main ? insert_prologue(env, s) : 0;
+		if (ret)
+			return ret;
 	}
 
 	/*
@@ -1332,10 +1351,20 @@ int bpf_convert_ctx_accesses(struct bpf_verifier_env *env)
 	if (bpf_prog_is_offloaded(env->prog->aux))
 		return 0;
 
-	for (i = first; i < env->prog->len; i++) {
+	for (i = 0, s = 0; i < env->prog->len; i++) {
 		bpf_convert_ctx_access_t convert_ctx_access;
 		enum bpf_reg_type ptr_type;
 		u8 mode;
+
+		if (i == subprogs[s].start) {
+			i += subprogs[s].prologue_len;
+			epilogue_cnt = epilogue_idx = 0;
+			if (subprogs[s].has_epilogue)
+				epilogue_cnt = ops->gen_epilogue(epilogue_buf,
+						bpf_subprog_main_prog(env, s),
+						-subprogs[s].stack_depth);
+			s++;
+		}
 
 		insn = &env->prog->insnsi[i];
 
@@ -1397,8 +1426,7 @@ int bpf_convert_ctx_accesses(struct bpf_verifier_env *env)
 				return PTR_ERR(insn);
 			continue;
 		} else if (insn->code == (BPF_JMP | BPF_EXIT) &&
-			   epilogue_cnt &&
-			   i < subprogs[1].start) {
+			   epilogue_cnt) {
 			/* Generate epilogue for the main prog */
 			if (epilogue_idx) {
 				/* jump back to the earlier generated epilogue */
@@ -1660,6 +1688,7 @@ static int jit_subprogs(struct bpf_verifier_env *env)
 	struct bpf_insn *insn;
 	void *old_bpf_func;
 	int err, num_exentries;
+	bool main;
 
 	err = bpf_prog_alloc_jited_linfo(prog);
 	if (err)
@@ -1686,6 +1715,7 @@ static int jit_subprogs(struct bpf_verifier_env *env)
 			goto out_free;
 		memcpy(func[i]->insnsi, &prog->insnsi[subprog_start],
 		       len * sizeof(struct bpf_insn));
+		main = env->subprog_info[i].main;
 		func[i]->type = prog->type;
 		func[i]->len = len;
 		for (j = 0, insn = func[i]->insnsi; j < len; j++, insn++) {
@@ -1785,7 +1815,7 @@ static int jit_subprogs(struct bpf_verifier_env *env)
 		func[i]->aux->can_unwind = env->subprog_info[i].can_unwind;
 		func[i]->aux->in_recursion = env->subprog_info[i].in_recursion;
 		func[i]->aux->token = prog->aux->token;
-		if (!i)
+		if (main)
 			func[i]->aux->exception_boundary = env->seen_exception;
 		func[i] = bpf_int_jit_compile(env, func[i]);
 		if (!func[i]->jited) {
@@ -3117,7 +3147,7 @@ next_insn:
 	for (i = 0; i < env->subprog_cnt; i++) {
 		int stack_slots = subprogs[i].stack_extra / 8;
 		/* an invocation begins, see bpf_timed_may_goto_save() for async callbacks */
-		bool main_prog = tmg && !i;
+		bool main_prog = tmg && subprogs[i].main;
 		/* only a helper calls it, in a loop that ends when it returns 1 */
 		bool loop_cb = tmg && i && subprogs[i].is_loop_cb && !subprogs[i].is_called &&
 			       !subprogs[i].is_other_cb && !subprogs[i].is_async_cb;
