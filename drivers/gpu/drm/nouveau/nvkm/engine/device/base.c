@@ -2355,6 +2355,7 @@ nv15b_chipset = {
 	.ce       = { 0x00000007, gv100_ce_new },
 	.dma      = { 0x00000001, gv100_dma_new },
 	.fifo     = { 0x00000001, gv100_fifo_new },
+	.gr       = { 0x00000001, gv11b_gr_new },
 };
 
 static const struct nvkm_device_chip
