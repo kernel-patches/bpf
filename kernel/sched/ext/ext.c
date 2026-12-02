@@ -12370,7 +12370,7 @@ int scx_kfunc_context_filter(const struct bpf_prog *prog, u32 kfunc_id)
 	 * add_subprog_and_kfunc() collects all kfunc calls, including dead code
 	 * guarded by bpf_ksym_exists(), before check_attach_btf_id() sets
 	 * prog->aux->st_ops. Allow all kfuncs when st_ops is not yet set;
-	 * do_check_main() re-runs the filter with st_ops set and enforces the
+	 * do_check_mains() re-runs the filter with st_ops set and enforces the
 	 * actual restrictions.
 	 */
 	if (!prog->aux->st_ops)

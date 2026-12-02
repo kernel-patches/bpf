@@ -1744,12 +1744,15 @@ static int jit_subprogs(struct bpf_verifier_env *env)
 				insn[1].imm = addr >> 32;
 			}
 		}
-		if (bpf_prog_calc_tag(func[i]))
+		if (i && main)
+			memcpy(func[i]->digest, prog->digest, sizeof(prog->digest));
+		else if (bpf_prog_calc_tag(func[i]))
 			goto out_free;
 		func[i]->is_func = 1;
 		func[i]->sleepable = prog->sleepable;
 		func[i]->blinded = prog->blinded;
 		func[i]->aux->func_idx = i;
+		func[i]->aux->is_entry = i && main;
 		/* Below members will be freed only at prog->aux */
 		func[i]->aux->btf = prog->aux->btf;
 		func[i]->aux->subprog_start = subprog_start;
@@ -1875,6 +1878,9 @@ static int jit_subprogs(struct bpf_verifier_env *env)
 	for (i = 0; i < env->subprog_cnt; i++) {
 		func[i]->aux->used_maps = NULL;
 		func[i]->aux->used_map_cnt = 0;
+		/* bpf_throw() finds the func of an entry */
+		func[i]->aux->bpf_exception_cb =
+			(void *)func[env->exception_callback_subprog]->bpf_func;
 	}
 
 	/* finally lock prog and jit images for all functions and
