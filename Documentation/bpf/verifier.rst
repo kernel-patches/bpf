@@ -292,7 +292,8 @@ gets below ``min_len``, ``r`` is at least ``min_len``::
 A pass
 ======
 
-A pass checks the main function, then each global function that is called.
+A pass checks the main function, then each global function that is called. See
+`Entries`_ for more than one main function.
 The states move through the program like this::
 
               +---------+   next    +-------------------+
@@ -919,6 +920,91 @@ with an empty stack. ``callx`` is checked as a call of each function that the
 register can hold. ``bpf_throw()`` ends the program from any frame, so nothing
 can be held there.
 
+Entries
+-------
+
+The function at insn 0 is the main program. A load can name more main
+programs, see ``struct bpf_prog_entry``. Then each main program, the first one
+too, becomes a program of one function with its own fd, an *entry*. It holds the
+*owner*, which has the code of all functions. The owner has an id, but it cannot
+be attached or run::
+
+  insns:   main | f | g | entry1 | entry2 | h
+             |    ^   ^     |        |      ^
+             +----+   +-----+--------+------+
+
+All have one type, attach type and flags. For struct_ops it is one struct and
+any member, sleepable or not. The limits of a load are for all of them.
+
+Each main program has passes of its own, see ``do_check_mains()``. They start
+with no precision, and with the fixups of the programs before it. These are not
+checked again. So the load is rejected when a loop gets ``may_goto`` and one of
+them did not take its edges. The call graph is checked after the last one.
+
+``enter_main()`` makes ``env->prog`` answer for the attach point of the main
+program. It swaps the attach type, ``sleepable`` and a range
+of fields of ``struct bpf_prog_aux``. An entry gets what the verifier has found
+from the owner, but for the part of the ctx that it reads. What a main program
+calls is checked like this:
+
+=============================================  ===================================
+function                                       checked
+=============================================  ===================================
+static                                         for each main program that calls it
+global, the type does not convert ctx access   the same
+global, the type converts ctx access           once
+=============================================  ===================================
+
+Main programs of a type that converts ctx access, like tc and XDP, have one
+attach type, so they are the same to a function. For other types, like
+struct_ops and tracepoints, the ctx, the kfuncs and the valid results depend on
+the attach point. A helper has to have the prototype that the first main program
+gets.
+
+An insn still has one fixup, so a static function can be rejected where two
+copies of it are valid. A kfunc that has a form that does not sleep gets it for
+all main programs, when one that is not sleepable calls it. The associated
+struct_ops map, cgroup storage and the count of ``may_goto`` are those of the
+owner. Each main program resets the count when it starts. There is no private
+stack: it has one frame of a function, and main programs run on top of each
+other.
+
+What is printed or reported goes to the streams of the main program that runs,
+``bpf_prog_find_main()`` finds it in the stack. An async callback has none below
+it, it uses the streams of the owner. So does a function that is an async
+callback when a helper like ``bpf_loop()`` calls it. The first entry has the
+streams of the owner, and none of its own. So the loader can read them without
+the fd of the owner, which takes ``CAP_SYS_ADMIN``.
+
+These cannot have entries: tracing, LSM, extension and device bound programs,
+a load that has a signature (a signed loader can load programs with entries),
+programs with tail calls, an exception callback or exclusive maps,
+programs that read ``tstamp_type`` or change ``pt_regs``, and programs for JITs
+that do not support ``bpf_throw()``. No value in a map is taken
+for a pointer to a function, so ``callx`` has no tables of functions. None can
+call ``bpf_tcp_ops_set_rcvlowat()``, which reads the member from ``aux``. None
+can have a ``__ref`` argument when one has a stack in arena. An extension can
+replace a main program, not a function that it calls. A tracing program names
+such a function through any entry, and sees the calls from all of them.
+
+An entry holds the maps of all main programs. When one of them holds the entry
+until it is freed, neither goes. The kernel does not refuse that, as it does not
+refuse a program that uses the map which holds it. libbpf makes copies for
+cpumap and devmap programs, and for objects with a ``BPF_F_PRESERVE_ELEMS`` map.
+There are longer cycles. A ``struct bpf_ksock`` in a map holds its netns and its
+cgroup, and so what is attached there without a link. An associated struct_ops
+map holds its programs and their maps.
+
+Kfuncs get the struct_ops map that has the entries. They get none, for good,
+once two maps had entries at the same time. The symbol of an entry goes with it,
+its code with the owner. All entries have the tag of the owner.
+
+The LSM hook ``bpf_prog_load`` sees the owner first, with all insns. Then it sees
+each entry with its type, attach point and name in ``prog`` and ``attr``. An
+entry has ``aux->is_entry`` set and no code yet. Audit and
+``PERF_RECORD_BPF_EVENT`` tell of the owner and of each entry.
+``PERF_RECORD_KSYMBOL`` comes and goes with the code, so with the owner.
+
 After an error
 ==============
 
@@ -1477,7 +1563,7 @@ correlated          two branches: one tests a result that the other one stored
 cost                the work that is done
 data_deps           xregs whose value flows into an operand of an unproven insn
 deps                data_deps and control_deps
-entry               a state that enters a loop
+entry               a state that enters a loop; in a load: one more main program
 equation            how two or three numbers are related
 failing path        a path without joins on which the check of an unproven insn
                     fails; it is the result of a path-sensitive run
@@ -1506,6 +1592,7 @@ leftover            all trips that are not peeled
 live                read later, before it is written
 may_goto            a jump that is taken when the program has looped too long
 on its own          a function is checked without the frames of its callers
+owner               the program that has the code of entries
 partition           keep more states apart in the next pass
 pass                one run of the main analysis over all functions
 path with a guess   the failing path of a run that made a guess; it can be false

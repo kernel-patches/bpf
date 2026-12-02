@@ -10478,6 +10478,10 @@ static void perf_event_bpf_emit_ksymbols(struct bpf_prog *prog,
 	bool unregister = type == PERF_BPF_EVENT_PROG_UNLOAD;
 	int i;
 
+	/* its owner has the code */
+	if (prog->aux->is_entry)
+		return;
+
 	perf_event_ksymbol(PERF_RECORD_KSYMBOL_TYPE_BPF,
 			   (u64)(unsigned long)prog->bpf_func,
 			   prog->jited_len, unregister,
