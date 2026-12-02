@@ -18943,7 +18943,7 @@ S:	Maintained
 F:	Documentation/devicetree/bindings/net/motorcomm,yt8xxx.yaml
 F:	drivers/net/phy/motorcomm.c
 
-MOTORCOMM YT921X ETHERNET SWITCH DRIVER
+MOTORCOMM YT921X AND YT922X ETHERNET SWITCH DRIVER
 M:	David Yang <mmyangfl@gmail.com>
 M:	Kyle Switch <kyle.switch@motor-comm.com>
 L:	netdev@vger.kernel.org
