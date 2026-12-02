@@ -1663,6 +1663,9 @@ static void test_inline_subtests(void)
 
 void serial_test_kprobe_multi_bench_attach(void)
 {
+	/* DEBUG: print attach/detach times also for passing test */
+	test__force_log();
+
 	if (test__start_subtest("kernel"))
 		test_kprobe_multi_bench_attach(true);
 	if (test__start_subtest("modules"))
