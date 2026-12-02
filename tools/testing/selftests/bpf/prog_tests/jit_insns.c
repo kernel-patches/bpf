@@ -2,6 +2,7 @@
 /* Copyright (c) 2026 Isovalent */
 
 #include <endian.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <test_progs.h>
 #include <bpf/btf.h>
@@ -29,6 +30,7 @@ struct batch {
 	struct sweep_ctx ctx;
 	__u64 exp[NR_CASES][4];
 	__u8 nr_out[NR_CASES];
+	char note[NR_CASES][12];
 	int nr;
 	char desc[80];
 };
@@ -102,8 +104,9 @@ static void batch_flush(struct batch *b)
 			for (j = 0; j < b->nr_out[k]; j++) {
 				if (b->ctx.out[k][j] == b->exp[k][j])
 					continue;
-				snprintf(buf, sizeof(buf), "%s: in0=0x%llx in1=0x%llx out%d",
-					 b->desc, b->ctx.in[k][0], b->ctx.in[k][1], j);
+				snprintf(buf, sizeof(buf), "%s: %s%sin0=0x%llx in1=0x%llx out%d",
+					 b->desc, b->note[k], b->note[k][0] ? " " : "",
+					 b->ctx.in[k][0], b->ctx.in[k][1], j);
 				ASSERT_EQ(b->ctx.out[k][j], b->exp[k][j], buf);
 			}
 		}
@@ -124,8 +127,21 @@ static int batch_case(struct batch *b, int rc, __u64 in0, __u64 in1)
 	b->ctx.in[k][0] = in0;
 	b->ctx.in[k][1] = in1;
 	b->nr_out[k] = 0;
+	b->note[k][0] = 0;
 	EMIT(b, BPF_LDX_MEM(BPF_DW, rc, BPF_REG_10, CTX_SPILL));
 	return k;
+}
+
+/* Name the case in its failure message, where the operands alone do not say
+ * which one it was
+ */
+__printf(3, 4) static void batch_note(struct batch *b, int k, const char *fmt, ...)
+{
+	va_list ap;
+
+	va_start(ap, fmt);
+	vsnprintf(b->note[k], sizeof(b->note[k]), fmt, ap);
+	va_end(ap);
 }
 
 static void batch_expect(struct batch *b, int k, int j, __u64 val)
@@ -827,6 +843,53 @@ static void test_shifts(void)
 }
 
 /*
+ * The same counts across all pairs of operand registers. A JIT that keeps
+ * only some of the BPF registers in hardware registers reaches the shift
+ * through two different paths, and the masking has to be in both.
+ */
+static void shift_count_pairs(struct batch *b, int op, bool alu32)
+{
+	static const __s64 counts[] = { 32, 64, -1 };
+	int code = (alu32 ? BPF_ALU : BPF_ALU64) | op | BPF_X;
+	__u64 val = 0x0123456789abcdefULL;
+	int bits = alu32 ? 32 : 64;
+	int c, rd, rs, rc, k;
+
+	snprintf(b->desc, sizeof(b->desc), "alu%d_%s_x counts over register pairs",
+		 bits, alu_name(op));
+	for (c = 0; c < ARRAY_SIZE(counts); c++) {
+		__u64 cnt = alu32 ? (__u32)counts[c] : counts[c];
+		__u64 reg = val, self = cnt, res, same;
+
+		if (alu32) {
+			reg = op == BPF_ARSH ? (__u64)(__s32)reg : (__u32)reg;
+			self = op == BPF_ARSH ? (__u64)(__s32)self : (__u32)self;
+		}
+		alu_result(&res, reg, cnt & (bits - 1), op, 0);
+		/* With one register for both operands the count is the value */
+		alu_result(&same, self, cnt & (bits - 1), op, 0);
+		if (alu32) {
+			res = (__u32)res;
+			same = (__u32)same;
+		}
+		for (rd = BPF_REG_0; rd <= BPF_REG_9; rd++) {
+			for (rs = BPF_REG_0; rs <= BPF_REG_9; rs++) {
+				rc = scratch_reg(rd, rs);
+				k = batch_case(b, rc, rd == rs ? counts[c] : val, counts[c]);
+				batch_note(b, k, "r%d,r%d", rd, rs);
+				LD_IN(b, k, 0, rc, rd);
+				if (rs != rd)
+					LD_IN(b, k, 1, rc, rs);
+				EMIT(b, BPF_RAW_INSN(code, rd, rs, 0, 0));
+				ST_OUT(b, k, 0, rc, rd);
+				batch_expect(b, k, 0, rd == rs ? same : res);
+			}
+		}
+		batch_flush(b);
+	}
+}
+
+/*
  * Shifts by register with counts at and above the width and negative ones,
  * which the ISA masks by the width. Apart in a subtest of its own, as not
  * every JIT does so.
@@ -869,6 +932,7 @@ static void test_shift_counts(void)
 				}
 			}
 			batch_flush(&b);
+			shift_count_pairs(&b, op, f);
 		}
 	}
 	batch_fini(&b);
