@@ -298,6 +298,12 @@ struct mana_rxcomp_oob {
 	u32 rx_wqe_offset;
 }; /* HW DATA */
 
+struct mana_xdp_buff {
+	struct xdp_buff xdp;
+	const struct mana_rxcomp_oob *cqe;
+	u32 pkt_hash;
+};
+
 struct mana_tx_comp_oob {
 	struct mana_cqe_header cqe_hdr;
 
@@ -720,6 +726,7 @@ void mana_pre_dealloc_rxbufs(struct mana_port_context *apc);
 void mana_unmap_skb(struct sk_buff *skb, struct mana_port_context *apc);
 
 extern const struct ethtool_ops mana_ethtool_ops;
+extern const struct xdp_metadata_ops mana_xdp_metadata_ops;
 extern struct dentry *mana_debugfs_root;
 
 /* A CQ can be created not associated with any EQ */
