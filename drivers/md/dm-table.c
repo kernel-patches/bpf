@@ -203,6 +203,7 @@ void dm_table_destroy(struct dm_table *t)
 	kvfree(t->highs);
 
 	/* free the device list */
+	kvfree(t->bdevs);
 	free_devices(&t->devices, t->md);
 
 	dm_free_md_mempools(t->mempools);
@@ -1507,12 +1508,43 @@ static void dm_update_crypto_profile(struct request_queue *q,
 #endif /* !CONFIG_BLK_INLINE_ENCRYPTION */
 
 /*
+ * Collect the distinct block devices of the table. The devices list only
+ * changes while the targets are constructed or destroyed, so the result
+ * stays valid while the table can be used for I/O.
+ */
+static int dm_table_build_bdevs(struct dm_table *t)
+{
+	struct dm_dev_internal *dd;
+	unsigned int n = 0;
+
+	list_for_each_entry(dd, &t->devices, list)
+		n++;
+	if (!n)
+		return 0;
+
+	t->bdevs = kvmalloc_objs(*t->bdevs, n);
+	if (!t->bdevs)
+		return -ENOMEM;
+
+	list_for_each_entry(dd, &t->devices, list)
+		t->bdevs[t->num_bdevs++] = dd->bdev;
+
+	return 0;
+}
+
+/*
  * Prepares the table for use by building the indices,
  * setting the type, and allocating mempools.
  */
 int dm_table_complete(struct dm_table *t)
 {
 	int r;
+
+	r = dm_table_build_bdevs(t);
+	if (r) {
+		DMERR("unable to allocate block device array");
+		return r;
+	}
 
 	r = dm_table_determine_type(t);
 	if (r) {

@@ -216,6 +216,13 @@ struct dm_table {
 	/* a list of devices used by this table */
 	struct list_head devices;
 
+	/*
+	 * The distinct block devices in the devices list. They are set by
+	 * dm_table_complete() and don't change afterwards.
+	 */
+	unsigned int num_bdevs;
+	struct block_device **bdevs;
+
 	/* events get handed up using this callback */
 	void (*event_fn)(void *data);
 	void *event_context;
