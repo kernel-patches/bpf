@@ -116,13 +116,17 @@ static void rxrpc_adjust_mtu(struct rxrpc_peer *peer, unsigned int mtu)
 			if (mtu < 1500)
 				mtu = 1500;
 		} else {
-			mtu -= 100;
-			if (mtu < peer->hdrsize)
+			if (mtu < peer->hdrsize + 100)
 				mtu = peer->hdrsize + 4;
+			else
+				mtu -= 100;
 		}
 	}
 
-	max_data = max_t(int, mtu - peer->hdrsize, 500);
+	if (mtu <= peer->hdrsize)
+		max_data = 500;
+	else
+		max_data = max(mtu - peer->hdrsize, 500U);
 	if (max_data < peer->max_data) {
 		if (peer->pmtud_good > max_data)
 			peer->pmtud_good = max_data;
