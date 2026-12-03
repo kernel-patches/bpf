@@ -127,6 +127,13 @@ enum rt1321_version_id {
 #define RT1321_CMD_PARAM_ADDR 0x3fc2d310
 #define RT1321_DSPFW_STATUS_ADDR 0x3fc2dfc4
 
+#define RT1320_SDCA_INIT_TABLE "mipi-sdca-function-initialization-table"
+
+struct rt1320_init_write {
+	__le32 addr;
+	u8 val;
+} __packed;
+
 /* moudleid + commandtype + reserved1 + commandlength */
 #define RT1320_FW_CMD_HDR_SIZE 8
 
@@ -220,6 +227,9 @@ struct rt1320_sdw_priv {
 	bool cali_done;
 	bool fw_load_done;
 	bool rae_update_done;
+	bool use_acpi_init_table;
+	struct rt1320_init_write *acpi_init_table;
+	int acpi_init_num;
 	struct work_struct load_dspfw_work;
 	struct sdw_bpt_msg bra_msg;
 	unsigned short l_adv_gain, r_adv_gain;
