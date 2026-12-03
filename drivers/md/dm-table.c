@@ -184,6 +184,9 @@ void dm_table_destroy(struct dm_table *t)
 	if (!t)
 		return;
 
+	/* allow the destructors to put their devices */
+	t->devices_frozen = false;
+
 	/* free the indexes */
 	if (t->depth >= 2)
 		kvfree(t->index[t->depth - 2]);
@@ -353,6 +356,10 @@ int dm_get_device(struct dm_target *ti, const char *path, blk_mode_t mode,
 
 	BUG_ON(!t);
 
+	/* t->bdevs doesn't change after the table is complete */
+	if (WARN_ON_ONCE(t->devices_frozen))
+		return -EINVAL;
+
 	r = dm_devt_from_path(path, &dev);
 	if (r)
 		return r;
@@ -432,6 +439,10 @@ void dm_put_device(struct dm_target *ti, struct dm_dev *d)
 	int found = 0;
 	struct list_head *devices = &ti->table->devices;
 	struct dm_dev_internal *dd;
+
+	/* t->bdevs doesn't change after the table is complete */
+	if (WARN_ON_ONCE(ti->table->devices_frozen))
+		return;
 
 	list_for_each_entry(dd, devices, list) {
 		if (dd->dm_dev == d) {
@@ -1506,6 +1517,8 @@ static int dm_table_build_bdevs(struct dm_table *t)
 int dm_table_complete(struct dm_table *t)
 {
 	int r;
+
+	t->devices_frozen = true;
 
 	r = dm_table_build_bdevs(t);
 	if (r) {

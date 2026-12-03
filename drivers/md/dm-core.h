@@ -206,6 +206,11 @@ struct dm_table {
 	bool singleton:1;
 	/* set if all the targets in the table have "flush_bypasses_map" set */
 	bool flush_bypasses_map:1;
+	/*
+	 * Set from dm_table_complete() until dm_table_destroy(). The devices
+	 * list doesn't change during this time.
+	 */
+	bool devices_frozen:1;
 
 	/*
 	 * Indicates the rw permissions for the new logical device.  This
