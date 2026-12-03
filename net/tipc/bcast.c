@@ -409,6 +409,7 @@ int tipc_mcast_xmit(struct net *net, struct sk_buff_head *pkts,
 			if (unlikely(rc)) {
 				pr_err("Unable to send SYN: method %d, rc %d\n",
 				       rcast, rc);
+				__skb_queue_purge(&localq);
 				goto exit;
 			}
 		}
