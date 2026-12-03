@@ -1970,9 +1970,12 @@ static irqreturn_t fsl_easrc_isr(int irq, void *dev_id)
 {
 	struct fsl_asrc *easrc = (struct fsl_asrc *)dev_id;
 	struct device *dev = &easrc->pdev->dev;
-	int val;
+	unsigned int val;
+	int ret;
 
-	regmap_read(easrc->regmap, REG_EASRC_IRQF, &val);
+	ret = regmap_read(easrc->regmap, REG_EASRC_IRQF, &val);
+	if (ret)
+		return IRQ_NONE;
 
 	if (val & EASRC_IRQF_OER_MASK)
 		dev_dbg(dev, "output FIFO underflow\n");
