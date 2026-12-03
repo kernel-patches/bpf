@@ -3792,7 +3792,10 @@ static int am65_cpsw_nuss_suspend(struct device *dev)
 	struct net_device *ndev;
 	int i, ret;
 
-	cpsw_ale_dump(common->ale, common->ale_context);
+	ret = cpsw_ale_dump(common->ale, common->ale_context);
+	if (ret)
+		return ret;
+
 	host_p->vid_context = readl(host_p->port_base + AM65_CPSW_PORT_VLAN_REG_OFFSET);
 	for (i = 0; i < common->port_num; i++) {
 		port = &common->ports[i];
