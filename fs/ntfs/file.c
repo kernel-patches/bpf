@@ -803,9 +803,7 @@ static ssize_t ntfs_dio_write_iter(struct kiocb *iocb, struct iov_iter *from,
 		 */
 		inode_dio_wait(file_inode(iocb->ki_filp));
 
-		written = iomap_file_buffered_write(iocb, from,
-				ntfs_write_iomap_next, &ntfs_iomap_folio_ops,
-				NULL);
+		written = ntfs_file_buffered_write(iocb, from);
 		if (written < 0) {
 			ret = written;
 			goto out;
@@ -1164,8 +1162,7 @@ ssize_t ntfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 		ret = ntfs_dio_write_iter(iocb, from, end > old_init_size ?
 					  IOMAP_DIO_FORCE_WAIT : 0);
 	else
-		ret = iomap_file_buffered_write(iocb, from, ntfs_write_iomap_next,
-				&ntfs_iomap_folio_ops, NULL);
+		ret = ntfs_file_buffered_write(iocb, from);
 out:
 	if (ret < count && ret != -EIOCBQUEUED)
 		ntfs_write_rollback(iocb, ret, pos, end, old_init_size,
