@@ -2162,7 +2162,11 @@ static void mana_rx_skb(void *buf_va, bool from_pool,
 	struct net_device *ndev = rxq->ndev;
 	u16 rxq_idx = rxq->rxq_idx;
 	struct napi_struct *napi;
-	struct xdp_buff xdp = {};
+	struct mana_xdp_buff mxdp = {
+		.cqe = cqe,
+		.pkt_hash = pkt_hash,
+	};
+	struct xdp_buff *xdp = &mxdp.xdp;
 	struct sk_buff *skb;
 	u32 act;
 
@@ -2174,7 +2178,7 @@ static void mana_rx_skb(void *buf_va, bool from_pool,
 		return;
 	}
 
-	act = mana_run_xdp(ndev, rxq, &xdp, buf_va, from_pool, pkt_len);
+	act = mana_run_xdp(ndev, rxq, xdp, buf_va, from_pool, pkt_len);
 
 	if (act == XDP_REDIRECT && !rxq->xdp_rc)
 		return;
@@ -2182,7 +2186,7 @@ static void mana_rx_skb(void *buf_va, bool from_pool,
 	if (act != XDP_PASS && act != XDP_TX)
 		goto drop_xdp;
 
-	skb = mana_build_skb(rxq, buf_va, pkt_len, &xdp);
+	skb = mana_build_skb(rxq, buf_va, pkt_len, xdp);
 
 	if (!skb)
 		goto drop;
@@ -4047,6 +4051,7 @@ static int mana_probe_port(struct mana_context *ac, int port_idx,
 
 	ndev->netdev_ops = &mana_devops;
 	ndev->ethtool_ops = &mana_ethtool_ops;
+	ndev->xdp_metadata_ops = &mana_xdp_metadata_ops;
 	ndev->mtu = ETH_DATA_LEN;
 	ndev->max_mtu = gc->adapter_mtu - ETH_HLEN;
 	ndev->min_mtu = ETH_MIN_MTU;
