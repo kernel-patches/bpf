@@ -674,6 +674,7 @@ struct gve_notify_block {
 	struct gve_priv *priv;
 	struct gve_tx_ring *tx; /* tx rings on this block */
 	struct gve_rx_ring *rx; /* rx rings on this block */
+	const struct cpumask *affinity_mask;
 	u32 irq;
 	bool irq_requested;
 };
