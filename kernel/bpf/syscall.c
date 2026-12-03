@@ -3069,6 +3069,20 @@ static struct bpf_prog *bpf_prog_alloc_attr(union bpf_attr *attr, bpfptr_t uattr
 					goto put_token;
 				}
 			}
+			/*
+			 * The target is looked up by name in the module, so a vmlinux
+			 * function might have the wrong prototype for it. Take it only
+			 * if the module has no function of its own of that name: the
+			 * dedup of BTF merges a module function into the vmlinux one
+			 * of the same prototype.
+			 */
+			if (btf_is_module(attach_btf) &&
+			    btf_is_base_func(attach_btf, attach_btf_id) &&
+			    btf_has_own_func(attach_btf, attach_btf_id)) {
+				btf_put(attach_btf);
+				err = -EINVAL;
+				goto put_token;
+			}
 		} else if (dst_prog->aux->is_entry &&
 			   dst_prog->aux->func_info[0].type_id != attr->attach_btf_id) {
 			/* what an entry calls is a function of its owner */
