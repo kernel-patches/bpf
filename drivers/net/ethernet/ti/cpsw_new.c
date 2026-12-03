@@ -100,15 +100,13 @@ static void cpsw_set_promiscious(struct net_device *ndev, bool enable)
 	}
 
 	if (enable) {
-		/* Enable unknown unicast, reg/unreg mcast */
-		cpsw_ale_control_set(cpsw->ale, HOST_PORT_NUM,
-				     ALE_P0_UNI_FLOOD, 1);
+		/* Bypass also delivers frames of VLANs unknown to the ALE */
+		cpsw_ale_control_set(cpsw->ale, HOST_PORT_NUM, ALE_BYPASS, 1);
 
 		dev_dbg(cpsw->dev, "promiscuity enabled\n");
 	} else {
-		/* Disable unknown unicast */
-		cpsw_ale_control_set(cpsw->ale, HOST_PORT_NUM,
-				     ALE_P0_UNI_FLOOD, 0);
+		cpsw_ale_control_set(cpsw->ale, HOST_PORT_NUM, ALE_BYPASS,
+				     cpsw->ale_bypass);
 		dev_dbg(cpsw->dev, "promiscuity disabled\n");
 	}
 }
@@ -1768,6 +1766,14 @@ static int cpsw_dl_switch_mode_set(struct devlink *dl, u32 id,
 
 		cpsw_ale_control_set(cpsw->ale, 0, ALE_BYPASS, 0);
 		cpsw->data.dual_emac = true;
+	}
+
+	/* ALE_BYPASS has been reset above, re-apply promiscuity */
+	for (i = 0; i < cpsw->data.slaves; i++) {
+		struct net_device *sl_ndev = cpsw->slaves[i].ndev;
+
+		if (sl_ndev && netif_running(sl_ndev))
+			cpsw_ndo_set_rx_mode(sl_ndev);
 	}
 exit:
 	rtnl_unlock();
