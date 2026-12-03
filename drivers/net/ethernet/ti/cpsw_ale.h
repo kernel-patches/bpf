@@ -96,6 +96,11 @@ struct cpsw_ale {
 	u32			vlan_field_bits;
 	unsigned long		*p0_untag_vid_mask;
 	const struct ale_entry_fld *vlan_entry_tbl;
+	/* serializes access to the ALE table (index and data registers),
+	 * the VLAN mask mux registers and the writers of p0_untag_vid_mask
+	 * (the RX path reads it without the lock)
+	 */
+	spinlock_t		lock;
 };
 
 enum cpsw_ale_control {
