@@ -18,6 +18,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/skbuff.h>
+#include <net/dsa.h>
 #include <net/page_pool/helpers.h>
 #include <net/pkt_cls.h>
 #include <net/pkt_sched.h>
@@ -247,6 +248,10 @@ void cpsw_rx_vlan_encap(struct sk_buff *skb)
 
 	/* Remove VLAN header encapsulation word */
 	skb_pull(skb, CPSW_RX_VLAN_ENCAP_HDR_SIZE);
+
+	/* VLAN tag may carry DSA tagging information, keep it intact */
+	if (netdev_uses_dsa(skb->dev))
+		return;
 
 	pkt_type = (rx_vlan_encap_hdr >>
 		    CPSW_RX_VLAN_ENCAP_HDR_PKT_TYPE_SHIFT) &
