@@ -747,8 +747,12 @@ s32 e1000_setup_link(struct e1000_hw *hw)
 	}
 
 	/* Call the necessary subroutine to configure the link. */
-	ret_val = (hw->media_type == e1000_media_type_copper) ?
-	    e1000_setup_copper_link(hw) : e1000_setup_fiber_serdes_link(hw);
+	if (e1000_uses_phylink(hw))
+		ret_val = e1000_setup_forced_link(hw);
+	else if (hw->media_type == e1000_media_type_copper)
+		ret_val = e1000_setup_copper_link(hw);
+	else
+		ret_val = e1000_setup_fiber_serdes_link(hw);
 
 	/* Initialize the flow control address, type, and PAUSE timer
 	 * registers to their default values.  This is done even if flow
@@ -763,6 +767,17 @@ s32 e1000_setup_link(struct e1000_hw *hw)
 
 	ew32(FCTTV, hw->fc_pause_time);
 
+	e1000_set_fc_watermarks(hw);
+
+	return ret_val;
+}
+
+/**
+ * e1000_set_fc_watermarks - set the flow control receive thresholds
+ * @hw: Struct containing variables accessed by shared code
+ */
+void e1000_set_fc_watermarks(struct e1000_hw *hw)
+{
 	/* Set the flow control receive threshold registers.  Normally,
 	 * these registers will be set to a default threshold that may be
 	 * adjusted later by the driver's runtime code.  However, if the
@@ -785,7 +800,6 @@ s32 e1000_setup_link(struct e1000_hw *hw)
 			ew32(FCRTH, hw->fc_high_water);
 		}
 	}
-	return ret_val;
 }
 
 /**
@@ -1405,6 +1419,50 @@ static s32 e1000_copper_link_postconfig(struct e1000_hw *hw)
 	}
 
 	return E1000_SUCCESS;
+}
+
+/**
+ * e1000_setup_forced_link - force the MAC to the link phylink resolved
+ * @hw: Struct containing variables accessed by shared code
+ *
+ * phylink owns the link, so set speed, duplex and link up in the MAC from
+ * what it last reported rather than from autonegotiation.
+ *
+ * Return: E1000_SUCCESS, or the error from setting flow control.
+ */
+s32 e1000_setup_forced_link(struct e1000_hw *hw)
+{
+	u32 ctrl, ctrl_aux;
+
+	ctrl_aux = er32(CTL_AUX);
+	ctrl_aux &= ~E1000_CTL_AUX_RMII;
+	ew32(CTL_AUX, ctrl_aux);
+
+	ctrl = er32(CTRL);
+	ctrl &= ~(E1000_CTRL_ASDE | E1000_CTRL_SPD_SEL | E1000_CTRL_FD);
+	ctrl |= E1000_CTRL_SLU | E1000_CTRL_FRCSPD | E1000_CTRL_FRCDPX;
+
+	switch (hw->forced_speed) {
+	case SPEED_1000:
+		ctrl |= E1000_CTRL_SPD_1000;
+		break;
+	case SPEED_100:
+		ctrl |= E1000_CTRL_SPD_100;
+		break;
+	default:
+		ctrl |= E1000_CTRL_SPD_10;
+		break;
+	}
+
+	if (hw->forced_full_duplex)
+		ctrl |= E1000_CTRL_FD;
+
+	ew32(CTRL, ctrl);
+	E1000_WRITE_FLUSH();
+
+	e1000_config_collision_dist(hw);
+
+	return e1000_force_mac_fc(hw);
 }
 
 /**
@@ -2375,6 +2433,12 @@ s32 e1000_check_for_link(struct e1000_hw *hw)
 	s32 ret_val;
 	u16 phy_data;
 
+	/* phylink tracks the link, with no PHY access from here */
+	if (e1000_uses_phylink(hw)) {
+		hw->get_link_status = false;
+		return E1000_SUCCESS;
+	}
+
 	er32(CTRL);
 	status = er32(STATUS);
 
@@ -2787,6 +2851,9 @@ s32 e1000_read_phy_reg(struct e1000_hw *hw, u32 reg_addr, u16 *phy_data)
 	u32 ret_val;
 	unsigned long flags;
 
+	if (e1000_uses_phylink(hw))
+		return -E1000_ERR_PHY;
+
 	spin_lock_irqsave(&e1000_phy_lock, flags);
 
 	if ((hw->phy_type == e1000_phy_igp) &&
@@ -2924,6 +2991,9 @@ s32 e1000_write_phy_reg(struct e1000_hw *hw, u32 reg_addr, u16 phy_data)
 	u32 ret_val;
 	unsigned long flags;
 
+	if (e1000_uses_phylink(hw))
+		return -E1000_ERR_PHY;
+
 	spin_lock_irqsave(&e1000_phy_lock, flags);
 
 	if ((hw->phy_type == e1000_phy_igp) &&
@@ -3040,6 +3110,9 @@ s32 e1000_phy_hw_reset(struct e1000_hw *hw)
 {
 	u32 ctrl, ctrl_ext;
 	u32 led_ctrl;
+
+	if (e1000_uses_phylink(hw))
+		return E1000_SUCCESS;
 
 	e_dbg("Resetting Phy...\n");
 

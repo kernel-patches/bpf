@@ -7,6 +7,8 @@
 #include <linux/prefetch.h>
 #include <linux/bitops.h>
 #include <linux/if_vlan.h>
+#include <linux/of_mdio.h>
+#include <linux/of_net.h>
 
 char e1000_driver_name[] = "e1000";
 static char e1000_driver_string[] = "Intel(R) PRO/1000 Network Driver";
@@ -357,6 +359,7 @@ static void e1000_release_manageability(struct e1000_adapter *adapter)
 static void e1000_configure(struct e1000_adapter *adapter)
 {
 	struct net_device *netdev = adapter->netdev;
+	bool phylink = adapter->phylink;
 	int i;
 
 	e1000_set_rx_mode(netdev);
@@ -364,7 +367,12 @@ static void e1000_configure(struct e1000_adapter *adapter)
 	e1000_restore_vlan(adapter);
 	e1000_init_manageability(adapter);
 
+	/* phylink's link-up rewrites TCTL too */
+	if (phylink)
+		mutex_lock(&adapter->phylink_lock);
 	e1000_configure_tx(adapter);
+	if (phylink)
+		mutex_unlock(&adapter->phylink_lock);
 	e1000_setup_rctl(adapter);
 	e1000_configure_rx(adapter);
 	/* call E1000_DESC_UNUSED which always leaves
@@ -392,6 +400,15 @@ int e1000_up(struct e1000_adapter *adapter)
 	e1000_irq_enable(adapter);
 
 	netif_wake_queue(adapter->netdev);
+
+	/* phylink does not report a link it still has after a reset */
+	if (adapter->phylink) {
+		mutex_lock(&adapter->phylink_lock);
+		adapter->phylink_tx = true;
+		if (adapter->phylink_up)
+			ew32(TCTL, er32(TCTL) | E1000_TCTL_EN);
+		mutex_unlock(&adapter->phylink_lock);
+	}
 
 	/* fire a link change interrupt to start the watchdog */
 	ew32(ICS, E1000_ICS_LSC);
@@ -482,6 +499,7 @@ void e1000_down(struct e1000_adapter *adapter)
 {
 	struct e1000_hw *hw = &adapter->hw;
 	struct net_device *netdev = adapter->netdev;
+	bool phylink = adapter->phylink;
 	u32 rctl, tctl;
 
 	/* disable receives in the hardware */
@@ -491,10 +509,17 @@ void e1000_down(struct e1000_adapter *adapter)
 
 	netif_tx_disable(netdev);
 
-	/* disable transmits in the hardware */
+	/* disable transmits in the hardware, and keep phylink's link-up
+	 * from enabling them again
+	 */
+	if (phylink)
+		mutex_lock(&adapter->phylink_lock);
+	adapter->phylink_tx = false;
 	tctl = er32(TCTL);
 	tctl &= ~E1000_TCTL_EN;
 	ew32(TCTL, tctl);
+	if (phylink)
+		mutex_unlock(&adapter->phylink_lock);
 	/* flush both disables and wait for them to finish */
 	E1000_WRITE_FLUSH();
 	msleep(10);
@@ -505,8 +530,10 @@ void e1000_down(struct e1000_adapter *adapter)
 	 * bit to decide whether it should enable transmits again). Such
 	 * a race condition would result into transmission being disabled
 	 * in the hardware until the next IFF_DOWN+IFF_UP cycle.
+	 * With phylink, the carrier is phylink's.
 	 */
-	netif_carrier_off(netdev);
+	if (!adapter->phylink)
+		netif_carrier_off(netdev);
 
 	netif_queue_set_napi(netdev, 0, NETDEV_QUEUE_TYPE_RX, NULL);
 	netif_queue_set_napi(netdev, 0, NETDEV_QUEUE_TYPE_TX, NULL);
@@ -520,8 +547,11 @@ void e1000_down(struct e1000_adapter *adapter)
 	 */
 	e1000_down_and_stop(adapter);
 
-	adapter->link_speed = 0;
-	adapter->link_duplex = 0;
+	/* phylink reports no new link after the reset: keep this one */
+	if (!adapter->phylink) {
+		adapter->link_speed = 0;
+		adapter->link_duplex = 0;
+	}
 
 	e1000_reset(adapter);
 	e1000_clean_all_tx_rings(adapter);
@@ -542,7 +572,7 @@ void e1000_reinit_locked(struct e1000_adapter *adapter)
 	clear_bit(__E1000_RESETTING, &adapter->flags);
 }
 
-void e1000_reset(struct e1000_adapter *adapter)
+static void __e1000_reset(struct e1000_adapter *adapter)
 {
 	struct e1000_hw *hw = &adapter->hw;
 	u32 pba = 0, tx_space, min_tx_space, min_rx_space;
@@ -695,6 +725,18 @@ void e1000_reset(struct e1000_adapter *adapter)
 	e1000_phy_get_info(hw, &adapter->phy_info);
 
 	e1000_release_manageability(adapter);
+}
+
+void e1000_reset(struct e1000_adapter *adapter)
+{
+	if (!adapter->phylink) {
+		__e1000_reset(adapter);
+		return;
+	}
+
+	mutex_lock(&adapter->phylink_lock);
+	__e1000_reset(adapter);
+	mutex_unlock(&adapter->phylink_lock);
 }
 
 /* Dump the eeprom for users having checksum issues */
@@ -899,6 +941,130 @@ static int e1000_init_hw_struct(struct e1000_adapter *adapter,
 	}
 
 	return 0;
+}
+
+static struct e1000_adapter *e1000_from_phylink(struct phylink_config *config)
+{
+	return netdev_priv(to_net_dev(config->dev));
+}
+
+static void e1000_mac_config(struct phylink_config *config, unsigned int mode,
+			     const struct phylink_link_state *state)
+{
+}
+
+static void e1000_mac_link_down(struct phylink_config *config,
+				unsigned int mode, phy_interface_t interface)
+{
+	struct e1000_adapter *adapter = e1000_from_phylink(config);
+	struct e1000_hw *hw = &adapter->hw;
+
+	mutex_lock(&adapter->phylink_lock);
+	adapter->phylink_up = false;
+	adapter->link_speed = 0;
+	adapter->link_duplex = 0;
+	ew32(TCTL, er32(TCTL) & ~E1000_TCTL_EN);
+	mutex_unlock(&adapter->phylink_lock);
+}
+
+static void e1000_mac_link_up(struct phylink_config *config,
+			      struct phy_device *phy, unsigned int mode,
+			      phy_interface_t interface, int speed, int duplex,
+			      bool tx_pause, bool rx_pause)
+{
+	struct e1000_adapter *adapter = e1000_from_phylink(config);
+	struct e1000_hw *hw = &adapter->hw;
+
+	mutex_lock(&adapter->phylink_lock);
+	hw->forced_speed = speed;
+	hw->forced_full_duplex = duplex == DUPLEX_FULL;
+	if (tx_pause && rx_pause)
+		hw->fc = E1000_FC_FULL;
+	else if (tx_pause)
+		hw->fc = E1000_FC_TX_PAUSE;
+	else if (rx_pause)
+		hw->fc = E1000_FC_RX_PAUSE;
+	else
+		hw->fc = E1000_FC_NONE;
+	hw->original_fc = hw->fc;
+
+	e1000_setup_forced_link(hw);
+	e1000_set_fc_watermarks(hw);
+
+	adapter->link_speed = speed;
+	adapter->link_duplex = duplex == DUPLEX_FULL ? FULL_DUPLEX :
+						       HALF_DUPLEX;
+	adapter->tx_timeout_factor = speed == SPEED_10 ? 16 : 1;
+	adapter->phylink_up = true;
+
+	if (adapter->phylink_tx)
+		ew32(TCTL, er32(TCTL) | E1000_TCTL_EN);
+	mutex_unlock(&adapter->phylink_lock);
+}
+
+static const struct phylink_mac_ops e1000_phylink_mac_ops = {
+	.mac_config = e1000_mac_config,
+	.mac_link_down = e1000_mac_link_down,
+	.mac_link_up = e1000_mac_link_up,
+};
+
+/**
+ * e1000_phylink_init - hand the link of a CE4100 to phylink
+ * @adapter: board private structure
+ *
+ * If the device's OF node has a fixed-link, let phylink manage the link
+ * and force the MAC to whatever it resolves. Without one, the MAC
+ * manages its PHY itself as before.
+ *
+ * Return: 0 if phylink is not used or is set up, else an error.
+ */
+static int e1000_phylink_init(struct e1000_adapter *adapter)
+{
+	struct device_node *np = adapter->pdev->dev.of_node;
+	struct phylink_config *config = &adapter->phylink_config;
+	struct e1000_hw *hw = &adapter->hw;
+	phy_interface_t interface;
+	struct phylink *phylink;
+
+	if (!np || !of_phy_is_fixed_link(np))
+		return 0;
+
+	if (of_get_phy_mode(np, &interface) ||
+	    !phy_interface_mode_is_rgmii(interface)) {
+		e_dev_err("phy-mode must be an rgmii mode\n");
+		return -EINVAL;
+	}
+
+	config->dev = &adapter->netdev->dev;
+	config->type = PHYLINK_NETDEV;
+	config->mac_managed_pm = true;
+	config->mac_capabilities = MAC_SYM_PAUSE | MAC_ASYM_PAUSE | MAC_10 |
+				   MAC_100 | MAC_1000FD;
+	phy_interface_set_rgmii(config->supported_interfaces);
+
+	phylink = phylink_create(config, of_fwnode_handle(np), interface,
+				 &e1000_phylink_mac_ops);
+	if (IS_ERR(phylink))
+		return PTR_ERR(phylink);
+
+	adapter->phylink = phylink;
+	hw->forced_speed = SPEED_1000;
+	hw->forced_full_duplex = true;
+	hw->autoneg = 0;
+	adapter->fc_autoneg = 0;
+	hw->fc = E1000_FC_NONE;
+	hw->original_fc = hw->fc;
+
+	return 0;
+}
+
+static void e1000_phylink_destroy(struct e1000_adapter *adapter)
+{
+	if (!adapter->phylink)
+		return;
+
+	phylink_destroy(adapter->phylink);
+	adapter->phylink = NULL;
 }
 
 /**
@@ -1174,8 +1340,14 @@ static int e1000_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	adapter->wol = adapter->eeprom_wol;
 	device_set_wakeup_enable(&adapter->pdev->dev, adapter->wol);
 
-	/* Auto detect PHY address */
 	if (hw->mac_type == e1000_ce4100) {
+		err = e1000_phylink_init(adapter);
+		if (err)
+			goto err_eeprom;
+	}
+
+	/* Auto detect PHY address */
+	if (hw->mac_type == e1000_ce4100 && !adapter->phylink) {
 		for (i = 0; i < 32; i++) {
 			hw->phy_addr = i;
 			e1000_read_phy_reg(hw, PHY_ID2, &tmp);
@@ -1184,12 +1356,19 @@ static int e1000_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 				break;
 		}
 
-		if (i >= 32)
+		if (i >= 32) {
+			err = -EIO;
 			goto err_eeprom;
+		}
 	}
 
 	/* reset the hardware with the new settings */
 	e1000_reset(adapter);
+
+	/* carrier off reporting is important to ethtool even BEFORE open; set
+	 * before the netdev is visible, as phylink may raise it once opened
+	 */
+	netif_carrier_off(netdev);
 
 	strcpy(netdev->name, "eth%d");
 	err = register_netdev(netdev);
@@ -1208,9 +1387,6 @@ static int e1000_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	       ((hw->bus_width == e1000_bus_width_64) ? 64 : 32),
 	       netdev->dev_addr);
 
-	/* carrier off reporting is important to ethtool even BEFORE open */
-	netif_carrier_off(netdev);
-
 	e_info(probe, "Intel(R) PRO/1000 Network Connection\n");
 
 	cards_found++;
@@ -1219,6 +1395,7 @@ static int e1000_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 err_register:
 err_eeprom:
 	e1000_phy_hw_reset(hw);
+	e1000_phylink_destroy(adapter);
 
 	if (hw->flash_address)
 		iounmap(hw->flash_address);
@@ -1267,6 +1444,7 @@ static void e1000_remove(struct pci_dev *pdev)
 		cancel_work_sync(&adapter->reset_task);
 
 	e1000_phy_hw_reset(hw);
+	e1000_phylink_destroy(adapter);
 
 	kfree(adapter->tx_ring);
 	kfree(adapter->rx_ring);
@@ -1308,6 +1486,7 @@ static int e1000_sw_init(struct e1000_adapter *adapter)
 	e1000_irq_disable(adapter);
 
 	spin_lock_init(&adapter->stats_lock);
+	mutex_init(&adapter->phylink_lock);
 
 	set_bit(__E1000_DOWN, &adapter->flags);
 
@@ -1406,6 +1585,13 @@ int e1000_open(struct net_device *netdev)
 	/* fire a link status change interrupt to start the watchdog */
 	ew32(ICS, E1000_ICS_LSC);
 
+	if (adapter->phylink) {
+		mutex_lock(&adapter->phylink_lock);
+		adapter->phylink_tx = true;
+		mutex_unlock(&adapter->phylink_lock);
+		phylink_start(adapter->phylink);
+	}
+
 	return E1000_SUCCESS;
 
 err_req_irq:
@@ -1444,6 +1630,9 @@ int e1000_close(struct net_device *netdev)
 	/* signal that we're down so that the reset task will no longer run */
 	set_bit(__E1000_DOWN, &adapter->flags);
 	clear_bit(__E1000_RESETTING, &adapter->flags);
+
+	if (adapter->phylink)
+		phylink_stop(adapter->phylink);
 
 	e1000_down(adapter);
 	e1000_power_down_phy(adapter);
@@ -2389,6 +2578,9 @@ bool e1000_has_link(struct e1000_adapter *adapter)
 	struct e1000_hw *hw = &adapter->hw;
 	bool link_active = false;
 
+	if (adapter->phylink)
+		return adapter->phylink_up;
+
 	/* get_link_status is set on LSC (link status) interrupt or rx
 	 * sequence error interrupt (except on intel ce4100).
 	 * get_link_status will stay false until the
@@ -2436,7 +2628,7 @@ static void e1000_watchdog(struct work_struct *work)
 	u32 link, tctl;
 
 	link = e1000_has_link(adapter);
-	if ((netif_carrier_ok(netdev)) && link)
+	if (adapter->phylink || (netif_carrier_ok(netdev) && link))
 		goto link_up;
 
 	if (link) {
@@ -4769,6 +4961,9 @@ static int e1000_mii_ioctl(struct net_device *netdev, struct ifreq *ifr,
 	u16 mii_reg;
 	unsigned long flags;
 
+	if (adapter->phylink)
+		return phylink_mii_ioctl(adapter->phylink, ifr, cmd);
+
 	if (hw->media_type != e1000_media_type_copper)
 		return -EOPNOTSUPP;
 
@@ -4896,8 +5091,12 @@ static void __e1000_vlan_mode(struct e1000_adapter *adapter,
 			      netdev_features_t features)
 {
 	struct e1000_hw *hw = &adapter->hw;
+	bool phylink = adapter->phylink;
 	u32 ctrl;
 
+	/* phylink's link-up rewrites CTRL too */
+	if (phylink)
+		mutex_lock(&adapter->phylink_lock);
 	ctrl = er32(CTRL);
 	if (features & NETIF_F_HW_VLAN_CTAG_RX) {
 		/* enable VLAN tag insert/strip */
@@ -4907,6 +5106,8 @@ static void __e1000_vlan_mode(struct e1000_adapter *adapter,
 		ctrl &= ~E1000_CTRL_VME;
 	}
 	ew32(CTRL, ctrl);
+	if (phylink)
+		mutex_unlock(&adapter->phylink_lock);
 }
 static void e1000_vlan_filter_on_off(struct e1000_adapter *adapter,
 				     bool filter_on)
@@ -5083,6 +5284,8 @@ static int __e1000_shutdown(struct pci_dev *pdev, bool *enable_wake)
 
 		WARN_ON(test_bit(__E1000_RESETTING, &adapter->flags));
 		rtnl_lock();
+		if (adapter->phylink)
+			phylink_suspend(adapter->phylink, !!adapter->wol);
 		e1000_down(adapter);
 		rtnl_unlock();
 	}
@@ -5196,8 +5399,14 @@ static int e1000_resume(struct device *dev)
 
 	e1000_init_manageability(adapter);
 
-	if (netif_running(netdev))
+	if (netif_running(netdev)) {
 		e1000_up(adapter);
+		if (adapter->phylink) {
+			rtnl_lock();
+			phylink_resume(adapter->phylink);
+			rtnl_unlock();
+		}
+	}
 
 	netif_device_attach(netdev);
 
@@ -5253,8 +5462,11 @@ static pci_ers_result_t e1000_io_error_detected(struct pci_dev *pdev,
 		return PCI_ERS_RESULT_DISCONNECT;
 	}
 
-	if (netif_running(netdev))
+	if (netif_running(netdev)) {
+		if (adapter->phylink)
+			phylink_stop(adapter->phylink);
 		e1000_down(adapter);
+	}
 
 	if (!test_and_set_bit(__E1000_DISABLED, &adapter->flags))
 		pci_disable_device(pdev);
@@ -5320,6 +5532,11 @@ static void e1000_io_resume(struct pci_dev *pdev)
 		if (e1000_up(adapter)) {
 			pr_info("can't bring device back up after reset\n");
 			return;
+		}
+		if (adapter->phylink) {
+			rtnl_lock();
+			phylink_start(adapter->phylink);
+			rtnl_unlock();
 		}
 	}
 
