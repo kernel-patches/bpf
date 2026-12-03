@@ -5770,6 +5770,12 @@ static int init_map_in_map_slots(struct bpf_object *obj, struct bpf_map *map)
 			continue;
 
 		targ_map = map->init_slots[i];
+		/* The fd of a map that is not created is not a BPF map */
+		if (!bpf_map__created(targ_map)) {
+			pr_warn("map '%s': slot [%u] map '%s' is not created\n",
+				map->name, i, targ_map->name);
+			return -EINVAL;
+		}
 		fd = targ_map->fd;
 
 		if (obj->gen_loader) {
@@ -5792,6 +5798,30 @@ static int init_map_in_map_slots(struct bpf_object *obj, struct bpf_map *map)
 	zfree(&map->init_slots);
 	map->init_slots_sz = 0;
 
+	return 0;
+}
+
+/*
+ * Slots are populated once all the maps are created, since the map in a slot
+ * can come after its map-in-map in the object
+ */
+static int bpf_object_init_map_in_map_slots(struct bpf_object *obj)
+{
+	struct bpf_map *map;
+	int i, err;
+
+	for (i = 0; i < obj->nr_maps; i++) {
+		map = &obj->maps[i];
+
+		/* A reused map keeps the slots it has */
+		if (!map->init_slots_sz || map->def.type == BPF_MAP_TYPE_PROG_ARRAY ||
+		    !map->created || map->reused)
+			continue;
+
+		err = init_map_in_map_slots(obj, map);
+		if (err < 0)
+			return err;
+	}
 	return 0;
 }
 
@@ -5949,11 +5979,6 @@ retry:
 				zfree(&obj->arena_data);
 				relocate_arena_ptrs(obj, map);
 			}
-		}
-		if (map->init_slots_sz && map->def.type != BPF_MAP_TYPE_PROG_ARRAY) {
-			err = init_map_in_map_slots(obj, map);
-			if (err < 0)
-				goto err_out;
 		}
 	}
 
@@ -10326,6 +10351,7 @@ static int bpf_object_prepare(struct bpf_object *obj, const char *target_btf_pat
 	err = err ? : bpf_object__relocate(obj, obj->btf_custom_path ? : target_btf_path);
 	err = err ? : bpf_object__sanitize_and_load_btf(obj);
 	err = err ? : bpf_object__create_maps(obj);
+	err = err ? : bpf_object_init_map_in_map_slots(obj);
 	err = err ? : bpf_object_prepare_progs(obj);
 
 	if (err) {
