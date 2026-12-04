@@ -1138,9 +1138,9 @@ dpll_pin_freq_set(struct dpll_pin *pin, struct nlattr *a,
 	ret = ops->frequency_set(pin, dpll_pin_on_dpll_priv(dpll, pin),
 				 dpll, dpll_priv(dpll), freq, extack);
 	if (ret) {
-		NL_SET_ERR_MSG_FMT(extack,
-				   "frequency set failed for dpll_id:%u",
-				   dpll->id);
+		NL_SET_ERR_MSG_FMT_WEAK(extack,
+					"frequency set failed for dpll_id:%u",
+					dpll->id);
 		return ret;
 	}
 	__dpll_pin_change_ntf(pin);
@@ -1192,9 +1192,9 @@ dpll_pin_esync_set(struct dpll_pin *pin, struct nlattr *a,
 	ret = ops->esync_set(pin, dpll_pin_on_dpll_priv(dpll, pin), dpll,
 			     dpll_priv(dpll), freq, extack);
 	if (ret) {
-		NL_SET_ERR_MSG_FMT(extack,
-				   "embedded sync frequency set failed for dpll_id: %u",
-				   dpll->id);
+		NL_SET_ERR_MSG_FMT_WEAK(extack,
+					"embedded sync frequency set failed for dpll_id: %u",
+					dpll->id);
 		return ret;
 	}
 	__dpll_pin_change_ntf(pin);
@@ -1256,9 +1256,9 @@ dpll_pin_ref_sync_state_set(struct dpll_pin *pin,
 	ret = ops->ref_sync_set(pin, pin_priv, ref_sync_pin, ref_sync_pin_priv,
 				state, extack);
 	if (ret) {
-		NL_SET_ERR_MSG_FMT(extack,
-				   "reference sync set failed for dpll_id:%u",
-				   dpll->id);
+		NL_SET_ERR_MSG_FMT_WEAK(extack,
+					"reference sync set failed for dpll_id:%u",
+					dpll->id);
 		return ret;
 	}
 	__dpll_pin_change_ntf(pin);
@@ -1468,9 +1468,9 @@ dpll_pin_phase_adj_set(struct dpll_pin *pin, struct nlattr *phase_adj_attr,
 	ret = ops->phase_adjust_set(pin, dpll_pin_on_dpll_priv(dpll, pin),
 				    dpll, dpll_priv(dpll), phase_adj, extack);
 	if (ret) {
-		NL_SET_ERR_MSG_FMT(extack,
-				   "phase adjust set failed for dpll_id:%u",
-				   dpll->id);
+		NL_SET_ERR_MSG_FMT_WEAK(extack,
+					"phase adjust set failed for dpll_id:%u",
+					dpll->id);
 		return ret;
 	}
 	__dpll_pin_change_ntf(pin);
