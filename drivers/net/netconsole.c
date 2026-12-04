@@ -1850,6 +1850,40 @@ static struct netconsole_target *find_cmdline_target(const char *name)
 	return ret;
 }
 
+static bool console_index_in_use(struct list_head *targets, const char *name,
+				 short index)
+{
+	struct netconsole_target *nt;
+
+	list_for_each_entry(nt, targets, list) {
+		if (nt->console.index == index &&
+		    !strcmp(nt->console.name, name))
+			return true;
+	}
+
+	return false;
+}
+
+/* Return the lowest index that no target uses together with the console name
+ * @name. A target is on target_list or on target_cleanup_list, unless
+ * process_resume_target() is resuming it under dynamic_netconsole_mutex, so
+ * the caller holds that mutex and the locks of both lists.
+ */
+static short netconsole_free_console_index(const char *name)
+{
+	short index = 0;
+
+	lockdep_assert_held(&dynamic_netconsole_mutex);
+	lockdep_assert_held(&target_cleanup_list_lock);
+	lockdep_assert_held(&target_list_lock);
+
+	while (console_index_in_use(&target_list, name, index) ||
+	       console_index_in_use(&target_cleanup_list, name, index))
+		index++;
+
+	return index;
+}
+
 /*
  * Group operations and type for netconsole_subsys.
  */
@@ -1879,14 +1913,21 @@ static struct config_group *make_netconsole_target(struct config_group *group,
 
 	/* Initialize the config_group member */
 	init_target_config_group(nt, name);
-	/* The index stays 0, printk shows the console as netcons_<name>0 */
 	snprintf(nt->console.name, sizeof(nt->console.name), "netcons_%s",
 		 name);
 
 	/* Adding, but it is disabled */
+	dynamic_netconsole_mutex_lock();
+	mutex_lock(&target_cleanup_list_lock);
 	spin_lock_irqsave(&target_list_lock, flags);
+	/* netcons_<name> is cut to fit, so targets can share it. printk shows
+	 * the index after the name, which is 0 unless the name is taken.
+	 */
+	nt->console.index = netconsole_free_console_index(nt->console.name);
 	list_add(&nt->list, &target_list);
 	spin_unlock_irqrestore(&target_list_lock, flags);
+	mutex_unlock(&target_cleanup_list_lock);
+	dynamic_netconsole_mutex_unlock();
 
 	return &nt->group;
 }
