@@ -178,8 +178,9 @@ static void motorcomm_init(struct dwmac_motorcomm_priv *priv)
 {
 	writel(0x0, priv->base + MGMT_INT_CTRL0);
 
-	writel(FIELD_PREP(INT_MODERATION_RX, 200) |
-	       FIELD_PREP(INT_MODERATION_TX, 200),
+	/* Interrupt coalescing is left to the stmmac core */
+	writel(FIELD_PREP(INT_MODERATION_RX, 0) |
+	       FIELD_PREP(INT_MODERATION_TX, 0),
 	       priv->base + INT_MODERATION);
 
 	/*
@@ -276,7 +277,8 @@ static int motorcomm_setup_irq(struct pci_dev *pdev,
 		res->tx_irq[0]	= pci_irq_vector(pdev, 4);
 		res->irq	= pci_irq_vector(pdev, 5);
 
-		plat->flags |= STMMAC_FLAG_MULTI_MSI_EN;
+		plat->flags |= STMMAC_FLAG_MULTI_MSI_EN |
+			       STMMAC_FLAG_NAPI_MASK_MSI_VEC;
 	} else {
 		dev_info(&pdev->dev, "failed to allocate MSI-X vector: %d\n",
 			 ret);
