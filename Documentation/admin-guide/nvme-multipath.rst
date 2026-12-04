@@ -56,6 +56,13 @@ The list of policies supported by the kernel can be read from the read-only
 Discovery subsystems have no I/O paths and report "none" for both attributes;
 writing to their "iopolicy" attribute is not supported.
 
+The state of a path can be monitored regardless of the configured policy
+through the read-only "path_state" attribute of the path device
+(/sys/block/nvmeXcYnZ/path_state): "enabled" if the path is usable for I/O,
+or "ctrl-down", "ana-pending" or "ns-not-ready" if the path is disabled
+because its controller is not live, an ANA state change is pending, or the
+namespace is not ready.
+
 
 NUMA
 ----
@@ -63,6 +70,10 @@ NUMA
 The NUMA policy selects the path closest to the NUMA node of the current CPU for
 I/O distribution. This policy maintains the nearest paths to each NUMA node
 based on network interface connections.
+
+Each path shows the NUMA nodes for which it is the currently selected path in
+the read-only "numa_nodes" attribute (/sys/block/nvmeXcYnZ/numa_nodes), e.g.
+"0-1,3". It returns empty while the subsystem's iopolicy is not "numa".
 
 When to use the NUMA policy:
   1. Multi-core Systems: Optimizes memory access in multi-core and
@@ -90,6 +101,10 @@ Queue-Depth
 
 The queue-depth policy manages I/O requests based on the current queue depth
 of each path, selecting the path with the least number of in-flight I/Os.
+
+Each path shows the number of I/Os currently in flight on its controller in
+the read-only "queue_depth" attribute (/sys/block/nvmeXcYnZ/queue_depth). It
+returns empty while the subsystem's iopolicy is not "queue-depth".
 
 When to use the queue-depth policy:
   1. High load with small I/Os: Effectively balances load across paths when
