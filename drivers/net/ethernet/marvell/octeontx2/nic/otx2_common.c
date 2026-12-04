@@ -1607,6 +1607,14 @@ int otx2_sq_aura_pool_init(struct otx2_nic *pfvf)
 	}
 
 err_mem:
+	if (err) {
+		otx2_sq_free_sqbs(pfvf);
+		for (qidx = 0; qidx < hw->non_qos_queues; qidx++) {
+			sq = &qset->sq[qidx];
+			kfree(sq->sqb_ptrs);
+			sq->sqb_ptrs = NULL;
+		}
+	}
 	return err ? -ENOMEM : 0;
 
 fail:
