@@ -1253,8 +1253,18 @@ int netdev_nl_bind_tx_doit(struct sk_buff *skb, struct genl_info *info)
 		goto err_unlock_netdev;
 	}
 
-	if (bind_dev != netdev)
-		netdev_lock(bind_dev);
+	if (bind_dev != netdev) {
+		if (!netdev_lock_if_alive(bind_dev)) {
+			err = -ENODEV;
+			NL_SET_ERR_MSG(info->extack,
+				       "Device is being unregistered");
+			goto err_unlock_netdev;
+		}
+		if (!netif_device_present(bind_dev)) {
+			err = -ENODEV;
+			goto err_unlock_bind_dev;
+		}
+	}
 
 	dma_dev = netdev_queue_get_dma_dev(bind_dev, 0, NETDEV_QUEUE_TYPE_TX);
 
