@@ -2253,12 +2253,18 @@ static void __init spectre_v2_update_mitigation(void)
 #ifdef CONFIG_BPF_JIT
 static void __bpf_arch_ibpb(void *unused)
 {
+	WRITE_ONCE(*raw_cpu_ptr(&bpf_prog_ran), false);
 	write_ibpb();
+}
+
+static bool bpf_ibpb_needed(int cpu, void *unused)
+{
+	return READ_ONCE(per_cpu(bpf_prog_ran, cpu));
 }
 
 void bpf_arch_ibpb(void)
 {
-	on_each_cpu(__bpf_arch_ibpb, NULL, 1);
+	on_each_cpu_cond(bpf_ibpb_needed, __bpf_arch_ibpb, NULL, 1);
 }
 
 static bool __init cpu_wants_ibpb_bpf(void)
