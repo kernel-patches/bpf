@@ -39,6 +39,43 @@ static void bpf_sk_storage_key_fn(struct work_struct *work)
 
 static DECLARE_DELAYED_WORK(sk_storage_key_work, bpf_sk_storage_key_fn);
 
+/*
+ * Each bpf_sk_storage_get() marks the slot of its map in cache[] on this CPU,
+ * and the transmit hooks prefetch the storage and the values of the marked
+ * slots. The marks are cleared every 256 transmits on this CPU, so that a slot
+ * stops being prefetched when programs stop using it.
+ *
+ * Programs, softirqs and the transmit path on a CPU can race, and a task can
+ * move to another CPU in a hook. Thus a prefetch can be lost or wasted for one
+ * round.
+ */
+DEFINE_PER_CPU_ALIGNED(struct bpf_sk_storage_xmit, bpf_sk_storage_xmit);
+
+/* As in a lookup, the RCU read lock keeps the storage and the elements */
+void bpf_sk_storage_prefetch_hot(const struct sock *sk, unsigned long hot)
+{
+	struct bpf_local_storage_data *sdata;
+	struct bpf_local_storage *storage;
+	int i;
+
+	guard(rcu)();
+	storage = rcu_dereference(sk->sk_bpf_storage);
+	if (!storage)
+		return;
+	for_each_set_bit(i, &hot, BPF_LOCAL_STORAGE_CACHE_SIZE) {
+		sdata = rcu_dereference(storage->cache[i]);
+		if (sdata)
+			prefetchw(sdata);
+	}
+}
+
+static void bpf_sk_storage_xmit_mark(struct bpf_map *map)
+{
+	u16 idx = ((struct bpf_local_storage_map *)map)->cache_idx;
+
+	this_cpu_or(bpf_sk_storage_xmit.seen, BIT(idx));
+}
+
 static struct bpf_local_storage_data *
 bpf_sk_storage_lookup(struct sock *sk, struct bpf_map *map, bool cacheit_lockit)
 {
@@ -270,6 +307,7 @@ BPF_CALL_4(bpf_sk_storage_get, struct bpf_map *, map, struct sock *, sk,
 	if (!sk || !sk_fullsock(sk) || flags > BPF_SK_STORAGE_GET_F_CREATE)
 		return (unsigned long)NULL;
 
+	bpf_sk_storage_xmit_mark(map);
 	sdata = bpf_sk_storage_lookup(sk, map, true);
 	if (sdata)
 		return (unsigned long)sdata->data;
