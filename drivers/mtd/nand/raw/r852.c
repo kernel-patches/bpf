@@ -655,6 +655,7 @@ error3:
 	WARN_ON(mtd_device_unregister(nand_to_mtd(dev->chip)));
 	nand_cleanup(dev->chip);
 error1:
+	r852_engine_disable(dev);
 	/* Force card redetect */
 	spin_lock_irqsave(&dev->irqlock, flags);
 	if (!dev->card_unstable)
