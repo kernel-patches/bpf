@@ -506,6 +506,10 @@ struct tcp_sock {
 
 	u16 timeout_rehash;	/* Timeout-triggered rehash attempts */
 
+	/* State for PLB (Protective Load Balancing) for a single TCP connection. */
+	u8	plb_consec_cong_rounds; /* consecutive congested rounds */
+	u32	plb_pause_until; /* jiffies32 when PLB can resume rerouting */
+
 	u32 rcv_ooopack; /* Received out-of-order packets, for tcpinfo */
 
 /* TCP-specific MTU probe information. */

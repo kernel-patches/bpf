@@ -23,9 +23,9 @@
 #include <net/tcp.h>
 
 /* Called once per round-trip to update PLB state for a connection. */
-void tcp_plb_update_state(const struct sock *sk, struct tcp_plb_state *plb,
-			  const int cong_ratio)
+void tcp_plb_update_state(struct sock *sk, const int cong_ratio)
 {
+	struct tcp_sock *tp = tcp_sk(sk);
 	struct net *net = sock_net(sk);
 
 	if (!READ_ONCE(net->ipv4.sysctl_tcp_plb_enabled))
@@ -33,10 +33,10 @@ void tcp_plb_update_state(const struct sock *sk, struct tcp_plb_state *plb,
 
 	if (cong_ratio >= 0) {
 		if (cong_ratio < READ_ONCE(net->ipv4.sysctl_tcp_plb_cong_thresh))
-			plb->consec_cong_rounds = 0;
-		else if (plb->consec_cong_rounds <
+			tp->plb_consec_cong_rounds = 0;
+		else if (tp->plb_consec_cong_rounds <
 			 READ_ONCE(net->ipv4.sysctl_tcp_plb_rehash_rounds))
-			plb->consec_cong_rounds++;
+			tp->plb_consec_cong_rounds++;
 	}
 }
 EXPORT_SYMBOL_GPL(tcp_plb_update_state);
@@ -44,21 +44,22 @@ EXPORT_SYMBOL_GPL(tcp_plb_update_state);
 /* Check whether recent congestion has been persistent enough to warrant
  * a load balancing decision that switches the connection to another path.
  */
-void tcp_plb_check_rehash(struct sock *sk, struct tcp_plb_state *plb)
+void tcp_plb_check_rehash(struct sock *sk)
 {
+	bool forced_rehash = false, idle_rehash = false;
+	struct tcp_sock *tp = tcp_sk(sk);
 	struct net *net = sock_net(sk);
 	u32 max_suspend;
-	bool forced_rehash = false, idle_rehash = false;
 
 	if (!READ_ONCE(net->ipv4.sysctl_tcp_plb_enabled))
 		return;
 
-	forced_rehash = plb->consec_cong_rounds >=
+	forced_rehash = tp->plb_consec_cong_rounds >=
 			READ_ONCE(net->ipv4.sysctl_tcp_plb_rehash_rounds);
 	/* If sender goes idle then we check whether to rehash. */
 	idle_rehash = READ_ONCE(net->ipv4.sysctl_tcp_plb_idle_rehash_rounds) &&
 		      !tcp_sk(sk)->packets_out &&
-		      plb->consec_cong_rounds >=
+		      tp->plb_consec_cong_rounds >=
 		      READ_ONCE(net->ipv4.sysctl_tcp_plb_idle_rehash_rounds);
 
 	if (!forced_rehash && !idle_rehash)
@@ -70,19 +71,19 @@ void tcp_plb_check_rehash(struct sock *sk, struct tcp_plb_state *plb)
 	 * RTO event that constrains PLB rehashing.
 	 */
 	max_suspend = 2 * READ_ONCE(net->ipv4.sysctl_tcp_plb_suspend_rto_sec) * HZ;
-	if (plb->pause_until &&
-	    (!before(tcp_jiffies32, plb->pause_until) ||
-	     before(tcp_jiffies32 + max_suspend, plb->pause_until)))
-		plb->pause_until = 0;
+	if (tp->plb_pause_until &&
+	    (!before(tcp_jiffies32, tp->plb_pause_until) ||
+	     before(tcp_jiffies32 + max_suspend, tp->plb_pause_until)))
+		tp->plb_pause_until = 0;
 
-	if (plb->pause_until)
+	if (tp->plb_pause_until)
 		return;
 
 	if (!__sk_rethink_txhash_reset_dst(sk))
 		return;
 
-	plb->consec_cong_rounds = 0;
-	WRITE_ONCE(tcp_sk(sk)->plb_rehash, tcp_sk(sk)->plb_rehash + 1);
+	tp->plb_consec_cong_rounds = 0;
+	WRITE_ONCE(tp->plb_rehash, tp->plb_rehash + 1);
 	NET_INC_STATS(sock_net(sk), LINUX_MIB_TCPPLBREHASH);
 }
 EXPORT_SYMBOL_GPL(tcp_plb_check_rehash);
@@ -91,8 +92,9 @@ EXPORT_SYMBOL_GPL(tcp_plb_check_rehash);
  * balancing decisions switch traffic to a black-holed path that was
  * previously avoided with a sk_rethink_txhash() call at RTO time.
  */
-void tcp_plb_update_state_upon_rto(struct sock *sk, struct tcp_plb_state *plb)
+void tcp_plb_update_state_upon_rto(struct sock *sk)
 {
+	struct tcp_sock *tp = tcp_sk(sk);
 	struct net *net = sock_net(sk);
 	u32 pause;
 
@@ -102,13 +104,13 @@ void tcp_plb_update_state_upon_rto(struct sock *sk, struct tcp_plb_state *plb)
 	pause = READ_ONCE(net->ipv4.sysctl_tcp_plb_suspend_rto_sec) * HZ;
 	if (pause) {
 		pause += get_random_u32_below(pause);
-		plb->pause_until = tcp_jiffies32 + pause;
+		tp->plb_pause_until = tcp_jiffies32 + pause;
 	}
 
 	/* Reset PLB state upon RTO, since an RTO causes a sk_rethink_txhash() call
 	 * that may switch this connection to a path with completely different
 	 * congestion characteristics.
 	 */
-	plb->consec_cong_rounds = 0;
+	tp->plb_consec_cong_rounds = 0;
 }
 EXPORT_SYMBOL_GPL(tcp_plb_update_state_upon_rto);
