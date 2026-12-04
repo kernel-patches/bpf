@@ -338,12 +338,12 @@ struct enic {
 	/* MBOX protocol state — mbox_lock serializes admin WQ sends */
 	struct mutex mbox_lock;
 	u64 mbox_msg_num;
-	/* MBOX request-reply state.  Existing request callers allow only one
-	 * request in flight.  The state lock arbitrates reply acceptance against
-	 * timeout invalidation, while mbox_comp publishes the accepted result to
-	 * the requester.
+	/* The VF request mutex serializes ownership of the reply slot.
+	 * The state lock arbitrates reply acceptance against timeout, and
+	 * mbox_comp publishes the accepted result to the requester.
 	 */
 	struct completion mbox_comp;
+	struct mutex vf_mbox_request_lock; /* serializes VF request lifetimes */
 	spinlock_t mbox_state_lock;	/* protects expected reply state */
 	u64 mbox_expected_msg_num;
 	u8 mbox_expected_reply;
