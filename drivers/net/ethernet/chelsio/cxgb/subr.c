@@ -255,7 +255,9 @@ static int mi1_wait_until_ready(adapter_t *adapter, int mi1_reg)
 	do {
 		u32 val;
 
-		__t1_tpi_read(adapter, mi1_reg, &val);
+		if (__t1_tpi_read(adapter, mi1_reg, &val))
+			return 1;
+
 		busy = val & F_MI1_OP_BUSY;
 		if (busy)
 			udelay(10);
