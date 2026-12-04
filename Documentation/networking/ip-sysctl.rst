@@ -1413,12 +1413,11 @@ tcp_plb_suspend_rto_sec - INTEGER
 	having PLB repath onto a connectivity "black hole", after an RTO a TCP
 	connection suspends PLB repathing for a random duration between 1x and
 	2x of this parameter. Randomness is added to avoid concurrent rehashing
-	of multiple TCP connections. This should be set corresponding to the
-	amount of time it takes to repair a failed link.
+	of multiple TCP connections.
 
 	Possible Values: 0 - 255
 
-	Default: 60
+	Default: 5
 
 tcp_plb_cong_thresh - INTEGER
 	Fraction of packets marked with congestion over a round (RTT) to
