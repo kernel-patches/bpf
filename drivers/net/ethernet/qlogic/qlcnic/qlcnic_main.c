@@ -897,10 +897,13 @@ int qlcnic_82xx_mq_intrpt(struct qlcnic_adapter *adapter, int op_type)
 		}
 
 		err = qlcnic_82xx_config_intrpt(adapter, 1);
-		if (err)
+		if (err) {
 			dev_err(&adapter->pdev->dev,
 				"Failed to configure Interrupt for %d vector\n",
 				ahw->num_msix);
+			vfree(ahw->intr_tbl);
+			ahw->intr_tbl = NULL;
+		}
 		return err;
 	}
 
