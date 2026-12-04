@@ -816,8 +816,7 @@ static void hinic3_get_stats64(struct net_device *netdev,
 			start = u64_stats_fetch_begin(&rxq_stats->syncp);
 			bytes = rxq_stats->bytes;
 			packets = rxq_stats->packets;
-			errors = rxq_stats->csum_errors +
-				 rxq_stats->other_errors;
+			errors = rxq_stats->other_errors;
 			dropped = rxq_stats->dropped;
 		} while (u64_stats_fetch_retry(&rxq_stats->syncp, start));
 		stats->rx_packets += packets;
