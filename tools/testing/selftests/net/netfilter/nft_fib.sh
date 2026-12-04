@@ -893,7 +893,8 @@ ip netns exec "$nsrouter" nft delete table ip6 filter
 # The router's logging RPF rules have already been removed here.
 if ip -net "$nsrouter" -6 rule add pref 100 to dead:1::99 table 128 \
 	suppress_prefixlength 0; then
-	ip -net "$nsrouter" -6 route add table 128 default dev veth1 || exit 1
+	ip -net "$nsrouter" -6 route add table 128 default \
+		via dead:2::99 dev veth1 || exit 1
 	ip -net "$nsrouter" -6 route add table 129 dead:1::/64 \
 		dev veth0 || exit 1
 	ip -net "$nsrouter" -6 rule add pref 101 to dead:1::99 \
@@ -906,6 +907,24 @@ if ip -net "$nsrouter" -6 rule add pref 100 to dead:1::99 table 128 \
 	test_fib_suppress "retain non-default route" veth1 || ret=1
 	ip -net "$nsrouter" -6 route del table 128 dead:1::/64 \
 		dev veth1 || exit 1
+
+	# Seed a PMTU exception while bypassing suppression of its parent route.
+	ip -net "$ns2" -6 route add dead:1::99/128 via dead:2::1 \
+		dev eth0 mtu 1280 || exit 1
+	ip netns exec "$ns2" sysctl -qw net.ipv6.conf.all.forwarding=1
+	ip -net "$nsrouter" -6 rule add pref 99 to dead:1::99 \
+		table 128 || exit 1
+	ip netns exec "$nsrouter" ping -6 -I dead:2::1 -M do -s 1400 -c 1 -W 1 \
+		dead:1::99 > /dev/null 2>&1
+	if ! ip -net "$nsrouter" -6 route get dead:1::99 from dead:1::1 |
+		grep -q 'mtu 1280'; then
+		echo "FAIL: could not create PMTU exception"
+		exit 1
+	fi
+	ip -net "$nsrouter" -6 rule del pref 99
+	test_fib_suppress "suppress cached default route" veth0 || ret=1
+	ip -net "$ns2" -6 route del dead:1::99/128
+	ip netns exec "$ns2" sysctl -qw net.ipv6.conf.all.forwarding=0
 
 	for type in blackhole unreachable prohibit; do
 		ip -net "$nsrouter" -6 route replace "$type" default \

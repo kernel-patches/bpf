@@ -6,7 +6,7 @@
 config NET_VENDOR_REALTEK
 	bool "Realtek devices"
 	default y
-	depends on PCI
+	depends on PCI || ARCH_REALTEK || COMPILE_TEST
 	help
 	  If you have a network (Ethernet) card belonging to this class, say Y.
 
@@ -125,5 +125,22 @@ config RTASE
 
 	  To compile this driver as a module, choose M here: the module
 	  will be called rtase. This is recommended.
+
+config R8169SOC
+	tristate "Realtek STB SoC 8169soc ethernet support"
+	depends on ARCH_REALTEK || COMPILE_TEST
+	depends on OF
+	depends on HAS_IOMEM
+	depends on HAS_DMA
+	select CRC32
+	select MFD_SYSCON
+	select PHYLIB
+	select REALTEK_PHY
+	help
+	  Say Y here if you have an embedded Realtek STB SoC Ethernet
+	  interface.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called r8169soc.  This is recommended.
 
 endif # NET_VENDOR_REALTEK

@@ -332,7 +332,7 @@ int mlxbf_gige_mdio_probe(struct platform_device *pdev, struct mlxbf_gige *priv)
 
 	ret = mdiobus_register(priv->mdiobus);
 	if (ret)
-		dev_err(dev, "Failed to register MDIO bus\n");
+		dev_err_probe(dev, ret, "Failed to register MDIO bus\n");
 
 	return ret;
 }

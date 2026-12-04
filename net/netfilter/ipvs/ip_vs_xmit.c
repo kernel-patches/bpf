@@ -395,9 +395,10 @@ __ip_vs_get_out_rt(struct netns_ipvs *ipvs, int skb_af, struct sk_buff *skb,
 		goto err_put;
 
 	if (likely(!(rt_mode & IP_VS_RT_MODE_TUNNEL))) {
-		mtu = dst_mtu(&rt->dst);
+		mtu = ip_dst_mtu_maybe_forward(&rt->dst, true);
 	} else {
-		mtu = dst_mtu(&rt->dst) - sizeof(struct iphdr);
+		mtu = ip_dst_mtu_maybe_forward(&rt->dst, true) -
+		      sizeof(struct iphdr);
 		if (!dest)
 			goto err_put;
 		if (dest->tun_type == IP_VS_CONN_F_TUNNEL_TYPE_GUE) {
@@ -573,9 +574,10 @@ __ip_vs_get_out_rt_v6(struct netns_ipvs *ipvs, int skb_af, struct sk_buff *skb,
 
 	/* MTU checking */
 	if (likely(!(rt_mode & IP_VS_RT_MODE_TUNNEL)))
-		mtu = dst_mtu(&rt->dst);
+		mtu = ip6_dst_mtu_maybe_forward(&rt->dst, true);
 	else {
-		mtu = dst_mtu(&rt->dst) - sizeof(struct ipv6hdr);
+		mtu = ip6_dst_mtu_maybe_forward(&rt->dst, true) -
+		      sizeof(struct ipv6hdr);
 		if (!dest)
 			goto err_put;
 		if (dest->tun_type == IP_VS_CONN_F_TUNNEL_TYPE_GUE) {

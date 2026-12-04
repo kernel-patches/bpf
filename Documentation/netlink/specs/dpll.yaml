@@ -456,9 +456,15 @@ attribute-sets:
       -
         name: phase-adjust
         type: s32
+        doc: |
+          Configured phase adjustment of the pin, in picoseconds.
+          Left out when the driver has no value for the pin.
       -
         name: phase-offset
         type: s64
+        doc: |
+          Measured phase difference between the pin and the parent dpll
+          device. Left out when the driver has no measurement for the pin.
       -
         name: fractional-frequency-offset
         type: sint

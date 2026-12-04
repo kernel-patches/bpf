@@ -443,11 +443,13 @@ static int efx_tc_ct_replace(struct efx_tc_ct_zone *ct_zone,
 	mutex_unlock(&ct_zone->mutex);
 	return 0;
 release:
-	if (conn->cnt)
-		efx_tc_flower_release_counter(efx, conn->cnt);
-	if (!old)
+	if (!old) {
 		rhashtable_remove_fast(&efx->tc->ct_ht, &conn->linkage,
 				       efx_tc_ct_ht_params);
+		synchronize_rcu();
+	}
+	if (conn->cnt)
+		efx_tc_flower_release_counter(efx, conn->cnt);
 	kfree(conn);
 	return rc;
 }

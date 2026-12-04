@@ -2478,8 +2478,8 @@ int ksz_mdio_register(struct ksz_device *dev)
 
 	ret = devm_of_mdiobus_register(ds->dev, bus, mdio_np);
 	if (ret) {
-		dev_err(ds->dev, "unable to register MDIO bus %s\n",
-			bus->id);
+		dev_err_probe(ds->dev, ret, "unable to register MDIO bus %s\n",
+			      bus->id);
 		if (dev->irq > 0)
 			ksz_irq_phy_free(dev);
 	}

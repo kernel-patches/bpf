@@ -196,7 +196,7 @@ static int cxgb4_matchall_alloc_tc(struct net_device *dev,
 
 	/* Convert from bytes per second to Kbps */
 	p.u.params.maxrate = div_u64(entry->police.rate_bytes_ps * 8, 1000);
-	p.u.params.channel = pi->tx_chan;
+	p.u.params.channel = pi->lport;
 	e = cxgb4_sched_class_alloc(dev, &p);
 	if (!e) {
 		NL_SET_ERR_MSG_MOD(extack,

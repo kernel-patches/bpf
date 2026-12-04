@@ -112,7 +112,7 @@ int emac_phy_config(struct platform_device *pdev, struct emac_adapter *adpt)
 
 		ret = mdiobus_register(mii_bus);
 		if (ret) {
-			dev_err(&pdev->dev, "could not register mdio bus\n");
+			dev_err_probe(&pdev->dev, ret, "could not register mdio bus\n");
 			return ret;
 		}
 		ret = device_property_read_u32(&pdev->dev, "phy-channel",
@@ -137,7 +137,7 @@ int emac_phy_config(struct platform_device *pdev, struct emac_adapter *adpt)
 
 		ret = of_mdiobus_register(mii_bus, np);
 		if (ret) {
-			dev_err(&pdev->dev, "could not register mdio bus\n");
+			dev_err_probe(&pdev->dev, ret, "could not register mdio bus\n");
 			return ret;
 		}
 

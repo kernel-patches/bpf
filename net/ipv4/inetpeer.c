@@ -44,7 +44,7 @@
  *  1.  Nodes may appear in the tree only with the pool lock held.
  *  2.  Nodes may disappear from the tree only with the pool lock held
  *      AND reference count being 0.
- *  3.  Global variable peer_total is modified under the pool lock.
+ *  3.  Global variable peer_total is modified atomically.
  *  4.  struct inet_peer fields modification:
  *		rb_node: pool lock
  *		refcnt: atomically against modifications on other CPU;
@@ -53,6 +53,7 @@
  */
 
 static struct kmem_cache *peer_cachep __ro_after_init;
+static atomic_t peer_total;
 static siphash_aligned_key_t inetpeer_hash_key __read_mostly;
 
 static u64 inetpeer_addr_hash(const struct inetpeer_addr *a)
@@ -97,6 +98,20 @@ int inet_peer_threshold __read_mostly;	/* start to throw entries more
 int inet_peer_minttl __read_mostly = 120 * HZ;	/* TTL under high load: 120 sec */
 int inet_peer_maxttl __read_mostly = 10 * 60 * HZ;	/* usual time to live: 10 min */
 
+static bool inet_peer_try_alloc(void)
+{
+	int threshold, total;
+
+	threshold = READ_ONCE(inet_peer_threshold);
+	total = atomic_read(&peer_total);
+	do {
+		if (total >= threshold)
+			return false;
+	} while (!atomic_try_cmpxchg(&peer_total, &total, total + 1));
+
+	return true;
+}
+
 /* Called from ip_output.c:ip_init  */
 void __init inet_initpeers(void)
 {
@@ -108,7 +123,8 @@ void __init inet_initpeers(void)
 
 	inet_peer_threshold = clamp_val(nr_entries, 4096, 65536 + 128);
 
-	peer_cachep = KMEM_CACHE(inet_peer, SLAB_HWCACHE_ALIGN | SLAB_PANIC);
+	peer_cachep = KMEM_CACHE(inet_peer,
+				 SLAB_HWCACHE_ALIGN | SLAB_PANIC | SLAB_ACCOUNT);
 }
 
 /* Called with rcu_read_lock() or base->lock held */
@@ -190,6 +206,7 @@ static void inet_peer_gc(struct inet_peer_base *base,
 		if (p) {
 			rb_erase(&p->rb_node, &base->rb_root);
 			base->total--;
+			atomic_dec(&peer_total);
 			kfree_rcu(p, rcu);
 		}
 	}
@@ -222,7 +239,7 @@ struct inet_peer *inet_getpeer(struct inet_peer_base *base,
 
 	gc_cnt = 0;
 	p = lookup(daddr, dhash, base, seq, gc_stack, &gc_cnt, &parent, &pp);
-	if (!p) {
+	if (!p && inet_peer_try_alloc()) {
 		p = kmem_cache_alloc(peer_cachep, GFP_ATOMIC);
 		if (p) {
 			p->daddr = *daddr;
@@ -241,6 +258,8 @@ struct inet_peer *inet_getpeer(struct inet_peer_base *base,
 			rb_link_node(&p->rb_node, parent, pp);
 			rb_insert_color(&p->rb_node, &base->rb_root);
 			base->total++;
+		} else {
+			atomic_dec(&peer_total);
 		}
 	}
 	if (gc_cnt)
@@ -309,6 +328,7 @@ void inetpeer_invalidate_tree(struct inet_peer_base *base)
 
 		p = rb_next(p);
 		rb_erase(&peer->rb_node, &base->rb_root);
+		atomic_dec(&peer_total);
 		inet_putpeer(peer);
 		cond_resched();
 	}

@@ -1770,7 +1770,7 @@ static int ftgmac100_setup_mdio(struct net_device *netdev)
 	err = devm_of_mdiobus_register(priv->dev, priv->mii_bus, mdio_np);
 	of_node_put(mdio_np);
 	if (err) {
-		dev_err(priv->dev, "Cannot register MDIO bus!\n");
+		dev_err_probe(priv->dev, err, "Cannot register MDIO bus!\n");
 		return err;
 	}
 

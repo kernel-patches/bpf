@@ -1176,6 +1176,7 @@ void tipc_node_check_dest(struct net *net, u32 addr,
 			  struct tipc_media_addr *maddr,
 			  bool *respond, bool *dupl_addr)
 {
+	struct tipc_net *tn = tipc_net(net);
 	struct tipc_node *n;
 	struct tipc_link *l;
 	struct tipc_link_entry *le;
@@ -1185,6 +1186,7 @@ void tipc_node_check_dest(struct net *net, u32 addr,
 	bool link_is_reset = false;
 	bool accept_addr = false;
 	bool reset = false;
+	bool existing;
 	char *if_name;
 	unsigned long intv;
 	u16 session;
@@ -1192,8 +1194,20 @@ void tipc_node_check_dest(struct net *net, u32 addr,
 	*dupl_addr = false;
 	*respond = false;
 
-	n = tipc_node_create(net, addr, peer_id, capabilities, hash_mixes,
-			     false);
+	spin_lock_bh(&tn->node_list_lock);
+	n = tipc_node_find(net, addr);
+	if (!n)
+		n = tipc_node_find_by_id(net, peer_id);
+	existing = n && !n->preliminary;
+	if (existing && (n->peer_hash_mix ^ hash_mixes))
+		tipc_node_assign_peer_net(n, hash_mixes);
+	spin_unlock_bh(&tn->node_list_lock);
+	if (!existing) {
+		if (n)
+			tipc_node_put(n);
+		n = tipc_node_create(net, addr, peer_id, capabilities,
+				     hash_mixes, false);
+	}
 	if (!n)
 		return;
 
@@ -1310,6 +1324,15 @@ void tipc_node_check_dest(struct net *net, u32 addr,
 	memcpy(&le->maddr, maddr, sizeof(*maddr));
 exit:
 	tipc_node_write_unlock(n);
+	/* Rejected duplicates must not update capabilities. */
+	if (existing && !*dupl_addr) {
+		struct tipc_node *updated;
+
+		updated = tipc_node_create(net, addr, peer_id, capabilities,
+					   hash_mixes, false);
+		if (updated)
+			tipc_node_put(updated);
+	}
 	if (reset && !link_is_reset)
 		tipc_node_link_down(n, b->identity, false);
 	tipc_node_put(n);
@@ -2277,18 +2300,21 @@ int tipc_nl_peer_rm(struct sk_buff *skb, struct genl_info *info)
 	/* attrs[TIPC_NLA_NET_NODEID] and attrs[TIPC_NLA_NET_ADDR] are
 	 * mutually exclusive cases
 	 */
+	if (attrs[TIPC_NLA_NET_ADDR] && attrs[TIPC_NLA_NET_NODEID])
+		return -EINVAL;
+
 	if (attrs[TIPC_NLA_NET_ADDR]) {
 		addr = nla_get_u32(attrs[TIPC_NLA_NET_ADDR]);
 		if (!addr)
 			return -EINVAL;
-	}
-
-	if (attrs[TIPC_NLA_NET_NODEID]) {
+	} else if (attrs[TIPC_NLA_NET_NODEID]) {
 		if (!attrs[TIPC_NLA_NET_NODEID_W1])
 			return -EINVAL;
 		*w0 = nla_get_u64(attrs[TIPC_NLA_NET_NODEID]);
 		*w1 = nla_get_u64(attrs[TIPC_NLA_NET_NODEID_W1]);
 		addr = hash128to32(node_id);
+	} else {
+		return -EINVAL;
 	}
 
 	if (in_own_node(net, addr))

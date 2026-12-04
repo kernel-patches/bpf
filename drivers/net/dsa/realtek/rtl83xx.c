@@ -120,8 +120,8 @@ int rtl83xx_setup_user_mdio(struct dsa_switch *ds)
 
 	ret = devm_of_mdiobus_register(priv->dev, bus, mdio_np);
 	if (ret) {
-		dev_err(priv->dev, "unable to register MDIO bus %s\n",
-			bus->id);
+		dev_err_probe(priv->dev, ret, "unable to register MDIO bus %s\n",
+			      bus->id);
 		goto err_put_node;
 	}
 

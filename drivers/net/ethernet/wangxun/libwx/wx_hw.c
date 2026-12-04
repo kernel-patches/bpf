@@ -125,7 +125,7 @@ void wx_intr_enable(struct wx *wx, u64 qmask)
 {
 	u32 mask;
 
-	if (wx->pdev->is_virtfn) {
+	if (wx->is_vf) {
 		wr32(wx, WX_VXIMC, qmask);
 		return;
 	}
@@ -1596,15 +1596,20 @@ EXPORT_SYMBOL(wx_enable_sec_rx_path);
 
 static void wx_vlan_strip_control(struct wx *wx, bool enable)
 {
+	int num_rx_queues = READ_ONCE(wx->num_rx_queues);
 	int i, j;
 
-	for (i = 0; i < wx->num_rx_queues; i++) {
-		struct wx_ring *ring = wx->rx_ring[i];
+	rcu_read_lock();
+	for (i = 0; i < num_rx_queues; i++) {
+		struct wx_ring *ring = rcu_dereference(wx->rx_ring[i]);
 
+		if (!ring)
+			continue;
 		j = ring->reg_idx;
 		wr32m(wx, WX_PX_RR_CFG(j), WX_PX_RR_CFG_VLAN,
 		      enable ? WX_PX_RR_CFG_VLAN : 0);
 	}
+	rcu_read_unlock();
 }
 
 static void wx_vlan_promisc_enable(struct wx *wx)
@@ -1797,7 +1802,7 @@ static void wx_set_rx_buffer_len(struct wx *wx)
 	 * the Base and Length of the Rx Descriptor Ring
 	 */
 	for (i = 0; i < wx->num_rx_queues; i++) {
-		rx_ring = wx->rx_ring[i];
+		rx_ring = rtnl_dereference(wx->rx_ring[i]);
 		rx_ring->rx_buf_len = WX_RXBUFFER_2K;
 #if (PAGE_SIZE < 8192)
 		if (test_bit(WX_FLAG_RSC_ENABLED, wx->flags))
@@ -2021,8 +2026,11 @@ static void wx_configure_tx(struct wx *wx)
 	      WX_TDM_CTL_TE, WX_TDM_CTL_TE);
 
 	/* Setup the HW Tx Head and Tail descriptor pointers */
-	for (i = 0; i < wx->num_tx_queues; i++)
-		wx_configure_tx_ring(wx, wx->tx_ring[i]);
+	for (i = 0; i < wx->num_tx_queues; i++) {
+		struct wx_ring *tx_ring = rtnl_dereference(wx->tx_ring[i]);
+
+		wx_configure_tx_ring(wx, tx_ring);
+	}
 
 	wr32m(wx, WX_TSC_BUF_AE, WX_TSC_BUF_AE_THR, 0x10);
 
@@ -2247,8 +2255,11 @@ void wx_configure_rx(struct wx *wx)
 	/* Setup the HW Rx Head and Tail Descriptor Pointers and
 	 * the Base and Length of the Rx Descriptor Ring
 	 */
-	for (i = 0; i < wx->num_rx_queues; i++)
-		wx_configure_rx_ring(wx, wx->rx_ring[i]);
+	for (i = 0; i < wx->num_rx_queues; i++) {
+		struct wx_ring *rx_ring = rtnl_dereference(wx->rx_ring[i]);
+
+		wx_configure_rx_ring(wx, rx_ring);
+	}
 
 	/* Enable all receives, disable security engine prior to block traffic */
 	ret = wx_disable_sec_rx_path(wx);
@@ -2481,14 +2492,14 @@ int wx_sw_init(struct wx *wx)
 	wx->oem_svid = pdev->subsystem_vendor;
 	wx->oem_ssid = pdev->subsystem_device;
 	wx->bus.device = PCI_SLOT(pdev->devfn);
-	if (pdev->is_virtfn)
+	if (wx->is_vf)
 		wx->bus.func = PCI_FUNC(pdev->devfn);
 	else
 		wx->bus.func = FIELD_GET(WX_CFG_PORT_ST_LANID,
 					 rd32(wx, WX_CFG_PORT_ST));
 
 	if (wx->oem_svid == PCI_VENDOR_ID_WANGXUN ||
-	    pdev->is_virtfn) {
+	    wx->is_vf) {
 		wx->subsystem_vendor_id = pdev->subsystem_vendor;
 		wx->subsystem_device_id = pdev->subsystem_device;
 	} else {
@@ -2767,6 +2778,7 @@ static void wx_disable_rx_drop(struct wx *wx, struct wx_ring *ring)
 
 int wx_fc_enable(struct wx *wx, bool tx_pause, bool rx_pause)
 {
+	int num_rx_queues = READ_ONCE(wx->num_rx_queues);
 	u16 pause_time = WX_DEFAULT_FCPAUSE;
 	u32 mflcn_reg, fccfg_reg, reg;
 	u32 fcrtl, fcrth;
@@ -2838,13 +2850,25 @@ int wx_fc_enable(struct wx *wx, bool tx_pause, bool rx_pause)
 	 *  This allows us to avoid head of line blocking for security
 	 *  and performance reasons.
 	 */
-	if (wx->num_rx_queues > 1 && !tx_pause) {
-		for (i = 0; i < wx->num_rx_queues; i++)
-			wx_enable_rx_drop(wx, wx->rx_ring[i]);
+	rcu_read_lock();
+	if (num_rx_queues > 1 && !tx_pause) {
+		for (i = 0; i < num_rx_queues; i++) {
+			struct wx_ring *rx_ring = rcu_dereference(wx->rx_ring[i]);
+
+			if (!rx_ring)
+				continue;
+			wx_enable_rx_drop(wx, rx_ring);
+		}
 	} else {
-		for (i = 0; i < wx->num_rx_queues; i++)
-			wx_disable_rx_drop(wx, wx->rx_ring[i]);
+		for (i = 0; i < num_rx_queues; i++) {
+			struct wx_ring *rx_ring = rcu_dereference(wx->rx_ring[i]);
+
+			if (!rx_ring)
+				continue;
+			wx_disable_rx_drop(wx, rx_ring);
+		}
 	}
+	rcu_read_unlock();
 
 	return 0;
 }
@@ -2853,6 +2877,7 @@ EXPORT_SYMBOL(wx_fc_enable);
 static void wx_update_xoff_rx_lfc(struct wx *wx)
 {
 	struct wx_hw_stats *hwstats = &wx->stats;
+	int num_tx_queues;
 	u64 data;
 	int i;
 
@@ -2871,8 +2896,16 @@ static void wx_update_xoff_rx_lfc(struct wx *wx)
 	if (!data)
 		return;
 
-	for (i = 0; i < wx->num_tx_queues; i++)
-		clear_bit(WX_HANG_CHECK_ARMED, wx->tx_ring[i]->state);
+	num_tx_queues = READ_ONCE(wx->num_tx_queues);
+	rcu_read_lock();
+	for (i = 0; i < num_tx_queues; i++) {
+		struct wx_ring *tx_ring = rcu_dereference(wx->tx_ring[i]);
+
+		if (!tx_ring)
+			continue;
+		clear_bit(WX_HANG_CHECK_ARMED, tx_ring->state);
+	}
+	rcu_read_unlock();
 }
 
 /**
@@ -2886,48 +2919,70 @@ void wx_update_stats(struct wx *wx)
 	u64 non_eop_descs = 0, alloc_rx_buff_failed = 0;
 	u64 hw_csum_rx_good = 0, hw_csum_rx_error = 0;
 	u64 restart_queue = 0, tx_busy = 0;
+	int num_rx_queues, num_tx_queues;
+	u64 rsc_count = 0, rsc_flush = 0;
+	bool update_hw_stats;
 	u32 i;
 
-	if (test_bit(WX_STATE_DOWN, wx->state) ||
-	    test_bit(WX_STATE_RESETTING, wx->state))
-		return;
-
 	spin_lock(&wx->hw_stats_lock);
+	update_hw_stats = !test_bit(WX_STATE_DOWN, wx->state) &&
+			  !test_bit(WX_STATE_RESETTING, wx->state);
 
+	num_rx_queues = READ_ONCE(wx->num_rx_queues);
+	num_tx_queues = READ_ONCE(wx->num_tx_queues);
+	rcu_read_lock();
 	/* gather some stats to the wx struct that are per queue */
-	for (i = 0; i < wx->num_rx_queues; i++) {
-		struct wx_ring *rx_ring = wx->rx_ring[i];
+	for (i = 0; i < num_rx_queues; i++) {
+		struct wx_ring *rx_ring = rcu_dereference(wx->rx_ring[i]);
+		struct wx_rx_ring_stats ring_stats;
 
-		non_eop_descs += rx_ring->rx_stats.non_eop_descs;
-		alloc_rx_buff_failed += rx_ring->rx_stats.alloc_rx_buff_failed;
-		hw_csum_rx_good += rx_ring->rx_stats.csum_good_cnt;
-		hw_csum_rx_error += rx_ring->rx_stats.csum_err;
+		if (!rx_ring)
+			continue;
+
+		wx_ring_get_rx_stats(rx_ring, &ring_stats);
+
+		non_eop_descs += ring_stats.rx.non_eop_descs;
+		alloc_rx_buff_failed += ring_stats.rx.alloc_rx_buff_failed;
+		hw_csum_rx_good += ring_stats.rx.csum_unnecessary_cnt;
+		hw_csum_rx_error += ring_stats.rx.csum_err;
+		rsc_count += ring_stats.rx.rsc_count;
+		rsc_flush += ring_stats.rx.rsc_flush;
 	}
-	wx->non_eop_descs = non_eop_descs;
-	wx->alloc_rx_buff_failed = alloc_rx_buff_failed;
-	wx->hw_csum_rx_error = hw_csum_rx_error;
-	wx->hw_csum_rx_good = hw_csum_rx_good;
+	wx->non_eop_descs =
+		wx->qstats_base_rx_stats.non_eop_descs + non_eop_descs;
+	wx->alloc_rx_buff_failed =
+		wx->qstats_base_rx_stats.alloc_rx_buff_failed +
+		alloc_rx_buff_failed;
+	wx->hw_csum_rx_error =
+		wx->qstats_base_rx_stats.csum_err + hw_csum_rx_error;
+	wx->hw_csum_rx_good =
+		wx->qstats_base_rx_stats.csum_unnecessary_cnt + hw_csum_rx_good;
 
-	if (test_bit(WX_FLAG_RSC_ENABLED, wx->flags)) {
-		u64 rsc_count = 0;
-		u64 rsc_flush = 0;
+	/* The ring counters are folded into this value when they are freed,
+	 * so keep it current even while RSC is turned off and no ring can
+	 * add to it.
+	 */
+	wx->rsc_count = wx->qstats_base_rx_stats.rsc_count + rsc_count;
+	wx->rsc_flush = wx->qstats_base_rx_stats.rsc_flush + rsc_flush;
 
-		for (i = 0; i < wx->num_rx_queues; i++) {
-			rsc_count += wx->rx_ring[i]->rx_stats.rsc_count;
-			rsc_flush += wx->rx_ring[i]->rx_stats.rsc_flush;
-		}
-		wx->rsc_count = rsc_count;
-		wx->rsc_flush = rsc_flush;
+	for (i = 0; i < num_tx_queues; i++) {
+		struct wx_ring *tx_ring = rcu_dereference(wx->tx_ring[i]);
+		struct wx_tx_ring_stats ring_stats;
+
+		if (!tx_ring)
+			continue;
+
+		wx_ring_get_tx_stats(tx_ring, &ring_stats);
+
+		restart_queue += ring_stats.tx.wake;
+		tx_busy += ring_stats.tx.tx_busy;
 	}
+	rcu_read_unlock();
+	wx->restart_queue = wx->qstats_base_tx_stats.wake + restart_queue;
+	wx->tx_busy = wx->qstats_base_tx_stats.tx_busy + tx_busy;
 
-	for (i = 0; i < wx->num_tx_queues; i++) {
-		struct wx_ring *tx_ring = wx->tx_ring[i];
-
-		restart_queue += tx_ring->tx_stats.restart_queue;
-		tx_busy += tx_ring->tx_stats.tx_busy;
-	}
-	wx->restart_queue = restart_queue;
-	wx->tx_busy = tx_busy;
+	if (!update_hw_stats || wx->is_vf)
+		goto skip_hw_stats;
 
 	wx_update_xoff_rx_lfc(wx);
 
@@ -2968,6 +3023,7 @@ void wx_update_stats(struct wx *wx)
 		hwstats->qmprc += rd32_wrap(wx, WX_PX_MPRC(i),
 					    &wx->last_stats.qmprc[i]);
 
+skip_hw_stats:
 	spin_unlock(&wx->hw_stats_lock);
 }
 EXPORT_SYMBOL(wx_update_stats);

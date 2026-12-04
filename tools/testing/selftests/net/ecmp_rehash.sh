@@ -186,6 +186,7 @@ setup()
 		ip netns exec "$ns" sysctl -qw net.ipv6.conf.default.accept_dad=0
 		ip netns exec "$ns" sysctl -qw net.ipv6.conf.all.forwarding=1
 		ip netns exec "$ns" sysctl -qw net.core.txrehash=1
+		ip netns exec "$ns" sysctl -qw net.ipv4.tcp_plb_loss_rehash_prob=0
 	done
 
 	local i sub

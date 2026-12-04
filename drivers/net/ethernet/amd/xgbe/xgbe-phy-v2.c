@@ -3717,7 +3717,7 @@ static int xgbe_phy_init(struct xgbe_prv_data *pdata)
 	snprintf(mii->id, sizeof(mii->id), "%s", dev_name(pdata->dev));
 	ret = mdiobus_register(mii);
 	if (ret) {
-		dev_err(pdata->dev, "mdiobus_register failed\n");
+		dev_err_probe(pdata->dev, ret, "mdiobus_register failed\n");
 		return ret;
 	}
 	phy_data->mii = mii;

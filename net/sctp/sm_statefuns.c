@@ -603,13 +603,26 @@ enum sctp_disposition sctp_sf_do_5_1C_ack(struct net *net,
 
 	initchunk = (struct sctp_init_chunk *)chunk->chunk_hdr;
 
-	sctp_add_cmd_sf(commands, SCTP_CMD_PEER_INIT,
-			SCTP_PEER_INIT(initchunk));
+	if (!sctp_process_init((struct sctp_association *)asoc, chunk,
+			       sctp_source(chunk), initchunk, GFP_ATOMIC)) {
+		if (err_chunk)
+			sctp_chunk_free(err_chunk);
+		return sctp_stop_t1_and_abort(net, commands,
+					      SCTP_ERROR_NO_RESOURCE, ENOMEM,
+					      asoc, chunk->transport);
+	}
 
 	/* SCTP-AUTH: generate the association shared keys so that
 	 * we can potentially sign the COOKIE-ECHO.
 	 */
-	sctp_add_cmd_sf(commands, SCTP_CMD_ASSOC_SHKEY, SCTP_NULL());
+	if (sctp_auth_asoc_init_active_key((struct sctp_association *)asoc,
+					   GFP_ATOMIC)) {
+		if (err_chunk)
+			sctp_chunk_free(err_chunk);
+		return sctp_stop_t1_and_abort(net, commands,
+					      SCTP_ERROR_NO_RESOURCE, ENOMEM,
+					      asoc, chunk->transport);
+	}
 
 	/* Reset init error count upon receipt of INIT-ACK.  */
 	sctp_add_cmd_sf(commands, SCTP_CMD_INIT_COUNTER_RESET, SCTP_NULL());
@@ -3457,7 +3470,11 @@ enum sctp_disposition sctp_sf_eat_sack_6_2(struct net *net,
 {
 	struct sctp_chunk *chunk = arg;
 	struct sctp_sackhdr *sackh;
-	__u32 ctsn;
+	union sctp_sack_variable *frags;
+	__u32 ctsn, max_offset, last_end = 0;
+	__u16 num_blocks, i, start, end;
+	static const __u8 err_str[] =
+		"Gap Ack Block acknowledges a TSN that has not been sent:";
 
 	if (!sctp_vtag_verify(chunk, asoc))
 		return sctp_sf_pdiscard(net, ep, asoc, type, arg, commands);
@@ -3495,6 +3512,24 @@ enum sctp_disposition sctp_sf_eat_sack_6_2(struct net *net,
 			 asoc->ctsn_ack_point);
 
 		return SCTP_DISPOSITION_DISCARD;
+	}
+
+	/* Gap Ack Blocks must describe sent TSNs in ascending order. */
+	frags = (union sctp_sack_variable *)(sackh + 1);
+	num_blocks = ntohs(sackh->num_gap_ack_blocks);
+	max_offset = asoc->next_tsn - ctsn - 1;
+	for (i = 0; i < num_blocks; i++) {
+		start = ntohs(frags[i].gab.start);
+		end = ntohs(frags[i].gab.end);
+		if (!start || start > end || (i && start <= last_end))
+			return sctp_sf_pdiscard(net, ep, asoc, type, arg,
+						commands);
+		if (end > max_offset)
+			return sctp_sf_abort_violation(net, ep, asoc, chunk,
+						       commands, err_str,
+						       sizeof(err_str));
+
+		last_end = end;
 	}
 
 	/* Return this SACK for further processing.  */

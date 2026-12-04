@@ -4026,7 +4026,7 @@ static int et131x_pci_setup(struct pci_dev *pdev,
 
 	rc = mdiobus_register(adapter->mii_bus);
 	if (rc < 0) {
-		dev_err(&pdev->dev, "failed to register MII bus\n");
+		dev_err_probe(&pdev->dev, rc, "failed to register MII bus\n");
 		goto err_mdio_free;
 	}
 

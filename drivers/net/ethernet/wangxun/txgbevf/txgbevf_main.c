@@ -44,6 +44,7 @@ static const struct net_device_ops txgbevf_netdev_ops = {
 	.ndo_start_xmit         = wx_xmit_frame,
 	.ndo_validate_addr      = eth_validate_addr,
 	.ndo_set_mac_address    = wx_set_mac_vf,
+	.ndo_get_stats64        = wx_get_stats64,
 };
 
 static void txgbevf_set_num_queues(struct wx *wx)
@@ -53,8 +54,8 @@ static void txgbevf_set_num_queues(struct wx *wx)
 	int ret = 0;
 
 	/* Start with base case */
-	wx->num_rx_queues = 1;
-	wx->num_tx_queues = 1;
+	WRITE_ONCE(wx->num_rx_queues, 1);
+	WRITE_ONCE(wx->num_tx_queues, 1);
 
 	spin_lock_bh(&wx->mbx.mbx_lock);
 	/* fetch queue configuration from the PF */
@@ -66,15 +67,15 @@ static void txgbevf_set_num_queues(struct wx *wx)
 
 	/* we need as many queues as traffic classes */
 	if (num_tcs > 1) {
-		wx->num_rx_queues = num_tcs;
+		WRITE_ONCE(wx->num_rx_queues, num_tcs);
 	} else {
 		rss = min_t(u16, num_online_cpus(), TXGBEVF_MAX_RSS_NUM);
 		queue = min_t(u16, wx->mac.max_rx_queues, wx->mac.max_tx_queues);
 		rss = min_t(u16, queue, rss);
 
 		if (wx->vfinfo->vf_api >= wx_mbox_api_13) {
-			wx->num_rx_queues = rss;
-			wx->num_tx_queues = rss;
+			WRITE_ONCE(wx->num_rx_queues, rss);
+			WRITE_ONCE(wx->num_tx_queues, rss);
 		}
 	}
 }
@@ -233,6 +234,10 @@ static int txgbevf_probe(struct pci_dev *pdev,
 	wx = netdev_priv(netdev);
 	wx->netdev = netdev;
 	wx->pdev = pdev;
+	/* Record the role before the hardware is touched: pci_dev::is_virtfn
+	 * is not set for a VF that the guest enumerated itself.
+	 */
+	wx->is_vf = true;
 
 	wx->msg_enable = netif_msg_init(-1, NETIF_MSG_DRV |
 					NETIF_MSG_PROBE | NETIF_MSG_LINK);
@@ -255,6 +260,7 @@ static int txgbevf_probe(struct pci_dev *pdev,
 	wx->driver_name = KBUILD_MODNAME;
 	wx_set_ethtool_ops_vf(netdev);
 	netdev->netdev_ops = &txgbevf_netdev_ops;
+	wx_set_stat_ops(netdev);
 
 	/* setup the private structure */
 	err = txgbevf_sw_init(wx);
