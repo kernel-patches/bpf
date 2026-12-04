@@ -113,4 +113,3 @@ void tcp_plb_update_state_upon_rto(struct sock *sk)
 	 */
 	tp->plb_consec_cong_rounds = 0;
 }
-EXPORT_SYMBOL_GPL(tcp_plb_update_state_upon_rto);
