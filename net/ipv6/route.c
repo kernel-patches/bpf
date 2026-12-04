@@ -147,6 +147,21 @@ void rt6_uncached_list_add(struct rt6_info *rt)
 	spin_unlock_bh(&ul->lock);
 }
 
+static void rt6_dst_release_rcu(struct rcu_head *head)
+{
+	struct dst_entry *dst = container_of(head, struct dst_entry, rcu_head);
+
+	dst_release(dst);
+}
+
+/* Drop a reference after a grace period, so that RCU readers that found the
+ * dst without one can still use it and take their own.
+ */
+static void rt6_dst_release_deferred(struct rt6_info *rt)
+{
+	call_rcu(&rt->dst.rcu_head, rt6_dst_release_rcu);
+}
+
 void rt6_uncached_list_del(struct rt6_info *rt)
 {
 	struct uncached_list *ul = rt->dst.rt_uncached_list;
@@ -2324,12 +2339,14 @@ struct rt6_info *ip6_pol_route(struct net *net, struct fib6_table *table,
 		rt = ip6_rt_cache_alloc(&res, &fl6->daddr, NULL);
 
 		if (rt) {
-			/* 1 refcnt is taken during ip6_rt_cache_alloc().
-			 * As rt6_uncached_list_add() does not consume refcnt,
-			 * this refcnt is always returned to the caller even
-			 * if caller sets RT6_LOOKUP_F_DST_NOREF flag.
-			 */
 			rt6_uncached_list_add(rt);
+			/* A RT6_LOOKUP_F_DST_NOREF caller does not inherit the
+			 * reference ip6_rt_cache_alloc returned. Dropping it
+			 * after a grace period keeps the dst alive for the
+			 * caller's RCU section.
+			 */
+			if (flags & RT6_LOOKUP_F_DST_NOREF)
+				rt6_dst_release_deferred(rt);
 			rcu_read_unlock();
 
 			return rt;
@@ -2729,13 +2746,10 @@ struct dst_entry *ip6_route_output_flags(struct net *net,
 					 int flags)
 {
 	struct dst_entry *dst;
-	struct rt6_info *rt6;
 
 	rcu_read_lock();
 	dst = ip6_route_output_flags_noref(net, sk, fl6, flags);
-	rt6 = dst_rt6_info(dst);
-	/* For an uncached dst, refcnt is already taken. */
-	if (!rt6->dst.rt_uncached_list && !dst_hold_safe(dst)) {
+	if (!dst_hold_safe(dst)) {
 		dst = &net->ipv6.ip6_null_entry->dst;
 		dst_hold(dst);
 	}
