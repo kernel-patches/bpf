@@ -9,12 +9,6 @@
 #include "ste-href.dtsi"
 
 / {
-	gpio_keys {
-		button@1 {
-			gpios = <&tc3589x_gpio 7 GPIO_ACTIVE_HIGH>;
-		};
-	};
-
 	soc {
 		/* Enable UART1 on this board */
 		serial@80121000 {
