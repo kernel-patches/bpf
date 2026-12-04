@@ -1511,8 +1511,8 @@ static struct rt6_info *rt6_get_pcpu_route(const struct fib6_result *res)
 		/* Paired with READ_ONCE() in __fib6_drop_pcpu_from() */
 		prev = xchg(p, NULL);
 		if (prev) {
-			dst_dev_put(&prev->dst);
-			dst_release(&prev->dst);
+			rt6_uncached_list_add(prev);
+			rt6_dst_release_deferred(prev);
 		}
 
 		pcpu_rt = NULL;
