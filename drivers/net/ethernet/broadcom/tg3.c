@@ -12606,7 +12606,8 @@ static int tg3_set_ringparam(struct net_device *dev,
 	int i, irq_sync = 0, err = 0;
 	bool reset_phy = false;
 
-	if ((ering->rx_pending > tp->rx_std_ring_mask) ||
+	if (!ering->rx_pending ||
+	    (ering->rx_pending > tp->rx_std_ring_mask) ||
 	    (ering->rx_jumbo_pending > tp->rx_jmb_ring_mask) ||
 	    (ering->tx_pending > TG3_TX_RING_SIZE - 1) ||
 	    (ering->tx_pending <= MAX_SKB_FRAGS) ||
