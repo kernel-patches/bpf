@@ -1831,6 +1831,18 @@ static void tcp_rate_gen(struct sock *sk, u32 delivered, u32 lost,
 		tp->rate_delivered = rs->delivered;
 		tp->rate_interval_us = rs->interval_us;
 		tp->rate_app_limited = rs->is_app_limited;
+
+		if (READ_ONCE(sock_net(sk)->ipv4.sysctl_tcp_plb_loss_rehash_prob) &&
+		    (u64)rs->delivered << 20 >
+		    (u64)(tp->plb_max_rate + (tp->plb_max_rate >> 3)) * rs->interval_us) {
+			u64 new_rate;
+
+			new_rate = div64_ul((u64)rs->delivered << 20, rs->interval_us);
+			if (!tp->plb_max_rate)
+				tp->plb_max_rate = new_rate;
+			else
+				tp->plb_max_rate += (new_rate - tp->plb_max_rate) >> 3;
+		}
 	}
 }
 
@@ -3235,6 +3247,8 @@ void tcp_enter_recovery(struct sock *sk, bool ece_ack)
 		tcp_init_cwnd_reduction(sk);
 	}
 	tcp_set_ca_state(sk, TCP_CA_Recovery);
+
+	tcp_plb_check_rehash_loss(sk);
 }
 
 static void tcp_update_rto_time(struct tcp_sock *tp)
@@ -4201,6 +4215,7 @@ static void tcp_process_tlp_ack(struct sock *sk, u32 ack, int flag)
 		tcp_try_keep_open(sk);
 		NET_INC_STATS(sock_net(sk),
 				LINUX_MIB_TCPLOSSPROBERECOVERY);
+		tcp_plb_check_rehash_loss(sk);
 	} else if (!(flag & (FLAG_SND_UNA_ADVANCED |
 			     FLAG_NOT_DUP | FLAG_DATA_SACKED))) {
 		/* Pure dupack: original and TLP probe arrived; no loss */

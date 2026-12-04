@@ -41,7 +41,7 @@ void tcp_plb_update_state(struct sock *sk, const int cong_ratio)
 }
 EXPORT_SYMBOL_GPL(tcp_plb_update_state);
 
-static void tcp_plb_rehash(struct sock *sk)
+static bool tcp_plb_rehash(struct sock *sk)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
 	struct net *net = sock_net(sk);
@@ -59,14 +59,16 @@ static void tcp_plb_rehash(struct sock *sk)
 		tp->plb_pause_until = 0;
 
 	if (tp->plb_pause_until)
-		return;
+		return false;
 
 	if (!__sk_rethink_txhash_reset_dst(sk))
-		return;
+		return false;
 
 	tp->plb_consec_cong_rounds = 0;
+	tp->plb_loss_recoveries = 0;
 	WRITE_ONCE(tp->plb_rehash, tp->plb_rehash + 1);
 	NET_INC_STATS(sock_net(sk), LINUX_MIB_TCPPLBREHASH);
+	return true;
 }
 
 /* Check whether recent congestion has been persistent enough to warrant
@@ -96,6 +98,63 @@ void tcp_plb_check_rehash_ecn(struct sock *sk)
 }
 EXPORT_SYMBOL_GPL(tcp_plb_check_rehash_ecn);
 
+void tcp_plb_check_rehash_loss(struct sock *sk)
+{
+	u32 base_prob, rate_prob, floor, prob;
+	struct tcp_sock *tp = tcp_sk(sk);
+	struct net *net = sock_net(sk);
+	u64 cur_rate, max_rate;
+
+	base_prob = READ_ONCE(net->ipv4.sysctl_tcp_plb_loss_rehash_prob);
+	if (!base_prob)
+		return;
+
+	if (++tp->plb_loss_recoveries < 5)
+		return;
+
+	tp->plb_loss_recoveries = 0;
+
+	/* self-normalise MSS-per-sec rate, using the highest
+	 * observed rate.  More regression, more rehash.
+	 */
+	rate_prob = 0;
+	cur_rate = (u64)tp->rate_delivered << 20;
+	max_rate = tp->plb_max_rate * tp->rate_interval_us;
+	if (max_rate > cur_rate) {
+		u64 deficit;
+
+		deficit = mul_u64_u64_div_u64(max_rate - cur_rate,
+					      1 << 8, max_rate);
+		rate_prob = (4 * base_prob * deficit * deficit) >> 16;
+		rate_prob = min_t(u32, rate_prob, 255);
+
+		/* Don't decay plb_max_rate if the regression is
+		 * under 15% (38/256).
+		 */
+		if (deficit < 38)
+			tp->plb_stale_hops = 0;
+	} else {
+		tp->plb_stale_hops = 0;
+	}
+
+	if (tp->plb_rehash < 2)
+		floor = base_prob >> 1;
+	else
+		floor = base_prob >> 3;
+
+	prob = max(rate_prob, floor);
+	if (get_random_u32_below(255) >= prob)
+		return;
+
+	if (!tcp_plb_rehash(sk))
+		return;
+
+	if (tp->plb_stale_hops < 3)
+		tp->plb_stale_hops++;
+	if (tp->plb_stale_hops == 3)
+		tp->plb_max_rate -= tp->plb_max_rate >> 3;
+}
+
 /* Upon RTO, disallow load balancing for a while, to avoid having load
  * balancing decisions switch traffic to a black-holed path that was
  * previously avoided with a sk_rethink_txhash() call at RTO time.
@@ -106,7 +165,8 @@ void tcp_plb_update_state_upon_rto(struct sock *sk)
 	struct net *net = sock_net(sk);
 	u32 pause;
 
-	if (!READ_ONCE(net->ipv4.sysctl_tcp_plb_enabled))
+	if (!READ_ONCE(net->ipv4.sysctl_tcp_plb_enabled) &&
+	    !READ_ONCE(net->ipv4.sysctl_tcp_plb_loss_rehash_prob))
 		return;
 
 	pause = READ_ONCE(net->ipv4.sysctl_tcp_plb_suspend_rto_sec) * HZ;
@@ -120,4 +180,5 @@ void tcp_plb_update_state_upon_rto(struct sock *sk)
 	 * congestion characteristics.
 	 */
 	tp->plb_consec_cong_rounds = 0;
+	tp->plb_loss_recoveries = 0;
 }

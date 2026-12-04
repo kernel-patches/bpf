@@ -136,6 +136,7 @@ u32                             tcp_challenge_count
 u8                              sysctl_tcp_plb_enabled
 u8                              sysctl_tcp_plb_idle_rehash_rounds
 u8                              sysctl_tcp_plb_rehash_rounds
+u8                              sysctl_tcp_plb_loss_rehash_prob                                  read_mostly         tcp_rate_gen
 u8                              sysctl_tcp_plb_suspend_rto_sec
 int                             sysctl_tcp_plb_cong_thresh
 int                             sysctl_udp_wmem_min

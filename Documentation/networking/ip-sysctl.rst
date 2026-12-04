@@ -1360,8 +1360,8 @@ tcp_child_ehash_entries - INTEGER
 
 tcp_plb_enabled - BOOLEAN
 	If enabled and the underlying congestion control (e.g. DCTCP) supports
-	and enables PLB feature, TCP PLB (Protective Load Balancing) is
-	enabled. PLB is described in the following paper:
+	ECN-based PLB feature, TCP PLB (Protective Load Balancing) is enabled.
+	PLB is described in the following paper:
 	https://doi.org/10.1145/3544216.3544226. Based on PLB parameters,
 	upon sensing sustained congestion, TCP triggers a change in
 	flow label field for outgoing IPv6 packets. A change in flow label
@@ -1434,6 +1434,21 @@ tcp_plb_cong_thresh - INTEGER
 	used only for experimentation purpose.
 
 	Possible Values: 0 - 256
+
+	Default: 128
+
+tcp_plb_loss_rehash_prob - INTEGER
+	Base probability for Generic PLB repathing, mapped from [0, 1]
+	to [0, 255] (e.g., 128 means 50%).  Setting this to 0 disables
+	Generic PLB.
+
+	Unlike tcp_plb_enabled which relies on ECN signals, Generic PLB
+	is congestion-control-agnostic and triggers repathing based on
+	packet loss and delivery rate regression relative to the flow's
+	recent peak delivery rate.  Larger tcp_plb_loss_rehash_prob
+	values make repathing more aggressive.
+
+	Possible Values: 0 - 255
 
 	Default: 128
 

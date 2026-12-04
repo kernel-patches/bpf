@@ -159,11 +159,14 @@ u8                            bpf_sock_ops_cb_flags
 u8:1                          bpf_chg_cc_inprogress
 u16                           timeout_rehash
 u8                            plb_consec_cong_rounds
+u8                            plb_loss_recoveries
+u8                            plb_stale_hops
 u32                           plb_pause_until
 u32                           rcv_ooopack
 u32                           rcv_rtt_last_tsecr
 struct                        rcv_rtt_est                                 read_write          tcp_rcv_space_adjust,tcp_rcv_established
 struct                        rcvq_space                                  read_write          tcp_rcv_space_adjust
+u64                           plb_max_rate                                read_write          tcp_rate_gen
 struct                        mtu_probe
 u32                           plb_rehash
 u32                           mtu_info

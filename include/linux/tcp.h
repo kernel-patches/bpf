@@ -379,6 +379,9 @@ struct tcp_sock {
 		u32	seq;
 		u64	time;
 	} rcvq_space;
+	u64	plb_max_rate;	/* PLB est. recent max rate
+				 * ((MSS packets / us) << 20)
+				 */
 	__cacheline_group_end(tcp_sock_write_rx);
 	/* End of Hot Path */
 
@@ -508,6 +511,8 @@ struct tcp_sock {
 
 	/* State for PLB (Protective Load Balancing) for a single TCP connection. */
 	u8	plb_consec_cong_rounds; /* consecutive congested rounds */
+	u8	plb_loss_recoveries;	/* fast recoveries since last PLB check */
+	u8	plb_stale_hops;		/* consecutive degraded rehashes */
 	u32	plb_pause_until; /* jiffies32 when PLB can resume rerouting */
 
 	u32 rcv_ooopack; /* Received out-of-order packets, for tcpinfo */

@@ -1599,6 +1599,13 @@ static const struct ctl_table ipv4_net_table[] = {
 		.extra2         = &tcp_plb_max_rounds,
 	},
 	{
+		.procname	= "tcp_plb_loss_rehash_prob",
+		.data		= &init_net.ipv4.sysctl_tcp_plb_loss_rehash_prob,
+		.maxlen		= sizeof(u8),
+		.mode		= 0644,
+		.proc_handler	= proc_dou8vec_minmax,
+	},
+	{
 		.procname       = "tcp_plb_suspend_rto_sec",
 		.data           = &init_net.ipv4.sysctl_tcp_plb_suspend_rto_sec,
 		.maxlen         = sizeof(u8),
