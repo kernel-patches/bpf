@@ -37,6 +37,7 @@ int sk_ls_leak_done;
 int target_map_id;
 int map_freed;
 const volatile int nr_cpus;
+int refs_settled;
 
 SEC("tc")
 int test_htab_leak(struct __sk_buff *skb)
@@ -175,6 +176,14 @@ int BPF_PROG(sk_map_free, struct bpf_map *map)
 {
 	if (target_map_ptr && (long)map == target_map_ptr)
 		map_freed = 1;
+	return 0;
+}
+
+SEC("fexit/bpf_kfunc_call_test_release")
+int BPF_PROG(kfunc_test_release, struct prog_test_ref_kfunc *p)
+{
+	if (p->cnt.refs.counter == 1)
+		refs_settled = 1;
 	return 0;
 }
 

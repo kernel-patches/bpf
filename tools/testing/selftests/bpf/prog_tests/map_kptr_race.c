@@ -28,6 +28,22 @@ static int read_refs(struct map_kptr_race *skel)
 	return skel->bss->num_of_refs;
 }
 
+static void wait_for_refs(struct map_kptr_race *skel)
+{
+	__u64 timeout = 5ULL * 1000 * 1000 * 1000;
+	__u64 start = get_time_ns();
+
+	/* At least one bpf_kfunc_call_test_release call is needed after
+	 * kfunc_test_release is attached, otherwise refs_settled
+	 * might never be set.
+	 */
+	read_refs(skel);
+	while (!READ_ONCE(skel->bss->refs_settled) &&
+	       get_time_ns() - start < timeout) {
+		usleep(1000);
+	}
+}
+
 static void test_htab_leak(void)
 {
 	LIBBPF_OPTS(bpf_test_run_opts, opts,
@@ -63,6 +79,9 @@ static void test_htab_leak(void)
 	watcher->links.htab_map_free = bpf_program__attach(watcher->progs.htab_map_free);
 	if (!ASSERT_OK_PTR(watcher->links.htab_map_free, "attach fexit"))
 		goto out_watcher;
+	watcher->links.kfunc_test_release = bpf_program__attach(watcher->progs.kfunc_test_release);
+	if (!ASSERT_OK_PTR(watcher->links.kfunc_test_release, "attach kfunc_test_release"))
+		goto out_watcher;
 
 	map_kptr_race__destroy(skel);
 	skel = NULL;
@@ -73,6 +92,7 @@ static void test_htab_leak(void)
 		sched_yield();
 
 	ASSERT_EQ(watcher->bss->map_freed, 1, "map_freed");
+	wait_for_refs(watcher);
 	ASSERT_EQ(read_refs(watcher), 2, "htab refcount");
 
 out_watcher:
@@ -124,6 +144,9 @@ static void test_percpu_htab_leak(void)
 	watcher->links.htab_map_free = bpf_program__attach(watcher->progs.htab_map_free);
 	if (!ASSERT_OK_PTR(watcher->links.htab_map_free, "attach fexit"))
 		goto out_watcher;
+	watcher->links.kfunc_test_release = bpf_program__attach(watcher->progs.kfunc_test_release);
+	if (!ASSERT_OK_PTR(watcher->links.kfunc_test_release, "attach kfunc_test_release"))
+		goto out_watcher;
 
 	map_kptr_race__destroy(skel);
 	skel = NULL;
@@ -134,6 +157,7 @@ static void test_percpu_htab_leak(void)
 		sched_yield();
 
 	ASSERT_EQ(watcher->bss->map_freed, 1, "map_freed");
+	wait_for_refs(watcher);
 	ASSERT_EQ(read_refs(watcher), 2, "percpu_htab refcount");
 
 out_watcher:
@@ -185,6 +209,9 @@ static void test_sk_ls_leak(void)
 	watcher->links.sk_map_free = bpf_program__attach(watcher->progs.sk_map_free);
 	if (!ASSERT_OK_PTR(watcher->links.sk_map_free, "attach fexit"))
 		goto out_watcher;
+	watcher->links.kfunc_test_release = bpf_program__attach(watcher->progs.kfunc_test_release);
+	if (!ASSERT_OK_PTR(watcher->links.kfunc_test_release, "attach kfunc_test_release"))
+		goto out_watcher;
 
 	map_kptr_race__destroy(skel);
 	skel = NULL;
@@ -195,6 +222,7 @@ static void test_sk_ls_leak(void)
 		sched_yield();
 
 	ASSERT_EQ(watcher->bss->map_freed, 1, "map_freed");
+	wait_for_refs(watcher);
 	ASSERT_EQ(read_refs(watcher), 2, "sk_ls refcount");
 
 out_watcher:
