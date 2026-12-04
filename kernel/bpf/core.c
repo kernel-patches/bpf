@@ -1204,6 +1204,14 @@ DEFINE_STATIC_CALL_NULL(bpf_arch_pred_flush, bpf_arch_pred_flush);
  * static branch instead of repeatedly querying the static call target.
  */
 DEFINE_STATIC_KEY_FALSE(bpf_pred_flush_enabled);
+EXPORT_SYMBOL(bpf_pred_flush_enabled);
+
+/*
+ * Set on a CPU once it has executed a JITed BPF program since the last
+ * predictor flush; see bpf_prog_mark_ran() and bpf_arch_pred_flush().
+ */
+DEFINE_PER_CPU(bool, bpf_prog_ran);
+EXPORT_PER_CPU_SYMBOL(bpf_prog_ran);
 
 #define BPF_PROG_SIZE_TO_NBITS(size)	(round_up(size, BPF_PROG_CHUNK_SIZE) / BPF_PROG_CHUNK_SIZE)
 

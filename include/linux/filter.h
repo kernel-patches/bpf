@@ -873,6 +873,31 @@ typedef unsigned int (*bpf_dispatcher_fn)(const void *ctx,
 					  unsigned int (*bpf_func)(const void *,
 								   const struct bpf_insn *));
 
+DECLARE_STATIC_KEY_FALSE(bpf_pred_flush_enabled);
+DECLARE_PER_CPU(bool, bpf_prog_ran);
+
+/*
+ * When BPF JIT-spraying mitigation is in place, record, on the current CPU,
+ * that a JITed BPF program has just executed.
+ *
+ * The mitigation flushes the indirect branch predictors (IBPB on x86) when cBPF
+ * JIT memory is reused, to drop stale predictions from the code that previously
+ * occupied that memory. That flush is only ever needed on CPUs that have
+ * actually executed BPF since the last flush, so arch code consults this flag
+ * to target those CPUs.
+ */
+static __always_inline void bpf_prog_mark_ran(void)
+{
+	bool *ran;
+
+	if (!static_branch_unlikely(&bpf_pred_flush_enabled))
+		return;
+
+	ran = raw_cpu_ptr(&bpf_prog_ran);
+	if (!READ_ONCE(*ran))
+		WRITE_ONCE(*ran, true);
+}
+
 static __always_inline u32 __bpf_prog_run(const struct bpf_prog *prog,
 					  const void *ctx,
 					  bpf_dispatcher_fn dfunc)
@@ -898,6 +923,7 @@ static __always_inline u32 __bpf_prog_run(const struct bpf_prog *prog,
 	} else {
 		ret = dfunc(ctx, prog->insnsi, prog->bpf_func);
 	}
+	bpf_prog_mark_ran();
 	return ret;
 }
 
@@ -1598,7 +1624,6 @@ typedef void (*bpf_jit_fill_hole_t)(void *area, unsigned int size);
  */
 void bpf_arch_pred_flush(void);
 DECLARE_STATIC_CALL(bpf_arch_pred_flush, bpf_arch_pred_flush);
-DECLARE_STATIC_KEY_FALSE(bpf_pred_flush_enabled);
 
 void bpf_jit_fill_hole_with_zero(void *area, unsigned int size);
 
