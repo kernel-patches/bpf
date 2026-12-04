@@ -1075,7 +1075,7 @@ struct msix_bmap {
 
 struct msix_info {
 	unsigned short vec;
-	char desc[IFNAMSIZ + 10];
+	char desc[2 * IFNAMSIZ + 11];
 	unsigned int idx;
 	cpumask_var_t aff_mask;
 };
