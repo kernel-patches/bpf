@@ -5,6 +5,7 @@
 #include <net/ip6_checksum.h>
 #include <net/page_pool/helpers.h>
 #include <net/inet_ecn.h>
+#include <net/netdev_queues.h>
 #include <linux/workqueue.h>
 #include <linux/iopoll.h>
 #include <linux/sctp.h>
@@ -387,6 +388,7 @@ u16 wx_desc_unused(struct wx_ring *ring)
  * @rx_ring: Rx ring being processed
  * @rx_desc: Rx descriptor for current buffer
  * @skb: Current socket buffer containing buffer in progress
+ * @stats: RX counters accumulated for this NAPI poll
  *
  * This function updates next to clean. If the buffer is an EOP buffer
  * this function exits returning false, otherwise it will place the
@@ -395,7 +397,8 @@ u16 wx_desc_unused(struct wx_ring *ring)
  **/
 static bool wx_is_non_eop(struct wx_ring *rx_ring,
 			  union wx_rx_desc *rx_desc,
-			  struct sk_buff *skb)
+			  struct sk_buff *skb,
+			  struct wx_rx_queue_stats *stats)
 {
 	struct wx *wx = rx_ring->q_vector->wx;
 	u32 ntc = rx_ring->next_to_clean + 1;
@@ -429,7 +432,7 @@ static bool wx_is_non_eop(struct wx_ring *rx_ring,
 		return false;
 
 	rx_ring->rx_buffer_info[ntc].skb = skb;
-	rx_ring->rx_stats.non_eop_descs++;
+	stats->non_eop_descs++;
 
 	return true;
 }
@@ -529,10 +532,12 @@ static void wx_rx_hash(struct wx_ring *ring,
  * @ring: structure containing ring specific data
  * @rx_desc: current Rx descriptor being processed
  * @skb: skb currently being received and modified
+ * @stats: RX counters accumulated for this NAPI poll
  **/
 static void wx_rx_checksum(struct wx_ring *ring,
 			   union wx_rx_desc *rx_desc,
-			   struct sk_buff *skb)
+			   struct sk_buff *skb,
+			   struct wx_rx_queue_stats *stats)
 {
 	struct wx_dec_ptype dptype = wx_decode_ptype(WX_RXD_PKTTYPE(rx_desc));
 
@@ -546,7 +551,7 @@ static void wx_rx_checksum(struct wx_ring *ring,
 	     wx_test_staterr(rx_desc, WX_RXD_ERR_IPE)) ||
 	    (wx_test_staterr(rx_desc, WX_RXD_STAT_OUTERIPCS) &&
 	     wx_test_staterr(rx_desc, WX_RXD_ERR_OUTERIPER))) {
-		ring->rx_stats.csum_err++;
+		stats->csum_err++;
 		return;
 	}
 
@@ -561,7 +566,7 @@ static void wx_rx_checksum(struct wx_ring *ring,
 
 	/* if L4 checksum error */
 	if (wx_test_staterr(rx_desc, WX_RXD_ERR_TCPE)) {
-		ring->rx_stats.csum_err++;
+		stats->csum_err++;
 		return;
 	}
 
@@ -574,7 +579,7 @@ static void wx_rx_checksum(struct wx_ring *ring,
 	 */
 	if (dptype.etype >= WX_DEC_PTYPE_ETYPE_IG)
 		__skb_incr_checksum_unnecessary(skb);
-	ring->rx_stats.csum_good_cnt++;
+	stats->csum_unnecessary_cnt++;
 }
 
 static void wx_rx_vlan(struct wx_ring *ring, union wx_rx_desc *rx_desc,
@@ -606,14 +611,15 @@ static void wx_set_rsc_gso_size(struct wx_ring *ring,
 }
 
 static void wx_update_rsc_stats(struct wx_ring *rx_ring,
-				struct sk_buff *skb)
+				struct sk_buff *skb,
+				struct wx_rx_queue_stats *stats)
 {
 	/* if append_cnt is 0 then frame is not RSC */
 	if (!WX_CB(skb)->append_cnt)
 		return;
 
-	rx_ring->rx_stats.rsc_count += WX_CB(skb)->append_cnt;
-	rx_ring->rx_stats.rsc_flush++;
+	stats->rsc_count += WX_CB(skb)->append_cnt;
+	stats->rsc_flush++;
 
 	wx_set_rsc_gso_size(rx_ring, skb);
 
@@ -626,6 +632,7 @@ static void wx_update_rsc_stats(struct wx_ring *rx_ring,
  * @rx_ring: rx descriptor ring packet is being transacted on
  * @rx_desc: pointer to the EOP Rx descriptor
  * @skb: pointer to current skb being populated
+ * @stats: RX counters accumulated for this NAPI poll
  *
  * This function checks the ring, descriptor, and packet information in
  * order to populate the hash, checksum, protocol, and
@@ -633,15 +640,16 @@ static void wx_update_rsc_stats(struct wx_ring *rx_ring,
  **/
 static void wx_process_skb_fields(struct wx_ring *rx_ring,
 				  union wx_rx_desc *rx_desc,
-				  struct sk_buff *skb)
+				  struct sk_buff *skb,
+				  struct wx_rx_queue_stats *stats)
 {
 	struct wx *wx = netdev_priv(rx_ring->netdev);
 
 	if (test_bit(WX_FLAG_RSC_CAPABLE, wx->flags))
-		wx_update_rsc_stats(rx_ring, skb);
+		wx_update_rsc_stats(rx_ring, skb, stats);
 
 	wx_rx_hash(rx_ring, rx_desc, skb);
-	wx_rx_checksum(rx_ring, rx_desc, skb);
+	wx_rx_checksum(rx_ring, rx_desc, skb, stats);
 
 	if (unlikely(test_bit(WX_FLAG_RX_HWTSTAMP_ENABLED, wx->flags)) &&
 	    unlikely(wx_test_staterr(rx_desc, WX_RXD_STAT_TS))) {
@@ -673,6 +681,7 @@ static int wx_clean_rx_irq(struct wx_q_vector *q_vector,
 {
 	unsigned int total_rx_bytes = 0, total_rx_packets = 0;
 	u16 cleaned_count = wx_desc_unused(rx_ring);
+	struct wx_rx_queue_stats rx_stats = {};
 
 	do {
 		struct wx_rx_buffer *rx_buffer;
@@ -702,7 +711,7 @@ static int wx_clean_rx_irq(struct wx_q_vector *q_vector,
 
 		/* exit if we failed to retrieve a buffer */
 		if (!skb) {
-			rx_ring->rx_stats.alloc_rx_buff_failed++;
+			rx_stats.alloc_rx_buff_failed++;
 			break;
 		}
 
@@ -710,7 +719,7 @@ static int wx_clean_rx_irq(struct wx_q_vector *q_vector,
 		cleaned_count++;
 
 		/* place incomplete frames back on ring for completion */
-		if (wx_is_non_eop(rx_ring, rx_desc, skb))
+		if (wx_is_non_eop(rx_ring, rx_desc, skb, &rx_stats))
 			continue;
 
 		/* verify the packet layout is correct */
@@ -721,17 +730,25 @@ static int wx_clean_rx_irq(struct wx_q_vector *q_vector,
 		total_rx_bytes += skb->len;
 
 		/* populate checksum, timestamp, VLAN, and protocol */
-		wx_process_skb_fields(rx_ring, rx_desc, skb);
+		wx_process_skb_fields(rx_ring, rx_desc, skb, &rx_stats);
 		napi_gro_receive(&q_vector->napi, skb);
 
 		/* update budget accounting */
 		total_rx_packets++;
 	} while (likely(total_rx_packets < budget));
 
-	u64_stats_update_begin(&rx_ring->syncp);
+	u64_stats_update_begin(&rx_ring->napi_syncp);
 	rx_ring->stats.packets += total_rx_packets;
 	rx_ring->stats.bytes += total_rx_bytes;
-	u64_stats_update_end(&rx_ring->syncp);
+	rx_ring->rx_stats.non_eop_descs += rx_stats.non_eop_descs;
+	rx_ring->rx_stats.csum_unnecessary_cnt +=
+		rx_stats.csum_unnecessary_cnt;
+	rx_ring->rx_stats.csum_err += rx_stats.csum_err;
+	rx_ring->rx_stats.alloc_rx_buff_failed +=
+		rx_stats.alloc_rx_buff_failed;
+	rx_ring->rx_stats.rsc_count += rx_stats.rsc_count;
+	rx_ring->rx_stats.rsc_flush += rx_stats.rsc_flush;
+	u64_stats_update_end(&rx_ring->napi_syncp);
 	q_vector->rx.total_packets += total_rx_packets;
 	q_vector->rx.total_bytes += total_rx_bytes;
 
@@ -888,10 +905,10 @@ static bool wx_clean_tx_irq(struct wx_q_vector *q_vector,
 
 	i += tx_ring->count;
 	tx_ring->next_to_clean = i;
-	u64_stats_update_begin(&tx_ring->syncp);
+	u64_stats_update_begin(&tx_ring->napi_syncp);
 	tx_ring->stats.bytes += total_bytes;
 	tx_ring->stats.packets += total_packets;
-	u64_stats_update_end(&tx_ring->syncp);
+	u64_stats_update_end(&tx_ring->napi_syncp);
 	q_vector->tx.total_bytes += total_bytes;
 	q_vector->tx.total_packets += total_packets;
 
@@ -916,7 +933,9 @@ static bool wx_clean_tx_irq(struct wx_q_vector *q_vector,
 		    !test_bit(WX_STATE_DOWN, wx->state)) {
 			netif_wake_subqueue(tx_ring->netdev,
 					    tx_ring->queue_index);
-			++tx_ring->tx_stats.restart_queue;
+			u64_stats_update_begin(&tx_ring->napi_syncp);
+			++tx_ring->tx_stats.restart_queue_napi;
+			u64_stats_update_end(&tx_ring->napi_syncp);
 		}
 	}
 
@@ -1021,12 +1040,18 @@ static int wx_maybe_stop_tx(struct wx_ring *tx_ring, u16 size)
 	/* We need to check again in a case another CPU has just
 	 * made room available.
 	 */
-	if (likely(wx_desc_unused(tx_ring) < size))
+	if (likely(wx_desc_unused(tx_ring) < size)) {
+		u64_stats_update_begin(&tx_ring->xmit_syncp);
+		++tx_ring->tx_stats.stop_queue;
+		u64_stats_update_end(&tx_ring->xmit_syncp);
 		return -EBUSY;
+	}
 
 	/* A reprieve! - use start_queue because it doesn't call schedule */
 	netif_start_subqueue(tx_ring->netdev, tx_ring->queue_index);
+	u64_stats_update_begin(&tx_ring->xmit_syncp);
 	++tx_ring->tx_stats.restart_queue;
+	u64_stats_update_end(&tx_ring->xmit_syncp);
 
 	return 0;
 }
@@ -1631,7 +1656,9 @@ static netdev_tx_t wx_xmit_frame_ring(struct sk_buff *skb,
 						     frags[f]));
 
 	if (wx_maybe_stop_tx(tx_ring, count + 3)) {
+		u64_stats_update_begin(&tx_ring->xmit_syncp);
 		tx_ring->tx_stats.tx_busy++;
+		u64_stats_update_end(&tx_ring->xmit_syncp);
 		return NETDEV_TX_BUSY;
 	}
 
@@ -1721,23 +1748,35 @@ netdev_tx_t wx_xmit_frame(struct sk_buff *skb,
 	unsigned int r_idx = skb->queue_mapping;
 	struct wx *wx = netdev_priv(netdev);
 	struct wx_ring *tx_ring;
+	int num_tx_queues;
 
-	if (!netif_carrier_ok(netdev)) {
-		dev_kfree_skb_any(skb);
-		return NETDEV_TX_OK;
-	}
+	if (!netif_carrier_ok(netdev))
+		goto drop;
 
 	/* The minimum packet size for olinfo paylen is 17 so pad the skb
 	 * in order to meet this minimum size requirement.
 	 */
-	if (skb_put_padto(skb, 17))
+	if (skb_put_padto(skb, 17)) {
+		dev_core_stats_tx_dropped_inc(netdev);
 		return NETDEV_TX_OK;
+	}
 
-	if (r_idx >= wx->num_tx_queues)
-		r_idx = r_idx % wx->num_tx_queues;
-	tx_ring = wx->tx_ring[r_idx];
+	num_tx_queues = READ_ONCE(wx->num_tx_queues);
+	if (unlikely(!num_tx_queues))
+		goto drop;
+
+	if (r_idx >= num_tx_queues)
+		r_idx = r_idx % num_tx_queues;
+	tx_ring = rcu_dereference_bh(wx->tx_ring[r_idx]);
+	if (unlikely(!tx_ring))
+		goto drop;
 
 	return wx_xmit_frame_ring(skb, tx_ring);
+
+drop:
+	dev_core_stats_tx_dropped_inc(netdev);
+	dev_kfree_skb_any(skb);
+	return NETDEV_TX_OK;
 }
 EXPORT_SYMBOL(wx_xmit_frame);
 
@@ -1757,7 +1796,7 @@ static void wx_set_itr(struct wx_q_vector *q_vector)
 		/* save the algorithm value here */
 		q_vector->itr = new_itr;
 
-		if (wx->pdev->is_virtfn)
+		if (wx->is_vf)
 			wx_write_eitr_vf(q_vector);
 		else
 			wx_write_eitr(q_vector);
@@ -1885,8 +1924,8 @@ static bool wx_set_vmdq_queues(struct wx *wx)
 	wx->num_rx_pools = vmdq_i;
 	wx->num_rx_queues_per_pool = rss_i;
 
-	wx->num_rx_queues = vmdq_i * rss_i;
-	wx->num_tx_queues = vmdq_i * rss_i;
+	WRITE_ONCE(wx->num_rx_queues, vmdq_i * rss_i);
+	WRITE_ONCE(wx->num_tx_queues, vmdq_i * rss_i);
 
 	return true;
 }
@@ -1931,15 +1970,15 @@ static void wx_set_rss_queues(struct wx *wx)
 	}
 
 out:
-	wx->num_rx_queues = f->indices;
-	wx->num_tx_queues = f->indices;
+	WRITE_ONCE(wx->num_rx_queues, f->indices);
+	WRITE_ONCE(wx->num_tx_queues, f->indices);
 }
 
 static void wx_set_num_queues(struct wx *wx)
 {
 	/* Start with base case */
-	wx->num_rx_queues = 1;
-	wx->num_tx_queues = 1;
+	WRITE_ONCE(wx->num_rx_queues, 1);
+	WRITE_ONCE(wx->num_tx_queues, 1);
 	wx->queues_per_pool = 1;
 
 	if (wx_set_vmdq_queues(wx))
@@ -2028,7 +2067,7 @@ static int wx_set_interrupt_capability(struct wx *wx)
 
 	/* We will try to get MSI-X interrupts first */
 	ret = wx_acquire_msix_vectors(wx);
-	if (ret == 0 || (ret == -ENOMEM) || pdev->is_virtfn)
+	if (ret == 0 || (ret == -ENOMEM) || wx->is_vf)
 		return ret;
 
 	/* Disable VMDq support */
@@ -2061,68 +2100,30 @@ static int wx_set_interrupt_capability(struct wx *wx)
 	return 0;
 }
 
-static bool wx_cache_ring_vmdq(struct wx *wx)
+static u16 wx_get_reg_idx(struct wx *wx, u16 queue_index, bool is_rx)
 {
 	struct wx_ring_feature *vmdq = &wx->ring_feature[RING_F_VMDQ];
 	struct wx_ring_feature *rss = &wx->ring_feature[RING_F_RSS];
 	u16 reg_idx;
 	int i;
 
-	/* only proceed if VMDq is enabled */
 	if (!test_bit(WX_FLAG_VMDQ_ENABLED, wx->flags))
-		return false;
+		return queue_index;
 
-	if (test_bit(WX_FLAG_MULTI_64_FUNC, wx->flags)) {
-		/* start at VMDq register offset for SR-IOV enabled setups */
-		reg_idx = vmdq->offset * __ALIGN_MASK(1, ~vmdq->mask);
-		for (i = 0; i < wx->num_rx_queues; i++, reg_idx++) {
-			/* If we are greater than indices move to next pool */
+	if (!test_bit(WX_FLAG_MULTI_64_FUNC, wx->flags))
+		return vmdq->offset + queue_index;
+
+	reg_idx = vmdq->offset * __ALIGN_MASK(1, ~vmdq->mask);
+	for (i = 0; i <= queue_index; i++, reg_idx++) {
+		if (is_rx) {
 			if ((reg_idx & ~vmdq->mask) >= rss->indices)
 				reg_idx = __ALIGN_MASK(reg_idx, ~vmdq->mask);
-			wx->rx_ring[i]->reg_idx = reg_idx;
+		} else if ((reg_idx & rss->mask) >= rss->indices) {
+			reg_idx = __ALIGN_MASK(reg_idx, ~vmdq->mask);
 		}
-		reg_idx = vmdq->offset * __ALIGN_MASK(1, ~vmdq->mask);
-		for (i = 0; i < wx->num_tx_queues; i++, reg_idx++) {
-			/* If we are greater than indices move to next pool */
-			if ((reg_idx & rss->mask) >= rss->indices)
-				reg_idx = __ALIGN_MASK(reg_idx, ~vmdq->mask);
-			wx->tx_ring[i]->reg_idx = reg_idx;
-		}
-	} else {
-		/* start at VMDq register offset for SR-IOV enabled setups */
-		reg_idx = vmdq->offset;
-		for (i = 0; i < wx->num_rx_queues; i++)
-			/* If we are greater than indices move to next pool */
-			wx->rx_ring[i]->reg_idx = reg_idx + i;
-
-		reg_idx = vmdq->offset;
-		for (i = 0; i < wx->num_tx_queues; i++)
-			/* If we are greater than indices move to next pool */
-			wx->tx_ring[i]->reg_idx = reg_idx + i;
 	}
 
-	return true;
-}
-
-/**
- * wx_cache_ring_rss - Descriptor ring to register mapping for RSS
- * @wx: board private structure to initialize
- *
- * Cache the descriptor ring offsets for RSS, ATR, FCoE, and SR-IOV.
- *
- **/
-static void wx_cache_ring_rss(struct wx *wx)
-{
-	u16 i;
-
-	if (wx_cache_ring_vmdq(wx))
-		return;
-
-	for (i = 0; i < wx->num_rx_queues; i++)
-		wx->rx_ring[i]->reg_idx = i;
-
-	for (i = 0; i < wx->num_tx_queues; i++)
-		wx->tx_ring[i]->reg_idx = i;
+	return reg_idx - 1;
 }
 
 static void wx_add_ring(struct wx_ring *ring, struct wx_ring_container *head)
@@ -2208,11 +2209,14 @@ static int wx_alloc_q_vector(struct wx *wx,
 
 		/* apply Tx specific ring traits */
 		ring->count = wx->tx_ring_count;
+		u64_stats_init(&ring->napi_syncp);
+		u64_stats_init(&ring->xmit_syncp);
 
 		ring->queue_index = txr_idx;
+		ring->reg_idx = wx_get_reg_idx(wx, txr_idx, false);
 
 		/* assign ring to wx */
-		wx->tx_ring[txr_idx] = ring;
+		rcu_assign_pointer(wx->tx_ring[txr_idx], ring);
 
 		/* update count and index */
 		txr_count--;
@@ -2235,10 +2239,12 @@ static int wx_alloc_q_vector(struct wx *wx,
 
 		/* apply Rx specific ring traits */
 		ring->count = wx->rx_ring_count;
+		u64_stats_init(&ring->napi_syncp);
 		ring->queue_index = rxr_idx;
+		ring->reg_idx = wx_get_reg_idx(wx, rxr_idx, true);
 
 		/* assign ring to wx */
-		wx->rx_ring[rxr_idx] = ring;
+		rcu_assign_pointer(wx->rx_ring[rxr_idx], ring);
 
 		/* update count and index */
 		rxr_count--;
@@ -2265,11 +2271,37 @@ static void wx_free_q_vector(struct wx *wx, int v_idx)
 	struct wx_q_vector *q_vector = wx->q_vector[v_idx];
 	struct wx_ring *ring;
 
-	wx_for_each_ring(ring, q_vector->tx)
-		wx->tx_ring[ring->queue_index] = NULL;
+	spin_lock(&wx->hw_stats_lock);
+	wx_for_each_ring(ring, q_vector->tx) {
+		struct wx_tx_ring_stats ring_stats;
 
-	wx_for_each_ring(ring, q_vector->rx)
-		wx->rx_ring[ring->queue_index] = NULL;
+		wx_ring_get_tx_stats(ring, &ring_stats);
+		wx->qstats_base_tx.packets += ring_stats.queue.packets;
+		wx->qstats_base_tx.bytes += ring_stats.queue.bytes;
+		wx->qstats_base_tx_stats.stop += ring_stats.tx.stop;
+		wx->qstats_base_tx_stats.wake += ring_stats.tx.wake;
+		wx->qstats_base_tx_stats.tx_busy += ring_stats.tx.tx_busy;
+		rcu_assign_pointer(wx->tx_ring[ring->queue_index], NULL);
+	}
+
+	wx_for_each_ring(ring, q_vector->rx) {
+		struct wx_rx_ring_stats ring_stats;
+
+		wx_ring_get_rx_stats(ring, &ring_stats);
+		wx->qstats_base_rx.packets += ring_stats.queue.packets;
+		wx->qstats_base_rx.bytes += ring_stats.queue.bytes;
+		wx->qstats_base_rx_stats.non_eop_descs +=
+			ring_stats.rx.non_eop_descs;
+		wx->qstats_base_rx_stats.alloc_rx_buff_failed +=
+			ring_stats.rx.alloc_rx_buff_failed;
+		wx->qstats_base_rx_stats.csum_unnecessary_cnt +=
+			ring_stats.rx.csum_unnecessary_cnt;
+		wx->qstats_base_rx_stats.csum_err += ring_stats.rx.csum_err;
+		wx->qstats_base_rx_stats.rsc_count += ring_stats.rx.rsc_count;
+		wx->qstats_base_rx_stats.rsc_flush += ring_stats.rx.rsc_flush;
+		rcu_assign_pointer(wx->rx_ring[ring->queue_index], NULL);
+	}
+	spin_unlock(&wx->hw_stats_lock);
 
 	wx->q_vector[v_idx] = NULL;
 	netif_napi_del(&q_vector->napi);
@@ -2312,12 +2344,12 @@ static int wx_alloc_q_vectors(struct wx *wx)
 	return 0;
 
 err_out:
-	wx->num_tx_queues = 0;
-	wx->num_rx_queues = 0;
-	wx->num_q_vectors = 0;
-
 	while (v_idx--)
 		wx_free_q_vector(wx, v_idx);
+
+	WRITE_ONCE(wx->num_tx_queues, 0);
+	WRITE_ONCE(wx->num_rx_queues, 0);
+	wx->num_q_vectors = 0;
 
 	return -ENOMEM;
 }
@@ -2334,12 +2366,16 @@ static void wx_free_q_vectors(struct wx *wx)
 {
 	int v_idx = wx->num_q_vectors;
 
-	wx->num_tx_queues = 0;
-	wx->num_rx_queues = 0;
-	wx->num_q_vectors = 0;
-
 	while (v_idx--)
 		wx_free_q_vector(wx, v_idx);
+
+	/* Publish the zeroed counts only once every ring has been folded into
+	 * the base values, so a reader that pairs the counts with the base
+	 * cannot miss a ring that is still waiting to be folded.
+	 */
+	WRITE_ONCE(wx->num_tx_queues, 0);
+	WRITE_ONCE(wx->num_rx_queues, 0);
+	wx->num_q_vectors = 0;
 }
 
 void wx_reset_interrupt_capability(struct wx *wx)
@@ -2378,7 +2414,7 @@ int wx_init_interrupt_scheme(struct wx *wx)
 	int ret;
 
 	/* Number of supported queues */
-	if (wx->pdev->is_virtfn) {
+	if (wx->is_vf) {
 		if (wx->set_num_queues)
 			wx->set_num_queues(wx);
 	} else {
@@ -2399,8 +2435,6 @@ int wx_init_interrupt_scheme(struct wx *wx)
 		wx_reset_interrupt_capability(wx);
 		return ret;
 	}
-
-	wx_cache_ring_rss(wx);
 
 	set_bit(WX_STATE_DOWN, wx->state);
 
@@ -2680,7 +2714,7 @@ void wx_clean_all_rx_rings(struct wx *wx)
 	int i;
 
 	for (i = 0; i < wx->num_rx_queues; i++)
-		wx_clean_rx_ring(wx->rx_ring[i]);
+		wx_clean_rx_ring(rtnl_dereference(wx->rx_ring[i]));
 }
 EXPORT_SYMBOL(wx_clean_all_rx_rings);
 
@@ -2722,7 +2756,7 @@ static void wx_free_all_rx_resources(struct wx *wx)
 	int i;
 
 	for (i = 0; i < wx->num_rx_queues; i++)
-		wx_free_rx_resources(wx->rx_ring[i]);
+		wx_free_rx_resources(rtnl_dereference(wx->rx_ring[i]));
 }
 
 /**
@@ -2796,7 +2830,7 @@ void wx_clean_all_tx_rings(struct wx *wx)
 	int i;
 
 	for (i = 0; i < wx->num_tx_queues; i++)
-		wx_clean_tx_ring(wx->tx_ring[i]);
+		wx_clean_tx_ring(rtnl_dereference(wx->tx_ring[i]));
 }
 EXPORT_SYMBOL(wx_clean_all_tx_rings);
 
@@ -2844,7 +2878,7 @@ static void wx_free_all_tx_resources(struct wx *wx)
 	int i;
 
 	for (i = 0; i < wx->num_tx_queues; i++)
-		wx_free_tx_resources(wx->tx_ring[i]);
+		wx_free_tx_resources(rtnl_dereference(wx->tx_ring[i]));
 }
 
 void wx_free_resources(struct wx *wx)
@@ -2888,7 +2922,6 @@ static int wx_alloc_page_pool(struct wx_ring *rx_ring)
 static int wx_setup_rx_resources(struct wx_ring *rx_ring)
 {
 	struct device *dev = rx_ring->dev;
-	int orig_node = dev_to_node(dev);
 	int numa_node = NUMA_NO_NODE;
 	int size, ret;
 
@@ -2907,14 +2940,12 @@ static int wx_setup_rx_resources(struct wx_ring *rx_ring)
 	rx_ring->size = rx_ring->count * sizeof(union wx_rx_desc);
 	rx_ring->size = ALIGN(rx_ring->size, 4096);
 
-	set_dev_node(dev, numa_node);
-	rx_ring->desc = dma_alloc_coherent(dev, rx_ring->size,
-					   &rx_ring->dma, GFP_KERNEL);
-	if (!rx_ring->desc) {
-		set_dev_node(dev, orig_node);
+	rx_ring->desc = dma_alloc_coherent_node(dev, rx_ring->size,
+						&rx_ring->dma, GFP_KERNEL,
+						numa_node);
+	if (!rx_ring->desc)
 		rx_ring->desc = dma_alloc_coherent(dev, rx_ring->size,
 						   &rx_ring->dma, GFP_KERNEL);
-	}
 
 	if (!rx_ring->desc)
 		goto err;
@@ -2954,7 +2985,7 @@ static int wx_setup_all_rx_resources(struct wx *wx)
 	int i, err = 0;
 
 	for (i = 0; i < wx->num_rx_queues; i++) {
-		err = wx_setup_rx_resources(wx->rx_ring[i]);
+		err = wx_setup_rx_resources(rtnl_dereference(wx->rx_ring[i]));
 		if (!err)
 			continue;
 
@@ -2966,7 +2997,7 @@ static int wx_setup_all_rx_resources(struct wx *wx)
 err_setup_rx:
 	/* rewind the index freeing the rings as we go */
 	while (i--)
-		wx_free_rx_resources(wx->rx_ring[i]);
+		wx_free_rx_resources(rtnl_dereference(wx->rx_ring[i]));
 	return err;
 }
 
@@ -2997,7 +3028,6 @@ static void wx_setup_headwb_resources(struct wx_ring *tx_ring)
 static int wx_setup_tx_resources(struct wx_ring *tx_ring)
 {
 	struct device *dev = tx_ring->dev;
-	int orig_node = dev_to_node(dev);
 	int numa_node = NUMA_NO_NODE;
 	int size;
 
@@ -3016,14 +3046,12 @@ static int wx_setup_tx_resources(struct wx_ring *tx_ring)
 	tx_ring->size = tx_ring->count * sizeof(union wx_tx_desc);
 	tx_ring->size = ALIGN(tx_ring->size, 4096);
 
-	set_dev_node(dev, numa_node);
-	tx_ring->desc = dma_alloc_coherent(dev, tx_ring->size,
-					   &tx_ring->dma, GFP_KERNEL);
-	if (!tx_ring->desc) {
-		set_dev_node(dev, orig_node);
+	tx_ring->desc = dma_alloc_coherent_node(dev, tx_ring->size,
+						&tx_ring->dma, GFP_KERNEL,
+						numa_node);
+	if (!tx_ring->desc)
 		tx_ring->desc = dma_alloc_coherent(dev, tx_ring->size,
 						   &tx_ring->dma, GFP_KERNEL);
-	}
 
 	if (!tx_ring->desc)
 		goto err;
@@ -3057,7 +3085,7 @@ static int wx_setup_all_tx_resources(struct wx *wx)
 	int i, err = 0;
 
 	for (i = 0; i < wx->num_tx_queues; i++) {
-		err = wx_setup_tx_resources(wx->tx_ring[i]);
+		err = wx_setup_tx_resources(rtnl_dereference(wx->tx_ring[i]));
 		if (!err)
 			continue;
 
@@ -3069,7 +3097,7 @@ static int wx_setup_all_tx_resources(struct wx *wx)
 err_setup_tx:
 	/* rewind the index freeing the rings as we go */
 	while (i--)
-		wx_free_tx_resources(wx->tx_ring[i]);
+		wx_free_tx_resources(rtnl_dereference(wx->tx_ring[i]));
 	return err;
 }
 
@@ -3111,44 +3139,50 @@ void wx_get_stats64(struct net_device *netdev,
 		    struct rtnl_link_stats64 *stats)
 {
 	struct wx *wx = netdev_priv(netdev);
+	int num_rx_queues, num_tx_queues;
 	struct wx_hw_stats *hwstats;
 	int i;
 
 	wx_update_stats(wx);
 
+	num_rx_queues = READ_ONCE(wx->num_rx_queues);
+	num_tx_queues = READ_ONCE(wx->num_tx_queues);
+	/* Pair with kfree_rcu() in wx_free_q_vector(). */
 	rcu_read_lock();
-	for (i = 0; i < wx->num_rx_queues; i++) {
-		struct wx_ring *ring = READ_ONCE(wx->rx_ring[i]);
-		u64 bytes, packets;
-		unsigned int start;
+	/* wx_free_q_vector() folds a ring into the base values under the same
+	 * lock, so the snapshot cannot mix a ring with its retained value.
+	 * The lock has to span the ring walk: the base values are read after
+	 * it, and a ring folded in between would be counted twice.
+	 */
+	spin_lock(&wx->hw_stats_lock);
+	for (i = 0; i < num_rx_queues; i++) {
+		struct wx_ring *ring = rcu_dereference(wx->rx_ring[i]);
 
 		if (ring) {
-			do {
-				start = u64_stats_fetch_begin(&ring->syncp);
-				packets = ring->stats.packets;
-				bytes   = ring->stats.bytes;
-			} while (u64_stats_fetch_retry(&ring->syncp, start));
-			stats->rx_packets += packets;
-			stats->rx_bytes   += bytes;
+			struct wx_rx_ring_stats ring_stats;
+
+			wx_ring_get_rx_stats(ring, &ring_stats);
+			stats->rx_packets += ring_stats.queue.packets;
+			stats->rx_bytes += ring_stats.queue.bytes;
 		}
 	}
 
-	for (i = 0; i < wx->num_tx_queues; i++) {
-		struct wx_ring *ring = READ_ONCE(wx->tx_ring[i]);
-		u64 bytes, packets;
-		unsigned int start;
+	for (i = 0; i < num_tx_queues; i++) {
+		struct wx_ring *ring = rcu_dereference(wx->tx_ring[i]);
 
 		if (ring) {
-			do {
-				start = u64_stats_fetch_begin(&ring->syncp);
-				packets = ring->stats.packets;
-				bytes   = ring->stats.bytes;
-			} while (u64_stats_fetch_retry(&ring->syncp,
-							   start));
-			stats->tx_packets += packets;
-			stats->tx_bytes   += bytes;
+			struct wx_tx_ring_stats ring_stats;
+
+			wx_ring_get_tx_stats(ring, &ring_stats);
+			stats->tx_packets += ring_stats.queue.packets;
+			stats->tx_bytes += ring_stats.queue.bytes;
 		}
 	}
+	stats->rx_packets += wx->qstats_base_rx.packets;
+	stats->rx_bytes += wx->qstats_base_rx.bytes;
+	stats->tx_packets += wx->qstats_base_tx.packets;
+	stats->tx_bytes += wx->qstats_base_tx.bytes;
+	spin_unlock(&wx->hw_stats_lock);
 
 	rcu_read_unlock();
 
@@ -3159,6 +3193,95 @@ void wx_get_stats64(struct net_device *netdev,
 	stats->rx_crc_errors = hwstats->crcerrs;
 }
 EXPORT_SYMBOL(wx_get_stats64);
+
+static void wx_get_queue_stats_rx(struct net_device *dev, int idx,
+				  struct netdev_queue_stats_rx *stats)
+{
+	struct wx_rx_ring_stats ring_stats;
+	struct wx *wx = netdev_priv(dev);
+	struct wx_ring *ring;
+
+	/* The ring pointer is published and cleared with RCU primitives, so
+	 * a ring that a teardown has already cleared is simply skipped.
+	 */
+	if (idx < 0 || idx >= READ_ONCE(wx->num_rx_queues))
+		return;
+
+	rcu_read_lock();
+	ring = rcu_dereference(wx->rx_ring[idx]);
+	if (!ring)
+		goto out;
+
+	wx_ring_get_rx_stats(ring, &ring_stats);
+	stats->packets = ring_stats.queue.packets;
+	stats->bytes = ring_stats.queue.bytes;
+	stats->alloc_fail = ring_stats.rx.alloc_rx_buff_failed;
+	stats->csum_unnecessary = ring_stats.rx.csum_unnecessary_cnt;
+	stats->csum_bad = ring_stats.rx.csum_err;
+
+out:
+	rcu_read_unlock();
+}
+
+static void wx_get_queue_stats_tx(struct net_device *dev, int idx,
+				  struct netdev_queue_stats_tx *stats)
+{
+	struct wx_tx_ring_stats ring_stats;
+	struct wx *wx = netdev_priv(dev);
+	struct wx_ring *ring;
+
+	if (idx < 0 || idx >= READ_ONCE(wx->num_tx_queues))
+		return;
+
+	rcu_read_lock();
+	ring = rcu_dereference(wx->tx_ring[idx]);
+	if (!ring)
+		goto out;
+
+	wx_ring_get_tx_stats(ring, &ring_stats);
+	stats->packets = ring_stats.queue.packets;
+	stats->bytes = ring_stats.queue.bytes;
+	stats->stop = ring_stats.tx.stop;
+	stats->wake = ring_stats.tx.wake;
+
+out:
+	rcu_read_unlock();
+}
+
+static void wx_get_base_stats(struct net_device *dev,
+			      struct netdev_queue_stats_rx *rx,
+			      struct netdev_queue_stats_tx *tx)
+{
+	struct wx *wx = netdev_priv(dev);
+
+	/* Read the retained values the same way as wx_get_stats64(), so that
+	 * they cannot be updated while they are being gathered.
+	 */
+	spin_lock(&wx->hw_stats_lock);
+	rx->bytes = wx->qstats_base_rx.bytes;
+	rx->packets = wx->qstats_base_rx.packets;
+	rx->alloc_fail = wx->qstats_base_rx_stats.alloc_rx_buff_failed;
+	rx->csum_unnecessary =
+		wx->qstats_base_rx_stats.csum_unnecessary_cnt;
+	rx->csum_bad = wx->qstats_base_rx_stats.csum_err;
+	tx->bytes = wx->qstats_base_tx.bytes;
+	tx->packets = wx->qstats_base_tx.packets;
+	tx->stop = wx->qstats_base_tx_stats.stop;
+	tx->wake = wx->qstats_base_tx_stats.wake;
+	spin_unlock(&wx->hw_stats_lock);
+}
+
+static const struct netdev_stat_ops wx_stat_ops = {
+	.get_queue_stats_rx  = wx_get_queue_stats_rx,
+	.get_queue_stats_tx  = wx_get_queue_stats_tx,
+	.get_base_stats      = wx_get_base_stats,
+};
+
+void wx_set_stat_ops(struct net_device *netdev)
+{
+	netdev->stat_ops = &wx_stat_ops;
+}
+EXPORT_SYMBOL(wx_set_stat_ops);
 
 int wx_set_features(struct net_device *netdev, netdev_features_t features)
 {
@@ -3345,7 +3468,8 @@ int wx_set_ring(struct wx *wx, u32 new_tx_count,
 	 */
 	if (new_tx_count != wx->tx_ring_count) {
 		for (i = 0; i < wx->num_tx_queues; i++) {
-			memcpy(&temp_ring[i], wx->tx_ring[i],
+			memcpy(&temp_ring[i],
+			       rtnl_dereference(wx->tx_ring[i]),
 			       sizeof(struct wx_ring));
 
 			temp_ring[i].count = new_tx_count;
@@ -3361,9 +3485,11 @@ int wx_set_ring(struct wx *wx, u32 new_tx_count,
 		}
 
 		for (i = 0; i < wx->num_tx_queues; i++) {
-			wx_free_tx_resources(wx->tx_ring[i]);
+			struct wx_ring *tx_ring = rtnl_dereference(wx->tx_ring[i]);
 
-			memcpy(wx->tx_ring[i], &temp_ring[i],
+			wx_free_tx_resources(tx_ring);
+
+			memcpy(tx_ring, &temp_ring[i],
 			       sizeof(struct wx_ring));
 		}
 
@@ -3373,7 +3499,7 @@ int wx_set_ring(struct wx *wx, u32 new_tx_count,
 	/* Repeat the process for the Rx rings if needed */
 	if (new_rx_count != wx->rx_ring_count) {
 		for (i = 0; i < wx->num_rx_queues; i++) {
-			memcpy(&temp_ring[i], wx->rx_ring[i],
+			memcpy(&temp_ring[i], rtnl_dereference(wx->rx_ring[i]),
 			       sizeof(struct wx_ring));
 
 			temp_ring[i].count = new_rx_count;
@@ -3389,8 +3515,10 @@ int wx_set_ring(struct wx *wx, u32 new_tx_count,
 		}
 
 		for (i = 0; i < wx->num_rx_queues; i++) {
-			wx_free_rx_resources(wx->rx_ring[i]);
-			memcpy(wx->rx_ring[i], &temp_ring[i],
+			struct wx_ring *rx_ring = rtnl_dereference(wx->rx_ring[i]);
+
+			wx_free_rx_resources(rx_ring);
+			memcpy(rx_ring, &temp_ring[i],
 			       sizeof(struct wx_ring));
 		}
 
@@ -3402,7 +3530,8 @@ EXPORT_SYMBOL(wx_set_ring);
 
 void wx_service_event_schedule(struct wx *wx)
 {
-	if (!test_bit(WX_STATE_DOWN, wx->state) &&
+	if ((!test_bit(WX_STATE_DOWN, wx->state) ||
+	     test_bit(WX_FLAG_NEED_REOPEN, wx->flags)) &&
 	    !test_and_set_bit(WX_STATE_SERVICE_SCHED, wx->state))
 		queue_work(system_power_efficient_wq, &wx->service_task);
 }

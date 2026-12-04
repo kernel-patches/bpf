@@ -7,6 +7,7 @@
 #include <linux/net/intel/libie/rx.h>
 #include <linux/if_bridge.h>
 #include <linux/if_macvlan.h>
+#include <linux/iopoll.h>
 #include <linux/module.h>
 #include <net/pkt_cls.h>
 #include <net/xdp_sock_drv.h>
@@ -4660,6 +4661,8 @@ static void i40e_netpoll(struct net_device *netdev)
 #endif
 
 #define I40E_QTX_ENA_WAIT_COUNT 50
+#define I40E_TXQ_ENABLE_TIMEOUT_US 1000
+#define I40E_TXQ_DISABLE_TIMEOUT_US 20000
 
 /**
  * i40e_pf_txq_wait - Wait for a PF's Tx queue to be enabled or disabled
@@ -4674,20 +4677,16 @@ static void i40e_netpoll(struct net_device *netdev)
  **/
 static int i40e_pf_txq_wait(struct i40e_pf *pf, int pf_q, bool enable)
 {
-	int i;
 	u32 tx_reg;
 
-	for (i = 0; i < I40E_QUEUE_WAIT_RETRY_LIMIT; i++) {
-		tx_reg = rd32(&pf->hw, I40E_QTX_ENA(pf_q));
-		if (enable == !!(tx_reg & I40E_QTX_ENA_QENA_STAT_MASK))
-			break;
-
-		usleep_range(10, 20);
-	}
-	if (i >= I40E_QUEUE_WAIT_RETRY_LIMIT)
-		return -ETIMEDOUT;
-
-	return 0;
+	/* QENA_STAT stays set until the disable marker leaves the Tx pipe.
+	 * The pipe can take milliseconds to drain even when the ring is empty.
+	 */
+	return read_poll_timeout(rd32, tx_reg,
+				 enable == !!(tx_reg & I40E_QTX_ENA_QENA_STAT_MASK),
+				 200, enable ? I40E_TXQ_ENABLE_TIMEOUT_US :
+				 I40E_TXQ_DISABLE_TIMEOUT_US, false, &pf->hw,
+				 I40E_QTX_ENA(pf_q));
 }
 
 /**
@@ -5293,6 +5292,39 @@ static void i40e_pf_unquiesce_all_vsi(struct i40e_pf *pf)
 		i40e_unquiesce_vsi(vsi);
 }
 
+static int i40e_queue_pair_wait_queues_disabled(struct i40e_vsi *vsi, int pf_q)
+{
+	struct i40e_pf *pf = vsi->back;
+	int ret;
+
+	ret = i40e_pf_txq_wait(pf, pf_q, false);
+	if (ret) {
+		dev_info(&pf->pdev->dev,
+			 "VSI seid %d Tx ring %d disable timeout\n",
+			 vsi->seid, pf_q);
+		return ret;
+	}
+
+	if (i40e_enabled_xdp_vsi(vsi)) {
+		int xdp_q = pf_q + vsi->alloc_queue_pairs;
+
+		ret = i40e_pf_txq_wait(pf, xdp_q, false);
+		if (ret) {
+			dev_info(&pf->pdev->dev,
+				 "VSI seid %d XDP Tx ring %d disable timeout\n",
+				 vsi->seid, xdp_q);
+			return ret;
+		}
+	}
+
+	ret = i40e_pf_rxq_wait(pf, pf_q, false);
+	if (ret)
+		dev_info(&pf->pdev->dev,
+			 "VSI seid %d Rx ring %d disable timeout\n",
+			 vsi->seid, pf_q);
+	return ret;
+}
+
 /**
  * i40e_vsi_wait_queues_disabled - Wait for VSI's queues to be disabled
  * @vsi: the VSI being configured
@@ -5301,41 +5333,13 @@ static void i40e_pf_unquiesce_all_vsi(struct i40e_pf *pf)
  **/
 int i40e_vsi_wait_queues_disabled(struct i40e_vsi *vsi)
 {
-	struct i40e_pf *pf = vsi->back;
 	int i, pf_q, ret;
 
 	pf_q = vsi->base_queue;
 	for (i = 0; i < vsi->num_queue_pairs; i++, pf_q++) {
-		/* Check and wait for the Tx queue */
-		ret = i40e_pf_txq_wait(pf, pf_q, false);
-		if (ret) {
-			dev_info(&pf->pdev->dev,
-				 "VSI seid %d Tx ring %d disable timeout\n",
-				 vsi->seid, pf_q);
+		ret = i40e_queue_pair_wait_queues_disabled(vsi, pf_q);
+		if (ret)
 			return ret;
-		}
-
-		if (!i40e_enabled_xdp_vsi(vsi))
-			goto wait_rx;
-
-		/* Check and wait for the XDP Tx queue */
-		ret = i40e_pf_txq_wait(pf, pf_q + vsi->alloc_queue_pairs,
-				       false);
-		if (ret) {
-			dev_info(&pf->pdev->dev,
-				 "VSI seid %d XDP Tx ring %d disable timeout\n",
-				 vsi->seid, pf_q);
-			return ret;
-		}
-wait_rx:
-		/* Check and wait for the Rx queue */
-		ret = i40e_pf_rxq_wait(pf, pf_q, false);
-		if (ret) {
-			dev_info(&pf->pdev->dev,
-				 "VSI seid %d Rx ring %d disable timeout\n",
-				 vsi->seid, pf_q);
-			return ret;
-		}
 	}
 
 	return 0;
@@ -13408,46 +13412,38 @@ static int i40e_queue_pair_toggle_rings(struct i40e_vsi *vsi, int queue_pair,
 					bool enable)
 {
 	struct i40e_pf *pf = vsi->back;
-	int pf_q, ret = 0;
+	int xdp_q, pf_q, ret;
+	bool has_xdp;
 
+	has_xdp = i40e_enabled_xdp_vsi(vsi);
 	pf_q = vsi->base_queue + queue_pair;
-	ret = i40e_control_wait_tx_q(vsi->seid, pf, pf_q,
-				     false /*is xdp*/, enable);
-	if (ret) {
-		dev_info(&pf->pdev->dev,
-			 "VSI seid %d Tx ring %d %sable timeout\n",
-			 vsi->seid, pf_q, (enable ? "en" : "dis"));
-		return ret;
+	xdp_q = pf_q + vsi->alloc_queue_pairs;
+
+	if (!enable) {
+		/* Use the same firmware transition as i40e_vsi_stop_rings().
+		 * Both TX queues must be announced before RX is stopped.
+		 */
+		i40e_pre_tx_queue_cfg(&pf->hw, pf_q, false);
+		if (has_xdp)
+			i40e_pre_tx_queue_cfg(&pf->hw, xdp_q, false);
+		i40e_control_rx_q(pf, pf_q, false);
+		msleep(I40E_DISABLE_TX_GAP_MSEC);
+		wr32(&pf->hw, I40E_QTX_ENA(pf_q), 0);
+		if (has_xdp)
+			wr32(&pf->hw, I40E_QTX_ENA(xdp_q), 0);
+
+		return i40e_queue_pair_wait_queues_disabled(vsi, pf_q);
 	}
 
-	i40e_control_rx_q(pf, pf_q, enable);
-	ret = i40e_pf_rxq_wait(pf, pf_q, enable);
-	if (ret) {
-		dev_info(&pf->pdev->dev,
-			 "VSI seid %d Rx ring %d %sable timeout\n",
-			 vsi->seid, pf_q, (enable ? "en" : "dis"));
+	/* The whole-VSI enable path brings RX up before TX. */
+	i40e_control_rx_q(pf, pf_q, true);
+	ret = i40e_pf_rxq_wait(pf, pf_q, true);
+	if (ret)
 		return ret;
-	}
-
-	/* Due to HW errata, on Rx disable only, the register can
-	 * indicate done before it really is. Needs 50ms to be sure
-	 */
-	if (!enable)
-		mdelay(50);
-
-	if (!i40e_enabled_xdp_vsi(vsi))
+	ret = i40e_control_wait_tx_q(vsi->seid, pf, pf_q, false, true);
+	if (ret || !has_xdp)
 		return ret;
-
-	ret = i40e_control_wait_tx_q(vsi->seid, pf,
-				     pf_q + vsi->alloc_queue_pairs,
-				     true /*is xdp*/, enable);
-	if (ret) {
-		dev_info(&pf->pdev->dev,
-			 "VSI seid %d XDP Tx ring %d %sable timeout\n",
-			 vsi->seid, pf_q, (enable ? "en" : "dis"));
-	}
-
-	return ret;
+	return i40e_control_wait_tx_q(vsi->seid, pf, xdp_q, true, true);
 }
 
 /**

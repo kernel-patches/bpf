@@ -466,6 +466,7 @@ ef4_copy_channel(const struct ef4_channel *old_channel)
 	INIT_HLIST_NODE(&channel->napi_str.napi_hash_node);
 	channel->napi_str.napi_id = 0;
 	channel->napi_str.state = 0;
+	channel->napi_str.thread = NULL;
 	memset(&channel->eventq, 0, sizeof(channel->eventq));
 
 	for (j = 0; j < EF4_TXQ_TYPES; j++) {

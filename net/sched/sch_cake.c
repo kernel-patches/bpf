@@ -60,6 +60,7 @@
 #include <linux/init.h>
 #include <linux/skbuff.h>
 #include <linux/jhash.h>
+#include <linux/prandom.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
 #include <linux/reciprocal_div.h>
@@ -156,6 +157,7 @@ struct cake_tin_data {
 	u16	overflow_idx[CAKE_QUEUES];
 	struct cake_host hosts[CAKE_QUEUES]; /* for triple isolation */
 	u16	flow_quantum;
+	struct rnd_state dither;
 
 	struct cobalt_params cparams;
 	u32	drop_overlimit;
@@ -229,6 +231,7 @@ struct cake_sched_data {
 	/* time_next = time_this + ((len * rate_ns) >> rate_shft) */
 	ktime_t		time_next_packet;
 	ktime_t		failsafe_next_packet;
+	u64		timer_slack;
 	u64		rate_ns;
 	u16		rate_shft;
 	u16		overflow_timeout;
@@ -593,26 +596,41 @@ static enum qdisc_drop_reason cobalt_should_drop(struct cobalt_vars *vars,
 	return reason;
 }
 
-static bool cake_update_flowkeys(struct flow_keys *keys,
-				 const struct sk_buff *skb)
+/* The conntrack tuple nat mode takes a packet's addresses and ports from */
+struct cake_nat_tuple {
+#if IS_ENABLED(CONFIG_NF_CONNTRACK)
+	struct nf_conntrack_tuple tuple;
+#endif
+};
+
+static bool cake_nat_lookup(struct cake_nat_tuple *nat,
+			    const struct sk_buff *skb)
 {
 #if IS_ENABLED(CONFIG_NF_CONNTRACK)
-	struct nf_conntrack_tuple tuple = {};
-	bool rev = !skb->_nfct, upd = false;
-	__be32 ip;
-
 	if (skb_protocol(skb, true) != htons(ETH_P_IP))
 		return false;
 
-	if (!nf_ct_get_tuple_skb(&tuple, skb))
-		return false;
+	return nf_ct_get_tuple_skb(&nat->tuple, skb);
+#else
+	return false;
+#endif
+}
 
-	ip = rev ? tuple.dst.u3.ip : tuple.src.u3.ip;
+static bool cake_update_flowkeys(struct flow_keys *keys,
+				 const struct cake_nat_tuple *nat,
+				 const struct sk_buff *skb)
+{
+#if IS_ENABLED(CONFIG_NF_CONNTRACK)
+	const struct nf_conntrack_tuple *tuple = &nat->tuple;
+	bool rev = !skb->_nfct, upd = false;
+	__be32 ip;
+
+	ip = rev ? tuple->dst.u3.ip : tuple->src.u3.ip;
 	if (ip != keys->addrs.v4addrs.src) {
 		keys->addrs.v4addrs.src = ip;
 		upd = true;
 	}
-	ip = rev ? tuple.src.u3.ip : tuple.dst.u3.ip;
+	ip = rev ? tuple->src.u3.ip : tuple->dst.u3.ip;
 	if (ip != keys->addrs.v4addrs.dst) {
 		keys->addrs.v4addrs.dst = ip;
 		upd = true;
@@ -621,12 +639,12 @@ static bool cake_update_flowkeys(struct flow_keys *keys,
 	if (keys->ports.ports) {
 		__be16 port;
 
-		port = rev ? tuple.dst.u.all : tuple.src.u.all;
+		port = rev ? tuple->dst.u.all : tuple->src.u.all;
 		if (port != keys->ports.src) {
 			keys->ports.src = port;
 			upd = true;
 		}
-		port = rev ? tuple.src.u.all : tuple.dst.u.all;
+		port = rev ? tuple->src.u.all : tuple->dst.u.all;
 		if (port != keys->ports.dst) {
 			keys->ports.dst = port;
 			upd = true;
@@ -702,11 +720,31 @@ static u16 cake_get_flow_quantum(struct cake_tin_data *q,
 		host_load = max(host_load,
 				q->hosts[flow->dsthost].dsthost_bulk_flow_count);
 
-	/* The get_random_u16() is a way to apply dithering to avoid
-	 * accumulating roundoff errors
+	/* The random addend is a way to apply dithering to avoid
+	 * accumulating roundoff errors. It only has to be uniform, so it
+	 * comes from the tin's own generator rather than the system's.
 	 */
 	return (q->flow_quantum * quantum_div[host_load] +
-		get_random_u16()) >> 16;
+		(u16)prandom_u32_state(&q->dither)) >> 16;
+}
+
+/* Whether the flow with @hash holds a queue of @q that is still in use. Its
+ * tag is then in that queue's set once, and cake_hash() resolves to that
+ * queue without allocating, so it reads no host hash.
+ */
+static bool cake_flow_active(const struct cake_tin_data *q, u32 hash)
+{
+	u32 reduced_hash = hash % CAKE_QUEUES;
+	u32 inner_hash = reduced_hash % CAKE_SET_WAYS;
+	u32 outer_hash = reduced_hash - inner_hash;
+	u32 i, k;
+
+	for (i = 0, k = inner_hash; i < CAKE_SET_WAYS;
+	     i++, k = (k + 1) % CAKE_SET_WAYS)
+		if (q->tags[outer_hash + k] == hash)
+			return q->flows[outer_hash + k].set != CAKE_SET_NONE;
+
+	return false;
 }
 
 static u32 cake_hash(struct cake_tin_data *q, const struct sk_buff *skb,
@@ -719,6 +757,8 @@ static u32 cake_hash(struct cake_tin_data *q, const struct sk_buff *skb,
 	u16 reduced_hash, srchost_idx, dsthost_idx;
 	struct flow_keys keys, host_keys;
 	bool use_skbhash = skb->l4_hash;
+	struct cake_nat_tuple nat;
+	bool nat_found = false;
 
 	if (unlikely(flow_mode == CAKE_FLOW_NONE))
 		return 0;
@@ -730,11 +770,23 @@ static u32 cake_hash(struct cake_tin_data *q, const struct sk_buff *skb,
 	if ((!hash_flows || (use_skbhash && !nat_enabled)) && !hash_hosts)
 		goto skip_hash;
 
+	if (nat_enabled)
+		nat_found = cake_nat_lookup(&nat, skb);
+
+	/* Without a conntrack tuple to rewrite the keys from, the SKB hash is
+	 * the flow hash. The host hashes are only read when a queue is newly
+	 * allocated to the flow, so a packet of a flow that already holds an
+	 * active queue needs neither them nor the dissection.
+	 */
+	if (hash_flows && use_skbhash && !nat_found &&
+	    (!hash_hosts || cake_flow_active(q, skb->hash)))
+		goto skip_hash;
+
 	skb_flow_dissect_flow_keys(skb, &keys,
 				   FLOW_DISSECTOR_F_STOP_AT_FLOW_LABEL);
 
 	/* Don't use the SKB hash if we change the lookup keys from conntrack */
-	if (nat_enabled && cake_update_flowkeys(&keys, skb))
+	if (nat_found && cake_update_flowkeys(&keys, &nat, skb))
 		use_skbhash = false;
 
 	/* If we can still use the SKB hash and don't need the host hash, we can
@@ -1562,7 +1614,178 @@ static int cake_advance_shaper(struct cake_sched_data *q,
 	return len;
 }
 
-static unsigned int cake_drop(struct Qdisc *sch, struct sk_buff **to_free)
+/* A GSO aggregate may stay whole in a flow queue while the time its bytes
+ * need on the wire is small against the tin's target. Splitting it costs a
+ * segmentation, a queue operation and a shaper step per segment, and hands
+ * the device single frames. The aggregate is charged to the shaper and to the
+ * flow's deficit with the overhead of every segment it carries, so the rate
+ * and the shares between flows are those of the split packets. What changes
+ * is the grain: the flow's bytes leave in one step, at most 1/8 of the AQM
+ * target ahead of where the shaper would have spread them. Without a rate
+ * there is no wire time to bound, so those aggregates are split.
+ */
+#define CAKE_GSO_WHOLE_SHIFT	3
+
+/* the time @adjlen bytes take at the slower of the tin's and the global rate */
+static u64 cake_wire_ns(const struct cake_sched_data *q,
+			const struct cake_tin_data *b, u32 adjlen)
+{
+	return max(((u64)adjlen * q->rate_ns) >> q->rate_shft,
+		   ((u64)adjlen * b->tin_rate_ns) >> b->tin_rate_shft);
+}
+
+static bool cake_gso_keep_whole(const struct cake_sched_data *q,
+				const struct cake_tin_data *b, u32 adjlen)
+{
+	if (!q->rate_ns)
+		return false;
+
+	return cake_wire_ns(q, b, adjlen) <=
+	       b->cparams.target >> CAKE_GSO_WHOLE_SHIFT;
+}
+
+/* Whether the whole aggregate @skb at the head of @flow may leave as one
+ * packet now: it is still short at the current rate, and COBALT has nothing
+ * to signal for any of its segments, so that judging it once is the same as
+ * judging each of them. That holds with no BLUE probability, outside the
+ * dropping state, and when even its last byte, sent behind all the others,
+ * leaves within the target: no segment is then over the target when it leaves,
+ * so none enters the dropping state, and a drop schedule still decaying from an
+ * earlier one (a non-zero count) decays with the time alone.
+ */
+static bool cake_gso_dequeue_whole(const struct cake_sched_data *q,
+				   const struct cake_tin_data *b,
+				   const struct cake_flow *flow, ktime_t now,
+				   const struct sk_buff *skb)
+{
+	const struct cobalt_vars *vars = &flow->cvars;
+	u32 adjlen = get_cobalt_cb(skb)->adjusted_len;
+	u64 sojourn;
+
+	if (vars->p_drop || vars->dropping ||
+	    !cake_gso_keep_whole(q, b, adjlen))
+		return false;
+
+	sojourn = ktime_to_ns(ktime_sub(now, cobalt_get_enqueue_time(skb)));
+	return sojourn + cake_wire_ns(q, b, adjlen) <= b->cparams.target;
+}
+
+/* Replace the aggregate at the head of flow @idx by its segments, so that the
+ * queue is what splitting at enqueue would have left: each segment with its
+ * own length and overhead, the enqueue time of the aggregate, and the backlog,
+ * memory and byte counts of the segments. The tin's packet count already holds
+ * every segment. @notify tells the parents about the change; cake_drop()
+ * passes false, since its caller reports the change of the queue it measures
+ * around it, and its @to_free, where cake_dequeue() passes NULL.
+ *
+ * Returns the number of packets added to the queue, or -1 when the aggregate
+ * could not be split: it is then left at the head, charged its current
+ * truesize, for the caller to drop through its own drop path, with the reason
+ * in @reason when that is not NULL. That happens when the segmentation fails,
+ * since a frame list that fails half way has lost the segments it had cut, and
+ * when the segments would account more than the backlog can hold: they are
+ * counted by their own length, which a size table can make larger than the
+ * length the aggregate was queued with.
+ *
+ * The aggregate leaves the queue before it is segmented: skb_segment_list()
+ * returns the aggregate itself as the first segment and links the others
+ * through its next pointer, so the packet behind it is kept here, and the
+ * memory it was charged at enqueue too, which the segmentation may change.
+ */
+static int cake_split_head(struct cake_sched_data *q, struct Qdisc *sch,
+			   struct cake_tin_data *b, u32 idx, bool notify,
+			   struct sk_buff **to_free,
+			   enum qdisc_drop_reason *reason)
+{
+	struct cake_flow *flow = &b->flows[idx];
+	struct sk_buff *skb = flow->head, *next = skb->next;
+	struct sk_buff *segs, *seg, *nskb, *last = NULL;
+	netdev_features_t features = netif_skb_features(skb);
+	ktime_t enqueue_time = cobalt_get_enqueue_time(skb);
+	unsigned int truesize = skb->truesize, segsize = 0;
+	u32 len = qdisc_pkt_len(skb), numsegs = 0;
+	enum qdisc_drop_reason why;
+	u64 slen = 0;
+	s64 dlen;
+
+	skb_mark_not_on_list(skb);
+	segs = skb_gso_segment(skb, features & ~NETIF_F_GSO_MASK);
+	if (IS_ERR_OR_NULL(segs)) {
+		why = QDISC_DROP_GENERIC;
+		goto unsplit;
+	}
+
+	skb_list_walk_safe(segs, seg, nskb) {
+		numsegs++;
+		slen += seg->len;
+		segsize += seg->truesize;
+		last = seg;
+	}
+
+	if (unlikely((u64)READ_ONCE(sch->qstats.backlog) + slen >
+		     (u64)U32_MAX + len)) {
+		qdisc_qstats_overlimit(sch);
+		why = QDISC_DROP_OVERLIMIT;
+		/* @skb stays, as the first segment of a frame list */
+		skb_list_walk_safe(segs, seg, nskb) {
+			if (seg == skb)
+				continue;
+			skb_mark_not_on_list(seg);
+			if (to_free) {
+				tcf_set_qdisc_drop_reason(seg, why);
+				__qdisc_drop(seg, to_free);
+			} else {
+				qdisc_dequeue_drop(sch, seg, why);
+			}
+		}
+		/* the reference skb_segment_list() took on it */
+		if (segs == skb)
+			consume_skb(skb);
+		goto unsplit;
+	}
+
+	skb_list_walk_safe(segs, seg, nskb) {
+		qdisc_skb_cb(seg)->pkt_len = seg->len;
+		qdisc_skb_cb(seg)->pkt_segs = 1;
+		cobalt_set_enqueue_time(seg, enqueue_time);
+		get_cobalt_cb(seg)->adjusted_len = cake_overhead(q, seg);
+	}
+
+	/* the list ends at the packet behind the aggregate */
+	last->next = next;
+	flow->head = segs;
+	if (flow->tail == skb)
+		flow->tail = last;
+
+	dlen = (s64)slen - len;
+	WRITE_ONCE(sch->q.qlen, sch->q.qlen + numsegs - 1);
+	qstats_backlog_add(sch, dlen);
+	WRITE_ONCE(b->backlogs[idx], b->backlogs[idx] + dlen);
+	WRITE_ONCE(b->tin_backlog, b->tin_backlog + dlen);
+	WRITE_ONCE(b->bytes, b->bytes + dlen);
+	q->avg_window_bytes += dlen;
+	q->buffer_used += segsize - truesize;
+	if (q->overflow_timeout)
+		cake_heapify_up(q, b->overflow_idx[idx]);
+	if (notify)
+		qdisc_tree_reduce_backlog(sch, 1 - numsegs, -dlen);
+
+	/* the aggregate, or the reference skb_segment_list() took on it */
+	consume_skb(skb);
+	return numsegs - 1;
+
+unsplit:
+	/* the drop paths uncharge the skb's own truesize */
+	q->buffer_used += skb->truesize - truesize;
+	skb->next = next;
+	if (reason)
+		*reason = why;
+	return -1;
+}
+
+/* @grown counts the packets that splitting an aggregate added to the queue */
+static unsigned int cake_drop(struct Qdisc *sch, struct sk_buff **to_free,
+			      unsigned int *grown)
 {
 	struct cake_sched_data *q = qdisc_priv(sch);
 	ktime_t now = ktime_get();
@@ -1587,6 +1810,16 @@ static unsigned int cake_drop(struct Qdisc *sch, struct sk_buff **to_free)
 
 	b = &q->tins[tin];
 	flow = &b->flows[idx];
+	/* drop one segment, as with split packets, not the whole aggregate */
+	if (flow->head && qdisc_pkt_segs(flow->head) > 1 &&
+	    (q->config->rate_flags & CAKE_FLAG_SPLIT_GSO)) {
+		int added = cake_split_head(q, sch, b, idx, false, to_free,
+					    NULL);
+
+		/* else the aggregate is dropped below */
+		if (added > 0)
+			*grown += added;
+	}
 	skb = dequeue_head(flow);
 	if (unlikely(!skb)) {
 		/* heap has gone wrong, rebuild it next time */
@@ -1616,6 +1849,11 @@ static unsigned int cake_drop(struct Qdisc *sch, struct sk_buff **to_free)
 	cake_heapify(q, 0);
 
 	return idx + (tin << 16);
+}
+
+static void cake_watchdog_schedule(struct cake_sched_data *q, u64 next)
+{
+	qdisc_watchdog_schedule_range_ns(&q->watchdog, next, q->timer_slack);
 }
 
 static u8 cake_handle_diffserv(struct sk_buff *skb, bool wash)
@@ -1679,7 +1917,7 @@ static struct cake_tin_data *cake_select_tin(struct Qdisc *sch,
 {
 	struct cake_sched_data *qd = qdisc_priv(sch);
 	struct cake_sched_config *q = qd->config;
-	u32 tin, mark;
+	u32 tin, mark, handle;
 	bool wash;
 	u8 dscp;
 
@@ -1689,6 +1927,8 @@ static struct cake_tin_data *cake_select_tin(struct Qdisc *sch,
 	 */
 	mark = (skb->mark & q->fwmark_mask) >> q->fwmark_shft;
 	wash = !!(q->rate_flags & CAKE_FLAG_WASH);
+	handle = q->is_shared ? TC_H_MAJ(sch->parent) : sch->handle;
+
 	if (wash)
 		dscp = cake_handle_diffserv(skb, wash);
 
@@ -1698,7 +1938,7 @@ static struct cake_tin_data *cake_select_tin(struct Qdisc *sch,
 	else if (mark && mark <= qd->tin_cnt)
 		tin = qd->tin_order[mark - 1];
 
-	else if (TC_H_MAJ(skb->priority) == sch->handle &&
+	else if (TC_H_MAJ(skb->priority) == handle &&
 		 TC_H_MIN(skb->priority) > 0 &&
 		 TC_H_MIN(skb->priority) <= qd->tin_cnt)
 		tin = qd->tin_order[TC_H_MIN(skb->priority) - 1];
@@ -1763,9 +2003,11 @@ static s32 cake_enqueue(struct sk_buff *skb, struct Qdisc *sch,
 	int len = qdisc_pkt_len(skb), ret;
 	struct sk_buff *ack = NULL;
 	ktime_t now = ktime_get();
+	bool same_flow = false, whole = false;
 	struct cake_tin_data *b;
 	struct cake_flow *flow;
-	bool same_flow = false;
+	unsigned int grown = 0;
+	u32 adjlen = 0;
 
 	/* choose flow to insert into */
 	idx = cake_classify(sch, &b, skb, q->config->flow_mode, &ret);
@@ -1795,7 +2037,7 @@ static s32 cake_enqueue(struct sk_buff *skb, struct Qdisc *sch,
 					    ktime_to_ns(
 						   q->failsafe_next_packet));
 				sch->qstats.overlimits++;
-				qdisc_watchdog_schedule_ns(&q->watchdog, next);
+				cake_watchdog_schedule(q, next);
 			}
 		}
 	}
@@ -1803,7 +2045,14 @@ static s32 cake_enqueue(struct sk_buff *skb, struct Qdisc *sch,
 	if (unlikely(len > b->max_skblen))
 		WRITE_ONCE(b->max_skblen, len);
 
-	if (qdisc_pkt_segs(skb) > 1 && q->config->rate_flags & CAKE_FLAG_SPLIT_GSO) {
+	if (qdisc_pkt_segs(skb) > 1 &&
+	    q->config->rate_flags & CAKE_FLAG_SPLIT_GSO) {
+		adjlen = cake_overhead(q, skb);
+		whole = cake_gso_keep_whole(q, b, adjlen);
+	}
+
+	if (qdisc_pkt_segs(skb) > 1 && !whole &&
+	    q->config->rate_flags & CAKE_FLAG_SPLIT_GSO) {
 		struct sk_buff *segs, *nskb;
 		netdev_features_t features = netif_skb_features(skb);
 		unsigned int slen = 0, numsegs = 0;
@@ -1842,10 +2091,12 @@ static s32 cake_enqueue(struct sk_buff *skb, struct Qdisc *sch,
 		int ack_pkt_len = 0;
 
 		cobalt_set_enqueue_time(skb, now);
-		get_cobalt_cb(skb)->adjusted_len = cake_overhead(q, skb);
+		get_cobalt_cb(skb)->adjusted_len = whole ? adjlen :
+						   cake_overhead(q, skb);
 		flow_queue_add(flow, skb);
 
-		if (q->config->ack_filter)
+		/* the filter does not run on segments split above either */
+		if (q->config->ack_filter && !whole)
 			ack = cake_ack_filter(q, flow);
 
 		if (ack) {
@@ -1866,7 +2117,8 @@ static s32 cake_enqueue(struct sk_buff *skb, struct Qdisc *sch,
 		}
 
 		/* stats */
-		WRITE_ONCE(b->packets, b->packets + 1);
+		WRITE_ONCE(b->packets, b->packets +
+			   (whole ? qdisc_pkt_segs(skb) : 1));
 		qstats_backlog_add(sch, len - ack_pkt_len);
 		q->avg_window_bytes += len - ack_pkt_len;
 		WRITE_ONCE(b->bytes, b->bytes + len - ack_pkt_len);
@@ -1958,7 +2210,7 @@ static s32 cake_enqueue(struct sk_buff *skb, struct Qdisc *sch,
 	prev_backlog = sch->qstats.backlog;
 
 	while (q->buffer_used > q->buffer_limit) {
-		drop_id = cake_drop(sch, to_free);
+		drop_id = cake_drop(sch, to_free, &grown);
 		if ((drop_id >> 16) == tin &&
 		    (drop_id & 0xFFFF) == idx)
 			same_flow = true;
@@ -1966,7 +2218,7 @@ static s32 cake_enqueue(struct sk_buff *skb, struct Qdisc *sch,
 
 	prev_qlen -= sch->q.qlen;
 	prev_backlog -= sch->qstats.backlog;
-	b->drop_overlimit += prev_qlen;
+	b->drop_overlimit += prev_qlen + grown;
 
 	if (same_flow) {
 		qdisc_tree_reduce_backlog(sch, prev_qlen - 1,
@@ -2036,7 +2288,9 @@ static struct sk_buff *cake_dequeue(struct Qdisc *sch)
 		unsigned int ntx;
 
 		for (ntx = 0; ntx < dev->num_tx_queues; ntx++) {
-			other_sch = rcu_dereference(netdev_get_tx_queue(dev, ntx)->qdisc_sleeping);
+			struct netdev_queue *txq = netdev_get_tx_queue(dev, ntx);
+
+			other_sch = rcu_dereference_bh(txq->qdisc_sleeping);
 			other_priv = qdisc_priv(other_sch);
 
 			if (other_priv == q)
@@ -2052,7 +2306,8 @@ static struct sk_buff *cake_dequeue(struct Qdisc *sch)
 		if (num_active_qs > 1)
 			new_rate = div64_u64(new_rate, num_active_qs);
 
-		cake_configure_rates(sch, new_rate, true);
+		if (new_rate != q->tins[0].tin_rate_bps)
+			cake_configure_rates(sch, new_rate, true);
 		q->last_checked_active = now;
 		WRITE_ONCE(q->active_queues, num_active_qs);
 	}
@@ -2068,7 +2323,7 @@ begin:
 			       ktime_to_ns(q->failsafe_next_packet));
 
 		sch->qstats.overlimits++;
-		qdisc_watchdog_schedule_ns(&q->watchdog, next);
+		cake_watchdog_schedule(q, next);
 		return NULL;
 	}
 
@@ -2186,6 +2441,15 @@ retry:
 
 	/* Retrieve a packet via the AQM */
 	while (1) {
+		enum qdisc_drop_reason unsplit = QDISC_DROP_UNSPEC;
+
+		/* an aggregate that COBALT may act on is judged per segment */
+		if (flow->head && qdisc_pkt_segs(flow->head) > 1 &&
+		    (q->config->rate_flags & CAKE_FLAG_SPLIT_GSO) &&
+		    !cake_gso_dequeue_whole(q, b, flow, now, flow->head))
+			cake_split_head(q, sch, b, q->cur_flow, true, NULL,
+					&unsplit);
+
 		skb = cake_dequeue_one(sch);
 		if (!skb) {
 			/* this queue was actually empty */
@@ -2232,6 +2496,12 @@ retry:
 			goto begin;
 		}
 
+		/* an aggregate that could not be split is not sent */
+		if (unsplit) {
+			reason = unsplit;
+			goto drop_skb;
+		}
+
 		reason = cobalt_should_drop(&flow->cvars, &b->cparams, now, skb,
 					    (b->bulk_flow_count *
 					     !!(q->config->rate_flags &
@@ -2240,6 +2510,7 @@ retry:
 		if (reason == QDISC_DROP_UNSPEC || !flow->head)
 			break;
 
+drop_skb:
 		/* drop this packet, get another one */
 		if (q->config->rate_flags & CAKE_FLAG_INGRESS) {
 			len = cake_advance_shaper(q, b, skb,
@@ -2278,7 +2549,7 @@ retry:
 		u64 next = min(ktime_to_ns(q->time_next_packet),
 			       ktime_to_ns(q->failsafe_next_packet));
 
-		qdisc_watchdog_schedule_ns(&q->watchdog, next);
+		cake_watchdog_schedule(q, next);
 	} else if (!sch->q.qlen) {
 		int i;
 
@@ -2633,6 +2904,16 @@ static void cake_configure_rates(struct Qdisc *sch, u64 rate, bool rate_adjust)
 
 	qd->rate_ns   = qd->tins[ft].tin_rate_ns;
 	qd->rate_shft = qd->tins[ft].tin_rate_shft;
+
+	/* Waking the shaper for every packet costs a timer interrupt and a
+	 * softirq each. Letting the timer fire up to four packet times late
+	 * lets it send a few at once, as sch_fq's timer_slack does; the shaper
+	 * still meets its rate, since it catches up on what it owes. Capped so
+	 * that a slow link waits no longer than a fast one would.
+	 */
+	qd->timer_slack = min_t(u64, 100 * NSEC_PER_USEC,
+				(4ULL * psched_mtu(qdisc_dev(sch)) *
+				 qd->rate_ns) >> qd->rate_shft);
 }
 
 static void cake_reconfigure(struct Qdisc *sch)
@@ -2896,6 +3177,7 @@ static int cake_init(struct Qdisc *sch, struct nlattr *opt,
 		INIT_LIST_HEAD(&b->new_flows);
 		INIT_LIST_HEAD(&b->old_flows);
 		INIT_LIST_HEAD(&b->decaying_flows);
+		prandom_seed_state(&b->dither, get_random_u64());
 		b->sparse_flow_count = 0;
 		b->bulk_flow_count = 0;
 		b->decaying_flow_count = 0;

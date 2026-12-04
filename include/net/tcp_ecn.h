@@ -32,10 +32,49 @@ enum tcp_accecn_option {
 	TCP_ACCECN_OPTION_PERSIST = 3,
 };
 
-/* Apply either ECT(0) or ECT(1) based on TCP_CONG_ECT_1_NEGOTIATION flag */
-static inline void INET_ECN_xmit_ect_1_negotiation(struct sock *sk)
+/**
+ * INET_ECN_xmit_negotiation_ect - set the ECT codepoint used before CA init
+ * @sk: TCP socket
+ *
+ * Mark the socket ECN-capable for the packets sent while ECN is still being
+ * negotiated (SYN, SYN-ACK), i.e. before tcp_init_congestion_control() runs.
+ *
+ * The codepoint is chosen by the congestion control module:
+ * ECT(1) if TCP_CONG_ECT_1_NEGOTIATION is set, otherwise ECT(0).
+ *
+ * This does not decide whether ECT should be sent at all: callers only use
+ * it when the module (TCP_CONG_NEEDS_ECN) or a BPF program asked for ECT
+ * on these packets.
+ *
+ * This changes the socket TOS/tclass, not a single packet, so the codepoint
+ * stays in effect until tcp_init_congestion_control() or tcp_ecn_send()
+ * selects the one used for the established flow.
+ */
+static inline void INET_ECN_xmit_negotiation_ect(struct sock *sk)
 {
 	__INET_ECN_xmit(sk, tcp_ca_ect_1_negotiation(sk));
+}
+
+/**
+ * INET_ECN_xmit_established_ect - set the ECT codepoint after CA init
+ * @sk: TCP socket
+ *
+ * Unlike INET_ECN_xmit_negotiation_ect(), which selects the codepoint
+ * used during ECN negotiation (SYN/SYN-ACK), this helper selects the
+ * ECN codepoint used by the established flow.
+ *
+ * The codepoint is chosen according to TCP_ECN_SEND_ECT_1:
+ * ECT(1) when the bit is set, ECT(0) otherwise.
+ *
+ * This helper does not determine whether ECN should be enabled.
+ * Callers invoke it only after congestion control initialization,
+ * with the congestion control module selecting the codepoint to use.
+ *
+ * This changes the socket TOS/tclass rather than a single packet.
+ */
+static inline void INET_ECN_xmit_established_ect(struct sock *sk)
+{
+	__INET_ECN_xmit(sk, tcp_sk(sk)->ecn_flags & TCP_ECN_SEND_ECT_1);
 }
 
 static inline void tcp_ecn_queue_cwr(struct tcp_sock *tp)
@@ -583,7 +622,7 @@ static inline void tcp_ecn_send_synack(struct sock *sk, struct sk_buff *skb)
 		TCP_SKB_CB(skb)->tcp_flags &= ~TCPHDR_ECE;
 	else if (tcp_ca_needs_ecn(sk) ||
 		 tcp_bpf_ca_needs_ecn(sk))
-		INET_ECN_xmit_ect_1_negotiation(sk);
+		INET_ECN_xmit_negotiation_ect(sk);
 
 	if (tp->ecn_flags & TCP_ECN_MODE_ACCECN) {
 		TCP_SKB_CB(skb)->tcp_flags &= ~TCPHDR_ACE;
@@ -618,7 +657,7 @@ static inline void tcp_ecn_send_syn(struct sock *sk, struct sk_buff *skb)
 
 	if (use_ecn) {
 		if (tcp_ca_needs_ecn(sk) || bpf_needs_ecn)
-			INET_ECN_xmit_ect_1_negotiation(sk);
+			INET_ECN_xmit_negotiation_ect(sk);
 
 		TCP_SKB_CB(skb)->tcp_flags |= TCPHDR_ECE | TCPHDR_CWR;
 		if (use_accecn) {

@@ -1558,7 +1558,7 @@ static int tg3_mdio_init(struct tg3 *tp)
 
 	i = mdiobus_register(tp->mdio_bus);
 	if (i) {
-		dev_warn(&tp->pdev->dev, "mdiobus_reg failed (0x%x)\n", i);
+		dev_err_probe(&tp->pdev->dev, i, "mdiobus_reg failed\n");
 		mdiobus_free(tp->mdio_bus);
 		return i;
 	}
@@ -2841,6 +2841,9 @@ static void tg3_pwrsrc_die_with_vmain(struct tg3 *tp)
 	    tg3_asic_rev(tp) == ASIC_REV_5701)
 		return;
 
+	if (tg3_flag(tp, CITADEL))
+		return;
+
 	grc_local_ctrl = tp->grc_local_ctrl | GRC_LCLCTRL_GPIO_OE1;
 
 	tw32_wait_f(GRC_LOCAL_CTRL,
@@ -2914,6 +2917,9 @@ static void tg3_pwrsrc_switch_to_vaux(struct tg3 *tp)
 			grc_local_ctrl &= ~(GRC_LCLCTRL_GPIO_OE2 |
 					    GRC_LCLCTRL_GPIO_OUTPUT2);
 		}
+		if (tg3_flag(tp, CITADEL))
+			grc_local_ctrl &= ~(GRC_LCLCTRL_GPIO_OE1 |
+					    GRC_LCLCTRL_GPIO_OUTPUT1);
 		tw32_wait_f(GRC_LOCAL_CTRL,
 			    tp->grc_local_ctrl | grc_local_ctrl,
 			    TG3_GRC_LCLCTL_PWRSW_DELAY);
@@ -7242,15 +7248,50 @@ static int tg3_poll_work(struct tg3_napi *tnapi, int work_done, int budget)
 
 static inline void tg3_reset_task_schedule(struct tg3 *tp)
 {
-	if (!test_and_set_bit(TG3_FLAG_RESET_TASK_PENDING, tp->tg3_flags))
-		schedule_work(&tp->reset_task);
+	guard(spinlock_irqsave)(&tp->reset_lock);
+	if (tp->reset_enabled &&
+	    !test_and_set_bit(TG3_FLAG_RESET_TASK_PENDING, tp->tg3_flags))
+		schedule_delayed_work(&tp->reset_task, 0);
 }
 
-static inline void tg3_reset_task_cancel(struct tg3 *tp)
+static void tg3_reset_task_retry(struct tg3 *tp)
 {
-	if (test_and_clear_bit(TG3_FLAG_RESET_TASK_PENDING, tp->tg3_flags))
-		cancel_work_sync(&tp->reset_task);
+	guard(spinlock_irqsave)(&tp->reset_lock);
+	if (tp->reset_enabled)
+		schedule_delayed_work(&tp->reset_task, 1);
+}
+
+static void tg3_reset_task_cancel(struct tg3 *tp)
+{
+	ASSERT_RTNL();
+	scoped_guard(spinlock_irqsave, &tp->reset_lock)
+		tp->reset_enabled = false;
+
+	/* A failed reset closes the device from its own callback. */
+	if (current_work() == &tp->reset_task.work)
+		cancel_delayed_work(&tp->reset_task);
+	else
+		cancel_delayed_work_sync(&tp->reset_task);
+
+	guard(spinlock_irqsave)(&tp->reset_lock);
+	tg3_flag_clear(tp, RESET_TASK_PENDING);
 	tg3_flag_clear(tp, TX_RECOVERY_PENDING);
+}
+
+static void tg3_reset_task_enable(struct tg3 *tp)
+{
+	ASSERT_RTNL();
+	guard(spinlock_irqsave)(&tp->reset_lock);
+	if (!tp->reset_stopping)
+		tp->reset_enabled = true;
+}
+
+static void tg3_reset_task_stop(struct tg3 *tp)
+{
+	ASSERT_RTNL();
+	scoped_guard(spinlock_irqsave, &tp->reset_lock)
+		tp->reset_stopping = true;
+	tg3_reset_task_cancel(tp);
 }
 
 static int tg3_poll_msix(struct napi_struct *napi, int budget)
@@ -7287,7 +7328,8 @@ static int tg3_poll_msix(struct napi_struct *napi, int budget)
 			if (tnapi == &tp->napi[1] && tp->rx_refill)
 				continue;
 
-			napi_complete_done(napi, work_done);
+			if (!napi_complete_done(napi, work_done))
+				break;
 			/* Reenable interrupts. */
 			tw32_mailbox(tnapi->int_mbox, tnapi->last_tag << 24);
 
@@ -7380,8 +7422,8 @@ static int tg3_poll(struct napi_struct *napi, int budget)
 			sblk->status &= ~SD_STATUS_UPDATED;
 
 		if (likely(!tg3_has_work(tnapi))) {
-			napi_complete_done(napi, work_done);
-			tg3_int_reenable(tnapi);
+			if (napi_complete_done(napi, work_done))
+				tg3_int_reenable(tnapi);
 			break;
 		}
 	}
@@ -7469,6 +7511,9 @@ static inline void tg3_netif_stop(struct tg3 *tp)
 	tg3_napi_disable(tp);
 	netif_carrier_off(tp->dev);
 	netif_tx_disable(tp->dev);
+
+	/* Let pollers that completed NAPI finish their last MMIO. */
+	synchronize_net();
 }
 
 /* tp->lock must be held */
@@ -10548,8 +10593,11 @@ static int tg3_reset_hw(struct tg3 *tp, bool reset_phy)
 		tp->grc_local_ctrl &= ~gpio_mask;
 		tp->grc_local_ctrl |= tr32(GRC_LOCAL_CTRL) & gpio_mask;
 
+		if (tg3_flag(tp, CITADEL))
+			tp->grc_local_ctrl &= ~(GRC_LCLCTRL_GPIO_OE1 |
+						GRC_LCLCTRL_GPIO_OUTPUT1);
 		/* GPIO1 must be driven high for eeprom write protect */
-		if (tg3_flag(tp, EEPROM_WRITE_PROT))
+		else if (tg3_flag(tp, EEPROM_WRITE_PROT))
 			tp->grc_local_ctrl |= (GRC_LCLCTRL_GPIO_OE1 |
 					       GRC_LCLCTRL_GPIO_OUTPUT1);
 	}
@@ -11274,13 +11322,18 @@ static int tg3_restart_hw(struct tg3 *tp, bool reset_phy)
 
 static void tg3_reset_task(struct work_struct *work)
 {
-	struct tg3 *tp = container_of(work, struct tg3, reset_task);
+	struct tg3 *tp = container_of(work, struct tg3, reset_task.work);
 	int err;
 
-	rtnl_lock();
+	/* Close and suspend can cancel this work while holding RTNL. */
+	if (!rtnl_trylock()) {
+		tg3_reset_task_retry(tp);
+		return;
+	}
 	tg3_full_lock(tp, 0);
 
-	if (tp->pcierr_recovery || !netif_running(tp->dev) ||
+	if (!tp->reset_enabled || tp->pcierr_recovery ||
+	    !netif_running(tp->dev) ||
 	    tp->pdev->error_state != pci_channel_io_normal) {
 		tg3_flag_clear(tp, RESET_TASK_PENDING);
 		tg3_full_unlock(tp);
@@ -11310,10 +11363,6 @@ static void tg3_reset_task(struct work_struct *work)
 		tg3_full_unlock(tp);
 		tp->irq_sync = 0;
 		tg3_napi_enable(tp);
-		/* Clear this flag so that tg3_reset_task_cancel() will not
-		 * call cancel_work_sync() and wait forever.
-		 */
-		tg3_flag_clear(tp, RESET_TASK_PENDING);
 		netdev_unlock(tp->dev);
 		dev_close(tp->dev);
 		goto out;
@@ -11734,6 +11783,8 @@ static int tg3_start(struct tg3 *tp, bool reset_phy, bool test_irq,
 			     val | PCIE_TRANS_CFG_1SHOT_MSI);
 		}
 	}
+
+	tg3_reset_task_enable(tp);
 
 	tg3_phy_start(tp);
 
@@ -12555,7 +12606,8 @@ static int tg3_set_ringparam(struct net_device *dev,
 	int i, irq_sync = 0, err = 0;
 	bool reset_phy = false;
 
-	if ((ering->rx_pending > tp->rx_std_ring_mask) ||
+	if (!ering->rx_pending ||
+	    (ering->rx_pending > tp->rx_std_ring_mask) ||
 	    (ering->rx_jumbo_pending > tp->rx_jmb_ring_mask) ||
 	    (ering->tx_pending > TG3_TX_RING_SIZE - 1) ||
 	    (ering->tx_pending <= MAX_SKB_FRAGS) ||
@@ -15232,6 +15284,38 @@ static struct subsys_tbl_ent *tg3_lookup_by_subsys(struct tg3 *tp)
 	return NULL;
 }
 
+static bool tg3_is_citadel(struct tg3 *tp)
+{
+	if (tp->pdev->subsystem_vendor == TG3PCI_SUBVENDOR_ID_BROADCOM) {
+		switch (tp->pdev->subsystem_device) {
+		case TG3PCI_SUBDEVICE_ID_CITADEL_BEVERLYWOOD:
+		case TG3PCI_SUBDEVICE_ID_CITADEL_BEL_AIR:
+		case TG3PCI_SUBDEVICE_ID_CHANNEL_2908:
+		case TG3PCI_SUBDEVICE_ID_CHANNEL_2909:
+		case TG3PCI_SUBDEVICE_ID_CHANNEL_2906:
+		case TG3PCI_SUBDEVICE_ID_CHANNEL_E14A:
+		case TG3PCI_SUBDEVICE_ID_CHANNEL_E34A:
+		case TG3PCI_SUBDEVICE_ID_CHANNEL_2904:
+		case TG3PCI_SUBDEVICE_ID_CHANNEL_2905:
+			return true;
+		default:
+			return false;
+		}
+	}
+
+	if (tp->pdev->subsystem_vendor == TG3PCI_SUBVENDOR_ID_DELL) {
+		switch (tp->pdev->subsystem_device) {
+		case TG3PCI_SUBDEVICE_ID_DELL_5720_L21T00:
+		case TG3PCI_SUBDEVICE_ID_DELL_5720_XE9880L:
+			return true;
+		default:
+			return false;
+		}
+	}
+
+	return false;
+}
+
 static void tg3_get_eeprom_hw_cfg(struct tg3 *tp)
 {
 	u32 val;
@@ -15242,6 +15326,11 @@ static void tg3_get_eeprom_hw_cfg(struct tg3 *tp)
 	/* Assume an onboard device and WOL capable by default.  */
 	tg3_flag_set(tp, EEPROM_WRITE_PROT);
 	tg3_flag_set(tp, WOL_CAP);
+
+	if (tg3_is_citadel(tp)) {
+		tg3_flag_set(tp, CITADEL);
+		tg3_flag_clear(tp, WOL_CAP);
+	}
 
 	if (tg3_asic_rev(tp) == ASIC_REV_5906) {
 		if (!(tr32(PCIE_TRANSACTION_CFG) & PCIE_TRANS_CFG_LOM)) {
@@ -15442,6 +15531,9 @@ static void tg3_get_eeprom_hw_cfg(struct tg3 *tp)
 			tp->phy_flags |= TG3_PHYFLG_DISABLE_1G_HD_ADV;
 	}
 done:
+	if (tg3_flag(tp, CITADEL))
+		tg3_flag_clear(tp, EEPROM_WRITE_PROT);
+
 	if (tg3_flag(tp, WOL_CAP))
 		device_set_wakeup_enable(&tp->pdev->dev,
 					 tg3_flag(tp, WOL_ENABLE));
@@ -17847,7 +17939,8 @@ static int tg3_init_one(struct pci_dev *pdev,
 #endif
 	spin_lock_init(&tp->lock);
 	spin_lock_init(&tp->indirect_lock);
-	INIT_WORK(&tp->reset_task, tg3_reset_task);
+	spin_lock_init(&tp->reset_lock);
+	INIT_DELAYED_WORK(&tp->reset_task, tg3_reset_task);
 
 	tp->regs = pci_ioremap_bar(pdev, BAR_0);
 	if (!tp->regs) {
@@ -18177,18 +18270,21 @@ static void tg3_remove_one(struct pci_dev *pdev)
 	if (dev) {
 		struct tg3 *tp = netdev_priv(dev);
 
+		rtnl_lock();
+		tg3_reset_task_stop(tp);
+		rtnl_unlock();
+
+		unregister_netdev(dev);
+
 		tg3_ptp_fini(tp);
 
 		release_firmware(tp->fw);
-
-		tg3_reset_task_cancel(tp);
 
 		if (tg3_flag(tp, USE_PHYLIB)) {
 			tg3_phy_fini(tp);
 			tg3_mdio_fini(tp);
 		}
 
-		unregister_netdev(dev);
 		if (tp->aperegs) {
 			iounmap(tp->aperegs);
 			tp->aperegs = NULL;
@@ -18262,6 +18358,8 @@ static int tg3_resume(struct device *device)
 	if (err)
 		goto out;
 
+	tg3_reset_task_enable(tp);
+
 	tg3_timer_start(tp);
 
 	tg3_netif_start(tp);
@@ -18306,9 +18404,8 @@ static void tg3_shutdown(struct pci_dev *pdev)
 	struct net_device *dev = pci_get_drvdata(pdev);
 	struct tg3 *tp = netdev_priv(dev);
 
-	tg3_reset_task_cancel(tp);
-
 	rtnl_lock();
+	tg3_reset_task_stop(tp);
 
 	netif_device_detach(dev);
 
@@ -18357,10 +18454,8 @@ static pci_ers_result_t tg3_io_error_detected(struct pci_dev *pdev,
 
 	netdev_info(netdev, "PCI I/O error detected\n");
 
-	/* Want to make sure that the reset task doesn't run */
-	tg3_reset_task_cancel(tp);
-
 	rtnl_lock();
+	tg3_reset_task_cancel(tp);
 
 	/* Could be second call or maybe we don't have netdev yet */
 	if (!netdev || tp->pcierr_recovery || !netif_running(netdev))
@@ -18482,6 +18577,8 @@ static void tg3_io_resume(struct pci_dev *pdev)
 	}
 
 	netif_device_attach(netdev);
+
+	tg3_reset_task_enable(tp);
 
 	tg3_timer_start(tp);
 

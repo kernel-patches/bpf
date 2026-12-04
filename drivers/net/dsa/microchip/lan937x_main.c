@@ -755,8 +755,8 @@ static int lan937x_mdio_register(struct ksz_device *dev)
 
 	ret = devm_of_mdiobus_register(ds->dev, bus, mdio_np);
 	if (ret)
-		dev_err(ds->dev, "unable to register MDIO bus %s\n",
-			bus->id);
+		dev_err_probe(ds->dev, ret, "unable to register MDIO bus %s\n",
+			      bus->id);
 
 put_mdio_node:
 	of_node_put(mdio_np);

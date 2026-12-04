@@ -624,8 +624,8 @@ static int gve_setup_notify_blocks(struct gve_priv *priv)
 		}
 		block->irq = priv->msix_vectors[msix_idx].vector;
 		block->irq_requested = true;
-		irq_set_affinity_and_hint(block->irq,
-					  cpumask_of(cur_cpu));
+		block->affinity_mask = cpumask_of(cur_cpu);
+		irq_set_affinity_and_hint(block->irq, block->affinity_mask);
 
 		cur_cpu = cpumask_next(cur_cpu, node_mask);
 		/* Wrap once CPUs in the node have been exhausted, or when
@@ -1804,12 +1804,6 @@ static int gve_verify_xdp_configuration(struct net_device *dev,
 		return -EOPNOTSUPP;
 	}
 
-	if (dev->features & NETIF_F_GRO_HW) {
-		NL_SET_ERR_MSG_MOD(extack,
-				   "XDP is not supported when HW-GRO is on.");
-		return -EOPNOTSUPP;
-	}
-
 	if (priv->header_split_enabled) {
 		NL_SET_ERR_MSG_MOD(extack,
 				   "XDP is not supported when header-data split is enabled.");
@@ -1852,17 +1846,27 @@ static int gve_xdp(struct net_device *dev, struct netdev_bpf *xdp)
 	struct gve_priv *priv = netdev_priv(dev);
 	int err;
 
-	err = gve_verify_xdp_configuration(dev, xdp->extack);
-	if (err)
-		return err;
 	switch (xdp->command) {
 	case XDP_SETUP_PROG:
+		/* Removing a program must not depend on the configuration
+		 * still being valid for XDP: the core does not expect an
+		 * uninstall to fail.
+		 */
+		if (xdp->prog) {
+			err = gve_verify_xdp_configuration(dev, xdp->extack);
+			if (err)
+				return err;
+		}
 		return gve_set_xdp(priv, xdp->prog, xdp->extack);
 	case XDP_SETUP_XSK_POOL:
-		if (xdp->xsk.pool)
-			return gve_xsk_pool_enable(dev, xdp->xsk.pool, xdp->xsk.queue_id);
-		else
+		if (!xdp->xsk.pool)
 			return gve_xsk_pool_disable(dev, xdp->xsk.queue_id);
+
+		err = gve_verify_xdp_configuration(dev, xdp->extack);
+		if (err)
+			return err;
+		return gve_xsk_pool_enable(dev, xdp->xsk.pool,
+					   xdp->xsk.queue_id);
 	default:
 		return -EINVAL;
 	}
@@ -1935,6 +1939,27 @@ int gve_adjust_config(struct gve_priv *priv,
 	return 0;
 }
 
+static void gve_set_xps_mapping(struct gve_priv *priv, int old_num_tx,
+				int new_num_tx)
+{
+	struct gve_notify_block *block;
+	int ntfy_idx;
+	int i;
+
+	/* Clear XPS mappings for removed queues in case the queue count was
+	 * reduced while the interface is down.
+	 */
+	for (i = new_num_tx; i < old_num_tx; i++)
+		netif_set_xps_queue(priv->dev, cpu_none_mask, i);
+
+	for (i = old_num_tx; i < new_num_tx; i++) {
+		ntfy_idx = gve_tx_idx_to_ntfy(priv, i);
+		block = &priv->ntfy_blocks[ntfy_idx];
+
+		netif_set_xps_queue(priv->dev, block->affinity_mask, i);
+	}
+}
+
 int gve_adjust_queues(struct gve_priv *priv,
 		      struct gve_rx_queue_config new_rx_config,
 		      struct gve_tx_queue_config new_tx_config,
@@ -1942,6 +1967,7 @@ int gve_adjust_queues(struct gve_priv *priv,
 {
 	struct gve_tx_alloc_rings_cfg tx_alloc_cfg = {0};
 	struct gve_rx_alloc_rings_cfg rx_alloc_cfg = {0};
+	u16 old_num_tx = priv->tx_cfg.num_queues;
 	int err;
 
 	gve_get_curr_alloc_cfgs(priv, &tx_alloc_cfg, &rx_alloc_cfg);
@@ -1954,7 +1980,10 @@ int gve_adjust_queues(struct gve_priv *priv,
 
 	if (netif_running(priv->dev)) {
 		err = gve_adjust_config(priv, &tx_alloc_cfg, &rx_alloc_cfg);
-		return err;
+		if (err)
+			return err;
+
+		goto config_xps;
 	}
 	/* Set the config for the next up. */
 	if (reset_rss) {
@@ -1965,6 +1994,11 @@ int gve_adjust_queues(struct gve_priv *priv,
 	priv->tx_cfg = new_tx_config;
 	priv->rx_cfg = new_rx_config;
 
+config_xps:
+	/* Update default XPS mappings for added or removed TX queues
+	 * while preserving custom XPS mappings of existing TX queues.
+	 */
+	gve_set_xps_mapping(priv, old_num_tx, priv->tx_cfg.num_queues);
 	return 0;
 }
 
@@ -2218,12 +2252,6 @@ static int gve_set_features(struct net_device *netdev,
 	if ((netdev->features & NETIF_F_GRO_HW) !=
 	    (features & NETIF_F_GRO_HW)) {
 		netdev->features ^= NETIF_F_GRO_HW;
-		if (priv->xdp_prog && (netdev->features & NETIF_F_GRO_HW)) {
-			netdev_warn(netdev,
-				    "HW-GRO is not supported when XDP is on.");
-			err = -EOPNOTSUPP;
-			goto revert_features;
-		}
 		if (netif_running(netdev)) {
 			err = gve_adjust_config(priv, &tx_alloc_cfg, &rx_alloc_cfg);
 			if (err)
@@ -3085,15 +3113,19 @@ static int gve_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	if (!gve_is_gqi(priv) && !gve_is_qpl(priv))
 		dev->netmem_tx = NETMEM_TX_DMA;
 
+	gve_set_xps_mapping(priv, 0, priv->tx_cfg.num_queues);
 	err = register_netdev(dev);
 	if (err)
-		goto abort_teardown_device;
+		goto abort_clear_xps;
 
 	dev_info(&pdev->dev, "GVE version %s\n", gve_version_str);
 	dev_info(&pdev->dev, "GVE queue format %d\n", (int)priv->queue_format);
 	gve_clear_probe_in_progress(priv);
 	queue_work(priv->gve_wq, &priv->service_task);
 	return 0;
+
+abort_clear_xps:
+	gve_set_xps_mapping(priv, priv->tx_cfg.num_queues, 0);
 
 abort_teardown_device:
 	disable_work_sync(&priv->service_task);

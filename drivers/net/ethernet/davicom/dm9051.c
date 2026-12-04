@@ -1124,7 +1124,7 @@ static int dm9051_mdio_register(struct board_info *db)
 
 	ret = devm_mdiobus_register(&spi->dev, db->mdiobus);
 	if (ret)
-		dev_err(&spi->dev, "Could not register MDIO bus\n");
+		dev_err_probe(&spi->dev, ret, "Could not register MDIO bus\n");
 
 	return ret;
 }

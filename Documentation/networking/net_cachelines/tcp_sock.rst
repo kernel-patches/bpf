@@ -59,6 +59,7 @@ u8:2                          fastopen_client_fail
 u8:4                          nonagle                 read_write                              tcp_skb_entail,tcp_push_pending_frames
 u8:1                          thin_lto
 u8:1                          recvmsg_inq                                 read_mostly         tcp_recvmsg
+u8:1                          bytes_acked_syn                             read_mostly         tcp_ack
 u8:1                          repair                  read_mostly                             tcp_write_xmit
 u8:1                          frto
 u8                            repair_queue
@@ -157,10 +158,15 @@ u32                           bpf_tcp_ops_flags       read_mostly         read_m
 u8                            bpf_sock_ops_cb_flags
 u8:1                          bpf_chg_cc_inprogress
 u16                           timeout_rehash
+u8                            plb_consec_cong_rounds
+u8                            plb_loss_recoveries
+u8                            plb_stale_hops
+u32                           plb_pause_until
 u32                           rcv_ooopack
 u32                           rcv_rtt_last_tsecr
 struct                        rcv_rtt_est                                 read_write          tcp_rcv_space_adjust,tcp_rcv_established
 struct                        rcvq_space                                  read_write          tcp_rcv_space_adjust
+u64                           plb_max_rate                                read_write          tcp_rate_gen
 struct                        mtu_probe
 u32                           plb_rehash
 u32                           mtu_info

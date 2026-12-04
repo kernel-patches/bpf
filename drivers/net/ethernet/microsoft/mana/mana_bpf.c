@@ -10,6 +10,54 @@
 
 #include <net/mana/mana.h>
 
+static enum xdp_rss_hash_type mana_xdp_rss_type(u16 hash_type)
+{
+	if (hash_type & NDIS_HASH_TCP_IPV4)
+		return XDP_RSS_TYPE_L4_IPV4_TCP;
+	if (hash_type & NDIS_HASH_UDP_IPV4)
+		return XDP_RSS_TYPE_L4_IPV4_UDP;
+	if (hash_type & NDIS_HASH_TCP_IPV6_EX)
+		return XDP_RSS_TYPE_L4_IPV6_TCP_EX;
+	if (hash_type & NDIS_HASH_UDP_IPV6_EX)
+		return XDP_RSS_TYPE_L4_IPV6_UDP_EX;
+	if (hash_type & NDIS_HASH_TCP_IPV6)
+		return XDP_RSS_TYPE_L4_IPV6_TCP;
+	if (hash_type & NDIS_HASH_UDP_IPV6)
+		return XDP_RSS_TYPE_L4_IPV6_UDP;
+	if (hash_type & NDIS_HASH_IPV4)
+		return XDP_RSS_TYPE_L3_IPV4;
+	if (hash_type & NDIS_HASH_IPV6)
+		return XDP_RSS_TYPE_L3_IPV6;
+	if (hash_type & NDIS_HASH_IPV6_EX)
+		return XDP_RSS_TYPE_L3_IPV6_EX;
+
+	return XDP_RSS_TYPE_NONE;
+}
+
+static int mana_xdp_rx_hash(const struct xdp_md *ctx, u32 *hash,
+			    enum xdp_rss_hash_type *rss_type)
+{
+	const struct mana_xdp_buff *mxdp = (const void *)ctx;
+	enum xdp_rss_hash_type hash_type;
+
+	if (!(mxdp->xdp.rxq->dev->features & NETIF_F_RXHASH) ||
+	    !mxdp->cqe->rx_hashtype)
+		return -ENODATA;
+
+	hash_type = mana_xdp_rss_type(mxdp->cqe->rx_hashtype);
+	if (hash_type == XDP_RSS_TYPE_NONE)
+		return -ENODATA;
+
+	*hash = mxdp->pkt_hash;
+	*rss_type = hash_type;
+
+	return 0;
+}
+
+const struct xdp_metadata_ops mana_xdp_metadata_ops = {
+	.xmo_rx_hash		= mana_xdp_rx_hash,
+};
+
 void mana_xdp_tx(struct sk_buff *skb, struct net_device *ndev)
 {
 	u16 txq_idx = skb_get_queue_mapping(skb);

@@ -30,6 +30,12 @@ properties:
   reset-gpios:
     maxItems: 1
 
+  vdd-supply:
+    description: Regulator that provides 3.3V VDD power supply.
+
+  vpwr-supply:
+    description: Regulator that provides 54V VPWR power supply.
+
   channels:
     description: |
       Defines the 8 physical delivery channels on the controller that can

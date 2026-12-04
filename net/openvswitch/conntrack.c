@@ -1432,7 +1432,7 @@ int ovs_ct_copy_action(struct net *net, const struct nlattr *attr,
 				  "Failed to associated timeout policy '%s'",
 				  ct_info.timeout);
 		else
-			ct_info.nf_ct_timeout = rcu_dereference(
+			ct_info.nf_ct_timeout = rcu_access_pointer(
 				nf_ct_timeout_find(ct_info.ct)->timeout);
 
 	}

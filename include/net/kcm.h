@@ -49,6 +49,9 @@ struct kcm_tx_msg {
 	unsigned int sent;
 	unsigned int frag_offset;
 	unsigned int msg_flags;
+	unsigned int sndbuf;
+	/* Payload, skb metadata and conservative page backing charge. */
+	int wmem_charge;
 	bool started_tx;
 	struct sk_buff *frag_skb;
 	struct sk_buff *last_skb;

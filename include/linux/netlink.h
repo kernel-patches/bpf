@@ -48,6 +48,9 @@ struct netlink_kernel_cfg {
 	unsigned int	groups;
 	unsigned int	flags;
 	void		(*input)(struct sk_buff *skb);
+	/* -ENOENT means no one owns the group: bind() skips it and joins the
+	 * others, setsockopt() returns the error.
+	 */
 	int		(*bind)(struct net *net, int group);
 	void		(*unbind)(struct net *net, int group);
 	void            (*release) (struct sock *sk, unsigned long *groups);
@@ -138,6 +141,13 @@ struct netlink_ext_ack {
 #define NL_SET_ERR_MSG_WEAK_MOD(extack, msg) do {	\
 	if ((extack) && !(extack)->_msg)		\
 		NL_SET_ERR_MSG_MOD((extack), msg);	\
+} while (0)
+
+#define NL_SET_ERR_MSG_FMT_WEAK(extack, fmt, args...) do {	\
+	struct netlink_ext_ack *__extack_weak = (extack);	\
+								\
+	if (__extack_weak && !__extack_weak->_msg)		\
+		NL_SET_ERR_MSG_FMT(__extack_weak, fmt, ##args);	\
 } while (0)
 
 #define NL_SET_BAD_ATTR_POLICY(extack, attr, pol) do {	\
