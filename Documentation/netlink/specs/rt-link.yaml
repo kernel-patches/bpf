@@ -806,6 +806,7 @@ definitions:
       - cfm-config
       - cfm-status
       - mst
+      - name-only
   -
     name: netkit-policy
     type: enum
