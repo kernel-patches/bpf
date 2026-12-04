@@ -119,11 +119,15 @@ bool netif_rxq_has_mp(struct net_device *dev, unsigned int rxq_idx);
 bool netif_rxq_is_leased(struct net_device *dev, unsigned int rxq_idx);
 bool netif_is_queue_leasee(const struct net_device *dev);
 
+struct device *__netdev_queue_get_dma_dev(struct net_device *dev,
+					  unsigned int idx);
+int __netif_mp_open_rxq(struct net_device *dev, unsigned int rxq_idx,
+			const struct pp_memory_provider_params *p,
+			struct netlink_ext_ack *extack);
+int __netif_mp_close_rxq(struct net_device *dev, unsigned int rxq_idx,
+			 const struct pp_memory_provider_params *old_p);
 void __netif_mp_uninstall_rxq(struct netdev_rx_queue *rxq,
 			      const struct pp_memory_provider_params *p);
-
-void netif_rxq_cleanup_unlease(struct netdev_rx_queue *phys_rxq,
-			       struct netdev_rx_queue *virt_rxq);
 
 /* netdev management, shared between various uAPI entry points */
 struct netdev_name_node {

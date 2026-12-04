@@ -1003,6 +1003,91 @@ static int netdev_nl_read_rxq_bitmap(struct genl_info *info,
 	return 0;
 }
 
+static int netdev_nl_resolve_rx_phys(struct net_device *netdev,
+				     unsigned long *rxq_bitmap,
+				     struct net_device **phys_dev_out,
+				     unsigned long **phys_bitmap_out,
+				     struct netlink_ext_ack *extack)
+{
+	struct net_device *phys_dev = NULL;
+	unsigned long *phys_bitmap;
+	u32 rxq_idx;
+	int err;
+
+	if (!netif_is_queue_leasee(netdev)) {
+		for_each_set_bit(rxq_idx, rxq_bitmap,
+				 netdev->real_num_rx_queues) {
+			if (netif_rxq_is_leased(netdev, rxq_idx)) {
+				NL_SET_ERR_MSG(extack,
+					       "rx queue leased to a virtual netdev");
+				return -EOPNOTSUPP;
+			}
+		}
+		*phys_dev_out = netdev;
+		*phys_bitmap_out = rxq_bitmap;
+		return 0;
+	}
+
+	for_each_set_bit(rxq_idx, rxq_bitmap, netdev->real_num_rx_queues) {
+		struct netdev_rx_queue *rxq = __netif_get_rx_queue(netdev,
+								   rxq_idx);
+
+		if (!rxq->lease || !rxq->lease->dev->dev.parent) {
+			NL_SET_ERR_MSG(extack,
+				       "rx queue belongs to a virtual netdev");
+			return -EOPNOTSUPP;
+		}
+		if (phys_dev && rxq->lease->dev != phys_dev) {
+			NL_SET_ERR_MSG(extack,
+				       "Cannot bind queues from different physical devices");
+			return -EOPNOTSUPP;
+		}
+		phys_dev = rxq->lease->dev;
+	}
+
+	if (!phys_dev)
+		return -EINVAL;
+
+	if (!netdev_lock_if_alive(phys_dev)) {
+		NL_SET_ERR_MSG(extack, "Device is being unregistered");
+		return -ENODEV;
+	}
+
+	if (!netif_device_present(phys_dev)) {
+		err = -ENODEV;
+		goto err_unlock_phys;
+	}
+
+	phys_bitmap = bitmap_zalloc(phys_dev->real_num_rx_queues, GFP_KERNEL);
+	if (!phys_bitmap) {
+		err = -ENOMEM;
+		goto err_unlock_phys;
+	}
+
+	for_each_set_bit(rxq_idx, rxq_bitmap, netdev->real_num_rx_queues) {
+		struct netdev_rx_queue *phys_rxq =
+			__netif_get_rx_queue(netdev, rxq_idx)->lease;
+		unsigned int phys_rxq_idx = get_netdev_rx_queue_index(phys_rxq);
+
+		if (WARN_ON_ONCE(phys_rxq_idx >=
+				 phys_dev->real_num_rx_queues)) {
+			err = -ERANGE;
+			goto err_free_bitmap;
+		}
+		bitmap_set(phys_bitmap, phys_rxq_idx, 1);
+	}
+
+	*phys_dev_out = phys_dev;
+	*phys_bitmap_out = phys_bitmap;
+	return 0;
+
+err_free_bitmap:
+	bitmap_free(phys_bitmap);
+err_unlock_phys:
+	netdev_unlock(phys_dev);
+	return err;
+}
+
 static struct device *
 netdev_nl_get_dma_dev(struct net_device *netdev, unsigned long *rxq_bitmap,
 		      struct netlink_ext_ack *extack)
@@ -1013,8 +1098,11 @@ netdev_nl_get_dma_dev(struct net_device *netdev, unsigned long *rxq_bitmap,
 	for_each_set_bit(rxq_idx, rxq_bitmap, netdev->real_num_rx_queues) {
 		struct device *rxq_dma_dev;
 
-		rxq_dma_dev = netdev_queue_get_dma_dev(netdev, rxq_idx,
-						       NETDEV_QUEUE_TYPE_RX);
+		rxq_dma_dev = __netdev_queue_get_dma_dev(netdev, rxq_idx);
+		if (!rxq_dma_dev) {
+			NL_SET_ERR_MSG(extack, "Device doesn't support DMA");
+			return ERR_PTR(-EOPNOTSUPP);
+		}
 		if (dma_dev && rxq_dma_dev != dma_dev) {
 			NL_SET_ERR_MSG_FMT(extack, "DMA device mismatch between queue %u and %u (multi-PF device?)",
 					   rxq_idx, prev_rxq_idx);
@@ -1031,11 +1119,11 @@ netdev_nl_get_dma_dev(struct net_device *netdev, unsigned long *rxq_bitmap,
 int netdev_nl_bind_rx_doit(struct sk_buff *skb, struct genl_info *info)
 {
 	struct net_devmem_dmabuf_binding *binding;
+	unsigned long *rxq_bitmap, *phys_bitmap;
 	unsigned int niov_shift = PAGE_SHIFT;
+	struct net_device *netdev, *phys_dev;
 	u32 ifindex, dmabuf_fd, rxq_idx;
 	struct netdev_nl_sock *priv;
-	struct net_device *netdev;
-	unsigned long *rxq_bitmap;
 	struct device *dma_dev;
 	struct sk_buff *rsp;
 	int err = 0;
@@ -1104,23 +1192,29 @@ int netdev_nl_bind_rx_doit(struct sk_buff *skb, struct genl_info *info)
 	if (err)
 		goto err_rxq_bitmap;
 
-	dma_dev = netdev_nl_get_dma_dev(netdev, rxq_bitmap, info->extack);
+	err = netdev_nl_resolve_rx_phys(netdev, rxq_bitmap, &phys_dev,
+					&phys_bitmap, info->extack);
+	if (err)
+		goto err_rxq_bitmap;
+
+	dma_dev = netdev_nl_get_dma_dev(phys_dev, phys_bitmap, info->extack);
 	if (IS_ERR(dma_dev)) {
 		err = PTR_ERR(dma_dev);
-		goto err_rxq_bitmap;
+		goto err_unlock_phys;
 	}
 
-	binding = net_devmem_bind_dmabuf(netdev, NULL, dma_dev, DMA_FROM_DEVICE,
-					 dmabuf_fd, niov_shift, priv,
-					 NETLINK_CB(skb).sk, info->extack);
+	binding = net_devmem_bind_dmabuf(phys_dev, NULL, dma_dev,
+					 DMA_FROM_DEVICE, dmabuf_fd, niov_shift,
+					 priv, NETLINK_CB(skb).sk,
+					 info->extack);
 	if (IS_ERR(binding)) {
 		err = PTR_ERR(binding);
-		goto err_rxq_bitmap;
+		goto err_unlock_phys;
 	}
 
-	for_each_set_bit(rxq_idx, rxq_bitmap, netdev->real_num_rx_queues) {
-		err = net_devmem_bind_dmabuf_to_queue(netdev, rxq_idx, binding,
-						      info->extack);
+	for_each_set_bit(rxq_idx, phys_bitmap, phys_dev->real_num_rx_queues) {
+		err = net_devmem_bind_dmabuf_to_queue(phys_dev, rxq_idx,
+						      binding, info->extack);
 		if (err)
 			goto err_unbind;
 	}
@@ -1132,6 +1226,11 @@ int netdev_nl_bind_rx_doit(struct sk_buff *skb, struct genl_info *info)
 
 	err = genlmsg_reply(rsp, info);
 
+	if (phys_dev != netdev) {
+		bitmap_free(phys_bitmap);
+		netdev_unlock(phys_dev);
+	}
+
 	bitmap_free(rxq_bitmap);
 
 	netdev_unlock(netdev);
@@ -1142,6 +1241,11 @@ int netdev_nl_bind_rx_doit(struct sk_buff *skb, struct genl_info *info)
 
 err_unbind:
 	net_devmem_unbind_dmabuf(binding);
+err_unlock_phys:
+	if (phys_dev != netdev) {
+		bitmap_free(phys_bitmap);
+		netdev_unlock(phys_dev);
+	}
 err_rxq_bitmap:
 	bitmap_free(rxq_bitmap);
 err_unlock:

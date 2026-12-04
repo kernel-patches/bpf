@@ -6,8 +6,8 @@
 
 #include "dev.h"
 
-static struct device *
-__netdev_queue_get_dma_dev(struct net_device *dev, unsigned int idx)
+struct device *__netdev_queue_get_dma_dev(struct net_device *dev,
+					  unsigned int idx)
 {
 	const struct netdev_queue_mgmt_ops *queue_ops = dev->queue_mgmt_ops;
 	struct device *dma_dev;

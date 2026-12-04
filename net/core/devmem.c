@@ -219,21 +219,24 @@ void net_devmem_unbind_dmabuf(struct net_devmem_dmabuf_binding *binding)
 	if (binding->list.next)
 		list_del(&binding->list);
 
-	xa_for_each(&binding->bound_rxqs, xa_idx, rxq) {
-		const struct pp_memory_provider_params mp_params = {
-			.mp_priv	= binding,
-			.mp_ops		= &dmabuf_devmem_ops,
-		};
+	if (READ_ONCE(binding->dev)) {
+		xa_for_each(&binding->bound_rxqs, xa_idx, rxq) {
+			const struct pp_memory_provider_params mp_params = {
+				.mp_priv	= binding,
+				.mp_ops		= &dmabuf_devmem_ops,
+			};
 
-		rxq_idx = get_netdev_rx_queue_index(rxq);
+			rxq_idx = get_netdev_rx_queue_index(rxq);
 
-		if (netif_mp_close_rxq(binding->dev, rxq_idx, &mp_params))
-			busy = true;
-	}
+			if (__netif_mp_close_rxq(binding->dev, rxq_idx,
+						 &mp_params))
+				busy = true;
+		}
 
-	if (binding->direction == DMA_FROM_DEVICE && binding->dev && !busy) {
-		net_devmem_dmabuf_binding_unmap(binding);
-		WRITE_ONCE(binding->dev, NULL);
+		if (binding->direction == DMA_FROM_DEVICE && !busy) {
+			net_devmem_dmabuf_binding_unmap(binding);
+			WRITE_ONCE(binding->dev, NULL);
+		}
 	}
 
 	percpu_ref_kill(&binding->ref);
@@ -296,7 +299,7 @@ int net_devmem_bind_dmabuf_to_queue(struct net_device *dev, u32 rxq_idx,
 	if (err)
 		return err;
 
-	err = netif_mp_open_rxq(dev, rxq_idx, &mp_params, extack);
+	err = __netif_mp_open_rxq(dev, rxq_idx, &mp_params, extack);
 	if (err)
 		xa_erase(&binding->bound_rxqs, xa_idx);
 
@@ -693,8 +696,7 @@ static void mp_dmabuf_devmem_uninstall(void *mp_priv,
 
 		xa_erase(&binding->bound_rxqs, xa_idx);
 		if (xa_empty(&binding->bound_rxqs)) {
-			if (!rxq->lease)
-				net_devmem_dmabuf_binding_unmap(binding);
+			net_devmem_dmabuf_binding_unmap(binding);
 			ASSERT_EXCLUSIVE_WRITER(binding->dev);
 			WRITE_ONCE(binding->dev, NULL);
 		}
