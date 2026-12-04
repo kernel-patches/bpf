@@ -2773,7 +2773,7 @@ extern void tcp_rack_reo_timeout(struct sock *sk);
 #define TCP_PLB_SCALE 8
 
 void tcp_plb_update_state(struct sock *sk, const int cong_ratio);
-void tcp_plb_check_rehash(struct sock *sk);
+void tcp_plb_check_rehash_ecn(struct sock *sk);
 void tcp_plb_update_state_upon_rto(struct sock *sk);
 
 static inline void tcp_warn_once(const struct sock *sk, bool cond, const char *str)
