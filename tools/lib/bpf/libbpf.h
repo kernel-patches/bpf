@@ -319,6 +319,9 @@ LIBBPF_API void bpf_object__close(struct bpf_object *obj);
  * If `path` is NULL `bpf_map__pin` (which is being used on each map)
  * will use the pin_path attribute of each map. In this case, maps that
  * don't have a pin_path set will be ignored.
+ *
+ * A MANUAL map that is not created yet is created first, and a DISABLED map
+ * is skipped.
  */
 LIBBPF_API int bpf_object__pin_maps(struct bpf_object *obj, const char *path);
 
@@ -1177,23 +1180,63 @@ LIBBPF_API struct bpf_map *
 bpf_object__prev_map(const struct bpf_object *obj, const struct bpf_map *map);
 
 /**
+ * The map create strategy:
+ *
+ * - BPF_MAP_CREATE_STRATEGY_DISABLED: the map is never created. The verifier
+ *   rejects any program accessing a disabled map.
+ * - BPF_MAP_CREATE_STRATEGY_AUTO: the map is created when the bpf_object is
+ *   prepared.
+ * - BPF_MAP_CREATE_STRATEGY_MANUAL: the map is created when a program that
+ *   references it is loaded manually, with **bpf_program__load()**, or on
+ *   demand with **bpf_map__create()**. If an AUTO program references it, or it
+ *   is a static slot target of an AUTO map-in-map, libbpf promotes it to AUTO
+ *   and creates it when the bpf_object is prepared.
+ *
+ * A map can't be MANUAL if it is an internal map (.data, .bss, .rodata,
+ * .kconfig), an arena map, a struct_ops map, or a map with static slots.
+ *
+ * A failed creation of a map is final: libbpf never creates a map again.
+ */
+enum bpf_map_create_strategy {
+	BPF_MAP_CREATE_STRATEGY_DISABLED = 0,
+	BPF_MAP_CREATE_STRATEGY_AUTO,
+	BPF_MAP_CREATE_STRATEGY_MANUAL,
+};
+
+/**
+ * @brief **bpf_map__set_create_strategy()** sets when libbpf creates the map.
+ * @param map the BPF map instance
+ * @param strategy the new create strategy
+ * @return 0 on success; -EBUSY if BPF object was already prepared or loaded,
+ * or if the map already exists, including a map that reuses an existing one
+ * (see bpf_map__reuse_fd()), so set the create strategy first; -EINVAL if the
+ * strategy is not a valid one, or if it is MANUAL and the map can't be MANUAL
+ * (see **enum bpf_map_create_strategy**)
+ */
+LIBBPF_API int bpf_map__set_create_strategy(struct bpf_map *map,
+					    enum bpf_map_create_strategy strategy);
+LIBBPF_API enum bpf_map_create_strategy bpf_map__create_strategy(const struct bpf_map *map);
+
+/**
  * @brief **bpf_map__set_autocreate()** sets whether libbpf has to auto-create
  * BPF map during BPF object load phase.
  * @param map the BPF map instance
  * @param autocreate whether to create BPF map during BPF object load
  * @return 0 on success; -EBUSY if BPF object was already loaded
  *
- * **bpf_map__set_autocreate()** allows to opt-out from libbpf auto-creating
- * BPF map. By default, libbpf will attempt to create every single BPF map
- * defined in BPF object file using BPF_MAP_CREATE command of bpf() syscall
- * and fill in map FD in BPF instructions.
- *
+ * **bpf_map__set_autocreate(map, true)** is
+ * **bpf_map__set_create_strategy(map, BPF_MAP_CREATE_STRATEGY_AUTO)** and
+ * **bpf_map__set_autocreate(map, false)** is
+ * **bpf_map__set_create_strategy(map, BPF_MAP_CREATE_STRATEGY_DISABLED)**.
  * This API allows to opt-out of this process for specific map instance. This
  * can be useful if host kernel doesn't support such BPF map type or used
  * combination of flags and user application wants to avoid creating such
  * a map in the first place. User is still responsible to make sure that their
  * BPF-side code that expects to use such missing BPF map is recognized by BPF
  * verifier as dead code, otherwise BPF verifier will reject such BPF program.
+ *
+ * **bpf_map__autocreate()** returns true for an AUTO map only, so it is false
+ * for a MANUAL map.
  */
 LIBBPF_API int bpf_map__set_autocreate(struct bpf_map *map, bool autocreate);
 LIBBPF_API bool bpf_map__autocreate(const struct bpf_map *map);
@@ -1219,10 +1262,31 @@ LIBBPF_API bool bpf_map__autoattach(const struct bpf_map *map);
  * @brief **bpf_map__fd()** gets the file descriptor of the passed
  * BPF map
  * @param map the BPF map instance
- * @return the file descriptor; or -EINVAL in case of an error
+ * @return the file descriptor; -1 if the map is not created (see
+ * **bpf_map__created()**); or -EINVAL in case of an error
  */
 LIBBPF_API int bpf_map__fd(const struct bpf_map *map);
 LIBBPF_API int bpf_map__reuse_fd(struct bpf_map *map, int fd);
+/**
+ * @brief **bpf_map__create()** creates a single map.
+ * @param map the BPF map instance
+ * @return 0, on success or if the map is already created; negative error,
+ * otherwise
+ *
+ * The BPF object of the map must be prepared (see bpf_object__prepare()) or
+ * loaded, and the map must not be disabled (see
+ * bpf_map__set_create_strategy()); otherwise -EINVAL is returned. A failed
+ * creation is final: the map is left unusable and any further call for it
+ * returns -EBADF.
+ */
+LIBBPF_API int bpf_map__create(struct bpf_map *map);
+/**
+ * @brief **bpf_map__created()** tells whether the passed BPF map exists.
+ * @param map the BPF map instance
+ * @return true, if the map is created by libbpf or reuses an existing map
+ * (see bpf_map__reuse_fd()); false, otherwise
+ */
+LIBBPF_API bool bpf_map__created(const struct bpf_map *map);
 /* get map name */
 LIBBPF_API const char *bpf_map__name(const struct bpf_map *map);
 /* get/set map type */
@@ -2160,6 +2224,10 @@ LIBBPF_API int libbpf_unregister_prog_handler(int handler_id);
  *
  * The returned FD is owned by the caller and must be closed with close().
  *
+ * MANUAL maps that @prog references and that are not created yet are created
+ * first. They belong to the BPF object, not to the returned FD, and stay
+ * created even if loading @prog fails.
+ *
  * @param prog BPF program from a prepared object
  * @param opts Optional load options; non-zero fields override defaults
  * @return program FD (>= 0) on success; negative error code on failure
@@ -2207,6 +2275,9 @@ LIBBPF_API enum bpf_prog_load_strategy bpf_program__load_strategy(const struct b
 /**
  * @brief **bpf_program__load()** loads a MANUAL BPF program. The enclosing
  * bpf_object must already be prepared.
+ *
+ * MANUAL maps that @prog references and that are not created yet are created
+ * first. They stay created even if loading @prog fails.
  *
  * @param prog BPF program to load; non MANUAL programs, already loaded
  * programs and subprograms are rejected.

@@ -616,7 +616,8 @@ struct bpf_map {
 	char *pin_path;
 	bool pinned;
 	bool reused;
-	bool autocreate;
+	bool created;
+	enum bpf_map_create_strategy create_strategy;
 	bool autoattach;
 	__u64 map_extra;
 	struct bpf_program *excl_prog;
@@ -1206,8 +1207,8 @@ static bool is_valid_st_ops_program(struct bpf_object *obj,
 }
 
 /* For each struct_ops program P, referenced from some struct_ops map M,
- * enable P.autoload if there are Ms for which M.autocreate is true,
- * disable P.autoload if for all Ms M.autocreate is false.
+ * enable P.autoload if there are Ms for which M is created at load (AUTO),
+ * disable P.autoload if for all Ms M is not created at load.
  * Don't change P.autoload for programs that are not referenced from any maps.
  */
 static int bpf_object_adjust_struct_ops_autoload(struct bpf_object *obj)
@@ -1247,7 +1248,7 @@ static int bpf_object_adjust_struct_ops_autoload(struct bpf_object *obj)
 					continue;
 
 				use_cnt++;
-				if (map->autocreate)
+				if (map->create_strategy == BPF_MAP_CREATE_STRATEGY_AUTO)
 					should_load = true;
 			}
 		}
@@ -1533,7 +1534,7 @@ static int bpf_object__init_kern_struct_ops_maps(struct bpf_object *obj)
 		if (!bpf_map__is_struct_ops(map))
 			continue;
 
-		if (!map->autocreate)
+		if (map->create_strategy != BPF_MAP_CREATE_STRATEGY_AUTO)
 			continue;
 
 		if (obj->gen_loader)
@@ -1616,7 +1617,7 @@ static int init_struct_ops_maps(struct bpf_object *obj, const char *sec_name,
 		map->btf_value_type_id = type_id;
 
 		if (optional)
-			map->autocreate = false;
+			map->create_strategy = BPF_MAP_CREATE_STRATEGY_DISABLED;
 
 		map->def.type = BPF_MAP_TYPE_STRUCT_OPS;
 		map->def.key_size = sizeof(int);
@@ -1980,7 +1981,7 @@ static struct bpf_map *bpf_object__add_map(struct bpf_object *obj)
 	if (map->fd < 0)
 		return ERR_PTR(map->fd);
 	map->inner_map_fd = -1;
-	map->autocreate = true;
+	map->create_strategy = BPF_MAP_CREATE_STRATEGY_AUTO;
 
 	return map;
 }
@@ -5210,22 +5211,57 @@ static int bpf_get_map_info_from_fdinfo(int fd, struct bpf_map_info *info)
 	return 0;
 }
 
-static bool map_is_created(const struct bpf_map *map)
+bool bpf_map__created(const struct bpf_map *map)
 {
-	return map->obj->state >= OBJ_PREPARED || map->reused;
+	return map->created || map->reused;
 }
 
 bool bpf_map__autocreate(const struct bpf_map *map)
 {
-	return map->autocreate;
+	return map->create_strategy == BPF_MAP_CREATE_STRATEGY_AUTO;
 }
 
 int bpf_map__set_autocreate(struct bpf_map *map, bool autocreate)
 {
-	if (map_is_created(map))
+	return bpf_map__set_create_strategy(map, autocreate ? BPF_MAP_CREATE_STRATEGY_AUTO :
+							      BPF_MAP_CREATE_STRATEGY_DISABLED);
+}
+
+enum bpf_map_create_strategy bpf_map__create_strategy(const struct bpf_map *map)
+{
+	return map->create_strategy;
+}
+
+/*
+ * These maps are created at load. The skeleton is handed map->mmaped of an
+ * internal map and of the arena when the object is loaded, and creating the
+ * map replaces that memory. A struct_ops map decides the load strategy of its
+ * programs. Static slots are populated when the map is created.
+ */
+static bool map_can_be_manual(const struct bpf_map *map, enum bpf_map_type type)
+{
+	return !bpf_map__is_internal(map) && type != BPF_MAP_TYPE_ARENA &&
+	       type != BPF_MAP_TYPE_STRUCT_OPS && !map->init_slots_sz;
+}
+
+int bpf_map__set_create_strategy(struct bpf_map *map, enum bpf_map_create_strategy strategy)
+{
+	if (map->obj->state >= OBJ_PREPARED || bpf_map__created(map))
 		return libbpf_err(-EBUSY);
 
-	map->autocreate = autocreate;
+	switch (strategy) {
+	case BPF_MAP_CREATE_STRATEGY_DISABLED:
+	case BPF_MAP_CREATE_STRATEGY_AUTO:
+		break;
+	case BPF_MAP_CREATE_STRATEGY_MANUAL:
+		if (!map_can_be_manual(map, map->def.type))
+			return libbpf_err(-EINVAL);
+		break;
+	default:
+		return libbpf_err(-EINVAL);
+	}
+
+	map->create_strategy = strategy;
 	return 0;
 }
 
@@ -5316,7 +5352,7 @@ struct bpf_map *bpf_map__inner_map(struct bpf_map *map)
 
 int bpf_map__set_max_entries(struct bpf_map *map, __u32 max_entries)
 {
-	if (map_is_created(map))
+	if (bpf_map__created(map))
 		return libbpf_err(-EBUSY);
 
 	map->def.max_entries = max_entries;
@@ -5750,6 +5786,12 @@ static int init_map_in_map_slots(struct bpf_object *obj, struct bpf_map *map)
 			continue;
 
 		targ_map = map->init_slots[i];
+		/* The fd of a map that is not created is not a BPF map */
+		if (!bpf_map__created(targ_map)) {
+			pr_warn("map '%s': slot [%u] map '%s' is not created\n",
+				map->name, i, targ_map->name);
+			return -EINVAL;
+		}
 		fd = targ_map->fd;
 
 		if (obj->gen_loader) {
@@ -5772,6 +5814,30 @@ static int init_map_in_map_slots(struct bpf_object *obj, struct bpf_map *map)
 	zfree(&map->init_slots);
 	map->init_slots_sz = 0;
 
+	return 0;
+}
+
+/*
+ * Slots are populated once all the maps are created, since the map in a slot
+ * can come after its map-in-map in the object
+ */
+static int bpf_object_init_map_in_map_slots(struct bpf_object *obj)
+{
+	struct bpf_map *map;
+	int i, err;
+
+	for (i = 0; i < obj->nr_maps; i++) {
+		map = &obj->maps[i];
+
+		/* A reused map keeps the slots it has */
+		if (!map->init_slots_sz || map->def.type == BPF_MAP_TYPE_PROG_ARRAY ||
+		    !map->created || map->reused)
+			continue;
+
+		err = init_map_in_map_slots(obj, map);
+		if (err < 0)
+			return err;
+	}
 	return 0;
 }
 
@@ -5858,13 +5924,171 @@ static int map_set_def_max_entries(struct bpf_map *map)
 	return 0;
 }
 
+static int map_pin_internal(struct bpf_map *map, const char *path);
+
+static int
+map_create_internal(struct bpf_map *map)
+{
+	struct bpf_object *obj = map->obj;
+	int err;
+	bool retried;
+
+	if (map->created)
+		return 0;
+
+	/*
+	 * A failed creation closes the map's fd (see err_out below), after
+	 * which the map cannot be created anymore.
+	 */
+	if (map->fd < 0)
+		return libbpf_err(-EBADF);
+
+	err = map_set_def_max_entries(map);
+	if (err)
+		goto err_out;
+
+	retried = false;
+retry:
+	if (map->pin_path) {
+		err = bpf_object__reuse_map(map);
+		if (err) {
+			pr_warn("map '%s': error reusing pinned map\n",
+				map->name);
+			goto err_out;
+		}
+		if (retried && map->fd < 0) {
+			pr_warn("map '%s': cannot find pinned map\n",
+				map->name);
+			err = -ENOENT;
+			goto err_out;
+		}
+	}
+
+	if (map->reused) {
+		pr_debug("map '%s': skipping creation (preset fd=%d)\n",
+			 map->name, map->fd);
+	} else {
+		err = bpf_object__create_map(obj, map, false);
+		if (err)
+			goto err_out;
+
+		pr_debug("map '%s': created successfully, fd=%d\n",
+			 map->name, map->fd);
+
+		if (bpf_map__is_internal(map)) {
+			err = bpf_object__populate_internal_map(obj, map);
+			if (err < 0)
+				goto err_out;
+		} else if (map->def.type == BPF_MAP_TYPE_ARENA) {
+			map->mmaped = mmap((void *)(long)map->map_extra,
+					   bpf_map_mmap_sz(map), PROT_READ | PROT_WRITE,
+					   map->map_extra ? MAP_SHARED | MAP_FIXED : MAP_SHARED,
+					   map->fd, 0);
+			if (map->mmaped == MAP_FAILED) {
+				err = -errno;
+				map->mmaped = NULL;
+				pr_warn("map '%s': failed to mmap arena: %s\n",
+					map->name, errstr(err));
+				goto err_out;
+			}
+			if (obj->arena_data) {
+				memcpy(map->mmaped + obj->arena_data_off, obj->arena_data,
+				       obj->arena_data_sz);
+				zfree(&obj->arena_data);
+				relocate_arena_ptrs(obj, map);
+			}
+		}
+	}
+
+	if (map->pin_path && !map->pinned) {
+		err = map_pin_internal(map, NULL);
+		if (err) {
+			if (!retried && err == -EEXIST) {
+				retried = true;
+				goto retry;
+			}
+			pr_warn("map '%s': failed to auto-pin at '%s': %s\n",
+				map->name, map->pin_path, errstr(err));
+			goto err_out;
+		}
+	}
+
+	map->created = true;
+
+	return 0;
+
+err_out:
+	zclose(map->fd);
+	return libbpf_err(err);
+}
+
+int bpf_map__create(struct bpf_map *map)
+{
+	if (!map || !map->obj)
+		return libbpf_err(-EINVAL);
+
+	/*
+	 * Before the object is prepared there is no loaded BTF and the maps are
+	 * not sanitized yet, so a map created now would lack both.
+	 */
+	if (map->obj->state < OBJ_PREPARED) {
+		pr_warn("map '%s': can't be created before the object is prepared\n",
+			map->name);
+		return libbpf_err(-EINVAL);
+	}
+
+	/*
+	 * A disabled map is opted out of creation altogether, at object load as
+	 * well as on demand.
+	 */
+	if (map->create_strategy == BPF_MAP_CREATE_STRATEGY_DISABLED) {
+		pr_warn("map '%s': can't be created, creation is disabled\n",
+			map->name);
+		return libbpf_err(-EINVAL);
+	}
+
+	return map_create_internal(map);
+}
+
+/*
+ * For each map-in-map M created at load that has static slots, make sure the
+ * maps its slots point to are created at load too: the slots are populated
+ * with the fds of the target maps when M is created, so a target can't be
+ * left to be created later.
+ * One pass is enough: the kernel does not nest map-in-maps, so a slot target has
+ * no slots of its own.
+ */
+static int bpf_object_adjust_map_in_map_create_strategy(struct bpf_object *obj)
+{
+	struct bpf_map *map, *targ_map;
+	size_t i, j;
+
+	for (i = 0; i < obj->nr_maps; i++) {
+		map = &obj->maps[i];
+
+		if (map->create_strategy != BPF_MAP_CREATE_STRATEGY_AUTO ||
+		    !map->init_slots_sz ||
+		    !bpf_map_type__is_map_in_map(map->def.type))
+			continue;
+
+		for (j = 0; j < map->init_slots_sz; j++) {
+			targ_map = map->init_slots[j];
+
+			if (targ_map &&
+			    targ_map->create_strategy == BPF_MAP_CREATE_STRATEGY_MANUAL)
+				targ_map->create_strategy = BPF_MAP_CREATE_STRATEGY_AUTO;
+		}
+	}
+
+	return 0;
+}
+
 static int
 bpf_object__create_maps(struct bpf_object *obj)
 {
 	struct bpf_map *map;
 	unsigned int i, j;
 	int err;
-	bool retried;
 
 	for (i = 0; i < obj->nr_maps; i++) {
 		map = &obj->maps[i];
@@ -5890,88 +6114,17 @@ bpf_object__create_maps(struct bpf_object *obj)
 
 			feat_id = is_percpu ? FEAT_PERCPU_DATA : FEAT_GLOBAL_DATA;
 			if (!kernel_supports(obj, feat_id))
-				map->autocreate = false;
+				map->create_strategy = BPF_MAP_CREATE_STRATEGY_DISABLED;
 		}
 
-		if (!map->autocreate) {
+		if (map->create_strategy != BPF_MAP_CREATE_STRATEGY_AUTO) {
 			pr_debug("map '%s': skipped auto-creating...\n", map->name);
 			continue;
 		}
 
-		err = map_set_def_max_entries(map);
+		err = map_create_internal(map);
 		if (err)
 			goto err_out;
-
-		retried = false;
-retry:
-		if (map->pin_path) {
-			err = bpf_object__reuse_map(map);
-			if (err) {
-				pr_warn("map '%s': error reusing pinned map\n",
-					map->name);
-				goto err_out;
-			}
-			if (retried && map->fd < 0) {
-				pr_warn("map '%s': cannot find pinned map\n",
-					map->name);
-				err = -ENOENT;
-				goto err_out;
-			}
-		}
-
-		if (map->reused) {
-			pr_debug("map '%s': skipping creation (preset fd=%d)\n",
-				 map->name, map->fd);
-		} else {
-			err = bpf_object__create_map(obj, map, false);
-			if (err)
-				goto err_out;
-
-			pr_debug("map '%s': created successfully, fd=%d\n",
-				 map->name, map->fd);
-
-			if (bpf_map__is_internal(map)) {
-				err = bpf_object__populate_internal_map(obj, map);
-				if (err < 0)
-					goto err_out;
-			} else if (map->def.type == BPF_MAP_TYPE_ARENA) {
-				map->mmaped = mmap((void *)(long)map->map_extra,
-						   bpf_map_mmap_sz(map), PROT_READ | PROT_WRITE,
-						   map->map_extra ? MAP_SHARED | MAP_FIXED : MAP_SHARED,
-						   map->fd, 0);
-				if (map->mmaped == MAP_FAILED) {
-					err = -errno;
-					map->mmaped = NULL;
-					pr_warn("map '%s': failed to mmap arena: %s\n",
-						map->name, errstr(err));
-					return err;
-				}
-				if (obj->arena_data) {
-					memcpy(map->mmaped + obj->arena_data_off, obj->arena_data,
-						obj->arena_data_sz);
-					zfree(&obj->arena_data);
-					relocate_arena_ptrs(obj, map);
-				}
-			}
-			if (map->init_slots_sz && map->def.type != BPF_MAP_TYPE_PROG_ARRAY) {
-				err = init_map_in_map_slots(obj, map);
-				if (err < 0)
-					goto err_out;
-			}
-		}
-
-		if (map->pin_path && !map->pinned) {
-			err = bpf_map__pin(map, NULL);
-			if (err) {
-				if (!retried && err == -EEXIST) {
-					retried = true;
-					goto retry;
-				}
-				pr_warn("map '%s': failed to auto-pin at '%s': %s\n",
-					map->name, map->pin_path, errstr(err));
-				goto err_out;
-			}
-		}
 	}
 
 	return 0;
@@ -5979,8 +6132,10 @@ retry:
 err_out:
 	pr_warn("map '%s': failed to create: %s\n", map->name, errstr(err));
 	pr_perm_msg(err);
-	for (j = 0; j < i; j++)
+	for (j = 0; j < i; j++) {
 		zclose(obj->maps[j].fd);
+		obj->maps[j].created = false;
+	}
 	return err;
 }
 
@@ -6862,6 +7017,17 @@ err_free:
 	return err;
 }
 
+/*
+ * An AUTO program is loaded right after the maps are created, so the maps it
+ * references have to exist then, even if they are MANUAL.
+ */
+static void map_adjust_create_strategy(const struct bpf_program *prog, struct bpf_map *map)
+{
+	if (prog->load_strategy == BPF_PROG_LOAD_STRATEGY_AUTO &&
+	    map->create_strategy == BPF_MAP_CREATE_STRATEGY_MANUAL)
+		map->create_strategy = BPF_MAP_CREATE_STRATEGY_AUTO;
+}
+
 /* Relocate data references within program code:
  *  - map references;
  *  - global variable references;
@@ -6875,7 +7041,7 @@ bpf_object__relocate_data(struct bpf_object *obj, struct bpf_program *prog)
 	for (i = 0; i < prog->nr_reloc; i++) {
 		struct reloc_desc *relo = &prog->reloc_desc[i];
 		struct bpf_insn *insn = &prog->insns[relo->insn_idx];
-		const struct bpf_map *map;
+		struct bpf_map *map;
 		struct extern_desc *ext;
 
 		switch (relo->type) {
@@ -6884,9 +7050,10 @@ bpf_object__relocate_data(struct bpf_object *obj, struct bpf_program *prog)
 			if (obj->gen_loader) {
 				insn[0].src_reg = BPF_PSEUDO_MAP_IDX;
 				insn[0].imm = relo->map_idx;
-			} else if (map->autocreate) {
+			} else if (map->create_strategy != BPF_MAP_CREATE_STRATEGY_DISABLED) {
 				insn[0].src_reg = BPF_PSEUDO_MAP_FD;
 				insn[0].imm = map->fd;
+				map_adjust_create_strategy(prog, map);
 			} else {
 				poison_map_ldimm64(prog, i, relo->insn_idx, insn,
 						   relo->map_idx, map);
@@ -6899,7 +7066,8 @@ bpf_object__relocate_data(struct bpf_object *obj, struct bpf_program *prog)
 			if (relo->map_idx == obj->arena_map_idx)
 				insn[1].imm += obj->arena_data_off;
 
-			if (map->autocreate && map->func_ptr_cnt && prog->has_callx) {
+			if (map->create_strategy == BPF_MAP_CREATE_STRATEGY_AUTO &&
+			    map->func_ptr_cnt && prog->has_callx) {
 				int map_fd;
 
 				/* the program gets its own map with pointers to its functions */
@@ -6915,9 +7083,10 @@ bpf_object__relocate_data(struct bpf_object *obj, struct bpf_program *prog)
 			} else if (obj->gen_loader) {
 				insn[0].src_reg = BPF_PSEUDO_MAP_IDX_VALUE;
 				insn[0].imm = relo->map_idx;
-			} else if (map->autocreate) {
+			} else if (map->create_strategy != BPF_MAP_CREATE_STRATEGY_DISABLED) {
 				insn[0].src_reg = BPF_PSEUDO_MAP_VALUE;
 				insn[0].imm = map->fd;
+				map_adjust_create_strategy(prog, map);
 			} else {
 				poison_map_ldimm64(prog, i, relo->insn_idx, insn,
 						   relo->map_idx, map);
@@ -8667,8 +8836,8 @@ static int bpf_object__bind_arena(struct bpf_object *obj, struct bpf_program *pr
 	 * for an offloaded program, which the kernel does not let near an
 	 * arena.
 	 */
-	if (!map->autocreate || map->fd < 0 || (map->excl_prog && map->excl_prog != prog) ||
-	    load_attr->prog_ifindex)
+	if (map->create_strategy != BPF_MAP_CREATE_STRATEGY_AUTO || map->fd < 0 ||
+	    (map->excl_prog && map->excl_prog != prog) || load_attr->prog_ifindex)
 		return 0;
 	/*
 	 * An arena exclusive to the program itself needs a kernel that checks
@@ -9160,7 +9329,8 @@ static struct bpf_map *find_prog_st_ops_map(struct bpf_object *obj, struct bpf_p
 	int i, vlen;
 
 	bpf_object__for_each_map(map, obj) {
-		if (!bpf_map__is_struct_ops(map) || !map->autocreate)
+		if (!bpf_map__is_struct_ops(map) ||
+		    map->create_strategy != BPF_MAP_CREATE_STRATEGY_AUTO)
 			continue;
 		vlen = btf_vlen(btf__type_by_id(obj->btf, map->st_ops->type_id));
 		for (i = 0; i < vlen; i++) {
@@ -9692,6 +9862,7 @@ static int bpf_object_unload(struct bpf_object *obj)
 
 	for (i = 0; i < obj->nr_maps; i++) {
 		zclose(obj->maps[i].fd);
+		obj->maps[i].created = false;
 		if (obj->maps[i].st_ops)
 			zfree(&obj->maps[i].st_ops->kern_vdata);
 	}
@@ -10161,7 +10332,7 @@ static int bpf_object_prepare_struct_ops(struct bpf_object *obj)
 		if (!bpf_map__is_struct_ops(map))
 			continue;
 
-		if (!map->autocreate)
+		if (map->create_strategy != BPF_MAP_CREATE_STRATEGY_AUTO)
 			continue;
 
 		if (obj->gen_loader)
@@ -10234,6 +10405,7 @@ static void bpf_object_post_load_cleanup(struct bpf_object *obj, bool force)
 static int bpf_object_check_gen_loader(struct bpf_object *obj)
 {
 	struct bpf_program *prog;
+	struct bpf_map *map;
 
 	if (!obj->gen_loader)
 		return 0;
@@ -10243,12 +10415,25 @@ static int bpf_object_check_gen_loader(struct bpf_object *obj)
 	 * which skips MANUAL ones.
 	 */
 	bpf_object__for_each_program(prog, obj) {
-		if (prog->load_strategy != BPF_PROG_LOAD_STRATEGY_MANUAL)
-			continue;
-		pr_warn("prog '%s': gen_loader does not support manually-loaded programs\n",
-			prog->name);
-		return -EOPNOTSUPP;
+		if (prog->load_strategy == BPF_PROG_LOAD_STRATEGY_MANUAL) {
+			pr_warn("prog '%s': gen_loader does not support manually-loaded programs\n",
+				prog->name);
+			return -EOPNOTSUPP;
+		}
 	}
+
+	/*
+	 * gen_loader only records the maps created by bpf_object__create_maps(),
+	 * which skips MANUAL ones.
+	 */
+	bpf_object__for_each_map(map, obj) {
+		if (map->create_strategy == BPF_MAP_CREATE_STRATEGY_MANUAL) {
+			pr_warn("map '%s': gen_loader does not support manually-created maps\n",
+				map->name);
+			return -EOPNOTSUPP;
+		}
+	}
+
 	return 0;
 }
 
@@ -10271,7 +10456,9 @@ static int bpf_object_prepare(struct bpf_object *obj, const char *target_btf_pat
 	err = err ? : bpf_object_adjust_struct_ops_autoload(obj);
 	err = err ? : bpf_object__relocate(obj, obj->btf_custom_path ? : target_btf_path);
 	err = err ? : bpf_object__sanitize_and_load_btf(obj);
+	err = err ? : bpf_object_adjust_map_in_map_create_strategy(obj);
 	err = err ? : bpf_object__create_maps(obj);
+	err = err ? : bpf_object_init_map_in_map_slots(obj);
 	err = err ? : bpf_object_prepare_progs(obj);
 
 	if (err) {
@@ -10310,7 +10497,8 @@ static int bpf_object_load(struct bpf_object *obj, int extra_log_level, const ch
 		 * known yet. Any of them may call the ones that have callx.
 		 */
 		for (i = 0; i < obj->nr_maps; i++)
-			if (obj->maps[i].autocreate && obj->maps[i].func_ptr_cnt)
+			if (obj->maps[i].create_strategy == BPF_MAP_CREATE_STRATEGY_AUTO &&
+			    obj->maps[i].func_ptr_cnt)
 				nr_func_ptr_maps++;
 		for (i = 0; i < obj->nr_programs; i++)
 			if (prog_is_subprog(obj, &obj->programs[i]) &&
@@ -10466,19 +10654,9 @@ int bpf_program__unpin(struct bpf_program *prog, const char *path)
 	return 0;
 }
 
-int bpf_map__pin(struct bpf_map *map, const char *path)
+static int map_pin_internal(struct bpf_map *map, const char *path)
 {
 	int err;
-
-	if (map == NULL) {
-		pr_warn("invalid map pointer\n");
-		return libbpf_err(-EINVAL);
-	}
-
-	if (map->fd < 0) {
-		pr_warn("map '%s': can't pin BPF map without FD (was it created?)\n", map->name);
-		return libbpf_err(-EINVAL);
-	}
 
 	if (map->pin_path) {
 		if (path && strcmp(path, map->pin_path)) {
@@ -10528,6 +10706,27 @@ int bpf_map__pin(struct bpf_map *map, const char *path)
 out_err:
 	pr_warn("failed to pin map: %s\n", errstr(err));
 	return libbpf_err(err);
+}
+
+int bpf_map__pin(struct bpf_map *map, const char *path)
+{
+	if (map == NULL) {
+		pr_warn("invalid map pointer\n");
+		return libbpf_err(-EINVAL);
+	}
+
+	if (map->fd < 0) {
+		pr_warn("map '%s': can't pin BPF map without FD (was it created?)\n", map->name);
+		return libbpf_err(-EINVAL);
+	}
+
+	/* Until the map is created its fd is a placeholder, not a BPF map */
+	if (!bpf_map__created(map)) {
+		pr_warn("map '%s': can't pin BPF map that is not created\n", map->name);
+		return libbpf_err(-EINVAL);
+	}
+
+	return map_pin_internal(map, path);
 }
 
 int bpf_map__unpin(struct bpf_map *map, const char *path)
@@ -10621,7 +10820,7 @@ int bpf_object__pin_maps(struct bpf_object *obj, const char *path)
 		char *pin_path = NULL;
 		char buf[PATH_MAX];
 
-		if (!map->autocreate)
+		if (map->create_strategy == BPF_MAP_CREATE_STRATEGY_DISABLED)
 			continue;
 
 		if (path) {
@@ -10632,6 +10831,13 @@ int bpf_object__pin_maps(struct bpf_object *obj, const char *path)
 			pin_path = buf;
 		} else if (!map->pin_path) {
 			continue;
+		}
+
+		/* The caller asks for the map to be pinned, so it has to exist. */
+		if (!bpf_map__created(map)) {
+			err = bpf_map__create(map);
+			if (err)
+				goto err_unpin_maps;
 		}
 
 		err = bpf_map__pin(map, pin_path);
@@ -11208,6 +11414,40 @@ __u32 bpf_program__line_info_cnt(const struct bpf_program *prog)
 	return prog->line_info_cnt;
 }
 
+/*
+ * The instructions of a program embed the fds of the maps it references, and
+ * the fd of a MANUAL map is a placeholder until the map is created. Create the
+ * maps the program references, as recorded by relocation, before it is loaded.
+ * The relocations of a MANUAL program are kept for that, and subprogram
+ * relocations are already part of the main program's.
+ */
+static int bpf_program_create_maps(struct bpf_program *prog)
+{
+	struct bpf_object *obj = prog->obj;
+	int i, err;
+
+	for (i = 0; i < prog->nr_reloc; i++) {
+		struct reloc_desc *relo = &prog->reloc_desc[i];
+		struct bpf_map *map;
+
+		if (relo->type != RELO_LD64 && relo->type != RELO_DATA)
+			continue;
+
+		map = &obj->maps[relo->map_idx];
+		if (map->create_strategy != BPF_MAP_CREATE_STRATEGY_MANUAL)
+			continue;
+
+		err = map_create_internal(map);
+		if (err) {
+			pr_warn("prog '%s': failed to create map '%s': %s\n",
+				prog->name, map->name, errstr(err));
+			return err;
+		}
+	}
+
+	return 0;
+}
+
 int bpf_program__clone(struct bpf_program *prog, const struct bpf_prog_load_opts *opts)
 {
 	LIBBPF_OPTS(bpf_prog_load_opts, attr);
@@ -11225,6 +11465,10 @@ int bpf_program__clone(struct bpf_program *prog, const struct bpf_prog_load_opts
 	obj = prog->obj;
 	if (obj->state < OBJ_PREPARED)
 		return libbpf_err(-EINVAL);
+
+	err = bpf_program_create_maps(prog);
+	if (err)
+		return libbpf_err(err);
 
 	/*
 	 * Caller-provided opts take priority; fall back to
@@ -12069,7 +12313,7 @@ int bpf_map__fd(const struct bpf_map *map)
 {
 	if (!map)
 		return libbpf_err(-EINVAL);
-	if (!map_is_created(map))
+	if (!bpf_map__created(map))
 		return -1;
 	return map->fd;
 }
@@ -12112,8 +12356,14 @@ enum bpf_map_type bpf_map__type(const struct bpf_map *map)
 
 int bpf_map__set_type(struct bpf_map *map, enum bpf_map_type type)
 {
-	if (map_is_created(map))
+	if (bpf_map__created(map))
 		return libbpf_err(-EBUSY);
+	/* The static slots point to maps or to programs, depending on the type. */
+	if (map->init_slots_sz)
+		return libbpf_err(-EINVAL);
+	if (map->create_strategy == BPF_MAP_CREATE_STRATEGY_MANUAL &&
+	    !map_can_be_manual(map, type))
+		return libbpf_err(-EINVAL);
 	map->def.type = type;
 	return 0;
 }
@@ -12125,7 +12375,7 @@ __u32 bpf_map__map_flags(const struct bpf_map *map)
 
 int bpf_map__set_map_flags(struct bpf_map *map, __u32 flags)
 {
-	if (map_is_created(map))
+	if (bpf_map__created(map))
 		return libbpf_err(-EBUSY);
 	map->def.map_flags = flags;
 	return 0;
@@ -12138,7 +12388,7 @@ __u64 bpf_map__map_extra(const struct bpf_map *map)
 
 int bpf_map__set_map_extra(struct bpf_map *map, __u64 map_extra)
 {
-	if (map_is_created(map))
+	if (bpf_map__created(map))
 		return libbpf_err(-EBUSY);
 	map->map_extra = map_extra;
 	return 0;
@@ -12151,7 +12401,7 @@ __u32 bpf_map__numa_node(const struct bpf_map *map)
 
 int bpf_map__set_numa_node(struct bpf_map *map, __u32 numa_node)
 {
-	if (map_is_created(map))
+	if (bpf_map__created(map))
 		return libbpf_err(-EBUSY);
 	map->numa_node = numa_node;
 	return 0;
@@ -12164,7 +12414,7 @@ __u32 bpf_map__key_size(const struct bpf_map *map)
 
 int bpf_map__set_key_size(struct bpf_map *map, __u32 size)
 {
-	if (map_is_created(map))
+	if (bpf_map__created(map))
 		return libbpf_err(-EBUSY);
 	map->def.key_size = size;
 	return 0;
@@ -12248,7 +12498,12 @@ static int map_btf_datasec_resize(struct bpf_map *map, __u32 size)
 
 int bpf_map__set_value_size(struct bpf_map *map, __u32 size)
 {
-	if (map_is_created(map))
+	/*
+	 * The value layout is fixed once the object is prepared: prepare loads
+	 * the BTF that describes it into the kernel, and the skeleton holds
+	 * map->mmaped. This holds for a map that is created later too.
+	 */
+	if (map->obj->state >= OBJ_PREPARED || bpf_map__created(map))
 		return libbpf_err(-EBUSY);
 
 	if (map->mmaped) {
@@ -12295,7 +12550,12 @@ int bpf_map__set_initial_value(struct bpf_map *map,
 {
 	size_t actual_sz;
 
-	if (map_is_created(map))
+	/*
+	 * Initial values are fixed once the object is prepared, which is when
+	 * libbpf writes them into the maps. This holds for a map that is created
+	 * later too.
+	 */
+	if (map->obj->state >= OBJ_PREPARED || bpf_map__created(map))
 		return libbpf_err(-EBUSY);
 
 	if (!map->mmaped || map->libbpf_type == LIBBPF_MAP_KCONFIG)
@@ -12343,7 +12603,7 @@ __u32 bpf_map__ifindex(const struct bpf_map *map)
 
 int bpf_map__set_ifindex(struct bpf_map *map, __u32 ifindex)
 {
-	if (map_is_created(map))
+	if (bpf_map__created(map))
 		return libbpf_err(-EBUSY);
 	map->map_ifindex = ifindex;
 	return 0;
@@ -12369,7 +12629,7 @@ int bpf_map__set_inner_map_fd(struct bpf_map *map, int fd)
 
 int bpf_map__set_exclusive_program(struct bpf_map *map, struct bpf_program *prog)
 {
-	if (map_is_created(map)) {
+	if (bpf_map__created(map)) {
 		pr_warn("exclusive programs must be set before map creation\n");
 		return libbpf_err(-EINVAL);
 	}
@@ -12469,7 +12729,7 @@ bpf_object__find_map_fd_by_name(const struct bpf_object *obj, const char *name)
 static int validate_map_op(const struct bpf_map *map, size_t key_sz,
 			   size_t value_sz, bool check_value_sz, __u64 flags)
 {
-	if (!map_is_created(map)) /* map is not yet created */
+	if (!bpf_map__created(map)) /* map is not yet created */
 		return -ENOENT;
 
 	if (map->def.key_size != key_sz) {
@@ -16438,7 +16698,7 @@ int bpf_object__attach_skeleton(struct bpf_object_skeleton *s)
 		struct bpf_map *map = *map_skel->map;
 		struct bpf_link **link;
 
-		if (!map->autocreate || !map->autoattach)
+		if (map->create_strategy != BPF_MAP_CREATE_STRATEGY_AUTO || !map->autoattach)
 			continue;
 
 		/* only struct_ops maps can be attached */
@@ -16558,6 +16818,10 @@ int bpf_program__load(struct bpf_program *prog)
 
 	if (prog->fd >= 0)
 		return libbpf_err(-EBUSY);
+
+	err = bpf_program_create_maps(prog);
+	if (err)
+		return libbpf_err(err);
 
 	err = bpf_object_load_prog(obj, prog, prog->insns, prog->insns_cnt,
 				   obj->license, obj->kern_version, &prog->fd);

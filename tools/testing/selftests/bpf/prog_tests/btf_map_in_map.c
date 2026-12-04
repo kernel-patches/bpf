@@ -4,6 +4,7 @@
 #include <test_progs.h>
 
 #include "test_btf_map_in_map.skel.h"
+#include "linked_map_in_map.skel.h"
 
 static int duration;
 
@@ -130,6 +131,59 @@ static void test_diff_size(void)
 	test_btf_map_in_map__destroy(skel);
 }
 
+/*
+ * The static slots of outer_arr point to maps, which a program array would
+ * take for programs.
+ */
+static void test_set_type_static_slots(void)
+{
+	struct test_btf_map_in_map *skel;
+	int err;
+
+	skel = test_btf_map_in_map__open();
+	if (!ASSERT_OK_PTR(skel, "skel_open"))
+		return;
+
+	err = bpf_map__set_type(skel->maps.outer_arr, BPF_MAP_TYPE_PROG_ARRAY);
+	ASSERT_EQ(err, -EINVAL, "set_type_static_slots");
+	ASSERT_EQ(bpf_map__type(skel->maps.outer_arr), BPF_MAP_TYPE_ARRAY_OF_MAPS,
+		  "outer_arr_type_unchanged");
+
+	test_btf_map_in_map__destroy(skel);
+}
+
+/*
+ * The static slot of an outer map points to a map that comes after it in the
+ * object, so the outer map is created before the map in its slot
+ */
+static void test_slot_target_after_outer(void)
+{
+	struct linked_map_in_map *skel;
+	struct bpf_map *first;
+	int err, key = 0;
+	__u32 id;
+
+	skel = linked_map_in_map__open();
+	if (!ASSERT_OK_PTR(skel, "skel_open"))
+		return;
+
+	first = bpf_object__next_map(skel->obj, NULL);
+	if (!ASSERT_EQ(first, skel->maps.outer_first, "outer_map_first"))
+		goto cleanup;
+
+	if (!ASSERT_OK(linked_map_in_map__load(skel), "skel_load"))
+		goto cleanup;
+
+	err = bpf_map__lookup_elem(skel->maps.outer_first, &key, sizeof(key),
+				   &id, sizeof(id), 0);
+	if (!ASSERT_OK(err, "lookup_slot"))
+		goto cleanup;
+	ASSERT_EQ(id, bpf_map_id(skel->maps.inner_last), "slot_holds_inner_last");
+
+cleanup:
+	linked_map_in_map__destroy(skel);
+}
+
 void test_btf_map_in_map(void)
 {
 	if (test__start_subtest("lookup_update"))
@@ -137,4 +191,10 @@ void test_btf_map_in_map(void)
 
 	if (test__start_subtest("diff_size"))
 		test_diff_size();
+
+	if (test__start_subtest("set_type_static_slots"))
+		test_set_type_static_slots();
+
+	if (test__start_subtest("slot_target_after_outer"))
+		test_slot_target_after_outer();
 }
