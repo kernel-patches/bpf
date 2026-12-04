@@ -117,7 +117,7 @@ static int eea_clean_tx(struct eea_net_tx *tx, int budget)
 			if (net_ratelimit())
 				netdev_err(tx->enet->netdev, "tx invalid id %d\n",
 					   id);
-			eea_ering_cq_ack_desc(tx->ering, 1);
+			eea_ering_cq_skip_desc(tx->ering, 1);
 			continue;
 		}
 
@@ -127,15 +127,19 @@ static int eea_clean_tx(struct eea_net_tx *tx, int budget)
 			eea_tx_meta_put_and_unmap(tx, meta);
 			eea_meta_free_xmit(tx, meta, budget, desc, &stats);
 			desc_n = meta->num;
+			eea_ering_cq_ack_desc(tx->ering, desc_n);
 		} else {
 			if (net_ratelimit())
 				netdev_err(tx->enet->netdev,
 					   "tx meta->data is null. id %d num: %d\n",
 					   meta->id, meta->num);
-			desc_n = 1;
+			/* Completion without a matching in-flight descriptor.
+			 * Drop it: do not return descriptor credits to the
+			 * ring, otherwise num_free grows past the number of
+			 * free descriptors and the queue never stops.
+			 */
+			eea_ering_cq_skip_desc(tx->ering, 1);
 		}
-
-		eea_ering_cq_ack_desc(tx->ering, desc_n);
 	}
 
 	if (stats.packets) {
@@ -214,6 +218,8 @@ static struct eea_tx_meta *__eea_tx_desc_fill(struct eea_net_tx *tx,
 	struct eea_tx_desc *desc;
 
 	meta = eea_tx_meta_get(tx);
+	if (!meta)
+		return NULL;
 
 	desc = eea_ering_sq_alloc_desc(tx->ering, meta->id, last, flags);
 	desc->addr = cpu_to_le64(addr);
@@ -261,6 +267,8 @@ static struct eea_tx_meta *eea_tx_desc_fill(struct eea_net_tx *tx,
 
 	meta = __eea_tx_desc_fill(tx, head_meta, addr, len, length,
 				  last, data, flags, true);
+	if (!meta)
+		return NULL;
 
 	if (length > USHRT_MAX) {
 		if (!head_meta)
@@ -269,8 +277,24 @@ static struct eea_tx_meta *eea_tx_desc_fill(struct eea_net_tx *tx,
 		addr += USHRT_MAX;
 		len = length - USHRT_MAX;
 
-		__eea_tx_desc_fill(tx, head_meta, addr, len, 0, is_last,
-				   NULL, 0, false);
+		if (!__eea_tx_desc_fill(tx, head_meta, addr, len, 0, is_last,
+					NULL, 0, false)) {
+			/* Drop the descriptor taken for the first half of
+			 * the buffer. For a chained fragment unmap its
+			 * mapping here; for a head buffer the caller
+			 * unmaps addr on its error path.
+			 */
+			if (head_meta != meta) {
+				head_meta->next = meta->next;
+				--head_meta->num;
+				dma_unmap_page(tx->dma_dev, meta->dma_addr,
+					       meta->dma_len, DMA_TO_DEVICE);
+			}
+			meta->data = NULL;
+			meta->next = tx->free;
+			tx->free = meta;
+			return NULL;
+		}
 	}
 
 	return meta;
@@ -287,7 +311,8 @@ static int eea_tx_add_skb_frag(struct eea_net_tx *tx,
 	if (unlikely(dma_mapping_error(tx->dma_dev, addr)))
 		return -ENOMEM;
 
-	eea_tx_desc_fill(tx, head_meta, addr, len, is_last, NULL, 0);
+	if (!eea_tx_desc_fill(tx, head_meta, addr, len, is_last, NULL, 0))
+		return -ENOMEM;
 
 	return 0;
 }
@@ -332,6 +357,10 @@ static int eea_tx_post_skb(struct eea_net_tx *tx, struct sk_buff *skb)
 	flags = skb->ip_summed == CHECKSUM_PARTIAL ? EEA_DESC_F_DO_CSUM : 0;
 
 	meta = eea_tx_desc_fill(tx, NULL, addr, len, last, skb, flags);
+	if (!meta) {
+		err = -ENOMEM;
+		goto err_unmap;
+	}
 	meta->unmap_single = !!hlen;
 
 	err = eea_fill_desc_from_skb(skb, meta->desc);
@@ -359,6 +388,14 @@ err_cancel:
 	eea_ering_sq_cancel(tx->ering);
 	eea_tx_meta_put_and_unmap(tx, meta);
 	meta->data = NULL;
+	return err;
+
+err_unmap:
+	eea_ering_sq_cancel(tx->ering);
+	if (hlen)
+		dma_unmap_single(tx->dma_dev, addr, len, DMA_TO_DEVICE);
+	else
+		dma_unmap_page(tx->dma_dev, addr, len, DMA_TO_DEVICE);
 	return err;
 }
 
