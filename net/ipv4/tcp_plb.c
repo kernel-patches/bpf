@@ -100,8 +100,10 @@ void tcp_plb_update_state_upon_rto(struct sock *sk, struct tcp_plb_state *plb)
 		return;
 
 	pause = READ_ONCE(net->ipv4.sysctl_tcp_plb_suspend_rto_sec) * HZ;
-	pause += get_random_u32_below(pause);
-	plb->pause_until = tcp_jiffies32 + pause;
+	if (pause) {
+		pause += get_random_u32_below(pause);
+		plb->pause_until = tcp_jiffies32 + pause;
+	}
 
 	/* Reset PLB state upon RTO, since an RTO causes a sk_rethink_txhash() call
 	 * that may switch this connection to a path with completely different
