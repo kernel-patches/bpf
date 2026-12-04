@@ -10,6 +10,7 @@
 #include "hinic3_hw_cfg.h"
 #include "hinic3_hwdev.h"
 #include "hinic3_mgmt_interface.h"
+#include "hinic3_nic_cfg.h"
 
 #define HINIC3_VLAN_BITMAP_BYTE_SIZE(nic_dev)  (sizeof(*(nic_dev)->vlan_bitmap))
 #define HINIC3_VLAN_BITMAP_SIZE(nic_dev)  \
@@ -141,6 +142,8 @@ struct hinic3_nic_dev {
 	/* flag bits defined by hinic3_event_work_flags */
 	unsigned long                   event_flag;
 	bool                            link_status_up;
+
+	struct hinic3_nic_cfg           nic_cfg;
 };
 
 void hinic3_set_netdev_ops(struct net_device *netdev);

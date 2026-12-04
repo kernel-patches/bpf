@@ -268,8 +268,8 @@ struct hinic3_nic_pause_config {
 };
 
 struct hinic3_nic_cfg {
-	/* Valid when pfc is disabled */
-	bool                           pause_set;
+	/* lock for getting nic cfg */
+	struct mutex                   cfg_mutex;
 	struct hinic3_nic_pause_config nic_pause;
 
 	u8                             pfc_en;
@@ -317,6 +317,8 @@ int hinic3_add_vlan(struct hinic3_hwdev *hwdev, u16 vlan_id, u16 func_id);
 int hinic3_del_vlan(struct hinic3_hwdev *hwdev, u16 vlan_id, u16 func_id);
 
 int hinic3_get_pause_info(struct hinic3_nic_dev *nic_dev,
+			  struct hinic3_nic_pause_config *nic_pause);
+int hinic3_set_pause_info(struct hinic3_nic_dev *nic_dev,
 			  struct hinic3_nic_pause_config *nic_pause);
 
 int hinic3_get_vport_stats(struct hinic3_hwdev *hwdev, u16 func_id,
