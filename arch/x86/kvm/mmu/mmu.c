@@ -3489,6 +3489,10 @@ int kvm_mmu_max_mapping_level(struct kvm *kvm, struct kvm_page_fault *fault,
 	} else {
 		max_level = PG_LEVEL_NUM;
 		is_private = kvm_is_private_gfn(kvm, gfn);
+		if (is_private && !kvm_slot_has_gmem(slot)) {
+			WARN_ON_ONCE(gmem_in_place_conversion);
+			return PG_LEVEL_4K;
+		}
 	}
 
 	max_level = min(max_level, max_huge_page_level);
@@ -5479,7 +5483,6 @@ void kvm_mmu_new_pgd(struct kvm_vcpu *vcpu, gpa_t new_pgd)
 			__clear_sp_write_flooding_count(sp);
 	}
 }
-EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_mmu_new_pgd);
 
 static bool sync_mmio_spte(struct kvm_vcpu *vcpu, u64 *sptep, gfn_t gfn,
 			   unsigned int access)
@@ -6279,7 +6282,6 @@ void kvm_init_mmu(struct kvm_vcpu *vcpu)
 			init_kvm_shadow_mmu(vcpu, cpu_role);
 	}
 }
-EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_init_mmu);
 
 void kvm_mmu_after_set_cpuid(struct kvm_vcpu *vcpu)
 {
@@ -7771,6 +7773,11 @@ void kvm_mmu_invalidate_mmio_sptes(struct kvm *kvm, u64 gen)
 
 static void mmu_destroy_caches(void)
 {
+	/*
+	 * Let the RCU callbacks that free TDP MMU pages of destroyed VMs
+	 * return their headers to mmu_page_header_cache before destroying it.
+	 */
+	rcu_barrier();
 	kmem_cache_destroy(pte_list_desc_cache);
 	pte_list_desc_cache = NULL;
 	kmem_cache_destroy(mmu_page_header_cache);
