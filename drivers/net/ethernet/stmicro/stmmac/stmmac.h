@@ -147,6 +147,9 @@ struct stmmac_channel {
 	struct stmmac_priv *priv_data;
 	spinlock_t lock;
 	u32 index;
+	/* RX/TX MSI vector disabled for NAPI, STMMAC_FLAG_NAPI_MASK_MSI_VEC */
+	bool rx_vec_masked;
+	bool tx_vec_masked;
 };
 
 struct stmmac_fpe_cfg {
