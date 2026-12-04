@@ -79,6 +79,9 @@ struct thread_info {
 #ifdef CONFIG_RISCV_USER_CFI
 	struct cfi_state	user_cfi_state;
 #endif
+#ifdef CONFIG_SMP
+	unsigned short		pcpu_gprs;
+#endif
 };
 
 #ifdef CONFIG_SHADOW_CALL_STACK
