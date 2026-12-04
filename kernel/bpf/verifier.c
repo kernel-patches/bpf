@@ -26209,6 +26209,17 @@ int bpf_check_attach_target(struct bpf_verifier_log *log,
 		bpf_log(log, "attach_btf_id %u doesn't have a name\n", btf_id);
 		return -EINVAL;
 	}
+	/*
+	 * The target is looked up by name in the module, so a vmlinux function
+	 * might have the wrong prototype for it. Take it only if the module has
+	 * no function of its own of that name: the dedup of BTF merges a module
+	 * function into the vmlinux one of the same prototype.
+	 */
+	if (!tgt_prog && btf_is_base_func(btf, btf_id) && btf_has_own_func(btf, btf_id)) {
+		bpf_log(log, "Cannot attach to vmlinux target %u:%s with the BTF of a module.\n",
+			btf_id, tname);
+		return -EINVAL;
+	}
 	if (tgt_prog) {
 		struct bpf_prog_aux *aux = tgt_prog->aux;
 		enum bpf_cgroup_storage_type stype;
