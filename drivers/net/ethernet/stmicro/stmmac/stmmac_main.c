@@ -2613,6 +2613,78 @@ static void stmmac_stop_tx_dma(struct stmmac_priv *priv, u32 chan)
 	stmmac_stop_tx(priv, priv->ioaddr, chan);
 }
 
+/* Mask a channel interrupt for NAPI. With STMMAC_FLAG_NAPI_MASK_MSI_VEC
+ * and per-channel MSIs, the MSI vector is disabled instead of the DMA
+ * channel interrupt, so an event raised meanwhile is resent by the irq
+ * core (lazy disable) when the vector is enabled again. Called with
+ * ch->lock held.
+ */
+static void stmmac_napi_mask_irq(struct stmmac_priv *priv, u32 chan,
+				 u32 dir)
+{
+	struct stmmac_channel *ch = &priv->channel[chan];
+
+	if ((priv->plat->flags & STMMAC_FLAG_NAPI_MASK_MSI_VEC) &&
+	    (priv->plat->flags & STMMAC_FLAG_MULTI_MSI_EN)) {
+		if (dir == DMA_DIR_RX && !ch->rx_vec_masked) {
+			ch->rx_vec_masked = true;
+			disable_irq_nosync(priv->msi->rx_irq[chan]);
+			return;
+		}
+		if (dir == DMA_DIR_TX && !ch->tx_vec_masked) {
+			ch->tx_vec_masked = true;
+			disable_irq_nosync(priv->msi->tx_irq[chan]);
+			return;
+		}
+	}
+
+	stmmac_disable_dma_irq(priv, priv->ioaddr, chan, dir != DMA_DIR_TX,
+			       dir != DMA_DIR_RX);
+}
+
+/* Enable the MSI vectors stmmac_napi_mask_irq() disabled for @rx/@tx and
+ * clear @rx/@tx for them. Called with ch->lock held.
+ */
+static void stmmac_napi_unmask_vec(struct stmmac_priv *priv, u32 chan,
+				   bool *rx, bool *tx)
+{
+	struct stmmac_channel *ch = &priv->channel[chan];
+
+	if (*rx && ch->rx_vec_masked) {
+		ch->rx_vec_masked = false;
+		enable_irq(priv->msi->rx_irq[chan]);
+		*rx = false;
+	}
+	if (*tx && ch->tx_vec_masked) {
+		ch->tx_vec_masked = false;
+		enable_irq(priv->msi->tx_irq[chan]);
+		*tx = false;
+	}
+}
+
+/* Undo stmmac_napi_mask_irq() or a DMA mask from the other NAPI
+ * schedulers when a poll completes. Called with ch->lock held.
+ */
+static void stmmac_napi_unmask_irq(struct stmmac_priv *priv, u32 chan,
+				   bool rx, bool tx)
+{
+	stmmac_napi_unmask_vec(priv, chan, &rx, &tx);
+	if (rx || tx)
+		stmmac_enable_dma_irq(priv, priv->ioaddr, chan, rx, tx);
+}
+
+/* Enable the channel interrupts when a queue (re)starts. A NAPI stopped
+ * by napi_disable() may have left its vector disabled.
+ */
+static void stmmac_start_chan_irq(struct stmmac_priv *priv, u32 chan,
+				  bool rx, bool tx)
+{
+	bool vrx = rx, vtx = tx;
+
+	stmmac_napi_unmask_vec(priv, chan, &vrx, &vtx);
+	stmmac_enable_dma_irq(priv, priv->ioaddr, chan, rx, tx);
+}
+
 static void stmmac_enable_all_dma_irq(struct stmmac_priv *priv)
 {
 	u8 rx_channels_count = priv->plat->rx_queues_to_use;
@@ -2625,7 +2697,7 @@ static void stmmac_enable_all_dma_irq(struct stmmac_priv *priv)
 		unsigned long flags;
 
 		spin_lock_irqsave(&ch->lock, flags);
-		stmmac_enable_dma_irq(priv, priv->ioaddr, chan, 1, 1);
+		stmmac_start_chan_irq(priv, chan, true, true);
 		spin_unlock_irqrestore(&ch->lock, flags);
 	}
 }
@@ -3200,7 +3272,11 @@ static int stmmac_napi_check(struct stmmac_priv *priv, u32 chan, u32 dir)
 	if ((status & handle_rx) && (chan < priv->plat->rx_queues_to_use)) {
 		if (napi_schedule_prep(rx_napi)) {
 			spin_lock_irqsave(&ch->lock, flags);
-			stmmac_disable_dma_irq(priv, priv->ioaddr, chan, 1, 0);
+			if (dir == DMA_DIR_RX)
+				stmmac_napi_mask_irq(priv, chan, dir);
+			else
+				stmmac_disable_dma_irq(priv, priv->ioaddr, chan,
+						       1, 0);
 			spin_unlock_irqrestore(&ch->lock, flags);
 			__napi_schedule(rx_napi);
 		}
@@ -3209,7 +3285,11 @@ static int stmmac_napi_check(struct stmmac_priv *priv, u32 chan, u32 dir)
 	if ((status & handle_tx) && (chan < priv->plat->tx_queues_to_use)) {
 		if (napi_schedule_prep(tx_napi)) {
 			spin_lock_irqsave(&ch->lock, flags);
-			stmmac_disable_dma_irq(priv, priv->ioaddr, chan, 0, 1);
+			if (dir == DMA_DIR_TX)
+				stmmac_napi_mask_irq(priv, chan, dir);
+			else
+				stmmac_disable_dma_irq(priv, priv->ioaddr, chan,
+						       0, 1);
 			spin_unlock_irqrestore(&ch->lock, flags);
 			__napi_schedule(tx_napi);
 		}
@@ -3898,6 +3978,15 @@ static void stmmac_free_irq(struct net_device *dev,
 	struct stmmac_priv *priv = netdev_priv(dev);
 	struct stmmac_msi *msi = priv->msi;
 	int j;
+
+	/* NAPI and the TX timers are stopped here, so no lock is needed.
+	 * With MULTI_MSI_EN the vectors are not shared, so request_irq()
+	 * sets their disable depth back to 0.
+	 */
+	for (j = 0; j < ARRAY_SIZE(priv->channel); j++) {
+		priv->channel[j].rx_vec_masked = false;
+		priv->channel[j].tx_vec_masked = false;
+	}
 
 	switch (irq_err) {
 	case REQ_IRQ_ERR_ALL:
@@ -6196,7 +6285,7 @@ static int stmmac_napi_poll_rx(struct napi_struct *napi, int budget)
 		unsigned long flags;
 
 		spin_lock_irqsave(&ch->lock, flags);
-		stmmac_enable_dma_irq(priv, priv->ioaddr, chan, 1, 0);
+		stmmac_napi_unmask_irq(priv, chan, true, false);
 		spin_unlock_irqrestore(&ch->lock, flags);
 	}
 
@@ -6225,7 +6314,7 @@ static int stmmac_napi_poll_tx(struct napi_struct *napi, int budget)
 		unsigned long flags;
 
 		spin_lock_irqsave(&ch->lock, flags);
-		stmmac_enable_dma_irq(priv, priv->ioaddr, chan, 0, 1);
+		stmmac_napi_unmask_irq(priv, chan, false, true);
 		spin_unlock_irqrestore(&ch->lock, flags);
 	}
 
@@ -6278,7 +6367,7 @@ static int stmmac_napi_poll_rxtx(struct napi_struct *napi, int budget)
 		/* Both RX and TX work done are complete,
 		 * so enable both RX & TX IRQs.
 		 */
-		stmmac_enable_dma_irq(priv, priv->ioaddr, chan, 1, 1);
+		stmmac_napi_unmask_irq(priv, chan, true, true);
 		spin_unlock_irqrestore(&ch->lock, flags);
 	}
 
@@ -7262,7 +7351,7 @@ void stmmac_enable_rx_queue(struct stmmac_priv *priv, u32 queue)
 	stmmac_start_rx_dma(priv, queue);
 
 	spin_lock_irqsave(&ch->lock, flags);
-	stmmac_enable_dma_irq(priv, priv->ioaddr, queue, 1, 0);
+	stmmac_start_chan_irq(priv, queue, true, false);
 	spin_unlock_irqrestore(&ch->lock, flags);
 }
 
@@ -7313,7 +7402,7 @@ void stmmac_enable_tx_queue(struct stmmac_priv *priv, u32 queue)
 	stmmac_start_tx_dma(priv, queue);
 
 	spin_lock_irqsave(&ch->lock, flags);
-	stmmac_enable_dma_irq(priv, priv->ioaddr, queue, 0, 1);
+	stmmac_start_chan_irq(priv, queue, false, true);
 	spin_unlock_irqrestore(&ch->lock, flags);
 }
 
