@@ -1551,6 +1551,7 @@ static int bpf_core_composites_match(const struct btf *local_btf, const struct b
  * Then, depending on type:
  * - integers:
  *   - match if size and signedness match
+ *   - char matches char of any signedness
  * - arrays & pointers:
  *   - target types are recursively matched
  * - structs & unions:
@@ -1585,15 +1586,20 @@ recur:
 	if (!local_t || !targ_t)
 		return -EINVAL;
 
-	/* While the name check happens after typedefs are skipped, root-level
+	local_k = btf_kind(local_t);
+	targ_k = btf_kind(targ_t);
+
+	/*
+	 * Integer type names can differ by compiler. Compare their size
+	 * and signedness below.
+	 *
+	 * While the name check happens after typedefs are skipped, root-level
 	 * typedefs would still be name-matched as that's the contract with
 	 * callers.
 	 */
-	if (!bpf_core_names_match(local_btf, local_t->name_off, targ_btf, targ_t->name_off))
+	if (local_k != BTF_KIND_INT &&
+	    !bpf_core_names_match(local_btf, local_t->name_off, targ_btf, targ_t->name_off))
 		return 0;
-
-	local_k = btf_kind(local_t);
-	targ_k = btf_kind(targ_t);
 
 	switch (local_k) {
 	case BTF_KIND_UNKN:
@@ -1653,7 +1659,13 @@ recur:
 		local_sgn = btf_int_encoding(local_t) & BTF_INT_SIGNED;
 		targ_sgn = btf_int_encoding(targ_t) & BTF_INT_SIGNED;
 
-		return local_t->size == targ_t->size && local_sgn == targ_sgn;
+		if (local_t->size != targ_t->size)
+			return 0;
+
+		/* signedness of plain char depends on compiler flags */
+		return local_sgn == targ_sgn ||
+		       bpf_core_names_match(local_btf, local_t->name_off,
+					    targ_btf, targ_t->name_off);
 	}
 	case BTF_KIND_PTR:
 		if (local_k != targ_k)

@@ -323,7 +323,8 @@ Notes:
 * The ``BPF_CORE_TYPE_MATCHES`` queries matching relation, defined as
   follows:
 
-  * for integers: types match if size and signedness match;
+  * for integers: types match if size and signedness match, ``char`` matches
+    ``char`` of any signedness;
   * for arrays & pointers: target types are recursively matched;
   * for structs & unions:
 
