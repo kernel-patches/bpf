@@ -4703,12 +4703,31 @@ int xdp_do_redirect(struct net_device *dev, struct xdp_buff *xdp,
 {
 	struct bpf_redirect_info *ri = bpf_net_ctx_get_ri();
 	enum bpf_map_type map_type = ri->map_type;
+	struct xdp_frame *xdpf;
+	bool zc;
+	int err;
 
 	if (map_type == BPF_MAP_TYPE_XSKMAP)
 		return __xdp_do_redirect_xsk(ri, dev, xdp, xdp_prog);
 
-	return __xdp_do_redirect_frame(ri, dev, xdp_convert_buff_to_frame(xdp),
-				       xdp_prog);
+	zc = xdp->rxq->mem.type == MEM_TYPE_XSK_BUFF_POOL;
+	if (unlikely(zc))
+		xdpf = __xdp_convert_zc_to_xdp_frame(xdp, false);
+	else
+		xdpf = xdp_convert_buff_to_frame(xdp);
+	err = __xdp_do_redirect_frame(ri, dev, xdpf, xdp_prog);
+	if (unlikely(zc)) {
+		/*
+		 * On error, the XSk buffer is still owned and freed by the
+		 * driver, only its copy has to be released here.
+		 */
+		if (!err)
+			xsk_buff_free(xdp);
+		else if (xdpf)
+			xdp_return_frame(xdpf);
+	}
+
+	return err;
 }
 EXPORT_SYMBOL_GPL(xdp_do_redirect);
 
