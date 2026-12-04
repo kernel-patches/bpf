@@ -7511,6 +7511,9 @@ static inline void tg3_netif_stop(struct tg3 *tp)
 	tg3_napi_disable(tp);
 	netif_carrier_off(tp->dev);
 	netif_tx_disable(tp->dev);
+
+	/* Let pollers that completed NAPI finish their last MMIO. */
+	synchronize_net();
 }
 
 /* tp->lock must be held */
