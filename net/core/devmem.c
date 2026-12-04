@@ -206,7 +206,6 @@ void net_devmem_unbind_dmabuf(struct net_devmem_dmabuf_binding *binding)
 	struct netdev_rx_queue *rxq;
 	unsigned long xa_idx;
 	unsigned int rxq_idx;
-	bool busy = false;
 
 	xa_clear_mark(&net_devmem_dmabuf_bindings, binding->id,
 		      NET_DEVMEM_BINDING_LIVE);
@@ -230,10 +229,11 @@ void net_devmem_unbind_dmabuf(struct net_devmem_dmabuf_binding *binding)
 
 			if (__netif_mp_close_rxq(binding->dev, rxq_idx,
 						 &mp_params))
-				busy = true;
+				binding->rxq_busy = true;
 		}
 
-		if (binding->direction == DMA_FROM_DEVICE && !busy) {
+		if (binding->direction == DMA_FROM_DEVICE &&
+		    !binding->rxq_busy) {
 			net_devmem_dmabuf_binding_unmap(binding);
 			WRITE_ONCE(binding->dev, NULL);
 		}
@@ -692,7 +692,7 @@ static int mp_dmabuf_devmem_nl_fill(void *mp_priv, struct sk_buff *rsp,
 }
 
 static void mp_dmabuf_devmem_uninstall(void *mp_priv,
-				       struct netdev_rx_queue *rxq)
+				       struct netdev_rx_queue *rxq, bool busy)
 {
 	struct net_devmem_dmabuf_binding *binding = mp_priv;
 	struct netdev_rx_queue *bound_rxq;
@@ -702,8 +702,10 @@ static void mp_dmabuf_devmem_uninstall(void *mp_priv,
 		if (bound_rxq != rxq)
 			continue;
 
+		if (busy)
+			binding->rxq_busy = true;
 		xa_erase(&binding->bound_rxqs, xa_idx);
-		if (xa_empty(&binding->bound_rxqs)) {
+		if (!binding->rxq_busy && xa_empty(&binding->bound_rxqs)) {
 			net_devmem_dmabuf_binding_unmap(binding);
 			ASSERT_EXCLUSIVE_WRITER(binding->dev);
 			WRITE_ONCE(binding->dev, NULL);

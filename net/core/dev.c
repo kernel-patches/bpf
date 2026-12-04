@@ -12778,7 +12778,7 @@ static void dev_memory_provider_uninstall(struct net_device *dev)
 	for (i = 0; i < dev->real_num_rx_queues; i++) {
 		struct netdev_rx_queue *rxq = &dev->_rx[i];
 
-		__netif_mp_uninstall_rxq(rxq, &rxq->mp_params);
+		__netif_mp_uninstall_rxq(rxq, &rxq->mp_params, false);
 	}
 }
 

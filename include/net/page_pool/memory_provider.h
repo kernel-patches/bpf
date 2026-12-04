@@ -26,7 +26,12 @@ struct memory_provider_ops {
 	void (*destroy)(struct page_pool *pool);
 	int (*nl_fill)(void *mp_priv, struct sk_buff *rsp,
 		       struct netdev_rx_queue *rxq);
-	void (*uninstall)(void *mp_priv, struct netdev_rx_queue *rxq);
+	/* Called under netdev_lock(rxq->dev) on device unregister or queue
+	 * unlease. If @busy is true, closing @rxq failed and hardware may
+	 * still be using the page pool.
+	 */
+	void (*uninstall)(void *mp_priv, struct netdev_rx_queue *rxq,
+			  bool busy);
 };
 
 bool net_mp_niov_set_dma_addr(struct net_iov *niov, dma_addr_t addr);

@@ -83,6 +83,7 @@ struct net_devmem_dmabuf_binding {
 	struct net_iov **tx_vec;
 
 	unsigned int niov_shift;
+	bool rxq_busy;
 
 	struct work_struct unbind_w;
 };

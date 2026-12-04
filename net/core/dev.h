@@ -127,7 +127,8 @@ int __netif_mp_open_rxq(struct net_device *dev, unsigned int rxq_idx,
 int __netif_mp_close_rxq(struct net_device *dev, unsigned int rxq_idx,
 			 const struct pp_memory_provider_params *old_p);
 void __netif_mp_uninstall_rxq(struct netdev_rx_queue *rxq,
-			      const struct pp_memory_provider_params *p);
+			      const struct pp_memory_provider_params *p,
+			      bool busy);
 
 /* netdev management, shared between various uAPI entry points */
 struct netdev_name_node {

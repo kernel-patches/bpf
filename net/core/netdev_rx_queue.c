@@ -338,7 +338,8 @@ int netif_mp_close_rxq(struct net_device *dev, unsigned int rxq_idx,
 }
 
 void __netif_mp_uninstall_rxq(struct netdev_rx_queue *rxq,
-			      const struct pp_memory_provider_params *p)
+			      const struct pp_memory_provider_params *p,
+			      bool busy)
 {
 	struct pp_memory_provider_params tmp = *p;
 
@@ -347,7 +348,7 @@ void __netif_mp_uninstall_rxq(struct netdev_rx_queue *rxq,
 
 	memset(&rxq->mp_params, 0, sizeof(rxq->mp_params));
 	if (tmp.mp_ops->uninstall)
-		tmp.mp_ops->uninstall(tmp.mp_priv, rxq);
+		tmp.mp_ops->uninstall(tmp.mp_priv, rxq, busy);
 }
 
 /* Clean up memory provider state when a queue lease is torn down. If
@@ -362,10 +363,11 @@ static void netif_rxq_cleanup_unlease(struct netdev_rx_queue *phys_rxq)
 {
 	unsigned int rxq_idx = get_netdev_rx_queue_index(phys_rxq);
 	struct pp_memory_provider_params p = phys_rxq->mp_params;
+	int err;
 
 	if (!p.mp_ops)
 		return;
 
-	__netif_mp_close_rxq(phys_rxq->dev, rxq_idx, &p);
-	__netif_mp_uninstall_rxq(phys_rxq, &p);
+	err = __netif_mp_close_rxq(phys_rxq->dev, rxq_idx, &p);
+	__netif_mp_uninstall_rxq(phys_rxq, &p, !!err);
 }
