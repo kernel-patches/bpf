@@ -28,6 +28,7 @@
 #include <linux/bitfield.h>
 #include <linux/phylink.h>
 #include <linux/prefetch.h>
+#include <linux/realtek_phy.h>
 #include <linux/ipv6.h>
 #include <linux/unaligned.h>
 #include <linux/u64_stats_sync.h>
@@ -884,6 +885,7 @@ struct rtl8169_private {
 	struct mutex led_lock;	/* serialize LED ctrl RMW access */
 
 	unsigned supports_gmii:1;
+	unsigned supports_giga_lite:1;
 	unsigned aspm_manageable:1;
 	unsigned dash_enabled:1;
 	dma_addr_t counters_phys_addr;
@@ -2290,6 +2292,7 @@ static const struct rtl_coalesce_info rtl_coalesce_info_8169[] = {
 
 static const struct rtl_coalesce_info rtl_coalesce_info_8168_8136[] = {
 	{ SPEED_1000,	COALESCE_DELAY(5000) },
+	{ SPEED_500,	COALESCE_DELAY(5000) },
 	{ SPEED_100,	COALESCE_DELAY(2560) },
 	{ SPEED_10,	COALESCE_DELAY(40960) },
 	{ 0 },
@@ -2660,6 +2663,20 @@ static const struct rtl_chip_info *rtl8169_get_chip_version(u32 xid, bool gmii)
 		return &rtl8107e_info;
 
 	return p;
+}
+
+static bool rtl_supports_giga_lite(struct rtl8169_private *tp, u32 xid)
+{
+	switch (tp->mac_version) {
+	case RTL_GIGA_MAC_VER_46:
+		/* RTL8168M */
+		return (xid & 0x7cf) != 0x6c0;
+	case RTL_GIGA_MAC_VER_51:
+	case RTL_GIGA_MAC_VER_52:
+		return true;
+	default:
+		return false;
+	}
 }
 
 static const struct rtl_chip_info *rtl8169_get_extended_chip_version(u32 xid2)
@@ -6290,6 +6307,9 @@ static int r8169_mdio_register(struct rtl8169_private *tp)
 		return -EUNATCH;
 	}
 
+	if (tp->supports_giga_lite)
+		tp->phydev->dev_flags |= RTL_PHY_F_GIGA_LITE;
+
 	/* Keep EEE off but the version stays EEE-capable so that link-up
 	 * still clears the MAC TX-LPI bits.
 	 */
@@ -6663,6 +6683,9 @@ static int rtl_init_phylink(struct rtl8169_private *tp)
 			if (tp->supports_gmii)
 				tp->phylink_config.mac_capabilities |= MAC_1000FD;
 
+		if (tp->supports_giga_lite)
+			tp->phylink_config.mac_capabilities |= MAC_500FD;
+
 		if (tp->mac_version < RTL_GIGA_MAC_VER_61)
 			phy_mode = tp->supports_gmii ? PHY_INTERFACE_MODE_GMII :
 				   PHY_INTERFACE_MODE_MII;
@@ -6868,6 +6891,7 @@ static int rtl_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
 				     "unknown chip %sXID %x, contact r8169 maintainers (see MAINTAINERS file)\n",
 				     ext_xid_str, xid);
 	tp->mac_version = chip->mac_version;
+	tp->supports_giga_lite = rtl_supports_giga_lite(tp, xid);
 	tp->fw_name = chip->fw_name;
 	tp->speed = SPEED_UNKNOWN;
 
