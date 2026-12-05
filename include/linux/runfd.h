@@ -9,6 +9,7 @@
 
 #include <linux/refcount.h>
 #include <linux/spinlock.h>
+#include <linux/uidgid.h>
 #include <linux/wait.h>
 #include <uapi/linux/runfd.h>
 
@@ -17,6 +18,8 @@
 struct file;
 struct nsproxy;
 struct pid;
+struct pid_namespace;
+struct task_struct;
 struct user_namespace;
 
 /**
@@ -60,6 +63,7 @@ struct run {
 	struct user_namespace	*user_ns;
 	struct nsproxy		*ns;
 	struct pid		*init_pid;
+	kuid_t			init_uid;
 	spinlock_t		lock;		/* Guards run lifecycle state */
 	wait_queue_head_t	waitq;
 	unsigned int		flags;
@@ -69,6 +73,8 @@ struct run {
 #ifdef CONFIG_RUNFD
 void runfd_put(struct run *c);
 bool runfd_is_file(struct file *file);
+void runfd_copy(struct pid *pid, struct run *run);
+void runfd_exit(struct pid_namespace *pid_ns, struct task_struct *tsk);
 #else
 static inline void runfd_put(struct run *c)
 {
@@ -77,6 +83,15 @@ static inline void runfd_put(struct run *c)
 static inline bool runfd_is_file(struct file *file)
 {
 	return false;
+}
+
+static inline void runfd_copy(struct pid *pid, struct run *run)
+{
+}
+
+static inline void runfd_exit(struct pid_namespace *pid_ns,
+			      struct task_struct *tsk)
+{
 }
 #endif /* CONFIG_RUNFD */
 
