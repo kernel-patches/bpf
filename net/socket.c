@@ -3151,11 +3151,11 @@ int __sys_recvmmsg(int fd, struct mmsghdr __user *mmsg,
 	if (datagrams <= 0)
 		return datagrams;
 
-	if (timeout && put_timespec64(&timeout_sys, timeout))
-		datagrams = -EFAULT;
-
-	if (timeout32 && put_old_timespec32(&timeout_sys, timeout32))
-		datagrams = -EFAULT;
+	/* The datagrams are already consumed; preserve their count on copyout. */
+	if (timeout)
+		put_timespec64(&timeout_sys, timeout);
+	if (timeout32)
+		put_old_timespec32(&timeout_sys, timeout32);
 
 	return datagrams;
 }
