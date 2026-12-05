@@ -1454,6 +1454,22 @@ struct tc_action *tcf_action_init_1(struct net *net, struct tcf_proto *tp,
 	}
 	if (err < 0)
 		goto err_out;
+	if (err == ACT_P_BOUND && tp) {
+		struct tcf_chain *goto_ch;
+		bool foreign;
+
+		rcu_read_lock();
+		goto_ch = rcu_dereference(a->goto_chain);
+		foreign = goto_ch && goto_ch->block != tp->chain->block;
+		rcu_read_unlock();
+		if (foreign) {
+			NL_SET_ERR_MSG(extack,
+				       "Action's goto chain belongs to another block");
+			tcf_idr_release(a, true);
+			err = -EINVAL;
+			goto err_out;
+		}
+	}
 	*init_res = err;
 
 	if (!police && tb[TCA_ACT_COOKIE])
