@@ -240,9 +240,18 @@ static int hinic3_sw_init(struct net_device *netdev)
 	int err;
 
 	mutex_init(&nic_dev->port_state_mutex);
+	mutex_init(&nic_dev->nic_cfg.cfg_mutex);
 
 	nic_dev->q_params.sq_depth = HINIC3_SQ_DEPTH;
 	nic_dev->q_params.rq_depth = HINIC3_RQ_DEPTH;
+
+	if (!HINIC3_IS_VF(hwdev)) {
+		err = hinic3_get_pause_info(nic_dev,
+					    &nic_dev->nic_cfg.nic_pause);
+		if (err)
+			dev_warn(hwdev->dev,
+				 "Failed to get pause info, using defaults\n");
+	}
 
 	hinic3_try_to_enable_rss(netdev);
 
