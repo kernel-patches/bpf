@@ -111,9 +111,8 @@ struct pinctrl_dev *of_pinctrl_get(struct device_node *np)
 }
 EXPORT_SYMBOL_GPL(of_pinctrl_get);
 
-static struct pinctrl_dev *dt_find_controller(struct pinctrl *p,
-					      struct pinctrl_dev *hog_pctldev,
-					      struct device_node *np_config)
+static struct pinctrl_dev *dt_find_controller(struct device_node *np_config,
+					      const struct device_node *stop_node)
 {
 	struct device_node *np_pctldev __free(device_node) = of_node_get(np_config);
 	struct pinctrl_dev *pctldev;
@@ -130,19 +129,11 @@ static struct pinctrl_dev *dt_find_controller(struct pinctrl *p,
 				return ERR_PTR(-EPROBE_DEFER);
 			return ERR_PTR(-ENODEV);
 		}
-		/* If we're creating a hog we can use the passed pctldev */
-		if (hog_pctldev && np_pctldev == p->dev->of_node)
-			return hog_pctldev;
+		if (np_pctldev == stop_node)
+			return NULL;
 		pctldev = get_pinctrl_dev_from_of_node(np_pctldev);
 		if (pctldev)
 			return pctldev;
-		/*
-		 * Do not defer probing of hogs (circular loop).
-		 *
-		 * Return NULL to let the caller skip self-referenced configs.
-		 */
-		if (np_pctldev == p->dev->of_node)
-			return NULL;
 	}
 }
 
@@ -157,11 +148,23 @@ static int dt_to_map_one_config(struct pinctrl *p,
 	struct pinctrl_map *map;
 	unsigned int num_maps;
 
-	pctldev = dt_find_controller(p, hog_pctldev, np_config);
+	pctldev = dt_find_controller(np_config, p->dev->of_node);
 	if (IS_ERR(pctldev))
 		return PTR_ERR(pctldev);
-	if (!pctldev)
+	if (!pctldev) {
+		/*
+		 * Self-referenced configs are hogs (or belong to an unregistered
+		 * child controller). Use hog_pctldev during hog claiming
+		 * (not on pinctrldev_list yet), or skip on normal lookups to
+		 * avoid circular deferral and sibling re-claiming of hogs.
+		 */
+		if (!hog_pctldev)
+			return 0;
+		pctldev = hog_pctldev;
+	} else if (hog_pctldev) {
+		/* Skip external controller configs while claiming hogs */
 		return 0;
+	}
 
 	/*
 	 * Call pinctrl driver to parse device tree node, and
