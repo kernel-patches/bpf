@@ -59,8 +59,6 @@ void pinctrl_dt_free_maps(struct pinctrl *p)
 			    dt_map->num_maps);
 		kfree(dt_map);
 	}
-
-	of_node_put(p->dev->of_node);
 }
 
 static int dt_remember_or_free_map(struct pinctrl *p, const char *statename,
@@ -107,12 +105,12 @@ err_free_map:
 
 struct pinctrl_dev *of_pinctrl_get(struct device_node *np)
 {
-	return get_pinctrl_dev_from_of_node(np);
+	return get_pinctrl_dev_from_fwnode(of_fwnode_handle(np));
 }
 EXPORT_SYMBOL_GPL(of_pinctrl_get);
 
 static struct pinctrl_dev *dt_find_controller(struct device_node *np_config,
-					      const struct device_node *stop_node)
+					      const struct fwnode_handle *stop_fwnode)
 {
 	struct device_node *np_pctldev __free(device_node) = of_node_get(np_config);
 	struct pinctrl_dev *pctldev;
@@ -129,9 +127,9 @@ static struct pinctrl_dev *dt_find_controller(struct device_node *np_config,
 				return ERR_PTR(-EPROBE_DEFER);
 			return ERR_PTR(-ENODEV);
 		}
-		if (np_pctldev == stop_node)
+		if (of_fwnode_handle(np_pctldev) == stop_fwnode)
 			return NULL;
-		pctldev = get_pinctrl_dev_from_of_node(np_pctldev);
+		pctldev = get_pinctrl_dev_from_fwnode(of_fwnode_handle(np_pctldev));
 		if (pctldev)
 			return pctldev;
 	}
@@ -148,7 +146,7 @@ static int dt_to_map_one_config(struct pinctrl *p,
 	struct pinctrl_map *map;
 	unsigned int num_maps;
 
-	pctldev = dt_find_controller(np_config, p->dev->of_node);
+	pctldev = dt_find_controller(np_config, p->fwnode);
 	if (IS_ERR(pctldev))
 		return PTR_ERR(pctldev);
 	if (!pctldev) {
@@ -210,7 +208,7 @@ static int dt_remember_dummy_state(struct pinctrl *p, const char *statename)
 
 int pinctrl_dt_to_map(struct pinctrl *p, struct pinctrl_dev *pctldev)
 {
-	struct device_node *np = p->dev->of_node;
+	struct device_node *np = to_of_node(p->fwnode);
 	int state, ret;
 	char *propname;
 	struct property *prop;
@@ -220,16 +218,13 @@ int pinctrl_dt_to_map(struct pinctrl *p, struct pinctrl_dev *pctldev)
 	phandle phandle;
 	struct device_node *np_config;
 
-	/* CONFIG_OF enabled, p->dev not instantiated from DT */
+	/* CONFIG_OF enabled, no DT node on device or pctldev->fwnode */
 	if (!np) {
 		if (of_have_populated_dt())
 			dev_dbg(p->dev,
 				"no of_node; not parsing pinctrl DT\n");
 		return 0;
 	}
-
-	/* We may store pointers to property names within the node */
-	of_node_get(np);
 
 	/* For each defined state ID */
 	for (state = 0; ; state++) {
