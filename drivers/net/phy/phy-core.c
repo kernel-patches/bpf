@@ -18,7 +18,7 @@
  */
 const char *phy_speed_to_str(int speed)
 {
-	BUILD_BUG_ON_MSG(__ETHTOOL_LINK_MODE_MASK_NBITS != 125,
+	BUILD_BUG_ON_MSG(__ETHTOOL_LINK_MODE_MASK_NBITS != 126,
 		"Enum ethtool_link_mode_bit_indices and phylib are out of sync. "
 		"If a speed or mode has been added please update phy_speed_to_str "
 		"and the PHY settings array.\n");
@@ -28,6 +28,8 @@ const char *phy_speed_to_str(int speed)
 		return "10Mbps";
 	case SPEED_100:
 		return "100Mbps";
+	case SPEED_500:
+		return "500Mbps";
 	case SPEED_1000:
 		return "1Gbps";
 	case SPEED_2500:
