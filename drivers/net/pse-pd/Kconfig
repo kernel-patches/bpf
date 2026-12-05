@@ -13,6 +13,16 @@ menuconfig PSE_CONTROLLER
 
 if PSE_CONTROLLER
 
+config PSE_LED_TRIGGERS
+	bool "LED triggers for PSE PIs"
+	depends on LEDS_TRIGGERS
+	help
+	  Adds two LED triggers for each PSE PI: "delivering" is on while
+	  the PI powers a PD, "enabled" while the PI is admin enabled.
+	  Userspace binds an LED to them in sysfs.
+
+	  If unsure, say no.
+
 config PSE_REALTEK_MCU
 	tristate
 	help
