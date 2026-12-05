@@ -288,6 +288,7 @@ repeat:
 			leader->exit_state = EXIT_DEAD;
 	}
 
+	reset_parent_and_leader(p);
 	write_unlock_irq(&tasklist_lock);
 	proc_flush_pid(thread_pid);
 	put_pid(thread_pid);
