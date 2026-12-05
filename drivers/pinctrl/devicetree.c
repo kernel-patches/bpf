@@ -6,6 +6,7 @@
  */
 
 #include <linux/device.h>
+#include <linux/err.h>
 #include <linux/of.h>
 #include <linux/pinctrl/pinctrl.h>
 #include <linux/slab.h>
@@ -110,54 +111,57 @@ struct pinctrl_dev *of_pinctrl_get(struct device_node *np)
 }
 EXPORT_SYMBOL_GPL(of_pinctrl_get);
 
+static struct pinctrl_dev *dt_find_controller(struct pinctrl *p,
+					      struct pinctrl_dev *hog_pctldev,
+					      struct device_node *np_config)
+{
+	struct device_node *np_pctldev __free(device_node) = of_node_get(np_config);
+	struct pinctrl_dev *pctldev;
+	bool allow_default = false;
+
+	for (;;) {
+		if (!allow_default)
+			allow_default = of_property_read_bool(np_pctldev, "pinctrl-use-default");
+
+		np_pctldev = of_get_next_parent(np_pctldev);
+		if (!np_pctldev || of_node_is_root(np_pctldev)) {
+			/* keep deferring if modules are enabled */
+			if (IS_ENABLED(CONFIG_MODULES) && !allow_default)
+				return ERR_PTR(-EPROBE_DEFER);
+			return ERR_PTR(-ENODEV);
+		}
+		/* If we're creating a hog we can use the passed pctldev */
+		if (hog_pctldev && np_pctldev == p->dev->of_node)
+			return hog_pctldev;
+		pctldev = get_pinctrl_dev_from_of_node(np_pctldev);
+		if (pctldev)
+			return pctldev;
+		/*
+		 * Do not defer probing of hogs (circular loop).
+		 *
+		 * Return NULL to let the caller skip self-referenced configs.
+		 */
+		if (np_pctldev == p->dev->of_node)
+			return NULL;
+	}
+}
+
 static int dt_to_map_one_config(struct pinctrl *p,
 				struct pinctrl_dev *hog_pctldev,
 				const char *statename,
 				struct device_node *np_config)
 {
-	struct pinctrl_dev *pctldev = NULL;
-	struct device_node *np_pctldev;
+	struct pinctrl_dev *pctldev;
 	const struct pinctrl_ops *ops;
 	int ret;
 	struct pinctrl_map *map;
 	unsigned int num_maps;
-	bool allow_default = false;
 
-	/* Find the pin controller containing np_config */
-	np_pctldev = of_node_get(np_config);
-	for (;;) {
-		if (!allow_default)
-			allow_default = of_property_read_bool(np_pctldev,
-							      "pinctrl-use-default");
-
-		np_pctldev = of_get_next_parent(np_pctldev);
-		if (!np_pctldev || of_node_is_root(np_pctldev)) {
-			of_node_put(np_pctldev);
-			ret = -ENODEV;
-			/* keep deferring if modules are enabled */
-			if (IS_ENABLED(CONFIG_MODULES) && !allow_default && ret < 0)
-				ret = -EPROBE_DEFER;
-			return ret;
-		}
-		/* If we're creating a hog we can use the passed pctldev */
-		if (hog_pctldev && (np_pctldev == p->dev->of_node)) {
-			pctldev = hog_pctldev;
-			break;
-		}
-		pctldev = get_pinctrl_dev_from_of_node(np_pctldev);
-		if (pctldev)
-			break;
-		/*
-		 * Do not defer probing of hogs (circular loop)
-		 *
-		 * Return 1 to let the caller catch the case.
-		 */
-		if (np_pctldev == p->dev->of_node) {
-			of_node_put(np_pctldev);
-			return 1;
-		}
-	}
-	of_node_put(np_pctldev);
+	pctldev = dt_find_controller(p, hog_pctldev, np_config);
+	if (IS_ERR(pctldev))
+		return PTR_ERR(pctldev);
+	if (!pctldev)
+		return 0;
 
 	/*
 	 * Call pinctrl driver to parse device tree node, and
@@ -270,11 +274,8 @@ int pinctrl_dt_to_map(struct pinctrl *p, struct pinctrl_dev *pctldev)
 			}
 
 			/* Parse the node */
-			ret = dt_to_map_one_config(p, pctldev, statename,
-						   np_config);
+			ret = dt_to_map_one_config(p, pctldev, statename, np_config);
 			of_node_put(np_config);
-			if (ret == 1)
-				continue;
 			if (ret < 0)
 				goto err;
 		}
