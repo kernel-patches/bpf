@@ -24,11 +24,15 @@ struct core_reloc_kernel_output {
 	bool local_task_struct_matches;
 };
 
+struct signal_struct {
+	struct task_struct *group_leader;
+};
+
 struct task_struct {
 	int pid;
 	int tgid;
 	char comm[16];
-	struct task_struct *group_leader;
+	struct signal_struct *signal;
 };
 
 struct mm_struct___wrong {
@@ -54,13 +58,17 @@ int test_core_kernel(void *ctx)
 	struct core_reloc_kernel_output *out = (void *)&data.out;
 	uint64_t pid_tgid = bpf_get_current_pid_tgid();
 	int32_t real_tgid = (int32_t)pid_tgid;
+	struct task_struct *leader;
+	struct signal_struct *sig;
 	int pid, tgid;
 
 	if (data.my_pid_tgid != pid_tgid)
 		return 0;
 
 	if (CORE_READ(&pid, &task->pid) ||
-	    CORE_READ(&tgid, &task->tgid))
+	    CORE_READ(&tgid, &task->tgid) ||
+	    CORE_READ(&sig, &task->signal) ||
+	    CORE_READ(&leader, &sig->group_leader))
 		return 1;
 
 	/* validate pid + tgid matches */
@@ -70,42 +78,35 @@ int test_core_kernel(void *ctx)
 	out->valid[1] = BPF_CORE_READ(task,
 				      tgid) == real_tgid;
 	out->valid[2] = BPF_CORE_READ(task,
-				      group_leader,
-				      tgid) == real_tgid;
+				      signal, group_leader) == leader;
 	out->valid[3] = BPF_CORE_READ(task,
-				      group_leader, group_leader,
+				      signal, group_leader,
 				      tgid) == real_tgid;
 	out->valid[4] = BPF_CORE_READ(task,
-				      group_leader, group_leader, group_leader,
-				      tgid) == real_tgid;
+				      signal, group_leader, signal, group_leader) == leader;
 	out->valid[5] = BPF_CORE_READ(task,
-				      group_leader, group_leader, group_leader,
-				      group_leader,
+				      signal, group_leader, signal, group_leader,
 				      tgid) == real_tgid;
 	out->valid[6] = BPF_CORE_READ(task,
-				      group_leader, group_leader, group_leader,
-				      group_leader, group_leader,
-				      tgid) == real_tgid;
+				      signal, group_leader, signal, group_leader,
+				      signal, group_leader) == leader;
 	out->valid[7] = BPF_CORE_READ(task,
-				      group_leader, group_leader, group_leader,
-				      group_leader, group_leader, group_leader,
+				      signal, group_leader, signal, group_leader,
+				      signal, group_leader,
 				      tgid) == real_tgid;
 	out->valid[8] = BPF_CORE_READ(task,
-				      group_leader, group_leader, group_leader,
-				      group_leader, group_leader, group_leader,
-				      group_leader,
-				      tgid) == real_tgid;
+				      signal, group_leader, signal, group_leader,
+				      signal, group_leader, signal, group_leader) == leader;
 	out->valid[9] = BPF_CORE_READ(task,
-				      group_leader, group_leader, group_leader,
-				      group_leader, group_leader, group_leader,
-				      group_leader, group_leader,
+				      signal, group_leader, signal, group_leader,
+				      signal, group_leader, signal, group_leader,
 				      tgid) == real_tgid;
 
 	/* test BPF_CORE_READ_STR_INTO() returns correct code and contents */
 	out->comm_len = BPF_CORE_READ_STR_INTO(
 		&out->comm, task,
-		group_leader, group_leader, group_leader, group_leader,
-		group_leader, group_leader, group_leader, group_leader,
+		signal, group_leader, signal, group_leader,
+		signal, group_leader, signal, group_leader,
 		comm);
 
 	out->local_task_struct_matches = bpf_core_type_matches(struct task_struct___local);

@@ -530,6 +530,8 @@ void put_task_stack(struct task_struct *tsk)
 }
 #endif
 
+static void put_signal_struct(struct signal_struct *sig);
+
 void free_task(struct task_struct *tsk)
 {
 #ifdef CONFIG_SECCOMP
@@ -559,6 +561,8 @@ void free_task(struct task_struct *tsk)
 		free_kthread_struct(tsk);
 	bpf_task_storage_free(tsk);
 	put_task_exec_state(rcu_access_pointer(tsk->exec_state));
+	/* Not earlier, as BPF programs can follow ->signal until here. */
+	put_signal_struct(tsk->signal);
 	free_task_struct(tsk);
 }
 EXPORT_SYMBOL(free_task);
@@ -773,14 +777,16 @@ static inline void free_signal_struct(struct signal_struct *sig)
 	kmem_cache_free(signal_cachep, sig);
 }
 
-static inline void put_signal_struct(struct signal_struct *sig)
+static void put_signal_struct(struct signal_struct *sig)
 {
 	if (refcount_dec_and_test(&sig->sigcnt))
 		free_signal_struct(sig);
 }
 
-void __put_task_struct(struct task_struct *tsk)
+static void __put_task_struct_rcu_cb(struct rcu_head *rhp)
 {
+	struct task_struct *tsk = container_of(rhp, struct task_struct, rcu);
+
 	WARN_ON(!tsk->exit_state);
 	WARN_ON(refcount_read(&tsk->usage));
 	WARN_ON(tsk == current);
@@ -792,19 +798,44 @@ void __put_task_struct(struct task_struct *tsk)
 	security_task_free(tsk);
 	exit_creds(tsk);
 	delayacct_tsk_free(tsk);
-	put_signal_struct(tsk->signal);
 	sched_core_free(tsk);
 	free_task(tsk);
 }
-EXPORT_SYMBOL_GPL(__put_task_struct);
 
-void __put_task_struct_rcu_cb(struct rcu_head *rhp)
+/* The last reference to @tsk is gone. */
+void __put_task_struct(struct task_struct *tsk)
 {
-	struct task_struct *task = container_of(rhp, struct task_struct, rcu);
+	struct signal_struct *sig = tsk->signal;
 
-	__put_task_struct(task);
+	/*
+	 * Somebody can still hold another thread of the group, and follow the
+	 * pointer under RCU. So reset it a grace period before the leader is
+	 * freed. It can't be NULL, as BPF programs don't check for that.
+	 */
+	if (READ_ONCE(sig->group_leader) == tsk)
+		WRITE_ONCE(sig->group_leader, &init_task);
+
+	/*
+	 * Under PREEMPT_RT, the task can't be freed in atomic
+	 * context because that will indirectly acquire sleeping
+	 * locks. The same is true if the current process has a
+	 * mutex enqueued (blocked on a PI chain).
+	 *
+	 * call_rcu() will schedule __put_task_struct_rcu_cb()
+	 * to be called in process context.
+	 *
+	 * This can't "conflict" with put_task_struct_rcu_user()
+	 * which abuses ->rcu the same way; rcu_users has a
+	 * reference so task->usage can't be zero after rcu_users
+	 * 1 -> 0 transition.
+	 *
+	 * delayed_free_task() also uses ->rcu, but it is only called
+	 * when it fails to fork a process. Therefore, there is no
+	 * way it can conflict with this.
+	 */
+	call_rcu(&tsk->rcu, __put_task_struct_rcu_cb);
 }
-EXPORT_SYMBOL_GPL(__put_task_struct_rcu_cb);
+EXPORT_SYMBOL_GPL(__put_task_struct);
 
 void __init __weak arch_task_cache_init(void) { }
 
@@ -964,6 +995,8 @@ static struct task_struct *dup_task_struct(struct task_struct *orig, int node)
 #endif
 
 	RCU_INIT_POINTER(tsk->exec_state, NULL);
+	/* free_task() drops it, even if the fork fails. */
+	refcount_inc(&tsk->signal->sigcnt);
 
 	setup_thread_stack(tsk, orig);
 	clear_user_return_notifier(tsk);
@@ -1769,10 +1802,12 @@ static int copy_signal(u64 clone_flags, struct task_struct *tsk)
 		return 0;
 
 	sig = kmem_cache_zalloc(signal_cachep, GFP_KERNEL);
-	tsk->signal = sig;
 	if (!sig)
 		return -ENOMEM;
 
+	sig->group_leader = tsk;
+	put_signal_struct(tsk->signal);
+	tsk->signal = sig;
 	sig->nr_threads = 1;
 	sig->quick_threads = 1;
 	atomic_set(&sig->live, 1);
@@ -2335,7 +2370,7 @@ __latent_entropy struct task_struct *copy_process(
 		goto bad_fork_cleanup_sighand;
 	retval = copy_mm(clone_flags, p);
 	if (retval)
-		goto bad_fork_cleanup_signal;
+		goto bad_fork_cleanup_sighand;
 	retval = user_events_fork(p, clone_flags);
 	if (retval)
 		goto bad_fork_cleanup_mm;
@@ -2412,13 +2447,10 @@ __latent_entropy struct task_struct *copy_process(
 
 	/* ok, now we should be set up.. */
 	p->pid = pid_nr(pid);
-	if (clone_flags & CLONE_THREAD) {
-		p->group_leader = current->group_leader;
+	if (clone_flags & CLONE_THREAD)
 		p->tgid = current->tgid;
-	} else {
-		p->group_leader = p;
+	else
 		p->tgid = p->pid;
-	}
 
 	p->nr_dirtied = 0;
 	p->nr_dirtied_pause = 128 >> (PAGE_SHIFT - 10);
@@ -2583,7 +2615,6 @@ __latent_entropy struct task_struct *copy_process(
 			current->signal->nr_threads++;
 			current->signal->quick_threads++;
 			atomic_inc(&current->signal->live);
-			refcount_inc(&current->signal->sigcnt);
 			task_join_group_stop(p);
 			list_add_tail_rcu(&p->thread_node,
 					  &p->signal->thread_head);
@@ -2651,9 +2682,6 @@ bad_fork_cleanup_mm:
 		mm_clear_owner(mm, p);
 		mmput(mm);
 	}
-bad_fork_cleanup_signal:
-	if (!(clone_flags & CLONE_THREAD))
-		free_signal_struct(p->signal);
 bad_fork_cleanup_sighand:
 	__cleanup_sighand(p->sighand);
 bad_fork_cleanup_fs:
@@ -2689,7 +2717,7 @@ bad_fork_free:
 	 */
 	p->mm = NULL;
 	/* current can exit before p is freed. */
-	reset_parent_and_leader(p);
+	reset_parents(p);
 	WRITE_ONCE(p->__state, TASK_DEAD);
 	exit_task_stack_account(p);
 	put_task_stack(p);
@@ -2730,7 +2758,7 @@ struct task_struct * __init fork_idle(int cpu)
 
 	task = copy_process(&init_struct_pid, 0, cpu_to_node(cpu), &args);
 	if (!IS_ERR(task)) {
-		reset_parent_and_leader(task);
+		reset_parents(task);
 		init_idle_pids(task);
 		init_idle(task, cpu);
 	}

@@ -99,6 +99,9 @@ struct signal_struct {
 	int			quick_threads;
 	struct list_head	thread_head;
 
+	/* See task_group_leader(). It's init_task once the leader is gone. */
+	struct task_struct	*group_leader;
+
 	wait_queue_head_t	wait_chldexit;	/* for wait4() */
 
 	/* current thread group signal load-balancing target: */
@@ -664,7 +667,7 @@ extern bool current_is_single_threaded(void);
 
 /*
  * Needs tasklist/siglock, otherwise next_thread(t) may never reach g
- * after t or g has been released. Use for_each_thread() under RCU.
+ * after g has been released. Use for_each_thread() under RCU.
  */
 #define while_each_thread(g, t) \
 	while ((t = next_thread(t)) != g)
@@ -757,7 +760,7 @@ static inline struct task_struct *task_group_leader(const struct task_struct *p)
 			 !lockdep_tasklist_lock_is_held(),
 			 "another process's leader needs RCU or tasklist_lock");
 
-	return READ_ONCE(p->group_leader);
+	return READ_ONCE(p->signal->group_leader);
 }
 
 static inline
