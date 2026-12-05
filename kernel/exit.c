@@ -245,6 +245,7 @@ void release_task(struct task_struct *p)
 	struct release_task_post post;
 	struct task_struct *leader;
 	struct pid *thread_pid;
+	bool pin_leader;
 	int zap_leader;
 repeat:
 	memset(&post, 0, sizeof(post));
@@ -262,6 +263,17 @@ repeat:
 	 */
 	thread_pid = get_pid(task_pid(p));
 
+	/*
+	 * A released thread pins its leader, which lockless next_thread()
+	 * needs. Until @p is released its leader can neither change nor go
+	 * away. notify_count < 0 means mt-exec: @p is the old leader, and
+	 * must not pin the new one, or repeated execs could build a chain.
+	 */
+	leader = p->group_leader;
+	pin_leader = leader != p && READ_ONCE(p->signal->notify_count) >= 0;
+	if (pin_leader)
+		get_task_struct(leader);
+
 	write_lock_irq(&tasklist_lock);
 	ptrace_release_task(p);
 	__exit_signal(&post, p);
@@ -272,7 +284,6 @@ repeat:
 	 * group leader's parent process. (if it wants notification.)
 	 */
 	zap_leader = 0;
-	leader = p->group_leader;
 	if (leader != p && thread_group_empty(leader)
 			&& leader->exit_state == EXIT_ZOMBIE) {
 		/* for pidfs_exit() and do_notify_parent() */
@@ -287,6 +298,15 @@ repeat:
 		if (zap_leader)
 			leader->exit_state = EXIT_DEAD;
 	}
+
+	/*
+	 * @p is off its lists, so nobody can update these pointers any more,
+	 * but they have to stay valid for whoever holds a reference to @p.
+	 */
+	RCU_INIT_POINTER(p->real_parent, &init_task);
+	RCU_INIT_POINTER(p->parent, &init_task);
+	if (!pin_leader)
+		p->group_leader = p;
 
 	write_unlock_irq(&tasklist_lock);
 	proc_flush_pid(thread_pid);
