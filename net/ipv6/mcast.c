@@ -400,16 +400,9 @@ int ip6_mc_source(int add, int omode, struct sock *sk,
 		goto done;	/* err = -EADDRNOTAVAIL */
 
 	/* if a source filter was set, must be the same mode as before */
-	if (rcu_access_pointer(pmc->sflist)) {
-		if (pmc->sfmode != omode) {
-			err = -EINVAL;
-			goto done;
-		}
-	} else if (pmc->sfmode != omode) {
-		/* allow mode switches for empty-set filters */
-		ip6_mc_add_src(idev, group, omode, 0, NULL, 0);
-		ip6_mc_del_src(idev, group, pmc->sfmode, 0, NULL, 0);
-		pmc->sfmode = omode;
+	if (psl && pmc->sfmode != omode) {
+		err = -EINVAL;
+		goto done;
 	}
 
 	if (!add) {
@@ -485,8 +478,21 @@ int ip6_mc_source(int add, int omode, struct sock *sk,
 	}
 	newpsl->sl_addr[i - 1] = *source;
 
-	/* update the interface list */
-	ip6_mc_add_src(idev, group, omode, 1, source, 1);
+	/* update the interface list; an empty filter takes the new mode
+	 * together with its first source
+	 */
+	err = ip6_mc_add_src(idev, group, omode, 1, source,
+			     pmc->sfmode == omode);
+	/* -ESRCH: no device entry for the group, update the socket only */
+	if (err && err != -ESRCH) {
+		sock_kfree_s(sk, newpsl,
+			     struct_size(newpsl, sl_addr, newpsl->sl_max));
+		goto done;
+	}
+	if (pmc->sfmode != omode) {
+		ip6_mc_del_src(idev, group, pmc->sfmode, 0, NULL, 0);
+		pmc->sfmode = omode;
+	}
 
 	if (psl)
 		atomic_sub(struct_size(psl, sl_addr, psl->sl_max),
