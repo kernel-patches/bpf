@@ -84,11 +84,10 @@ extern void release_task(struct task_struct * p);
  * Nobody updates these pointers if @p isn't in the process tree, but BPF
  * programs can still follow them. So don't leave any that can go stale.
  */
-static inline void reset_parent_and_leader(struct task_struct *p)
+static inline void reset_parents(struct task_struct *p)
 {
 	RCU_INIT_POINTER(p->real_parent, &init_task);
 	RCU_INIT_POINTER(p->parent, &init_task);
-	WRITE_ONCE(p->group_leader, p);
 }
 
 extern int copy_thread(struct task_struct *, const struct kernel_clone_args *);
@@ -134,40 +133,11 @@ static inline struct task_struct *tryget_task_struct(struct task_struct *t)
 }
 
 extern void __put_task_struct(struct task_struct *t);
-extern void __put_task_struct_rcu_cb(struct rcu_head *rhp);
 
 static inline void put_task_struct(struct task_struct *t)
 {
-	if (!refcount_dec_and_test(&t->usage))
-		return;
-
-	/*
-	 * Under PREEMPT_RT, we can't call __put_task_struct
-	 * in atomic context because it will indirectly
-	 * acquire sleeping locks. The same is true if the
-	 * current process has a mutex enqueued (blocked on
-	 * a PI chain).
-	 *
-	 * In !RT, it is always safe to call __put_task_struct().
-	 * Though, in order to simplify the code, resort to the
-	 * deferred call too.
-	 *
-	 * call_rcu() will schedule __put_task_struct_rcu_cb()
-	 * to be called in process context.
-	 *
-	 * __put_task_struct() is called when
-	 * refcount_dec_and_test(&t->usage) succeeds.
-	 *
-	 * This means that it can't "conflict" with
-	 * put_task_struct_rcu_user() which abuses ->rcu the same
-	 * way; rcu_users has a reference so task->usage can't be
-	 * zero after rcu_users 1 -> 0 transition.
-	 *
-	 * delayed_free_task() also uses ->rcu, but it is only called
-	 * when it fails to fork a process. Therefore, there is no
-	 * way it can conflict with __put_task_struct().
-	 */
-	call_rcu(&t->rcu, __put_task_struct_rcu_cb);
+	if (refcount_dec_and_test(&t->usage))
+		__put_task_struct(t);
 }
 
 DEFINE_FREE(put_task, struct task_struct *, if (_T) put_task_struct(_T))

@@ -335,8 +335,8 @@ int task_trusted_non_rcuptr(void *ctx)
 
 	task = bpf_get_current_task_btf();
 	bpf_rcu_read_lock();
-	/* the pointer group_leader is explicitly marked as trusted */
-	group_leader = task->real_parent->group_leader;
+	/* the pointers signal and group_leader are explicitly marked as trusted */
+	group_leader = task->real_parent->signal->group_leader;
 	(void)bpf_task_storage_get(&map_a, group_leader, 0, 0);
 	bpf_rcu_read_unlock();
 	return 0;

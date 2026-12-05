@@ -20,8 +20,10 @@
 #include <linux/uaccess.h>
 
 static struct signal_struct init_signals = {
+	.sigcnt		= REFCOUNT_INIT(1),
 	.nr_threads	= 1,
 	.thread_head	= LIST_HEAD_INIT(init_task.thread_node),
+	.group_leader	= &init_task,
 	.wait_chldexit	= __WAIT_QUEUE_HEAD_INITIALIZER(init_signals.wait_chldexit),
 	.shared_pending	= {
 		.list = LIST_HEAD_INIT(init_signals.shared_pending.list),
@@ -158,7 +160,6 @@ struct task_struct init_task __aligned(L1_CACHE_BYTES) = {
 	.parent		= &init_task,
 	.children	= LIST_HEAD_INIT(init_task.children),
 	.sibling	= LIST_HEAD_INIT(init_task.sibling),
-	.group_leader	= &init_task,
 	RCU_POINTER_INITIALIZER(real_cred, &init_cred),
 	.cred		= &init_cred,
 	.comm		= INIT_TASK_COMM,

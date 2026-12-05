@@ -904,7 +904,13 @@ __bpf_kfunc int bpf_iter_task_vma_new(struct bpf_iter_task_vma *it,
 	if (!kit->data)
 		return -ENOMEM;
 
-	kit->data->task = get_task_struct(task);
+	/* Programs can still reach a group leader whose refcount is zero. */
+	kit->data->task = tryget_task_struct(task);
+	if (!kit->data->task) {
+		err = -ENOENT;
+		goto err_free_iter;
+	}
+
 	/*
 	 * Safely read task->mm and acquire an mm reference.
 	 *
@@ -935,6 +941,7 @@ __bpf_kfunc int bpf_iter_task_vma_new(struct bpf_iter_task_vma *it,
 
 err_cleanup_iter:
 	put_task_struct(kit->data->task);
+err_free_iter:
 	bpf_mem_free(&bpf_global_ma, kit->data);
 	/* NULL kit->data signals failed bpf_iter_task_vma initialization */
 	kit->data = NULL;
