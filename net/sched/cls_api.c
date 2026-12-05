@@ -2291,6 +2291,7 @@ static int tc_new_tfilter(struct sk_buff *skb, struct nlmsghdr *n,
 	int err;
 	enum tcf_tp_insert_state tp_state;
 	bool rtnl_held = false;
+	int retries = 2 * TCA_ACT_MAX_PRIO;
 	u32 flags;
 
 replay:
@@ -2505,7 +2506,7 @@ errout_tp:
 	if (rtnl_held)
 		rtnl_unlock();
 
-	if (err == -EAGAIN) {
+	if (err == -EAGAIN && --retries > 0) {
 		/* Take rtnl lock in case EAGAIN is caused by concurrent flush
 		 * of target chain.
 		 */
