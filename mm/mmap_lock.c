@@ -523,6 +523,68 @@ fallback:
 	return vma;
 }
 
+/**
+ * try_lock_next_vma() - Try to read-lock the next VMA, without mmap_lock.
+ * @mm: the mm_struct of the address space to search
+ * @vmi: VMA iterator on @mm, at or before @from_addr, used under RCU
+ * @from_addr: the lowest address of interest
+ * @end: the end of the range searched (exclusive)
+ *
+ * Unlike lock_next_vma(), never take mmap_lock: a VMA whose lock cannot be
+ * taken is skipped, and the search continues after it. So a VMA being
+ * modified, or mapped into a gap already searched, concurrently may be
+ * missed.
+ *
+ * Context: RCU read side critical section, which stays held. Does not sleep.
+ * Return: a read-locked VMA overlapping [@from_addr, @end), with @vmi at its
+ * end, or NULL.
+ */
+struct vm_area_struct *try_lock_next_vma(struct mm_struct *mm,
+					 struct vma_iterator *vmi,
+					 unsigned long from_addr,
+					 unsigned long end)
+{
+	struct vm_area_struct *vma, *locked;
+	unsigned long found_from;
+
+	RCU_LOCKDEP_WARN(!rcu_read_lock_held(), "no rcu read lock held");
+
+	while ((vma = vma_find(vmi, end))) {
+		/* the lowest address of interest where it was found */
+		found_from = max(from_addr, vma_iter_addr(vmi));
+
+		/* vma_start_read() leaves RCU on failure: keep the caller's */
+		rcu_read_lock();
+		locked = vma_start_read(mm, vma);
+		if (IS_ERR_OR_NULL(locked)) {
+			/* detached: look up what replaced it */
+			if (PTR_ERR(locked) == -EAGAIN)
+				vma_iter_set(vmi, found_from);
+			continue;
+		}
+		rcu_read_unlock();
+
+		/*
+		 * Stable now, and still in the tree, but it may have changed since
+		 * it was found. If it no longer covers @found_from, another VMA
+		 * may be there now: look it up again.
+		 */
+		if (unlikely(locked->vm_start > found_from ||
+			     locked->vm_end <= found_from)) {
+			vma_end_read(locked);
+			vma_iter_set(vmi, found_from);
+			continue;
+		}
+
+		/* it may have shrunk or grown at its end: resync @vmi */
+		if (unlikely(vma_iter_end(vmi) != locked->vm_end))
+			vma_iter_set(vmi, locked->vm_end);
+		return locked;
+	}
+
+	return NULL;
+}
+
 /*
  * Called with mmap write lock held after mm->mm_lock_seq just overflowed (and
  * therefore zero), with all VMA write locks now released.
