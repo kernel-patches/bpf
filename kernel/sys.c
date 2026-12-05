@@ -1764,10 +1764,10 @@ SYSCALL_DEFINE4(prlimit64, pid_t, pid, unsigned int, resource,
 	get_task_struct(tsk);
 	rcu_read_unlock();
 
-	need_tasklist = !same_thread_group(tsk, current);
+	need_tasklist = tsk != current;
 	if (need_tasklist) {
 		/*
-		 * Ensure we can't race with group exit or de_thread(),
+		 * Ensure we can't race with release_task() or de_thread(),
 		 * so tsk->group_leader can't be freed or changed until
 		 * read_unlock(tasklist_lock) below.
 		 */

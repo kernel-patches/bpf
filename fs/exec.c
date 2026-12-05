@@ -1621,10 +1621,10 @@ static void check_unsafe_exec(struct linux_binprm *bprm)
 	 * from another sub-thread until de_thread() succeeds, this
 	 * state is protected by cred_guard_mutex we hold.
 	 */
-	n_fs = 1;
+	n_fs = 0;
 	read_seqlock_excl(&p->fs->seq);
 	rcu_read_lock();
-	for_other_threads(p, t) {
+	for_each_thread(p, t) {
 		if (t->fs == p->fs)
 			n_fs++;
 	}
