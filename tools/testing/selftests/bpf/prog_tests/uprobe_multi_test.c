@@ -374,6 +374,29 @@ static void test_attach_api_syms(void)
 	test_attach_api("/proc/self/exe", NULL, &opts);
 }
 
+/*
+ * A stripped shared library has .dynsym but no .symtab: every symbol is
+ * found in .dynsym, the missing .symtab must not turn that into -ENOENT.
+ */
+static void test_resolve_syms_no_symtab(void)
+{
+	const char *path = "./liburandom_read_stripped.so";
+	const char *syms[2] = {
+		"urandlib_read_without_sema",
+		"urandlib_read_with_sema",
+	};
+	unsigned long *offsets = NULL;
+	int err;
+
+	err = elf_resolve_syms_offsets(path, ARRAY_SIZE(syms), syms, &offsets,
+				       STT_FUNC);
+	if (!ASSERT_OK(err, "elf_resolve_syms_offsets"))
+		return;
+	ASSERT_GT(offsets[0], 0, "offset_without_sema");
+	ASSERT_GT(offsets[1], 0, "offset_with_sema");
+	free(offsets);
+}
+
 static void test_attach_api_fails(void)
 {
 	LIBBPF_OPTS(bpf_link_create_opts, opts);
@@ -1442,6 +1465,8 @@ void test_uprobe_multi_test(void)
 		test_attach_api_pattern();
 	if (test__start_subtest("attach_api_syms"))
 		test_attach_api_syms();
+	if (test__start_subtest("resolve_syms_no_symtab"))
+		test_resolve_syms_no_symtab();
 	if (test__start_subtest("link_api"))
 		test_link_api();
 	if (test__start_subtest("link_api_path_fd"))

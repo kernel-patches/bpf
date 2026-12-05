@@ -61,7 +61,8 @@ TEST_GEN_PROGS_EXTENDED = \
 	xdp_synproxy \
 	xskxceiver
 
-TEST_GEN_FILES += $(TEST_KMODS) liburandom_read.so urandom_read sign-file uprobe_multi
+TEST_GEN_FILES += $(TEST_KMODS) liburandom_read.so liburandom_read_stripped.so \
+		  urandom_read sign-file uprobe_multi
 
 ifneq ($(V),1)
 submake_extras := feature_display=0
@@ -193,6 +194,11 @@ $(OUTPUT)/liburandom_read.so: urandom_read_lib1.c urandom_read_lib2.c liburandom
 		     -fuse-ld=$(LLD) -Wl,-znoseparate-code -Wl,--build-id=sha1 \
 		     -Wl,--version-script=liburandom_read.map \
 		     -fPIC -shared -o $@
+
+# The same library without .symtab, only .dynsym, as distributions ship them.
+$(OUTPUT)/liburandom_read_stripped.so: $(OUTPUT)/liburandom_read.so
+	$(call msg,STRIP,,$@)
+	$(Q)$(LLVM_STRIP) --strip-all -o $@ $<
 
 $(OUTPUT)/urandom_read: urandom_read.c urandom_read_aux.c $(OUTPUT)/liburandom_read.so
 	$(call msg,BINARY,,$@)
@@ -463,6 +469,7 @@ RUNNER_PREREQS := $(INCLUDE_DIR)/vmlinux.h $(BPFOBJ) $(BPFTOOL)		\
 # Runtime fixtures for each test_progs flavor.
 RUNNER_EXTRA_FILES := $(OUTPUT)/urandom_read				\
 		      $(OUTPUT)/liburandom_read.so			\
+		      $(OUTPUT)/liburandom_read_stripped.so		\
 		      $(OUTPUT)/xdp_synproxy				\
 		      $(OUTPUT)/sign-file				\
 		      $(OUTPUT)/uprobe_multi				\
@@ -662,7 +669,8 @@ EXTRA_CLEAN := $(SCRATCH_DIR) $(HOST_SCRATCH_DIR)			\
 	$(addprefix $(OUTPUT)/,*.o *.d *.skel.h *.lskel.h *.subskel.h	\
 			       *.BTF *.BTF_ids *.BTF.base		\
 			       no_alu32 cpuv4 bpf_gcc			\
-			       liburandom_read.so)			\
+			       liburandom_read.so			\
+			       liburandom_read_stripped.so)		\
 	$(OUTPUT)/FEATURE-DUMP.selftests
 
 .PHONY: docs docs-clean
