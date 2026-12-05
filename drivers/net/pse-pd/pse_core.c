@@ -14,9 +14,32 @@
 #include <linux/regulator/driver.h>
 #include <linux/regulator/machine.h>
 #include <linux/rtnetlink.h>
+#include <linux/workqueue.h>
 #include <net/net_trackers.h>
 
 #define PSE_PW_D_LIMIT INT_MAX
+
+/* Fast enough for PD events, low load on the I2C bus */
+#define PSE_POLL_INTERVAL_MS 500
+
+/**
+ * struct pse_poll - poll state of a PSE controller
+ * @pcdev: the polled PSE controller
+ * @work: delayed work that polls the controller
+ * @desc: copy of the driver's event description
+ * @notifs: per-PI events of the current poll
+ * @notifs_mask: PIs with events in the current poll
+ * @err: 0 if the last poll worked, else the first error since then, to
+ *	 log only changes
+ */
+struct pse_poll {
+	struct pse_controller_dev *pcdev;
+	struct delayed_work work;
+	struct pse_irq_desc desc;
+	unsigned long *notifs;
+	unsigned long *notifs_mask;
+	int err;
+};
 
 static DEFINE_MUTEX(pse_list_mutex);
 static LIST_HEAD(pse_controller_list);
@@ -392,8 +415,8 @@ static void pse_pw_d_retry_power_delivery(struct pse_controller_dev *pcdev,
  * @pw_d: a pointer to the PSE power domain
  *
  * This function determines whether the power control for a specific power
- * domain is managed by software in the interrupt handler rather than directly
- * by hardware.
+ * domain is managed by software in the event handler (IRQ or poll) rather
+ * than directly by hardware.
  *
  * Software power control is active in the following cases:
  * - When the budget evaluation strategy is set to static
@@ -623,9 +646,9 @@ static int _pse_pi_delivery_power_sw_pw_ctrl(struct pse_controller_dev *pcdev,
 	struct pse_pi *pi = &pcdev->pi[id];
 	int ret, pw_req;
 
-	/* pse_isr(), a priority change and the retry after a disable all
-	 * power a PI through here, so stop them here once unregistering
-	 * has started.
+	/* The event handler, a priority change and the retry after a
+	 * disable all power a PI through here, so stop them here once
+	 * unregistering has started.
 	 */
 	if (pcdev->unregistering)
 		return -ENODEV;
@@ -897,7 +920,7 @@ static void pse_pw_d_release(struct kref *kref)
 }
 
 /* Clear pi[id].pw_d before the domain's reference is dropped. The PI
- * regulator ops and pse_isr() hold pcdev->lock while they use it.
+ * regulator ops and the event handler hold pcdev->lock while they use it.
  */
 static struct pse_power_domain *
 pse_pi_take_pw_d(struct pse_controller_dev *pcdev, int id)
@@ -1109,6 +1132,20 @@ int pse_controller_register(struct pse_controller_dev *pcdev)
 		goto free_kfifo;
 	}
 
+	if (pcdev->poll) {
+		struct pse_poll *poll = pcdev->poll;
+
+		poll->notifs = devm_kzalloc_objs(pcdev->dev, *poll->notifs,
+						 pcdev->nr_lines);
+		poll->notifs_mask = devm_bitmap_zalloc(pcdev->dev,
+						       pcdev->nr_lines,
+						       GFP_KERNEL);
+		if (!poll->notifs || !poll->notifs_mask) {
+			ret = -ENOMEM;
+			goto free_kfifo;
+		}
+	}
+
 	ret = of_load_pse_pis(pcdev);
 	if (ret)
 		goto free_kfifo;
@@ -1161,6 +1198,11 @@ int pse_controller_register(struct pse_controller_dev *pcdev)
 	list_add(&pcdev->list, &pse_controller_list);
 	mutex_unlock(&pse_list_mutex);
 
+	if (pcdev->poll)
+		queue_delayed_work(system_freezable_power_efficient_wq,
+				   &pcdev->poll->work,
+				   msecs_to_jiffies(PSE_POLL_INTERVAL_MS));
+
 	return 0;
 
 free_kfifo:
@@ -1183,12 +1225,11 @@ void pse_controller_unregister(struct pse_controller_dev *pcdev)
 	pcdev->unregistering = true;
 	mutex_unlock(&pcdev->lock);
 
-	/* Stop the IRQ and the notification worker first: pse_isr() uses
-	 * pcdev->pi and the power domains that pse_flush_pw_ds() drops,
-	 * and the worker reads the kfifo that is freed below.
-	 */
+	/* Stop all event handling first, it uses what is freed below */
 	if (pcdev->irq)
 		disable_irq(pcdev->irq);
+	if (pcdev->poll)
+		cancel_delayed_work_sync(&pcdev->poll->work);
 	/* Unlink before the PI array is freed: of_pse_control_get() walks
 	 * the list and reads pcdev->pi[].
 	 */
@@ -1313,48 +1354,38 @@ static int pse_set_config_isr(struct pse_controller_dev *pcdev, int id,
 }
 
 /**
- * pse_isr - IRQ handler for PSE
- * @irq: irq number
- * @data: pointer to user interrupt structure
+ * pse_handle_events - Handle the events of the PIs in @notifs_mask
+ * @pcdev: a pointer to the PSE controller device
+ * @pi_notifs: per-PI notification array
+ * @notifs_mask: bitmap of PIs with events (sized for pcdev->nr_lines)
  *
- * Return: irqreturn_t - status of IRQ
+ * Shared by the IRQ and the poll path. Caller must hold pcdev->lock.
  */
-static irqreturn_t pse_isr(int irq, void *data)
+static void pse_handle_events(struct pse_controller_dev *pcdev,
+			      unsigned long *pi_notifs,
+			      unsigned long *notifs_mask)
 {
-	struct pse_controller_dev *pcdev;
-	struct pse_irq_desc *desc;
-	struct pse_irq *h = data;
-	int ret, i;
+	int i;
 
-	desc = &h->desc;
-	pcdev = h->pcdev;
+	lockdep_assert_held(&pcdev->lock);
 
-	/* Clear notifs mask */
-	memset(h->notifs, 0, pcdev->nr_lines * sizeof(*h->notifs));
-	bitmap_zero(h->notifs_mask, pcdev->nr_lines);
-	mutex_lock(&pcdev->lock);
-	ret = desc->map_event(irq, pcdev, h->notifs, h->notifs_mask);
-	if (ret || bitmap_empty(h->notifs_mask, pcdev->nr_lines)) {
-		mutex_unlock(&pcdev->lock);
-		return IRQ_NONE;
-	}
-
-	for_each_set_bit(i, h->notifs_mask, pcdev->nr_lines) {
+	for_each_set_bit(i, notifs_mask, pcdev->nr_lines) {
 		unsigned long notifs, rnotifs;
 		struct pse_ntf ntf = {};
+		int ret;
 
 		/* Do nothing PI not described */
 		if (!pcdev->pi[i].rdev)
 			continue;
 
-		notifs = h->notifs[i];
+		notifs = pi_notifs[i];
 		if (pse_pw_d_is_sw_pw_control(pcdev, pcdev->pi[i].pw_d)) {
 			ret = pse_set_config_isr(pcdev, i, notifs);
 			if (ret)
 				notifs |= ETHTOOL_PSE_EVENT_SW_PW_CONTROL_ERROR;
 		}
 
-		dev_dbg(h->pcdev->dev,
+		dev_dbg(pcdev->dev,
 			"Sending PSE notification EVT 0x%lx\n", notifs);
 
 		ntf.notifs = notifs;
@@ -1367,10 +1398,65 @@ static irqreturn_t pse_isr(int irq, void *data)
 		regulator_notifier_call_chain(pcdev->pi[i].rdev, rnotifs,
 					      NULL);
 	}
+}
 
+/**
+ * pse_isr - IRQ handler for PSE
+ * @irq: irq number
+ * @data: pointer to user interrupt structure
+ *
+ * Return: irqreturn_t - status of IRQ
+ */
+static irqreturn_t pse_isr(int irq, void *data)
+{
+	struct pse_controller_dev *pcdev;
+	struct pse_irq *h = data;
+	int ret;
+
+	pcdev = h->pcdev;
+
+	/* Clear notifs mask */
+	memset(h->notifs, 0, pcdev->nr_lines * sizeof(*h->notifs));
+	bitmap_zero(h->notifs_mask, pcdev->nr_lines);
+	mutex_lock(&pcdev->lock);
+	ret = h->desc.map_event(irq, pcdev, h->notifs, h->notifs_mask);
+	if (ret || bitmap_empty(h->notifs_mask, pcdev->nr_lines)) {
+		mutex_unlock(&pcdev->lock);
+		return IRQ_NONE;
+	}
+
+	pse_handle_events(pcdev, h->notifs, h->notifs_mask);
 	mutex_unlock(&pcdev->lock);
 
 	return IRQ_HANDLED;
+}
+
+static void pse_poll_worker(struct work_struct *work)
+{
+	struct pse_poll *poll = container_of(work, struct pse_poll,
+					     work.work);
+	struct pse_controller_dev *pcdev = poll->pcdev;
+	int ret;
+
+	memset(poll->notifs, 0, pcdev->nr_lines * sizeof(*poll->notifs));
+	bitmap_zero(poll->notifs_mask, pcdev->nr_lines);
+	mutex_lock(&pcdev->lock);
+	ret = poll->desc.map_event(0, pcdev, poll->notifs, poll->notifs_mask);
+	/* Log only changes, not an error at every poll */
+	if (!ret != !poll->err) {
+		if (ret)
+			dev_err(pcdev->dev, "Failed to poll events: %pe\n",
+				ERR_PTR(ret));
+		else
+			dev_info(pcdev->dev, "Event polling works again\n");
+		poll->err = ret;
+	}
+	if (!ret && !bitmap_empty(poll->notifs_mask, pcdev->nr_lines))
+		pse_handle_events(pcdev, poll->notifs, poll->notifs_mask);
+	mutex_unlock(&pcdev->lock);
+
+	queue_delayed_work(system_freezable_power_efficient_wq, &poll->work,
+			   msecs_to_jiffies(PSE_POLL_INTERVAL_MS));
 }
 
 /**
@@ -1380,7 +1466,8 @@ static irqreturn_t pse_isr(int irq, void *data)
  * @irq_flags: the flags to be passed to request_irq
  * @d: PSE interrupt description
  *
- * Return: 0 on success and errno on failure
+ * Return: 0 on success, -EBUSY if the controller already has an event
+ * source, or another errno on failure
  */
 int devm_pse_irq_helper(struct pse_controller_dev *pcdev, int irq,
 			int irq_flags, const struct pse_irq_desc *d)
@@ -1393,6 +1480,10 @@ int devm_pse_irq_helper(struct pse_controller_dev *pcdev, int irq,
 
 	if (!d || !d->map_event || !d->name)
 		return -EINVAL;
+
+	/* Only one event source per controller */
+	if (WARN_ON(pcdev->poll || pcdev->irq))
+		return -EBUSY;
 
 	h = devm_kzalloc_obj(dev, *h);
 	if (!h)
@@ -1434,6 +1525,50 @@ int devm_pse_irq_helper(struct pse_controller_dev *pcdev, int irq,
 	return 0;
 }
 EXPORT_SYMBOL_GPL(devm_pse_irq_helper);
+
+/**
+ * devm_pse_poll_helper - Report PSE events by polling
+ * @pcdev: a pointer to the PSE controller device
+ * @d: PSE event description, the same as for devm_pse_irq_helper().
+ *     d->name is not used.
+ *
+ * For PSE controllers without a usable IRQ. 500 ms after each poll, the
+ * core calls d->map_event() again and handles the events like pse_isr()
+ * does. Polling pauses during suspend.
+ *
+ * With the "disabled" budget strategy, the hardware keeps the power
+ * control, see pse_pw_d_is_sw_pw_control().
+ *
+ * Call it after setting pcdev->dev and before
+ * devm_pse_controller_register(), which starts the polling.
+ *
+ * Return: 0 on success, -EBUSY if the controller is already registered
+ *	   or already has an event source, or another errno on failure
+ */
+int devm_pse_poll_helper(struct pse_controller_dev *pcdev,
+			 const struct pse_irq_desc *d)
+{
+	struct pse_poll *poll;
+
+	if (!d || !d->map_event)
+		return -EINVAL;
+
+	/* Call this once, and before registering, which sets pcdev->pi */
+	if (WARN_ON(pcdev->pi || pcdev->poll || pcdev->irq))
+		return -EBUSY;
+
+	poll = devm_kzalloc(pcdev->dev, sizeof(*poll), GFP_KERNEL);
+	if (!poll)
+		return -ENOMEM;
+
+	poll->pcdev = pcdev;
+	poll->desc = *d;
+	INIT_DELAYED_WORK(&poll->work, pse_poll_worker);
+	pcdev->poll = poll;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(devm_pse_poll_helper);
 
 /* PSE control section */
 
@@ -1904,8 +2039,8 @@ static int pse_pi_update_pw_budget(struct pse_controller_dev *pcdev, int id,
 	 */
 	mutex_lock(&pcdev->lock);
 	/* Only a PI under software power control that is enabled and has a
-	 * PD detected gets a budget. Check this here, as pse_isr() changes
-	 * it under the same lock.
+	 * PD detected gets a budget. Check this here, as the event handler
+	 * changes it under the same lock.
 	 */
 	if (!pse_pw_d_is_sw_pw_control(pcdev, pi->pw_d) ||
 	    !pi->admin_state_enabled || !pi->isr_pd_detected)
