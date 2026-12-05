@@ -131,6 +131,17 @@ static int digsig_verify_rsa(struct key *key,
 	in = mpi_read_from_buffer(sig, &nret);
 	if (IS_ERR(in)) {
 		err = PTR_ERR(in);
+		in = NULL;
+		goto err;
+	}
+
+	if (nret != siglen) {
+		err = -EINVAL;
+		goto err;
+	}
+
+	if (mpi_cmp(in, pkey[0]) >= 0) {
+		err = -EINVAL;
 		goto err;
 	}
 

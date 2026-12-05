@@ -345,6 +345,29 @@ struct ksmbd_inode *ksmbd_inode_lookup_lock(struct dentry *d)
 	return ci;
 }
 
+/*
+ * No reference is taken. The inode is freed only after it is unhashed under
+ * the write lock, so it stays valid under the read lock.
+ */
+__le32 ksmbd_inode_fattr(struct dentry *d)
+{
+	struct hlist_head *head = inode_hashtable +
+		inode_hash(d_inode(d)->i_sb, (unsigned long)d);
+	struct ksmbd_inode *ci;
+	__le32 fattr = 0;
+
+	read_lock(&inode_hash_lock);
+	hlist_for_each_entry(ci, head, m_hash) {
+		if (ci->m_de == d) {
+			if (atomic_read(&ci->m_count))
+				fattr = READ_ONCE(ci->m_fattr);
+			break;
+		}
+	}
+	read_unlock(&inode_hash_lock);
+	return fattr;
+}
+
 int ksmbd_query_inode_status(struct dentry *dentry)
 {
 	struct ksmbd_inode *ci;
@@ -2082,9 +2105,11 @@ static bool session_fd_check(struct ksmbd_tree_connect *tcon,
 		op->session_id = 0;
 	}
 	write_lock(&global_ft.lock);
+	spin_lock(&fp->f_lock);
 	fp->conn = NULL;
 	fp->tcon = NULL;
 	fp->volatile_id = KSMBD_NO_FID;
+	spin_unlock(&fp->f_lock);
 
 	if (fp->durable_timeout)
 		fp->durable_scavenger_timeout =
@@ -2308,8 +2333,10 @@ int ksmbd_rebind_replay_fd(struct ksmbd_work *work, struct ksmbd_file *fp)
 		goto out;
 
 	write_lock(&global_ft.lock);
+	spin_lock(&fp->f_lock);
 	old_conn = fp->conn;
 	fp->conn = ksmbd_conn_get(work->conn);
+	spin_unlock(&fp->f_lock);
 	atomic_inc(&fp->conn->stats.open_files_count);
 	atomic_dec(&old_conn->stats.open_files_count);
 	write_unlock(&global_ft.lock);

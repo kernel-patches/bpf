@@ -8,6 +8,7 @@
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -39,8 +40,6 @@
 
 #define WDTCR_RPSS_25		0x00
 #define WDTCR_RPSS_100		0x3000
-
-#define WDTRCR_RSTIRQS		BIT(7)
 
 #define WDTDCR_WDTSTOPCTRL	BIT(0)
 
@@ -312,8 +311,9 @@ static int rzv2h_wdt_probe(struct platform_device *pdev)
 	if (!rate)
 		return dev_err_probe(dev, -EINVAL, "Invalid clock rate\n");
 
-	priv->wdev.max_hw_heartbeat_ms = (MILLI * priv->of_data->timeout_cycles *
-					  priv->of_data->cks_div) / rate;
+	priv->wdev.max_hw_heartbeat_ms =
+		div64_ul((u64)MILLI * priv->of_data->timeout_cycles *
+			 priv->of_data->cks_div, rate);
 	dev_dbg(dev, "max hw timeout of %dms\n", priv->wdev.max_hw_heartbeat_ms);
 
 	ret = devm_pm_runtime_enable(dev);

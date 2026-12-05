@@ -14,6 +14,7 @@
 #include <linux/err.h>
 #include <linux/firmware.h>
 #include <linux/gpio/consumer.h>
+#include <linux/interrupt.h>
 #include <linux/jiffies.h>
 #include <linux/mfd/core.h>
 #include <linux/mfd/cs42l43.h>
@@ -215,6 +216,7 @@ const struct reg_default cs42l43_reg_default[CS42L43_N_DEFAULTS] = {
 	{ CS42L43_ASRC_INT_ENABLES,			0x00000100 },
 	{ CS42L43_ASRC_DEC_ENABLES,			0x00000100 },
 	{ CS42L43_PDNCNTL,				0x00000000 },
+	{ CS42L43_RING_SENSE_CTRL,			0x00000040 },
 	{ CS42L43_RINGSENSE_DEB_CTRL,			0x0000001B },
 	{ CS42L43_TIPSENSE_DEB_CTRL,			0x0000001B },
 	{ CS42L43_HS2,					0x050106F3 },
@@ -358,6 +360,7 @@ bool cs42l43_readable_register(struct device *dev, unsigned int reg)
 	case CS42L43_AMP4MIX_INPUT1 ... CS42L43_AMP4MIX_INPUT4:
 	case CS42L43_ASRC_INT_ENABLES ... CS42L43_ASRC_DEC_ENABLES:
 	case CS42L43_PDNCNTL:
+	case CS42L43_RING_SENSE_CTRL:
 	case CS42L43_RINGSENSE_DEB_CTRL:
 	case CS42L43_TIPSENSE_DEB_CTRL:
 	case CS42L43_TIP_RING_SENSE_INTERRUPT_STATUS:
@@ -402,6 +405,7 @@ bool cs42l43_readable_register(struct device *dev, unsigned int reg)
 	case CS42L43_BLOCK_EN:
 	case CS42L43_SHUTTER_CONTROL:
 	case CS42L43B_MCU_SW_REV ... CS42L43B_MCU_RAM_MAX:
+	case CS42L43B_LOAD_DET_SEL:
 		return true; // registers present on all variants
 	case CS42L43_MCU_SW_REV ... CS42L43B_MCU_SW_REV - 1:
 	case CS42L43B_MCU_RAM_MAX + 1 ... CS42L43_MCU_RAM_MAX:
@@ -425,6 +429,7 @@ bool cs42l43_precious_register(struct device *dev, unsigned int reg)
 	case CS42L43_RX_DATA:
 	case CS42L43_DECIM_INT ... CS42L43_HPOUT_INT:
 	case CS42L43_MCU_SW_REV ... CS42L43_MCU_RAM_MAX:
+	case CS42L43B_LOAD_DET_SEL:
 		return true;
 	default:
 		return false;
@@ -513,19 +518,6 @@ static const struct regmap_irq cs42l43_regmap_irqs[] = {
 
 	CS42L43_IRQ_REG(HP_ILIMIT,				HPOUT),
 	CS42L43_IRQ_REG(HP_LOADDET_DONE,			HPOUT),
-};
-
-static const struct regmap_irq_chip cs42l43_irq_chip = {
-	.name = "cs42l43",
-
-	.status_base = CS42L43_DECIM_INT,
-	.mask_base = CS42L43_DECIM_MASK,
-	.num_regs = 16,
-
-	.irqs = cs42l43_regmap_irqs,
-	.num_irqs = ARRAY_SIZE(cs42l43_regmap_irqs),
-
-	.runtime_pm = true,
 };
 
 static const char * const cs42l43_core_supplies[] = {
@@ -917,7 +909,14 @@ static int cs42l43_irq_config(struct cs42l43 *cs42l43)
 	if (cs42l43->sdw)
 		cs42l43->irq = cs42l43->sdw->irq;
 
-	cs42l43->irq_chip = cs42l43_irq_chip;
+	/* Manually fill so extra settings from bus are preserved */
+	cs42l43->irq_chip.name = "cs42l43";
+	cs42l43->irq_chip.status_base = CS42L43_DECIM_INT;
+	cs42l43->irq_chip.mask_base = CS42L43_DECIM_MASK;
+	cs42l43->irq_chip.num_regs = 16;
+	cs42l43->irq_chip.irqs = cs42l43_regmap_irqs;
+	cs42l43->irq_chip.num_irqs = ARRAY_SIZE(cs42l43_regmap_irqs);
+	cs42l43->irq_chip.runtime_pm = true;
 	cs42l43->irq_chip.irq_drv_data = cs42l43;
 
 	irq_data = irq_get_irq_data(cs42l43->irq);

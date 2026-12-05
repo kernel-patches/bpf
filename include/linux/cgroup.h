@@ -235,9 +235,9 @@ void css_task_iter_end(struct css_task_iter *it);
 /**
  * css_for_each_descendant_pre - pre-order walk of a css's descendants
  * @pos: the css * to use as the loop cursor
- * @root: css whose descendants to walk
+ * @css: css whose descendants to walk
  *
- * Walk @root's descendants.  @root is included in the iteration and the
+ * Walk @css's descendants.  @css is included in the iteration and the
  * first node to be visited.  Must be called under rcu_read_lock().
  *
  * If a subsystem synchronizes ->css_online() and the start of iteration, a
@@ -298,7 +298,7 @@ void css_task_iter_end(struct css_task_iter *it);
  * @css: css whose descendants to walk
  *
  * Similar to css_for_each_descendant_pre() but performs post-order
- * traversal instead.  @root is included in the iteration and the last
+ * traversal instead.  @css is included in the iteration and the last
  * node to be visited.
  *
  * If a subsystem synchronizes ->css_online() and the start of iteration, a
@@ -447,6 +447,11 @@ static inline bool css_is_dying(struct cgroup_subsys_state *css)
 static inline bool css_is_online(struct cgroup_subsys_state *css)
 {
 	return css->flags & CSS_ONLINE;
+}
+
+static inline bool css_is_released(struct cgroup_subsys_state *css)
+{
+	return css->flags & CSS_RELEASED;
 }
 
 static inline bool css_is_self(struct cgroup_subsys_state *css)

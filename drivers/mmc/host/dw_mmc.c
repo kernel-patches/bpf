@@ -884,8 +884,7 @@ static int dw_mci_edmac_start_dma(struct dw_mci *host,
 	}
 
 	/* Set dw_mci_dmac_complete_dma as callback */
-	desc->callback = dw_mci_dmac_complete_dma;
-	desc->callback_param = (void *)host;
+	dmaengine_desc_set_callback(desc, dw_mci_dmac_complete_dma, NULL, (void *)host);
 	dmaengine_submit(desc);
 
 	/* Flush cache before write */
@@ -2967,8 +2966,6 @@ static int dw_mci_init_host(struct dw_mci *host)
 	if (ret)
 		return ret;
 
-	mmc_of_parse_clk_phase(host->dev, &host->phase_map);
-
 	ret = dw_mci_init_host_caps(host);
 	if (ret)
 		return ret;
@@ -3139,6 +3136,8 @@ static int dw_mci_parse_dt(struct dw_mci *host)
 
 	if (!host->bus_hz && !device_property_read_u32(dev, "clock-frequency", &clock_frequency))
 		host->bus_hz = clock_frequency;
+
+	mmc_of_parse_clk_phase(host->dev, &host->phase_map);
 
 	if (drv_data && drv_data->parse_dt) {
 		ret = drv_data->parse_dt(host);
@@ -3405,6 +3404,12 @@ void dw_mci_remove(struct dw_mci *host)
 
 	mci_writel(host, RINTSTS, 0xFFFFFFFF);
 	mci_writel(host, INTMASK, 0); /* disable all mmc interrupt first */
+
+	synchronize_irq(host->irq);
+	/* Stop the work before the timer that it can rearm. */
+	disable_work_sync(&host->bh_work);
+	dw_mci_stop_fault_timer(host);
+	hrtimer_cancel(&host->wd_timer);
 
 	/* disable clock to CIU */
 	mci_writel(host, CLKENA, 0);
