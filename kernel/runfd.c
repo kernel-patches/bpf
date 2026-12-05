@@ -17,6 +17,7 @@
 #include <linux/wait.h>
 #include <uapi/linux/wait.h>
 #include <linux/file.h>
+#include <linux/freezer.h>
 #include <linux/fs.h>
 #include <linux/anon_inodes.h>
 #include <linux/runfd.h>
@@ -41,6 +42,8 @@
 #include <net/net_namespace.h>
 #include <linux/idr.h>
 #include <uapi/linux/runfd.h>
+
+#include "exit.h"
 
 void runfd_put(struct run *c)
 {
@@ -213,6 +216,86 @@ static long runfd_share_nsfd(struct run *c, unsigned long arg)
 		old_time_children->ops->put(old_time_children);
 	}
 	return 0;
+}
+
+/**
+ * DOC: P_RUNFD
+ *
+ * ``waitid(P_RUNFD, run_fd, infop, options, NULL)`` waits freezably until
+ * ``run_fd`` reaches ``RUNFD_DEAD`` (unless ``WNOHANG`` or ``O_NONBLOCK`` is
+ * set) and writes init's exit information into ``infop`` without consuming it.
+ * ``options`` must include ``WEXITED`` and may include ``WNOHANG`` and
+ * ``WNOWAIT``; ``rusage`` must be ``NULL``, and the caller must run in an
+ * ancestor active PID namespace.
+ */
+long runfd_waitid(int upid, struct waitid_info *infop, int options,
+		  struct rusage *ru)
+{
+	struct pid_namespace *pid_ns;
+	unsigned int f_flags;
+	struct run *run;
+	bool nonblock;
+	int status;
+	kuid_t uid;
+	long ret;
+
+	if (upid < 0 || ru)
+		return -EINVAL;
+	if (options & ~(WEXITED | WNOHANG | WNOWAIT))
+		return -EINVAL;
+	if (!(options & WEXITED))
+		return -EINVAL;
+
+	CLASS(fd, f)(upid);
+	if (fd_empty(f) || !runfd_is_file(fd_file(f)))
+		return -EBADF;
+
+	f_flags = READ_ONCE(fd_file(f)->f_flags);
+	nonblock = (options & WNOHANG) || (f_flags & O_NONBLOCK);
+	run = fd_file(f)->private_data;
+	pid_ns = task_active_pid_ns(current);
+
+	if (!pidns_is_ancestor(run->ns->pid_ns_for_children, pid_ns))
+		return -ECHILD;
+	for (;;) {
+		enum runfd_state state;
+
+		scoped_guard(spinlock, &run->lock) {
+			state = run->state;
+			if (state == RUNFD_INIT)
+				return -ECHILD;
+			if (state == RUNFD_DEAD) {
+				ret = pid_nr_ns(run->init_pid, pid_ns);
+				if (ret <= 0)
+					return -ECHILD;
+				status = run->exit_code;
+				uid = run->init_uid;
+			}
+		}
+		if (state == RUNFD_DEAD)
+			break;
+		if (nonblock)
+			return (options & WNOHANG) ? 0 : -EAGAIN;
+
+		ret = wait_event_freezable(run->waitq,
+					   READ_ONCE(run->state) ==
+					   RUNFD_DEAD ||
+					   READ_ONCE(run->state) ==
+					   RUNFD_INIT);
+		if (ret)
+			return ret;
+	}
+
+	if ((status & 0x7f) == 0) {
+		infop->cause = CLD_EXITED;
+		infop->status = status >> 8;
+	} else {
+		infop->cause = (status & 0x80) ? CLD_DUMPED : CLD_KILLED;
+		infop->status = status & 0x7f;
+	}
+	infop->pid = ret;
+	infop->uid = from_kuid_munged(current_user_ns(), uid);
+	return ret;
 }
 
 static long runfd_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
