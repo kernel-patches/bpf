@@ -780,6 +780,7 @@ void lan966x_vcap_deinit(struct lan966x *lan966x)
 		lan966x_vcap_admin_free(admin);
 	}
 
+	lan966x->vcap_ctrl = NULL;
 	mutex_destroy(&ctrl->lock);
 	kfree(ctrl);
 }

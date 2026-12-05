@@ -1330,7 +1330,6 @@ static void lan966x_remove(struct platform_device *pdev)
 	struct lan966x *lan966x = platform_get_drvdata(pdev);
 
 	lan966x_taprio_deinit(lan966x);
-	lan966x_vcap_deinit(lan966x);
 	lan966x->ops->fdma_deinit(lan966x);
 	lan966x_cleanup_ports(lan966x);
 
@@ -1343,6 +1342,7 @@ static void lan966x_remove(struct platform_device *pdev)
 	lan966x_ptp_deinit(lan966x);
 
 	debugfs_remove_recursive(lan966x->debugfs_root);
+	lan966x_vcap_deinit(lan966x);
 }
 
 static void lan966x_shutdown(struct platform_device *pdev)
