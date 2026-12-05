@@ -30,6 +30,7 @@
 #include <linux/overflow.h>
 #include <linux/perf_event.h>
 #include <linux/fs.h>
+#include <linux/runfd.h>
 #include <net/flow.h>
 #include <net/sock.h>
 
@@ -5796,3 +5797,74 @@ void security_initramfs_populated(void)
 {
 	call_void_hook(initramfs_populated);
 }
+
+#ifdef CONFIG_RUNFD
+/**
+ * security_runfd_alloc() - Allocate LSM blob and check run creation
+ * @run: the new run
+ * @flags: creation flags passed to runfd()
+ *
+ * Return: 0 on success, negative error code on failure.
+ */
+int security_runfd_alloc(struct run *run, unsigned int flags)
+{
+	int rc;
+
+	rc = lsm_blob_alloc(&run->security, blob_sizes.lbs_runfd,
+			    GFP_KERNEL);
+	if (unlikely(rc))
+		return rc;
+
+	rc = call_int_hook(runfd_alloc, run, flags);
+	if (unlikely(rc))
+		security_runfd_free(run);
+
+	return rc;
+}
+
+/**
+ * security_runfd_free() - Release LSM blob from @run
+ * @run: the run being freed
+ */
+void security_runfd_free(struct run *run)
+{
+	call_void_hook(runfd_free, run);
+	kfree(run->security);
+	run->security = NULL;
+}
+
+/**
+ * security_runfd_share() - Check permission to share @ns into @run
+ * @run: the target run
+ * @ns: the namespace being shared
+ *
+ * Return: 0 if permission is granted, negative error code on failure.
+ */
+int security_runfd_share(struct run *run, struct ns_common *ns)
+{
+	return call_int_hook(runfd_share, run, ns);
+}
+
+/**
+ * security_runfd_clone() - Check permission to spawn into @run
+ * @run: the target run
+ *
+ * Return: 0 if permission is granted, negative error code on failure.
+ */
+int security_runfd_clone(struct run *run)
+{
+	return call_int_hook(runfd_clone, run);
+}
+
+/**
+ * security_runfd_kill() - Check permission to signal @run
+ * @run: the target run
+ * @sig: signal number (or 0 for permission probe)
+ *
+ * Return: 0 if permission is granted, negative error code on failure.
+ */
+int security_runfd_kill(struct run *run, int sig)
+{
+	return call_int_hook(runfd_kill, run, sig);
+}
+#endif /* CONFIG_RUNFD */

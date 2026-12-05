@@ -42,15 +42,13 @@
 #include <linux/uts_namespace.h>
 #include <net/net_namespace.h>
 #include <linux/idr.h>
+#include <linux/security.h>
 #include <uapi/linux/runfd.h>
 
 #include "exit.h"
 
-void runfd_put(struct run *c)
+static void runfd_free(struct run *c)
 {
-	if (!c || !refcount_dec_and_test(&c->usage))
-		return;
-
 	if (c->ns)
 		put_nsproxy(c->ns);
 	if (c->init_pid)
@@ -60,6 +58,15 @@ void runfd_put(struct run *c)
 		put_user_ns(c->user_ns);
 	}
 	kfree(c);
+}
+
+void runfd_put(struct run *c)
+{
+	if (!c || !refcount_dec_and_test(&c->usage))
+		return;
+
+	security_runfd_free(c);
+	runfd_free(c);
 }
 
 static __poll_t runfd_poll(struct file *file, poll_table *wait)
@@ -144,6 +151,7 @@ static long runfd_share_nsfd(struct run *c, unsigned long arg)
 	struct ns_common *old_time_children = NULL;
 	struct ns_common *old_ns = NULL;
 	struct ns_common *ns;
+	int ret;
 
 	if (arg > INT_MAX)
 		return -EBADF;
@@ -173,6 +181,10 @@ static long runfd_share_nsfd(struct run *c, unsigned long arg)
 		return -EPERM;
 	if (!runfd_may_use_ns(ns))
 		return -EPERM;
+
+	ret = security_runfd_share(c, ns);
+	if (ret)
+		return ret;
 
 	scoped_guard(spinlock, &c->lock) {
 		if (c->state != RUNFD_INIT)
@@ -322,6 +334,7 @@ int runfd_send_signal(struct file *file, int sig,
 	bool any_perm = false;
 	int other_err = 0;
 	struct pid *pid;
+	int ret;
 	int nr;
 
 	if (info || flags || sig < 0 || !valid_signal(sig))
@@ -330,6 +343,10 @@ int runfd_send_signal(struct file *file, int sig,
 		return -EXDEV;
 	if (READ_ONCE(run->state) != RUNFD_RUNNING)
 		return -ESRCH;
+
+	ret = security_runfd_kill(run, sig);
+	if (ret)
+		return ret;
 
 	scoped_guard(rcu) {
 		read_lock(&tasklist_lock);
@@ -494,20 +511,20 @@ static struct run *runfd_create(unsigned int flags)
 	user_ns = runfd_create_user_ns();
 	if (IS_ERR(user_ns)) {
 		ret = PTR_ERR(user_ns);
-		goto err_put;
+		goto err_free;
 	}
 	c->user_ns = user_ns;
 	ns_ref_active_get(user_ns);
 
 	if (!ns_capable(user_ns, CAP_SYS_ADMIN)) {
 		ret = -EPERM;
-		goto err_put;
+		goto err_free;
 	}
 
 	ns = create_new_namespaces(clone_flags, current, user_ns, NULL);
 	if (IS_ERR(ns)) {
 		ret = PTR_ERR(ns);
-		goto err_put;
+		goto err_free;
 	}
 
 	if (ns->time_ns != ns->time_ns_for_children) {
@@ -518,10 +535,14 @@ static struct run *runfd_create(unsigned int flags)
 	c->ns = ns;
 	nsproxy_ns_active_get(ns);
 
+	ret = security_runfd_alloc(c, flags);
+	if (ret < 0)
+		goto err_free;
+
 	return c;
 
-err_put:
-	runfd_put(c);
+err_free:
+	runfd_free(c);
 	return ERR_PTR(ret);
 }
 
@@ -679,6 +700,10 @@ int runfd_prepare_fork(struct kernel_clone_args *args)
 	}
 
 	ret = runfd_check_namespaces(run);
+	if (ret)
+		goto err_forking;
+
+	ret = security_runfd_clone(run);
 	if (ret)
 		goto err_forking;
 

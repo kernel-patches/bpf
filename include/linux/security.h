@@ -84,6 +84,7 @@ struct audit_krule;
 struct ns_common;
 struct user_namespace;
 struct timezone;
+struct run;
 
 enum lsm_event {
 	LSM_POLICY_CHANGE,
@@ -2470,5 +2471,41 @@ static inline void security_initramfs_populated(void)
 {
 }
 #endif /* CONFIG_SECURITY */
+
+#ifdef CONFIG_RUNFD
+#ifdef CONFIG_SECURITY
+int security_runfd_alloc(struct run *run, unsigned int flags);
+void security_runfd_free(struct run *run);
+int security_runfd_share(struct run *run, struct ns_common *ns);
+int security_runfd_clone(struct run *run);
+int security_runfd_kill(struct run *run, int sig);
+#else
+static inline int security_runfd_alloc(struct run *run,
+				       unsigned int flags)
+{
+	return 0;
+}
+
+static inline void security_runfd_free(struct run *run)
+{
+}
+
+static inline int security_runfd_share(struct run *run,
+				       struct ns_common *ns)
+{
+	return 0;
+}
+
+static inline int security_runfd_clone(struct run *run)
+{
+	return 0;
+}
+
+static inline int security_runfd_kill(struct run *run, int sig)
+{
+	return 0;
+}
+#endif /* CONFIG_SECURITY */
+#endif /* CONFIG_RUNFD */
 
 #endif /* ! __LINUX_SECURITY_H */
