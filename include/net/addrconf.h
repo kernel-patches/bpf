@@ -273,7 +273,8 @@ bool inet6_mc_check(const struct sock *sk, const struct in6_addr *mc_addr,
 		    const struct in6_addr *src_addr);
 
 int ipv6_dev_mc_inc(struct net_device *dev, const struct in6_addr *addr);
-int __ipv6_dev_mc_dec(struct inet6_dev *idev, const struct in6_addr *addr);
+int __ipv6_dev_mc_dec(struct inet6_dev *idev, const struct in6_addr *addr,
+		      gfp_t gfp);
 int ipv6_dev_mc_dec(struct net_device *dev, const struct in6_addr *addr);
 void ipv6_mc_up(struct inet6_dev *idev);
 void ipv6_mc_down(struct inet6_dev *idev);

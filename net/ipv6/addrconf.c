@@ -2314,7 +2314,7 @@ void addrconf_leave_solict(struct inet6_dev *idev, const struct in6_addr *addr)
 		return;
 
 	addrconf_addr_solict_mult(addr, &maddr);
-	__ipv6_dev_mc_dec(idev, &maddr);
+	__ipv6_dev_mc_dec(idev, &maddr, GFP_KERNEL);
 }
 
 static void addrconf_join_anycast(struct inet6_ifaddr *ifp)

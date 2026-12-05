@@ -74,7 +74,7 @@ static struct workqueue_struct *mld_wq;
 static struct in6_addr mld2_all_mcr = MLD2_ALL_MCR_INIT;
 
 static void igmp6_join_group(struct ifmcaddr6 *ma);
-static void igmp6_leave_group(struct ifmcaddr6 *ma);
+static void igmp6_leave_group(struct ifmcaddr6 *ma, gfp_t gfp);
 static void mld_mca_work(struct work_struct *work);
 
 static void mld_ifc_event(struct inet6_dev *idev);
@@ -91,7 +91,8 @@ static int ip6_mc_add_src(struct inet6_dev *idev, const struct in6_addr *pmca,
 static int ip6_mc_leave_src(struct sock *sk, struct ipv6_mc_socklist *iml,
 			    struct inet6_dev *idev);
 static int __ipv6_dev_mc_inc(struct net_device *dev,
-			     const struct in6_addr *addr, unsigned int mode);
+			     const struct in6_addr *addr, unsigned int mode,
+			     gfp_t gfp);
 
 #define MLD_QRV_DEFAULT		2
 /* RFC3810, 9.2. Query Interval */
@@ -232,7 +233,7 @@ static int __ipv6_sock_mc_join(struct sock *sk, int ifindex,
 	RCU_INIT_POINTER(mc_lst->sflist, NULL);
 
 	/* now add/increase the group membership on the device */
-	err = __ipv6_dev_mc_inc(dev, addr, mode);
+	err = __ipv6_dev_mc_inc(dev, addr, mode, GFP_KERNEL_ACCOUNT);
 
 	dev_put(dev);
 
@@ -275,7 +276,8 @@ static void __ipv6_sock_mc_drop(struct sock *sk, struct ipv6_mc_socklist *mc_lst
 		ip6_mc_leave_src(sk, mc_lst, idev);
 
 		if (idev) {
-			__ipv6_dev_mc_dec(idev, &mc_lst->addr);
+			__ipv6_dev_mc_dec(idev, &mc_lst->addr,
+					  GFP_KERNEL_ACCOUNT);
 			in6_dev_put(idev);
 		}
 
@@ -739,7 +741,7 @@ static void igmp6_group_added(struct ifmcaddr6 *mc)
 	mld_ifc_event(mc->idev);
 }
 
-static void igmp6_group_dropped(struct ifmcaddr6 *mc)
+static void igmp6_group_dropped(struct ifmcaddr6 *mc, gfp_t gfp)
 {
 	struct net_device *dev = mc->idev->dev;
 	/* RTNL might not be held: dev->type and dev->addr_len can change.
@@ -763,14 +765,15 @@ static void igmp6_group_dropped(struct ifmcaddr6 *mc)
 		return;
 
 	if (!mc->idev->dead)
-		igmp6_leave_group(mc);
+		igmp6_leave_group(mc, gfp);
 
 	if (cancel_delayed_work(&mc->mca_work))
 		refcount_dec(&mc->mca_refcnt);
 }
 
 /* deleted ifmcaddr6 manipulation */
-static void mld_add_delrec(struct inet6_dev *idev, struct ifmcaddr6 *im)
+static void mld_add_delrec(struct inet6_dev *idev, struct ifmcaddr6 *im,
+			   gfp_t gfp)
 {
 	struct ifmcaddr6 *pmc;
 
@@ -782,7 +785,7 @@ static void mld_add_delrec(struct inet6_dev *idev, struct ifmcaddr6 *im)
 	 * for deleted items allows change reports to use common code with
 	 * non-deleted or query-response MCA's.
 	 */
-	pmc = kzalloc_obj(*pmc);
+	pmc = kzalloc_obj(*pmc, gfp);
 	if (!pmc)
 		return;
 
@@ -906,13 +909,13 @@ static void ma_put(struct ifmcaddr6 *mc)
 
 static struct ifmcaddr6 *mca_alloc(struct inet6_dev *idev,
 				   const struct in6_addr *addr,
-				   unsigned int mode)
+				   unsigned int mode, gfp_t gfp)
 {
 	struct ifmcaddr6 *mc;
 
 	mc_assert_locked(idev);
 
-	mc = kzalloc_obj(*mc);
+	mc = kzalloc_obj(*mc, gfp);
 	if (!mc)
 		return NULL;
 
@@ -975,7 +978,8 @@ error:
  *	device multicast group inc (add if not found)
  */
 static int __ipv6_dev_mc_inc(struct net_device *dev,
-			     const struct in6_addr *addr, unsigned int mode)
+			     const struct in6_addr *addr, unsigned int mode,
+			     gfp_t gfp)
 {
 	struct inet6_dev *idev;
 	struct ifmcaddr6 *mc;
@@ -1003,7 +1007,7 @@ static int __ipv6_dev_mc_inc(struct net_device *dev,
 		}
 	}
 
-	mc = mca_alloc(idev, addr, mode);
+	mc = mca_alloc(idev, addr, mode, gfp);
 	if (!mc) {
 		mutex_unlock(&idev->mc_lock);
 		in6_dev_put(idev);
@@ -1023,14 +1027,15 @@ static int __ipv6_dev_mc_inc(struct net_device *dev,
 
 int ipv6_dev_mc_inc(struct net_device *dev, const struct in6_addr *addr)
 {
-	return __ipv6_dev_mc_inc(dev, addr, MCAST_EXCLUDE);
+	return __ipv6_dev_mc_inc(dev, addr, MCAST_EXCLUDE, GFP_KERNEL);
 }
 EXPORT_SYMBOL(ipv6_dev_mc_inc);
 
 /*
  * device multicast group del
  */
-int __ipv6_dev_mc_dec(struct inet6_dev *idev, const struct in6_addr *addr)
+int __ipv6_dev_mc_dec(struct inet6_dev *idev, const struct in6_addr *addr,
+		      gfp_t gfp)
 {
 	struct ifmcaddr6 *ma, __rcu **map;
 
@@ -1047,7 +1052,7 @@ int __ipv6_dev_mc_dec(struct inet6_dev *idev, const struct in6_addr *addr)
 				rcu_assign_pointer(*map,
 						   mc_dereference(ma->next, idev));
 
-				igmp6_group_dropped(ma);
+				igmp6_group_dropped(ma, gfp);
 				inet6_ifmcaddr_notify(idev->dev, ma,
 						      RTM_DELMULTICAST);
 				ip6_mc_clear_src(ma);
@@ -1074,7 +1079,7 @@ int ipv6_dev_mc_dec(struct net_device *dev, const struct in6_addr *addr)
 	if (!idev)
 		return -ENODEV;
 
-	err = __ipv6_dev_mc_dec(idev, addr);
+	err = __ipv6_dev_mc_dec(idev, addr, GFP_KERNEL);
 	in6_dev_put(idev);
 
 	return err;
@@ -2396,7 +2401,9 @@ static int ip6_mc_del1_src(struct ifmcaddr6 *pmc, int sfmode,
 
 		if (psf->sf_oldin && !(pmc->mca_flags & MAF_NOREPORT) &&
 		    !mld_in_v1_mode(idev)) {
-			struct ip6_sf_list *dpsf = kmalloc_obj(*dpsf);
+			struct ip6_sf_list *dpsf;
+
+			dpsf = kmalloc_obj(*dpsf, GFP_KERNEL_ACCOUNT);
 
 			if (dpsf) {
 				*dpsf = *psf;
@@ -2481,7 +2488,7 @@ static int ip6_mc_add1_src(struct ifmcaddr6 *pmc, int sfmode,
 		psf_prev = psf;
 	}
 	if (!psf) {
-		psf = kzalloc_obj(*psf);
+		psf = kzalloc_obj(*psf, GFP_KERNEL_ACCOUNT);
 		if (!psf)
 			return -ENOBUFS;
 
@@ -2566,7 +2573,7 @@ static int sf_setstate(struct ifmcaddr6 *pmc)
 				    &psf->sf_addr))
 					break;
 			if (!dpsf) {
-				dpsf = kmalloc_obj(*dpsf);
+				dpsf = kmalloc_obj(*dpsf, GFP_KERNEL_ACCOUNT);
 				if (!dpsf)
 					continue;
 				*dpsf = *psf;
@@ -2725,7 +2732,7 @@ static int ip6_mc_leave_src(struct sock *sk, struct ipv6_mc_socklist *iml,
 	return err;
 }
 
-static void igmp6_leave_group(struct ifmcaddr6 *ma)
+static void igmp6_leave_group(struct ifmcaddr6 *ma, gfp_t gfp)
 {
 	mc_assert_locked(ma->idev);
 
@@ -2735,7 +2742,7 @@ static void igmp6_leave_group(struct ifmcaddr6 *ma)
 				ICMPV6_MGM_REDUCTION);
 		}
 	} else {
-		mld_add_delrec(ma->idev, ma);
+		mld_add_delrec(ma->idev, ma, gfp);
 		mld_ifc_event(ma->idev);
 	}
 }
@@ -2811,7 +2818,7 @@ void ipv6_mc_unmap(struct inet6_dev *idev)
 
 	mutex_lock(&idev->mc_lock);
 	for_each_mc_mclock(idev, i)
-		igmp6_group_dropped(i);
+		igmp6_group_dropped(i, GFP_KERNEL);
 	mutex_unlock(&idev->mc_lock);
 }
 
@@ -2828,7 +2835,7 @@ void ipv6_mc_down(struct inet6_dev *idev)
 	mutex_lock(&idev->mc_lock);
 	/* Withdraw multicast list */
 	for_each_mc_mclock(idev, i)
-		igmp6_group_dropped(i);
+		igmp6_group_dropped(i, GFP_KERNEL);
 	mutex_unlock(&idev->mc_lock);
 
 	/* Should stop work after group drop. or we will
@@ -2912,10 +2919,11 @@ void ipv6_mc_destroy_dev(struct inet6_dev *idev)
 	 * addrconf.c has NULL'd out dev->ip6_ptr so in6_dev_get() will
 	 * fail.
 	 */
-	__ipv6_dev_mc_dec(idev, &in6addr_linklocal_allnodes);
+	__ipv6_dev_mc_dec(idev, &in6addr_linklocal_allnodes, GFP_KERNEL);
 
 	if (idev->cnf.forwarding)
-		__ipv6_dev_mc_dec(idev, &in6addr_linklocal_allrouters);
+		__ipv6_dev_mc_dec(idev, &in6addr_linklocal_allrouters,
+				  GFP_KERNEL);
 
 	mutex_lock(&idev->mc_lock);
 	while ((i = mc_dereference(idev->mc_list, idev))) {
