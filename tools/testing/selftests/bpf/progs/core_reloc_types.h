@@ -1219,6 +1219,17 @@ struct core_reloc_enumval_output {
 	long uint_val2;
 };
 
+struct core_reloc_enumval_pai_output {
+	int named_val1;
+	int named_val2;
+	int anon_val1;
+	int anon_val2;
+	long uint_val1;
+	long uint_val2;
+	long int_val1;
+	long int_val2;
+};
+
 struct core_reloc_enum64val_output {
 	bool unsigned_val1_exists;
 	bool unsigned_val2_exists;
@@ -1250,10 +1261,16 @@ enum named_uint_enum {
 	UINT_ENUM_VAL2 = 0xffffffff,
 };
 
+enum named_int_enum {
+	INT_ENUM_VAL1 = -2,
+	INT_ENUM_VAL2 = -3,
+};
+
 struct core_reloc_enumval {
 	enum named_enum f1;
 	anon_enum f2;
 	enum named_uint_enum f3;
+	enum named_int_enum f4;
 };
 
 enum named_unsigned_enum64 {
@@ -1353,6 +1370,82 @@ typedef enum {
 struct core_reloc_enumval___err_missing {
 	enum named_enum___err_missing f1;
 	anon_enum___err_missing f2;
+};
+
+/* 8-byte target enums, whose relocated values fit in the int enumerators of
+ * the local enums
+ */
+enum named_enum___enum64 {
+	NAMED_ENUM_VAL1___enum64 = 1001,
+	NAMED_ENUM_VAL2___enum64 = 2002,
+	NAMED_ENUM_VAL3___enum64 = 0x300000000ULL,
+};
+
+typedef enum {
+	ANON_ENUM_VAL1___enum64 = 0x11,
+	ANON_ENUM_VAL2___enum64 = 0x22,
+	ANON_ENUM_VAL3___enum64 = 0x300000000ULL,
+} anon_enum___enum64;
+
+struct core_reloc_enumval___enum64 {
+	enum named_enum___enum64 f1;
+	anon_enum___enum64 f2;
+};
+
+/* negative value for an int enumerator */
+typedef enum {
+	ANON_ENUM_VAL1___negative = -0x10,
+	ANON_ENUM_VAL2___negative = 0x20,
+	ANON_ENUM_VAL3___negative = 0x30,
+} anon_enum___negative;
+
+struct core_reloc_enumval___negative {
+	enum named_enum f1;
+	anon_enum___negative f2;
+};
+
+enum named_enum___err_too_big {
+	NAMED_ENUM_VAL1___err_too_big = 1,
+	NAMED_ENUM_VAL2___err_too_big = 0x200000000ULL,
+	NAMED_ENUM_VAL3___err_too_big = 3,
+};
+
+struct core_reloc_enumval___err_too_big {
+	enum named_enum___err_too_big f1;
+	anon_enum f2;
+};
+
+enum named_enum___err_too_small {
+	NAMED_ENUM_VAL1___err_too_small = 1,
+	NAMED_ENUM_VAL2___err_too_small = -0x100000000LL,
+	NAMED_ENUM_VAL3___err_too_small = 3,
+};
+
+struct core_reloc_enumval___err_too_small {
+	enum named_enum___err_too_small f1;
+	anon_enum f2;
+};
+
+enum named_enum___err_int {
+	NAMED_ENUM_VAL1___err_int = 1,
+	NAMED_ENUM_VAL2___err_int = 0x80000000,
+	NAMED_ENUM_VAL3___err_int = 3,
+};
+
+struct core_reloc_enumval___err_int {
+	enum named_enum___err_int f1;
+	anon_enum f2;
+};
+
+enum named_uint_enum___err_uint {
+	UINT_ENUM_VAL1___err_uint = 0x100000000ULL,
+	UINT_ENUM_VAL2___err_uint = 0xffffffff,
+};
+
+struct core_reloc_enumval___err_uint {
+	enum named_enum f1;
+	anon_enum f2;
+	enum named_uint_enum___err_uint f3;
 };
 
 enum named_unsigned_enum64___err_missing {
