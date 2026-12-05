@@ -671,6 +671,7 @@ static inline int iptunnel_pull_offloads(struct sk_buff *skb)
 	}
 
 	skb->encapsulation = 0;
+	skb->inner_protocol = 0;
 	return 0;
 }
 
