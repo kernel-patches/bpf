@@ -375,11 +375,13 @@ sctp_ulpevent_make_remote_error(const struct sctp_association *asoc,
 				struct sctp_chunk *chunk, __u16 flags,
 				gfp_t gfp)
 {
+	struct sock *sk = asoc->base.sk;
 	struct sctp_remote_error *sre;
 	struct sctp_ulpevent *event;
 	struct sctp_errhdr *ch;
 	struct sk_buff *skb;
 	__be16 cause;
+	int rx_count;
 	int elen;
 
 	ch = (struct sctp_errhdr *)(chunk->skb->data);
@@ -389,16 +391,29 @@ sctp_ulpevent_make_remote_error(const struct sctp_association *asoc,
 	/* Pull off the ERROR header.  */
 	skb_pull(chunk->skb, sizeof(*ch));
 
+	/* One notification is queued per cause.  Admit it to the receive
+	 * queue as sctp_ulpevent_make_rcvmsg() admits DATA.
+	 */
+	if (asoc->ep->rcvbuf_policy)
+		rx_count = atomic_read(&asoc->rmem_alloc);
+	else
+		rx_count = atomic_read(&sk->sk_rmem_alloc);
+	if (rx_count >= READ_ONCE(sk->sk_rcvbuf))
+		goto drop;
+
 	/* Copy only this cause into the notification, not the rest of the
 	 * chunk.
 	 */
 	event = sctp_ulpevent_new(sizeof(*sre) + elen, MSG_NOTIFICATION, gfp);
-	if (!event) {
-		skb_pull(chunk->skb, elen);
-		goto fail;
-	}
+	if (!event)
+		goto drop;
 
 	skb = sctp_event2skb(event);
+	if (!sk_rmem_schedule(sk, skb, skb->truesize)) {
+		kfree_skb(skb);
+		goto drop;
+	}
+
 	sre = skb_put_zero(skb, sizeof(*sre));
 	skb_put_data(skb, chunk->skb->data, elen);
 
@@ -414,7 +429,9 @@ sctp_ulpevent_make_remote_error(const struct sctp_association *asoc,
 	sre->sre_assoc_id = sctp_assoc2id(asoc);
 
 	return event;
-fail:
+drop:
+	/* Pull off the cause so that the caller moves on to the next one. */
+	skb_pull(chunk->skb, elen);
 	return NULL;
 }
 

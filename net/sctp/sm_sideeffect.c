@@ -961,10 +961,8 @@ static void sctp_cmd_process_operr(struct sctp_cmd_seq *cmds,
 
 		ev = sctp_ulpevent_make_remote_error(asoc, chunk, 0,
 						     GFP_ATOMIC);
-		if (!ev)
-			return;
-
-		asoc->stream.si->enqueue_event(&asoc->ulpq, ev);
+		if (ev)
+			asoc->stream.si->enqueue_event(&asoc->ulpq, ev);
 
 		switch (err_hdr->cause) {
 		case SCTP_ERROR_UNKNOWN_CHUNK:
