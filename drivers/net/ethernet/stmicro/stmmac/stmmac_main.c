@@ -6502,6 +6502,8 @@ static netdev_features_t stmmac_fix_features(struct net_device *dev,
 					     netdev_features_t features)
 {
 	struct stmmac_priv *priv = netdev_priv(dev);
+	netdev_features_t vlan_rx = NETIF_F_HW_VLAN_CTAG_RX |
+				    NETIF_F_HW_VLAN_STAG_RX;
 
 	if (priv->plat->rx_coe == STMMAC_RX_COE_NONE)
 		features &= ~NETIF_F_RXCSUM;
@@ -6523,6 +6525,15 @@ static netdev_features_t stmmac_fix_features(struct net_device *dev,
 		else
 			features &= ~NETIF_F_HW_VLAN_STAG_RX;
 	}
+
+	/* The RX VLAN mode cannot be changed while RX is running: frames
+	 * received under the old mode might otherwise be processed with the
+	 * new one. Keep the current mode and defer the change until the
+	 * interface is down.
+	 */
+	if (netif_running(dev) &&
+	    (features & vlan_rx) != (dev->features & vlan_rx))
+		features = (features & ~vlan_rx) | (dev->features & vlan_rx);
 
 	return features;
 }
