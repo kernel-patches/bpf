@@ -389,27 +389,23 @@ sctp_ulpevent_make_remote_error(const struct sctp_association *asoc,
 	/* Pull off the ERROR header.  */
 	skb_pull(chunk->skb, sizeof(*ch));
 
-	/* Copy the skb to a new skb with room for us to prepend
-	 * notification with.
+	/* Copy only this cause into the notification, not the rest of the
+	 * chunk.
 	 */
-	skb = skb_copy_expand(chunk->skb, sizeof(*sre), 0, gfp);
+	event = sctp_ulpevent_new(sizeof(*sre) + elen, MSG_NOTIFICATION, gfp);
+	if (!event) {
+		skb_pull(chunk->skb, elen);
+		goto fail;
+	}
+
+	skb = sctp_event2skb(event);
+	sre = skb_put_zero(skb, sizeof(*sre));
+	skb_put_data(skb, chunk->skb->data, elen);
 
 	/* Pull off the rest of the cause TLV from the chunk.  */
 	skb_pull(chunk->skb, elen);
-	if (!skb)
-		goto fail;
-
-	/* Embed the event fields inside the cloned skb.  */
-	event = sctp_skb2event(skb);
-	sctp_ulpevent_init(event, MSG_NOTIFICATION, skb->truesize);
-
-	sre = skb_push(skb, sizeof(*sre));
-
-	/* Trim the buffer to the right length.  */
-	skb_trim(skb, sizeof(*sre) + elen);
 
 	/* RFC6458, Section 6.1.3. SCTP_REMOTE_ERROR */
-	memset(sre, 0, sizeof(*sre));
 	sre->sre_type = SCTP_REMOTE_ERROR;
 	sre->sre_flags = 0;
 	sre->sre_length = skb->len;
