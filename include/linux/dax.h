@@ -235,6 +235,7 @@ static inline void dax_break_layout_final(struct inode *inode)
 }
 #endif
 
+struct dax_device *inode_dax(struct inode *inode);
 bool dax_alive(struct dax_device *dax_dev);
 void *dax_get_private(struct dax_device *dax_dev);
 int dax_set_ops(struct dax_device *dax_dev, const struct dax_operations *ops);

@@ -11,7 +11,6 @@
 
 /* private routines between core files */
 struct dax_device;
-struct dax_device *inode_dax(struct inode *inode);
 struct inode *dax_inode(struct dax_device *dax_dev);
 int dax_bus_init(void);
 void dax_bus_exit(void);
