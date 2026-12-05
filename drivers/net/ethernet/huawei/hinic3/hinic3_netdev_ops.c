@@ -800,9 +800,9 @@ static void hinic3_get_stats64(struct net_device *netdev,
 		txq_stats = &txq->txq_stats;
 		do {
 			start = u64_stats_fetch_begin(&txq_stats->syncp);
-			bytes = txq_stats->bytes;
-			packets = txq_stats->packets;
-			dropped = txq_stats->dropped;
+			bytes = u64_stats_read(&txq_stats->bytes);
+			packets = u64_stats_read(&txq_stats->packets);
+			dropped = u64_stats_read(&txq_stats->dropped);
 		} while (u64_stats_fetch_retry(&txq_stats->syncp, start));
 		stats->tx_packets += packets;
 		stats->tx_bytes   += bytes;
@@ -814,11 +814,10 @@ static void hinic3_get_stats64(struct net_device *netdev,
 		rxq_stats = &rxq->rxq_stats;
 		do {
 			start = u64_stats_fetch_begin(&rxq_stats->syncp);
-			bytes = rxq_stats->bytes;
-			packets = rxq_stats->packets;
-			errors = rxq_stats->csum_errors +
-				 rxq_stats->other_errors;
-			dropped = rxq_stats->dropped;
+			bytes = u64_stats_read(&rxq_stats->bytes);
+			packets = u64_stats_read(&rxq_stats->packets);
+			errors = u64_stats_read(&rxq_stats->other_errors);
+			dropped = u64_stats_read(&rxq_stats->dropped);
 		} while (u64_stats_fetch_retry(&rxq_stats->syncp, start));
 		stats->rx_packets += packets;
 		stats->rx_bytes   += bytes;

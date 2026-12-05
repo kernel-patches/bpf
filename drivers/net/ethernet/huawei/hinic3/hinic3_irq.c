@@ -24,8 +24,9 @@ static void hinic3_net_dim(struct hinic3_nic_dev *nic_dev,
 	    !nic_dev->adaptive_rx_coal)
 		return;
 
-	dim_update_sample(irq_cfg->total_events, rxq->rxq_stats.packets,
-			  rxq->rxq_stats.bytes, &sample);
+	dim_update_sample(irq_cfg->total_events,
+			  u64_stats_read(&rxq->rxq_stats.packets),
+			  u64_stats_read(&rxq->rxq_stats.bytes), &sample);
 	net_dim(&rxq->dim, &sample);
 }
 
