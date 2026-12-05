@@ -6363,9 +6363,11 @@ bool bpf_map_is_rdonly(const struct bpf_map *map)
 	 *    side have been completed. Only after that point, it's safe to
 	 *    assume that map value(s) are immutable.
 	 */
-	return (map->map_flags & BPF_F_RDONLY_PROG) &&
-	       READ_ONCE(map->frozen) &&
-	       !bpf_map_write_active(map);
+	if (!(map->map_flags & BPF_F_RDONLY_PROG) || !READ_ONCE(map->frozen))
+		return false;
+	/* Pairs with smp_mb__after_atomic() in bpf_map_write_active_inc() */
+	smp_mb();
+	return !bpf_map_write_active(map);
 }
 
 int bpf_map_direct_read(struct bpf_map *map, int off, int size, u64 *val,

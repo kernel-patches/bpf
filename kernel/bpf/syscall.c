@@ -122,6 +122,8 @@ const struct bpf_map_ops bpf_map_offload_ops = {
 static void bpf_map_write_active_inc(struct bpf_map *map)
 {
 	atomic64_inc(&map->writecnt);
+	/* Pairs with smp_mb() in bpf_map_is_rdonly() */
+	smp_mb__after_atomic();
 }
 
 static void bpf_map_write_active_dec(struct bpf_map *map)
