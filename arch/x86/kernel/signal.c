@@ -423,14 +423,14 @@ bool sigaltstack_size_valid(size_t ss_size)
 	if (!fpu_state_size_dynamic() && !strict_sigaltstack_size)
 		return true;
 
-	fsize += x86_task_fpu(current->group_leader)->perm.__user_state_size;
+	fsize += x86_task_fpu(task_group_leader(current))->perm.__user_state_size;
 	if (likely(ss_size > fsize))
 		return true;
 
 	if (strict_sigaltstack_size)
 		return ss_size > fsize;
 
-	mask = x86_task_fpu(current->group_leader)->perm.__state_perm;
+	mask = x86_task_fpu(task_group_leader(current))->perm.__state_perm;
 	if (mask & XFEATURE_MASK_USER_DYNAMIC)
 		return ss_size > fsize;
 

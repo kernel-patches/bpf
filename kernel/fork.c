@@ -1795,9 +1795,9 @@ static int copy_signal(u64 clone_flags, struct task_struct *tsk)
 	hrtimer_setup(&sig->real_timer, it_real_fn, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 #endif
 
-	task_lock(current->group_leader);
+	task_lock(task_group_leader(current));
 	memcpy(sig->rlim, current->signal->rlim, sizeof sig->rlim);
-	task_unlock(current->group_leader);
+	task_unlock(task_group_leader(current));
 
 	posix_cpu_timers_init_group(sig);
 
@@ -2492,7 +2492,7 @@ __latent_entropy struct task_struct *copy_process(
 		if (clone_flags & CLONE_THREAD)
 			p->exit_signal = -1;
 		else
-			p->exit_signal = current->group_leader->exit_signal;
+			p->exit_signal = task_group_leader(current)->exit_signal;
 	} else {
 		p->parent_exec_id = current->self_exec_id;
 		p->exit_signal = args->exit_signal;
@@ -3135,7 +3135,7 @@ void walk_process_tree(struct task_struct *top, proc_visitor visitor, void *data
 	int res;
 
 	read_lock(&tasklist_lock);
-	leader = top = top->group_leader;
+	leader = top = task_group_leader(top);
 down:
 	for_each_thread(leader, parent) {
 		list_for_each_entry(child, &parent->children, sibling) {
@@ -3154,7 +3154,7 @@ up:
 	if (leader != top) {
 		child = leader;
 		parent = child->real_parent;
-		leader = parent->group_leader;
+		leader = task_group_leader(parent);
 		goto up;
 	}
 out:

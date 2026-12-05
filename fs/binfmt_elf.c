@@ -1895,7 +1895,7 @@ static int fill_note_info(struct elfhdr *elf, int phdrs,
 	/*
 	 * Fill in the two process-wide notes.
 	 */
-	fill_psinfo(psinfo, dump_task->group_leader, dump_task->mm);
+	fill_psinfo(psinfo, task_group_leader(dump_task), dump_task->mm);
 	info->size += notesize(&info->psinfo);
 
 	fill_siginfo_note(&info->signote, &info->csigdata, cprm->siginfo);

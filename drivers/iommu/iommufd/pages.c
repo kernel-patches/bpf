@@ -1401,8 +1401,8 @@ static struct iopt_pages *iopt_alloc_pages(unsigned long start_byte,
 		pages->account_mode = IOPT_PAGES_ACCOUNT_NONE;
 	else
 		pages->account_mode = IOPT_PAGES_ACCOUNT_USER;
-	pages->source_task = current->group_leader;
-	get_task_struct(current->group_leader);
+	pages->source_task = task_group_leader(current);
+	get_task_struct(task_group_leader(current));
 	pages->source_user = get_uid(current_user());
 	return pages;
 }

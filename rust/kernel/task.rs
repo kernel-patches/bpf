@@ -334,14 +334,15 @@ impl CurrentTask {
     }
 
     /// Returns the group leader of the current task.
+    #[inline]
     pub fn group_leader(&self) -> &Task {
         // SAFETY: The group leader of a task never changes while the task is running, and `self`
         // is the current task, which is guaranteed running.
-        let ptr = unsafe { (*self.as_ptr()).group_leader };
+        let ptr = unsafe { bindings::task_group_leader(self.as_ptr()) };
 
-        // SAFETY: `current->group_leader` stays valid for at least the duration in which `current`
-        // is running, and the signature of this function ensures that the returned `&Task` can
-        // only be used while `current` is still valid, thus still running.
+        // SAFETY: The group leader stays valid for at least the duration in which `current` is
+        // running, and the signature of this function ensures that the returned `&Task` can only be
+        // used while `current` is still valid, thus still running.
         unsafe { &*ptr.cast() }
     }
 }

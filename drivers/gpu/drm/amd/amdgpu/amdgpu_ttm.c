@@ -1362,7 +1362,7 @@ int amdgpu_ttm_tt_set_userptr(struct ttm_buffer_object *bo,
 
 	if (gtt->usertask)
 		put_task_struct(gtt->usertask);
-	gtt->usertask = current->group_leader;
+	gtt->usertask = task_group_leader(current);
 	get_task_struct(gtt->usertask);
 
 	return 0;

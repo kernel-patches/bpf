@@ -269,9 +269,9 @@ static int bprm_mm_init(struct linux_binprm *bprm)
 	bprm->user_ns = get_user_ns(current_user_ns());
 
 	/* Save current stack limit for all calculations made during exec. */
-	task_lock(current->group_leader);
+	task_lock(task_group_leader(current));
 	bprm->rlim_stack = current->signal->rlim[RLIMIT_STACK];
-	task_unlock(current->group_leader);
+	task_unlock(task_group_leader(current));
 
 #ifndef CONFIG_MMU
 	bprm->p = PAGE_SIZE * MAX_ARG_PAGES - sizeof(void *);
@@ -963,7 +963,7 @@ static int de_thread(struct task_struct *tsk)
 	 * and to assume its PID:
 	 */
 	if (!thread_group_leader(tsk)) {
-		struct task_struct *leader = tsk->group_leader;
+		struct task_struct *leader = task_group_leader(tsk);
 
 		for (;;) {
 			cgroup_threadgroup_change_begin(tsk);
@@ -1402,9 +1402,9 @@ EXPORT_SYMBOL(setup_new_exec);
 void finalize_exec(struct linux_binprm *bprm)
 {
 	/* Store any stack rlimit changes before starting thread. */
-	task_lock(current->group_leader);
+	task_lock(task_group_leader(current));
 	current->signal->rlim[RLIMIT_STACK] = bprm->rlim_stack;
-	task_unlock(current->group_leader);
+	task_unlock(task_group_leader(current));
 }
 EXPORT_SYMBOL(finalize_exec);
 

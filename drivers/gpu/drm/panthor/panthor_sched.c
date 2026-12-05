@@ -647,12 +647,12 @@ struct panthor_group {
 		size_t kbo_sizes;
 	} fdinfo;
 
-	/** @task_info: Info of current->group_leader that created the group. */
+	/** @task_info: Info of the process that created the group. */
 	struct {
-		/** @task_info.pid: pid of current->group_leader */
+		/** @task_info.pid: pid of its thread group leader */
 		pid_t pid;
 
-		/** @task_info.comm: comm of current->group_leader */
+		/** @task_info.comm: comm of its thread group leader */
 		char comm[TASK_COMM_LEN];
 	} task_info;
 
@@ -3592,7 +3592,7 @@ err_free_queue:
 
 static void group_init_task_info(struct panthor_group *group)
 {
-	struct task_struct *task = current->group_leader;
+	struct task_struct *task = task_group_leader(current);
 
 	group->task_info.pid = task->pid;
 	get_task_comm(group->task_info.comm, task);

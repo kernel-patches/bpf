@@ -1651,7 +1651,7 @@ static bool vfio_iommu_iova_dma_valid(struct vfio_iommu *iommu,
 
 static int vfio_change_dma_owner(struct vfio_dma *dma)
 {
-	struct task_struct *task = current->group_leader;
+	struct task_struct *task = task_group_leader(current);
 	struct mm_struct *mm = current->mm;
 	long npage = dma->locked_vm;
 	bool lock_cap;
@@ -1776,8 +1776,8 @@ static int vfio_dma_do_map(struct vfio_iommu *iommu,
 	 * the same task, to make debugging easier.  VM locked pages requires
 	 * an mm_struct, so grab the mm in case the task dies.
 	 */
-	get_task_struct(current->group_leader);
-	dma->task = current->group_leader;
+	get_task_struct(task_group_leader(current));
+	dma->task = task_group_leader(current);
 	dma->lock_cap = capable(CAP_IPC_LOCK);
 	dma->mm = current->mm;
 	mmgrab(dma->mm);

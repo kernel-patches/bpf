@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 
 #include <linux/kernel.h>
+#include <linux/sched/signal.h>
 #include <linux/sched/task.h>
 
 __rust_helper void rust_helper_might_resched(void)
@@ -21,6 +22,12 @@ __rust_helper void rust_helper_get_task_struct(struct task_struct *t)
 __rust_helper void rust_helper_put_task_struct(struct task_struct *t)
 {
 	put_task_struct(t);
+}
+
+__rust_helper struct task_struct *
+rust_helper_task_group_leader(const struct task_struct *p)
+{
+	return task_group_leader(p);
 }
 
 __rust_helper kuid_t rust_helper_task_uid(struct task_struct *task)
