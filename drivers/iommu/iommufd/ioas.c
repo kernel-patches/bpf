@@ -497,7 +497,7 @@ static int charge_current(unsigned long *npinned)
 {
 	struct iopt_pages tmp = {
 		.source_mm = current->mm,
-		.source_task = current->group_leader,
+		.source_task = task_group_leader(current),
 		.source_user = current_user(),
 	};
 	unsigned int account_mode;
@@ -538,7 +538,7 @@ static void change_mm(struct iopt_pages *pages)
 	mmgrab(pages->source_mm);
 	mmdrop(old_mm);
 
-	pages->source_task = current->group_leader;
+	pages->source_task = task_group_leader(current);
 	get_task_struct(pages->source_task);
 	put_task_struct(old_task);
 

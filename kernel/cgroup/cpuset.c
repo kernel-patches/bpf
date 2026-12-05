@@ -3252,7 +3252,7 @@ static int cpuset_can_attach(struct cgroup_taskset *tset)
 			goto out_unlock;
 
 		/* Update attach_ctx.old_cs to the latest group leader */
-		if (task == task->group_leader)
+		if (thread_group_leader(task))
 			attach_ctx.old_cs = task_cs(task);
 
 		if (setsched_check) {
@@ -3343,7 +3343,7 @@ static void cpuset_attach_task(struct cpuset *cs, struct task_struct *task)
 	cpuset_change_task_nodemask(task, &attach_ctx.nodemask_to);
 	cpuset1_update_task_spread_flags(cs, task);
 
-	if ((task != task->group_leader) || !attach_ctx.mems_updated)
+	if (!thread_group_leader(task) || !attach_ctx.mems_updated)
 		return;
 
 	/*

@@ -1117,7 +1117,7 @@ COMPAT_SYSCALL_DEFINE1(times, struct compat_tms __user *, tbuf)
 SYSCALL_DEFINE2(setpgid, pid_t, pid, pid_t, pgid)
 {
 	struct task_struct *p;
-	struct task_struct *group_leader = current->group_leader;
+	struct task_struct *group_leader = task_group_leader(current);
 	struct pid *pids[PIDTYPE_MAX] = { 0 };
 	struct pid *pgrp;
 	int err;
@@ -1259,7 +1259,7 @@ out:
 
 static void set_special_pids(struct pid **pids, struct pid *pid)
 {
-	struct task_struct *curr = current->group_leader;
+	struct task_struct *curr = task_group_leader(current);
 
 	if (task_session(curr) != pid)
 		change_pid(pids, curr, PIDTYPE_SID, pid);
@@ -1270,7 +1270,7 @@ static void set_special_pids(struct pid **pids, struct pid *pid)
 
 int ksys_setsid(void)
 {
-	struct task_struct *group_leader = current->group_leader;
+	struct task_struct *group_leader = task_group_leader(current);
 	struct pid *sid = task_pid(group_leader);
 	struct pid *pids[PIDTYPE_MAX] = { 0 };
 	pid_t session = pid_vnr(sid);
@@ -1520,7 +1520,7 @@ static int do_prlimit(struct task_struct *tsk, unsigned int resource,
 
 	/* Holding a refcount on tsk protects tsk->signal from disappearing. */
 	rlim = tsk->signal->rlim + resource;
-	task_lock(tsk->group_leader);
+	task_lock(task_group_leader(tsk));
 	if (new_rlim) {
 		/*
 		 * Keep the capable check against init_user_ns until cgroups can
@@ -1538,7 +1538,7 @@ static int do_prlimit(struct task_struct *tsk, unsigned int resource,
 		if (new_rlim)
 			*rlim = *new_rlim;
 	}
-	task_unlock(tsk->group_leader);
+	task_unlock(task_group_leader(tsk));
 
 	/*
 	 * RLIMIT_CPU handling. Arm the posix CPU timer if the limit is not
@@ -1557,7 +1557,7 @@ static int do_prlimit(struct task_struct *tsk, unsigned int resource,
 		 * cannot update_rlimit_cpu on it, then the entire process is
 		 * exiting and we do not need to update at all.
 		 */
-		update_rlimit_cpu(tsk->group_leader, new_rlim->rlim_cur);
+		update_rlimit_cpu(task_group_leader(tsk), new_rlim->rlim_cur);
 	}
 
 	return retval;
@@ -1636,9 +1636,9 @@ SYSCALL_DEFINE2(old_getrlimit, unsigned int, resource,
 		return -EINVAL;
 
 	resource = array_index_nospec(resource, RLIM_NLIMITS);
-	task_lock(current->group_leader);
+	task_lock(task_group_leader(current));
 	x = current->signal->rlim[resource];
-	task_unlock(current->group_leader);
+	task_unlock(task_group_leader(current));
 	if (x.rlim_cur > 0x7FFFFFFF)
 		x.rlim_cur = 0x7FFFFFFF;
 	if (x.rlim_max > 0x7FFFFFFF)
@@ -1656,9 +1656,9 @@ COMPAT_SYSCALL_DEFINE2(old_getrlimit, unsigned int, resource,
 		return -EINVAL;
 
 	resource = array_index_nospec(resource, RLIM_NLIMITS);
-	task_lock(current->group_leader);
+	task_lock(task_group_leader(current));
 	r = current->signal->rlim[resource];
-	task_unlock(current->group_leader);
+	task_unlock(task_group_leader(current));
 	if (r.rlim_cur > 0x7FFFFFFF)
 		r.rlim_cur = 0x7FFFFFFF;
 	if (r.rlim_max > 0x7FFFFFFF)

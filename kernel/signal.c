@@ -2366,7 +2366,7 @@ static void do_notify_parent_cldstop(struct task_struct *tsk,
 	if (for_ptracer) {
 		parent = tsk->parent;
 	} else {
-		tsk = tsk->group_leader;
+		tsk = task_group_leader(tsk);
 		parent = tsk->real_parent;
 	}
 
@@ -2929,8 +2929,8 @@ relock:
 		read_lock(&tasklist_lock);
 		do_notify_parent_cldstop(current, false, why);
 
-		if (ptrace_reparented(current->group_leader))
-			do_notify_parent_cldstop(current->group_leader,
+		if (ptrace_reparented(task_group_leader(current)))
+			do_notify_parent_cldstop(task_group_leader(current),
 						true, why);
 		read_unlock(&tasklist_lock);
 

@@ -32,7 +32,7 @@ void bacct_add_tsk(struct user_namespace *user_ns,
 	now_ns = ktime_get_ns();
 	/* store whole group time first, or tsk's own if it's been released */
 	rcu_read_lock();
-	delta = now_ns - (pid_alive(tsk) ? tsk->group_leader : tsk)->start_time;
+	delta = now_ns - (pid_alive(tsk) ? task_group_leader(tsk) : tsk)->start_time;
 	rcu_read_unlock();
 	/* Convert to micro seconds */
 	do_div(delta, NSEC_PER_USEC);

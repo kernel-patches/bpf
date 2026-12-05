@@ -3146,7 +3146,7 @@ retry_find_task:
 	}
 
 	if (threadgroup)
-		tsk = tsk->group_leader;
+		tsk = task_group_leader(tsk);
 
 	/*
 	 * kthreads may acquire PF_NO_SETAFFINITY during initialization.

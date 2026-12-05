@@ -1689,7 +1689,7 @@ static int fpstate_realloc(u64 xfeatures, unsigned int ksize,
 
 static int validate_sigaltstack(unsigned int usize)
 {
-	struct task_struct *thread, *leader = current->group_leader;
+	struct task_struct *thread, *leader = task_group_leader(current);
 	unsigned long framesize = get_sigframe_size();
 
 	lockdep_assert_held(&current->sighand->siglock);
@@ -1713,7 +1713,7 @@ static int __xstate_request_perm(u64 permitted, u64 requested, bool guest)
 	 * AVX512.
 	 */
 	bool compacted = cpu_feature_enabled(X86_FEATURE_XCOMPACTED);
-	struct fpu *fpu = x86_task_fpu(current->group_leader);
+	struct fpu *fpu = x86_task_fpu(task_group_leader(current));
 	struct fpu_state_perm *perm;
 	unsigned int ksize, usize;
 	u64 mask;
@@ -1820,7 +1820,7 @@ int __xfd_enable_feature(u64 xfd_err, struct fpu_guest *guest_fpu)
 		return -EPERM;
 	}
 
-	fpu = x86_task_fpu(current->group_leader);
+	fpu = x86_task_fpu(task_group_leader(current));
 	perm = guest_fpu ? &fpu->guest_perm : &fpu->perm;
 	ksize = perm->__state_size;
 	usize = perm->__user_state_size;

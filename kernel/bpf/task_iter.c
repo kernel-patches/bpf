@@ -79,7 +79,7 @@ retry:
 	if (!next_tid)
 		goto retry;
 
-	if (skip_if_dup_files && task->files == task->group_leader->files)
+	if (skip_if_dup_files && task->files == task_group_leader(task)->files)
 		goto retry;
 
 	*tid = common->pid_visiting = next_tid;
@@ -126,7 +126,7 @@ retry:
 			++*tid;
 			goto retry;
 		} else if (skip_if_dup_files && !thread_group_leader(task) &&
-			   task->files == task->group_leader->files) {
+			   task->files == task_group_leader(task)->files) {
 			put_task_struct(task);
 			task = NULL;
 			++*tid;

@@ -1701,7 +1701,7 @@ struct kfd_process *create_process(const struct task_struct *thread,
 	 */
 	rcu_read_lock();
 	if (pid_alive(thread))
-		process->lead_thread = get_task_struct(thread->group_leader);
+		process->lead_thread = get_task_struct(task_group_leader(thread));
 	rcu_read_unlock();
 	if (!process->lead_thread) {
 		err = -ESRCH;
