@@ -844,7 +844,11 @@ static void handle_tx_copy(struct vhost_net *net, struct socket *sock)
 
 		err = sock->ops->sendmsg(sock, &msg, len);
 		if (unlikely(err < 0)) {
-			if (err == -EAGAIN || err == -ENOMEM || err == -ENOBUFS) {
+			/* Only a full sndbuf (-EAGAIN) gets a write_space
+			 * wakeup. Retrying anything else spins on the same
+			 * descriptor, so drop the packet instead.
+			 */
+			if (err == -EAGAIN) {
 				vhost_discard_vq_desc(vq, 1, ndesc);
 				vhost_net_enable_vq(net, vq);
 				break;
@@ -946,7 +950,8 @@ static void handle_tx_zerocopy(struct vhost_net *net, struct socket *sock)
 
 		err = sock->ops->sendmsg(sock, &msg, len);
 		if (unlikely(err < 0)) {
-			bool retry = err == -EAGAIN || err == -ENOMEM || err == -ENOBUFS;
+			/* See handle_tx_copy(). */
+			bool retry = err == -EAGAIN;
 
 			if (zcopy_used) {
 				if (vq->heads[ubuf->desc].len == VHOST_DMA_IN_PROGRESS)
