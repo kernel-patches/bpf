@@ -135,7 +135,7 @@ static int dsa_bridge_num_find(const struct net_device *bridge_dev)
 		struct dsa_bridge *bridge;
 
 		bridge = dsa_tree_bridge_find(dst, bridge_dev);
-		if (bridge)
+		if (bridge && bridge->num)
 			return bridge->num;
 	}
 
