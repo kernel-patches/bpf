@@ -1228,8 +1228,9 @@ void dev_mc_init(struct net_device *dev)
 EXPORT_SYMBOL(dev_mc_init);
 
 static int dev_mc_fill_addr(struct sk_buff *skb, const struct net_device *dev,
-			    const struct netdev_hw_addr *ha, u32 portid,
-			    u32 seq, unsigned int flags, int netnsid)
+			    const struct netdev_hw_addr *ha, int refcount,
+			    u32 portid, u32 seq, unsigned int flags,
+			    int netnsid)
 {
 	struct ifaddrmsg *ifm;
 	struct nlmsghdr *nlh;
@@ -1248,9 +1249,10 @@ static int dev_mc_fill_addr(struct sk_buff *skb, const struct net_device *dev,
 
 	if ((netnsid >= 0 &&
 	     nla_put_s32(skb, IFA_TARGET_NETNSID, netnsid)) ||
-	    nla_put(skb, IFA_MULTICAST, dev->addr_len, ha->addr) ||
-	    nla_put_u32(skb, IFA_MC_USERS, ha->refcount) ||
-	    nla_put_u32(skb, IFA_FLAGS, ha->global_use ? IFA_F_GLOBAL : 0)) {
+	    nla_put(skb, IFA_MULTICAST, ha->addr_len, ha->addr) ||
+	    nla_put_u32(skb, IFA_MC_USERS, refcount) ||
+	    nla_put_u32(skb, IFA_FLAGS,
+			READ_ONCE(ha->global_use) ? IFA_F_GLOBAL : 0)) {
 		nlmsg_cancel(skb, nlh);
 		return -EMSGSIZE;
 	}
@@ -1279,21 +1281,25 @@ static int dev_mc_dump_dev(struct net_device *dev, struct sk_buff *skb,
 {
 	struct netdev_hw_addr *ha;
 	int addr_idx = 0;
+	int refcount;
 	int err = 0;
 
-	netif_addr_lock_bh(dev);
-	netdev_for_each_mc_addr(ha, dev) {
+	list_for_each_entry_rcu(ha, &dev->mc.list, list) {
+		/* The last user is gone, the entry is about to be unlinked */
+		refcount = READ_ONCE(ha->refcount);
+		if (refcount <= 0)
+			continue;
 		if (addr_idx < *s_addr_idx) {
 			addr_idx++;
 			continue;
 		}
-		err = dev_mc_fill_addr(skb, dev, ha, NETLINK_CB(cb->skb).portid,
+		err = dev_mc_fill_addr(skb, dev, ha, refcount,
+				       NETLINK_CB(cb->skb).portid,
 				       cb->nlh->nlmsg_seq, flags, netnsid);
 		if (err < 0)
 			break;
 		addr_idx++;
 	}
-	netif_addr_unlock_bh(dev);
 
 	*s_addr_idx = err < 0 ? addr_idx : 0;
 

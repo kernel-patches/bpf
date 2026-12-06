@@ -368,18 +368,21 @@ static int dev_mc_seq_show(struct seq_file *seq, void *v)
 {
 	struct netdev_hw_addr *ha;
 	struct net_device *dev = v;
+	int refcount;
 
 	if (v == SEQ_START_TOKEN)
 		return 0;
 
-	netif_addr_lock_bh(dev);
-	netdev_for_each_mc_addr(ha, dev) {
+	/* dev_seq_start() holds rcu_read_lock() */
+	list_for_each_entry_rcu(ha, &dev->mc.list, list) {
+		refcount = READ_ONCE(ha->refcount);
+		if (refcount <= 0)
+			continue;
 		seq_printf(seq, "%-4d %-15s %-5d %-5d %*phN\n",
 			   dev->ifindex, dev->name,
-			   ha->refcount, ha->global_use,
-			   (int)dev->addr_len, ha->addr);
+			   refcount, READ_ONCE(ha->global_use),
+			   (int)ha->addr_len, ha->addr);
 	}
-	netif_addr_unlock_bh(dev);
 	return 0;
 }
 
