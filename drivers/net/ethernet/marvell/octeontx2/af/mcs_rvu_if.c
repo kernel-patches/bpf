@@ -857,7 +857,9 @@ int rvu_mbox_handler_mcs_ctrl_pkt_rule_write(struct rvu *rvu,
 
 	mcs = mcs_get_pdata(req->mcs_id);
 
+	mutex_lock(&rvu->rsrc_lock);
 	rc = mcs_ctrlpktrule_write(mcs, req);
+	mutex_unlock(&rvu->rsrc_lock);
 
 	return rc;
 }
