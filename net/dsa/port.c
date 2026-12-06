@@ -432,6 +432,21 @@ static int dsa_port_bridge_create(struct dsa_port *dp,
 
 	bridge = dsa_tree_bridge_find(ds->dst, br);
 	if (bridge) {
+		/* Another switch of the tree offloads the bridge without a
+		 * number, or under one beyond this switch's limit
+		 */
+		if (ds->max_num_bridges && !bridge->num) {
+			NL_SET_ERR_MSG_MOD(extack,
+					   "Bridge offloaded without a number by another switch of the tree");
+			return -EOPNOTSUPP;
+		}
+
+		if (ds->max_num_bridges && bridge->num > ds->max_num_bridges) {
+			NL_SET_ERR_MSG_MOD(extack,
+					   "Range of offloadable bridges exceeded");
+			return -EOPNOTSUPP;
+		}
+
 		refcount_inc(&bridge->refcount);
 		dp->bridge = bridge;
 		return 0;
