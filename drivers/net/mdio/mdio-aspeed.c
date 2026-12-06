@@ -174,7 +174,7 @@ static int aspeed_mdio_probe(struct platform_device *pdev)
 
 	rc = of_mdiobus_register(bus, pdev->dev.of_node);
 	if (rc) {
-		dev_err(&pdev->dev, "Cannot register MDIO bus!\n");
+		dev_err_probe(&pdev->dev, rc, "Cannot register MDIO bus!\n");
 		reset_control_assert(ctx->reset);
 		return rc;
 	}

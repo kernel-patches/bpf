@@ -726,6 +726,11 @@ static int hso_net_close(struct net_device *net)
 	/* no longer running */
 	clear_bit(HSO_NET_RUNNING, &odev->flags);
 
+	/* Release a packet stashed by hso_net_start_xmit() when the device
+	 * was busy. Otherwise it leaks when the device is brought down. */
+	dev_kfree_skb(odev->skb_tx_buf);
+	odev->skb_tx_buf = NULL;
+
 	hso_stop_net_device(odev->parent);
 
 	/* done */
@@ -1250,7 +1255,11 @@ static int hso_serial_open(struct tty_struct *tty, struct file *filp)
 	hso_dbg(0x1, "Opening %d\n", serial->minor);
 
 	/* setup */
-	tty->driver_data = serial;
+	if (tty->driver_data != serial) {
+		/* The tty holds a reference until hso_serial_cleanup(). */
+		kref_get(&serial->parent->ref);
+		tty->driver_data = serial;
+	}
 	tty_port_tty_set(&serial->port, tty);
 
 	/* check for port already opened, if not set the termios */
@@ -1265,8 +1274,6 @@ static int hso_serial_open(struct tty_struct *tty, struct file *filp)
 		if (result) {
 			hso_stop_serial_device(serial->parent);
 			serial->port.count--;
-		} else {
-			kref_get(&serial->parent->ref);
 		}
 	} else {
 		hso_dbg(0x1, "Port was already open\n");
@@ -2356,6 +2363,11 @@ static void hso_free_net_device(struct hso_device *hso_dev)
 
 	if (hso_net->net)
 		unregister_netdev(hso_net->net);
+
+	/* A stashed skb may survive hso_net_close() if the device was never
+	 * brought up; make sure it is freed on the teardown path too. */
+	dev_kfree_skb(hso_net->skb_tx_buf);
+	hso_net->skb_tx_buf = NULL;
 
 	/* start freeing */
 	for (i = 0; i < MUX_BULK_RX_BUF_COUNT; i++) {

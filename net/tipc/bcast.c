@@ -409,6 +409,7 @@ int tipc_mcast_xmit(struct net *net, struct sk_buff_head *pkts,
 			if (unlikely(rc)) {
 				pr_err("Unable to send SYN: method %d, rc %d\n",
 				       rcast, rc);
+				__skb_queue_purge(&localq);
 				goto exit;
 			}
 		}
@@ -424,8 +425,9 @@ int tipc_mcast_xmit(struct net *net, struct sk_buff_head *pkts,
 		tipc_sk_mcast_rcv(net, &localq, &inputq);
 	}
 exit:
-	/* This queue should normally be empty by now */
+	/* These queues should normally be empty by now */
 	__skb_queue_purge(pkts);
+	__skb_queue_purge(&localq);
 	return rc;
 }
 

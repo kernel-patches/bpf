@@ -2595,7 +2595,7 @@ void amdgpu_vm_set_task_info(struct amdgpu_vm *vm)
 	get_task_comm(vm->task_info->task.comm, current);
 
 	vm->task_info->tgid = current->tgid;
-	get_task_comm(vm->task_info->process_name, current->group_leader);
+	get_task_comm(vm->task_info->process_name, task_group_leader(current));
 }
 
 /**

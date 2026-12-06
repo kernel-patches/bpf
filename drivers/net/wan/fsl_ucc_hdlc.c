@@ -1216,7 +1216,7 @@ static int ucc_hdlc_probe(struct platform_device *pdev)
 	if (!dev) {
 		ret = -ENOMEM;
 		pr_err("ucc_hdlc: unable to allocate memory\n");
-		goto undo_uhdlc_init;
+		goto clean_uhdlc;
 	}
 
 	uhdlc_priv->ndev = dev;
@@ -1237,6 +1237,8 @@ static int ucc_hdlc_probe(struct platform_device *pdev)
 
 free_dev:
 	free_netdev(dev);
+clean_uhdlc:
+	uhdlc_memclean(uhdlc_priv);
 undo_uhdlc_init:
 	if (utdm)
 		iounmap(utdm->siram);
@@ -1255,6 +1257,8 @@ static void ucc_hdlc_remove(struct platform_device *pdev)
 {
 	struct ucc_hdlc_private *priv = dev_get_drvdata(&pdev->dev);
 
+	unregister_hdlc_device(priv->ndev);
+	free_netdev(priv->ndev);
 	uhdlc_memclean(priv);
 
 	if (priv->utdm && priv->utdm->si_regs) {

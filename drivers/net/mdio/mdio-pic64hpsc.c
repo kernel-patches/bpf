@@ -163,7 +163,7 @@ static int pic64hpsc_mdio_probe(struct platform_device *pdev)
 
 	ret = devm_of_mdiobus_register(dev, bus, np);
 	if (ret) {
-		dev_err(dev, "Cannot register MDIO bus (%d)\n", ret);
+		dev_err_probe(dev, ret, "Cannot register MDIO bus\n");
 		return ret;
 	}
 

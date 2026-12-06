@@ -1203,7 +1203,7 @@ static int ave_init(struct net_device *ndev)
 	ret = of_mdiobus_register(priv->mdio, mdio_np);
 	of_node_put(mdio_np);
 	if (ret) {
-		dev_err(dev, "failed to register mdiobus\n");
+		dev_err_probe(dev, ret, "failed to register mdiobus\n");
 		goto out_reset_assert;
 	}
 

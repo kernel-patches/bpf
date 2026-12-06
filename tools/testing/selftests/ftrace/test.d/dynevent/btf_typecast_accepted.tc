@@ -39,7 +39,7 @@ if [ "$FPROBES" ] ; then
   # 6. Test $current variable support on fprobe
   echo 'f:fpevent6 vfs_read pid=$current->pid' >> dynamic_events
   echo 'f:fpevent7 vfs_read pid=(task_struct)$current->pid' >> dynamic_events
-  echo 'f:fpevent8 vfs_read pid=(task_struct,group_leader)$current->pid' >> dynamic_events
+  echo 'f:fpevent8 vfs_read pid=(task_struct,real_parent)$current->pid' >> dynamic_events
 
   # Test this_cpu_read and this_cpu_ptr on fprobe
   echo 'f:fpevent9 sample_timer_cb name=(foo_timer_data,timer)t->name:string count=this_cpu_read((foo_timer_data,timer)t->counter)' >> dynamic_events
@@ -60,7 +60,7 @@ if [ "$KPROBES" ] ; then
   # 12. Test $current variable support on kprobe
   echo 'p:kpevent6 vfs_read pid=$current->pid' >> dynamic_events
   echo 'p:kpevent7 vfs_read pid=(task_struct)$current->pid' >> dynamic_events
-  echo 'p:kpevent8 vfs_read pid=(task_struct,group_leader)$current->pid' >> dynamic_events
+  echo 'p:kpevent8 vfs_read pid=(task_struct,real_parent)$current->pid' >> dynamic_events
 
   # Test this_cpu_read and this_cpu_ptr on kprobe
   echo 'p:kpevent9 sample_timer_cb name=(foo_timer_data,timer)t->name:string count=this_cpu_read((foo_timer_data,timer)t->counter)' >> dynamic_events

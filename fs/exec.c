@@ -269,9 +269,9 @@ static int bprm_mm_init(struct linux_binprm *bprm)
 	bprm->user_ns = get_user_ns(current_user_ns());
 
 	/* Save current stack limit for all calculations made during exec. */
-	task_lock(current->group_leader);
+	task_lock(task_group_leader(current));
 	bprm->rlim_stack = current->signal->rlim[RLIMIT_STACK];
-	task_unlock(current->group_leader);
+	task_unlock(task_group_leader(current));
 
 #ifndef CONFIG_MMU
 	bprm->p = PAGE_SIZE * MAX_ARG_PAGES - sizeof(void *);
@@ -963,7 +963,7 @@ static int de_thread(struct task_struct *tsk)
 	 * and to assume its PID:
 	 */
 	if (!thread_group_leader(tsk)) {
-		struct task_struct *leader = tsk->group_leader;
+		struct task_struct *leader = task_group_leader(tsk);
 
 		for (;;) {
 			cgroup_threadgroup_change_begin(tsk);
@@ -1015,8 +1015,7 @@ static int de_thread(struct task_struct *tsk)
 		list_replace_rcu(&leader->tasks, &tsk->tasks);
 		list_replace_init(&leader->sibling, &tsk->sibling);
 
-		tsk->group_leader = tsk;
-		leader->group_leader = tsk;
+		WRITE_ONCE(sig->group_leader, tsk);
 
 		tsk->exit_signal = SIGCHLD;
 		leader->exit_signal = -1;
@@ -1402,9 +1401,9 @@ EXPORT_SYMBOL(setup_new_exec);
 void finalize_exec(struct linux_binprm *bprm)
 {
 	/* Store any stack rlimit changes before starting thread. */
-	task_lock(current->group_leader);
+	task_lock(task_group_leader(current));
 	current->signal->rlim[RLIMIT_STACK] = bprm->rlim_stack;
-	task_unlock(current->group_leader);
+	task_unlock(task_group_leader(current));
 }
 EXPORT_SYMBOL(finalize_exec);
 
@@ -1621,10 +1620,10 @@ static void check_unsafe_exec(struct linux_binprm *bprm)
 	 * from another sub-thread until de_thread() succeeds, this
 	 * state is protected by cred_guard_mutex we hold.
 	 */
-	n_fs = 1;
+	n_fs = 0;
 	read_seqlock_excl(&p->fs->seq);
 	rcu_read_lock();
-	for_other_threads(p, t) {
+	for_each_thread(p, t) {
 		if (t->fs == p->fs)
 			n_fs++;
 	}

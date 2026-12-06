@@ -1010,7 +1010,7 @@ static int ax88796c_probe(struct spi_device *spi)
 
 	ret = devm_mdiobus_register(&spi->dev, ax_local->mdiobus);
 	if (ret < 0) {
-		dev_err(&spi->dev, "Could not register MDIO bus\n");
+		dev_err_probe(&spi->dev, ret, "Could not register MDIO bus\n");
 		return ret;
 	}
 

@@ -1542,7 +1542,7 @@ static bool elf_fdpic_core_dump(struct coredump_params *cprm)
 	 * with info from their /proc.
 	 */
 
-	fill_psinfo(psinfo, current->group_leader, current->mm);
+	fill_psinfo(psinfo, task_group_leader(current), current->mm);
 	fill_note(&psinfo_note, PRPSINFO, sizeof(*psinfo), psinfo);
 	thread_status_size += notesize(&psinfo_note);
 

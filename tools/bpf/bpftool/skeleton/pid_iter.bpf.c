@@ -28,6 +28,19 @@ enum bpf_link_type___local {
 	BPF_LINK_TYPE_PERF_EVENT___local = 7,
 };
 
+/* group_leader is in signal_struct, and was in task_struct before. */
+struct signal_struct___local {
+	struct task_struct *group_leader;
+} __attribute__((preserve_access_index));
+
+struct task_struct___local {
+	struct signal_struct___local *signal;
+} __attribute__((preserve_access_index));
+
+struct task_struct___old {
+	struct task_struct *group_leader;
+} __attribute__((preserve_access_index));
+
 extern const void bpf_link_fops __ksym;
 extern const void bpf_link_fops_poll __ksym __weak;
 extern const void bpf_map_fops __ksym;
@@ -61,6 +74,16 @@ static __u64 get_bpf_cookie(struct bpf_link *link)
 	perf_link = container_of(link, struct bpf_perf_link___local, link);
 	event = BPF_CORE_READ(perf_link, perf_file, private_data);
 	return BPF_CORE_READ(event, bpf_cookie);
+}
+
+static __always_inline struct task_struct *get_group_leader(void *task)
+{
+	struct task_struct___local *new = task;
+	struct task_struct___old *old = task;
+
+	if (bpf_core_field_exists(old->group_leader))
+		return BPF_CORE_READ(old, group_leader);
+	return BPF_CORE_READ(new, signal, group_leader);
 }
 
 SEC("iter/task_file")
@@ -115,7 +138,7 @@ int iter(struct bpf_iter__task_file *ctx)
 	}
 
 	bpf_probe_read_kernel_str(&e.comm, sizeof(e.comm),
-				  task->group_leader->comm);
+				  get_group_leader(task)->comm);
 	bpf_seq_write(ctx->meta->seq, &e, sizeof(e));
 
 	return 0;

@@ -319,6 +319,7 @@ static inline pid_t task_tgid_nr(struct task_struct *tsk)
  * @p: Task structure to be checked.
  *
  * Test if a process is not yet dead (at most zombie state)
+ * and no longer being forked.
  * If pid_alive fails, then pointers within the task structure
  * can be stale and must not be dereferenced.
  *

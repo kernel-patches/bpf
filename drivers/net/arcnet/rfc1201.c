@@ -143,7 +143,7 @@ static void rx(struct net_device *dev, int bufnum,
 	arc_printk(D_DURING, dev, "it's an RFC1201 packet (length=%d)\n",
 		   length);
 
-	if (length >= MinTU)
+	if (length > MTU)
 		ofs = 512 - length;
 	else
 		ofs = 256 - length;
@@ -448,7 +448,7 @@ static void load_pkt(struct net_device *dev, struct arc_hardware *hard,
 
 	/* assume length <= XMTU: someone should have handled that by now. */
 
-	if (softlen > MinTU) {
+	if (softlen >= MinTU) {
 		hard->offset[0] = 0;
 		hard->offset[1] = ofs = 512 - softlen;
 	} else if (softlen > MTU) {	/* exception packet - add an extra header */

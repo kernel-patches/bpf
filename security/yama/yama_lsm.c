@@ -232,7 +232,7 @@ static int yama_task_prctl(int option, unsigned long arg2, unsigned long arg3,
 		 * leader checking is handled later when walking the ancestry
 		 * at the time of PTRACE_ATTACH check.
 		 */
-		myself = current->group_leader;
+		myself = task_group_leader(current);
 
 		if (arg2 == 0) {
 			yama_ptracer_del(NULL, myself);
@@ -274,12 +274,10 @@ static int task_is_descendant(struct task_struct *parent,
 		return 0;
 
 	rcu_read_lock();
-	if (!thread_group_leader(parent))
-		parent = rcu_dereference(parent->group_leader);
 	while (walker->pid > 0) {
 		if (!thread_group_leader(walker))
-			walker = rcu_dereference(walker->group_leader);
-		if (walker == parent) {
+			walker = task_group_leader(walker);
+		if (same_thread_group(walker, parent)) {
 			rc = 1;
 			break;
 		}
@@ -319,7 +317,7 @@ static int ptracer_exception_found(struct task_struct *tracer,
 
 	/* Look for a PR_SET_PTRACER relationship. */
 	if (!thread_group_leader(tracee))
-		tracee = rcu_dereference(tracee->group_leader);
+		tracee = task_group_leader(tracee);
 	list_for_each_entry_rcu(relation, &ptracer_relations, node) {
 		if (relation->invalid)
 			continue;

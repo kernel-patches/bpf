@@ -415,6 +415,12 @@ static void dsa_port_switchdev_unsync_attrs(struct dsa_port *dp,
 	/* Ageing time may be global to the switch chip, so don't change it
 	 * here because we have no good reason (or value) to change it to.
 	 */
+
+	/* Forget the ageing time cached for this port.
+	 * dsa_switch_fastest_ageing_time() skips 0, so this port no longer
+	 * counts towards the minimum.
+	 */
+	dp->ageing_time = 0;
 }
 
 static int dsa_port_bridge_create(struct dsa_port *dp,
@@ -426,6 +432,21 @@ static int dsa_port_bridge_create(struct dsa_port *dp,
 
 	bridge = dsa_tree_bridge_find(ds->dst, br);
 	if (bridge) {
+		/* Another switch of the tree offloads the bridge without a
+		 * number, or under one beyond this switch's limit
+		 */
+		if (ds->max_num_bridges && !bridge->num) {
+			NL_SET_ERR_MSG_MOD(extack,
+					   "Bridge offloaded without a number by another switch of the tree");
+			return -EOPNOTSUPP;
+		}
+
+		if (ds->max_num_bridges && bridge->num > ds->max_num_bridges) {
+			NL_SET_ERR_MSG_MOD(extack,
+					   "Range of offloadable bridges exceeded");
+			return -EOPNOTSUPP;
+		}
+
 		refcount_inc(&bridge->refcount);
 		dp->bridge = bridge;
 		return 0;
@@ -506,13 +527,18 @@ int dsa_port_bridge_join(struct dsa_port *dp, struct net_device *br,
 	if (err)
 		goto out_rollback;
 
-	/* Drivers which support bridge TX forwarding should set this */
-	dp->bridge->tx_fwd_offload = info.tx_fwd_offload;
+	/* Drivers which support bridge TX forwarding should set this. The
+	 * bridge is shared by the ports of all switches of the tree: one
+	 * switch whose port cannot offload TX forwarding must not clear what
+	 * another switch's port set up and has to undo when it leaves.
+	 */
+	if (info.tx_fwd_offload)
+		dp->bridge->tx_fwd_offload = true;
 
 	err = switchdev_bridge_port_offload(brport_dev, dev, dp,
 					    &dsa_user_switchdev_notifier,
 					    &dsa_user_switchdev_blocking_notifier,
-					    dp->bridge->tx_fwd_offload, extack);
+					    info.tx_fwd_offload, extack);
 	if (err)
 		goto out_rollback_unbridge;
 
@@ -528,7 +554,14 @@ out_rollback_unoffload:
 					&dsa_user_switchdev_blocking_notifier);
 	dsa_flush_workqueue();
 out_rollback_unbridge:
+	/* Undo the join as dsa_port_bridge_leave() does: drivers see the port
+	 * out of the bridge, and the bridge as it is now
+	 */
+	info.bridge = *dp->bridge;
+	dsa_port_bridge_destroy(dp, br);
 	dsa_broadcast(DSA_NOTIFIER_BRIDGE_LEAVE, &info);
+	dsa_port_switchdev_unsync_attrs(dp, info.bridge);
+	return err;
 out_rollback:
 	dsa_port_bridge_destroy(dp, br);
 	return err;
@@ -876,10 +909,11 @@ int dsa_port_ageing_time(struct dsa_port *dp, clock_t ageing_clock)
 {
 	unsigned long ageing_jiffies = clock_t_to_jiffies(ageing_clock);
 	unsigned int ageing_time = jiffies_to_msecs(ageing_jiffies);
-	struct dsa_notifier_ageing_time_info info;
+	struct dsa_notifier_ageing_time_info info = {
+		.dp = dp,
+		.ageing_time = ageing_time,
+	};
 	int err;
-
-	info.ageing_time = ageing_time;
 
 	err = dsa_port_notify(dp, DSA_NOTIFIER_AGEING_TIME, &info);
 	if (err)

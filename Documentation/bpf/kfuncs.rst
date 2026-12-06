@@ -95,7 +95,7 @@ or
 		const cpumask_t *cpus_ptr;
 		struct css_set __rcu *cgroups;
 		struct task_struct __rcu *real_parent;
-		struct task_struct *group_leader;
+		struct signal_struct *signal;
 	};
 
 In other words, you must:

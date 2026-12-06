@@ -2105,6 +2105,7 @@ enum ethtool_link_mode_bit_indices {
 	ETHTOOL_LINK_MODE_1600000baseKR8_Full_BIT	 = 122,
 	ETHTOOL_LINK_MODE_1600000baseDR8_Full_BIT	 = 123,
 	ETHTOOL_LINK_MODE_1600000baseDR8_2_Full_BIT	 = 124,
+	ETHTOOL_LINK_MODE_500baseT2_Full_BIT		 = 125,
 
 	/* must be last entry */
 	__ETHTOOL_LINK_MODE_MASK_NBITS
@@ -2204,6 +2205,7 @@ enum ethtool_link_mode_bit_indices {
  */
 #define SPEED_10		10
 #define SPEED_100		100
+#define SPEED_500		500
 #define SPEED_1000		1000
 #define SPEED_2500		2500
 #define SPEED_5000		5000

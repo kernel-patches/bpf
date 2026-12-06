@@ -14,6 +14,7 @@
 #define CREATE_TRACE_POINTS
 #include "iavf_trace.h"
 
+static int iavf_start_queues(struct iavf_adapter *adapter, bool reinit);
 static int iavf_setup_all_tx_resources(struct iavf_adapter *adapter);
 static int iavf_setup_all_rx_resources(struct iavf_adapter *adapter);
 static int iavf_close(struct net_device *netdev);
@@ -558,6 +559,9 @@ iavf_request_traffic_irqs(struct iavf_adapter *adapter, char *basename)
 free_queue_irqs:
 	while (vector) {
 		vector--;
+		if (!adapter->q_vectors[vector].tx.ring &&
+		    !adapter->q_vectors[vector].rx.ring)
+			continue;
 		irq_num = adapter->msix_entries[vector + NONQ_VECS].vector;
 		free_irq(irq_num, &adapter->q_vectors[vector]);
 	}
@@ -1311,6 +1315,74 @@ static void iavf_clear_mac_filters(struct iavf_adapter *adapter)
 	spin_unlock_bh(&adapter->mac_vlan_list_lock);
 }
 
+/* Reconcile the current address set without losing pending PF updates. */
+static int iavf_reinit_mac_filters(struct iavf_adapter *adapter)
+{
+	struct net_device *netdev = adapter->netdev;
+	struct iavf_mac_filter *f, *ftmp;
+	struct netdev_hw_addr *ha;
+	int err;
+
+	netdev_assert_locked(netdev);
+
+	netif_addr_lock_bh(netdev);
+	spin_lock_bh(&adapter->mac_vlan_list_lock);
+	__dev_uc_unsync(netdev, NULL);
+	__dev_mc_unsync(netdev, NULL);
+
+	/* Classify existing entries before any allocation can fail. */
+	list_for_each_entry(f, &adapter->mac_filter_list, list)
+		f->remove = !ether_addr_equal(f->macaddr, adapter->hw.mac.addr);
+	netdev_for_each_uc_addr(ha, netdev) {
+		f = iavf_find_filter(adapter, ha->addr);
+		if (f)
+			f->remove = false;
+	}
+	netdev_for_each_mc_addr(ha, netdev) {
+		f = iavf_find_filter(adapter, ha->addr);
+		if (f)
+			f->remove = false;
+	}
+	list_for_each_entry_safe(f, ftmp, &adapter->mac_filter_list, list) {
+		if (!f->remove) {
+			/* A previous ADD may have failed before reaching the PF. */
+			f->add = true;
+			f->add_handled = false;
+		} else if (f->add && f->is_new_mac && !f->add_handled) {
+			/* This stale address was never submitted to the PF. */
+			list_del(&f->list);
+			kfree(f);
+		} else {
+			/* Keep the DEL record, but do not replay a stale ADD. */
+			f->add = false;
+		}
+	}
+
+	if (!iavf_add_filter(adapter, adapter->hw.mac.addr)) {
+		err = -ENOMEM;
+		goto out;
+	}
+	err = __hw_addr_sync_dev(&netdev->uc, netdev, iavf_addr_sync,
+				 iavf_addr_unsync);
+	if (err)
+		goto out;
+	err = __hw_addr_sync_dev(&netdev->mc, netdev, iavf_addr_sync,
+				 iavf_addr_unsync);
+
+out:
+	/* Communication failure may have cleared the pending AQ requests. */
+	list_for_each_entry(f, &adapter->mac_filter_list, list) {
+		if (f->add)
+			adapter->aq_required |= IAVF_FLAG_AQ_ADD_MAC_FILTER;
+		if (f->remove)
+			adapter->aq_required |= IAVF_FLAG_AQ_DEL_MAC_FILTER;
+	}
+	spin_unlock_bh(&adapter->mac_vlan_list_lock);
+	netif_addr_unlock_bh(netdev);
+
+	return err;
+}
+
 /**
  * iavf_clear_cloud_filters - Remove cloud filters not sent to PF yet and
  * mark other to be removed.
@@ -2003,21 +2075,23 @@ err:
 static void iavf_finish_config(struct work_struct *work)
 {
 	struct iavf_adapter *adapter;
+	struct net_device *netdev;
 	bool netdev_released = false;
 	int pairs, err;
 
 	adapter = container_of(work, struct iavf_adapter, finish_config);
+	netdev = adapter->netdev;
 
 	/* Always take RTNL first to prevent circular lock dependency;
 	 * the dev->lock (== netdev lock) is needed to update the queue number.
 	 */
 	rtnl_lock();
-	netdev_lock(adapter->netdev);
+	netdev_lock(netdev);
 
 	if ((adapter->flags & IAVF_FLAG_SETUP_NETDEV_FEATURES) &&
-	    adapter->netdev->reg_state == NETREG_REGISTERED &&
+	    netdev->reg_state == NETREG_REGISTERED &&
 	    !test_bit(__IAVF_IN_REMOVE_TASK, &adapter->crit_section)) {
-		netdev_update_features(adapter->netdev);
+		netdev_update_features(netdev);
 		adapter->flags &= ~IAVF_FLAG_SETUP_NETDEV_FEATURES;
 	}
 
@@ -2027,33 +2101,45 @@ static void iavf_finish_config(struct work_struct *work)
 		 * state == __IAVF_DOWN
 		 */
 		pairs = adapter->num_active_queues;
-		netif_set_real_num_rx_queues(adapter->netdev, pairs);
-		netif_set_real_num_tx_queues(adapter->netdev, pairs);
+		netif_set_real_num_rx_queues(netdev, pairs);
+		netif_set_real_num_tx_queues(netdev, pairs);
 
-		if (adapter->netdev->reg_state != NETREG_REGISTERED) {
-			netdev_unlock(adapter->netdev);
+		if (netdev->reg_state != NETREG_REGISTERED) {
+			netdev_unlock(netdev);
 			netdev_released = true;
-			err = register_netdevice(adapter->netdev);
+			err = register_netdevice(netdev);
 			if (err) {
 				dev_err(&adapter->pdev->dev, "Unable to register netdev (%d)\n",
 					err);
 
 				/* go back and try again.*/
-				netdev_lock(adapter->netdev);
+				netdev_lock(netdev);
 				iavf_free_rss(adapter);
 				iavf_free_misc_irq(adapter);
 				iavf_reset_interrupt_capability(adapter);
 				iavf_change_state(adapter,
 						  __IAVF_INIT_CONFIG_ADAPTER);
-				netdev_unlock(adapter->netdev);
+				netdev_unlock(netdev);
 				goto out;
 			}
+		} else if ((netdev->flags & IFF_UP) && netif_device_present(netdev) &&
+			   adapter->current_op == VIRTCHNL_OP_UNKNOWN &&
+			   !(adapter->flags & (IAVF_FLAG_PF_COMMS_FAILED |
+					       IAVF_FLAG_RESET_PENDING |
+					       IAVF_FLAG_RESET_NEEDED)) &&
+			   !test_bit(__IAVF_IN_REMOVE_TASK, &adapter->crit_section)) {
+			/* The netdev kept IFF_UP while the VF was down. */
+			adapter->flags |= IAVF_FLAG_QUEUES_DISABLED;
+			err = iavf_start_queues(adapter, true);
+			if (err)
+				netdev_err(netdev, "Failed to restart queues after VF reinitialization: %d\n",
+					   err);
 		}
 		break;
 	case __IAVF_RUNNING:
 		pairs = adapter->num_active_queues;
-		netif_set_real_num_rx_queues(adapter->netdev, pairs);
-		netif_set_real_num_tx_queues(adapter->netdev, pairs);
+		netif_set_real_num_rx_queues(netdev, pairs);
+		netif_set_real_num_tx_queues(netdev, pairs);
 		break;
 
 	default:
@@ -2062,7 +2148,7 @@ static void iavf_finish_config(struct work_struct *work)
 
 out:
 	if (!netdev_released)
-		netdev_unlock(adapter->netdev);
+		netdev_unlock(netdev);
 	rtnl_unlock();
 }
 
@@ -2974,6 +3060,11 @@ static int iavf_watchdog_step(struct iavf_adapter *adapter)
 	case __IAVF_RESETTING:
 		return 2000;
 	case __IAVF_DOWN:
+		/* Retry recovery, including a restart skipped before resume attach. */
+		if (netif_running(adapter->netdev) && !adapter->current_op &&
+		    !adapter->aq_required)
+			iavf_schedule_finish_config(adapter);
+		fallthrough;
 	case __IAVF_DOWN_PENDING:
 	case __IAVF_TESTING:
 	case __IAVF_RUNNING:
@@ -4472,37 +4563,17 @@ static void iavf_restore_fdir_filters(struct iavf_adapter *adapter)
 	spin_unlock_bh(&adapter->fdir_fltr_lock);
 }
 
-/**
- * iavf_open - Called when a network interface is made active
- * @netdev: network interface device structure
- *
- * Returns 0 on success, negative value on failure
- *
- * The open entry point is called when a network interface is made
- * active by the system (IFF_UP).  At this point all resources needed
- * for transmit and receive operations are allocated, the interrupt
- * handler is registered with the OS, the watchdog is started,
- * and the stack is notified that the interface is ready.
- **/
-static int iavf_open(struct net_device *netdev)
+static int iavf_start_queues(struct iavf_adapter *adapter, bool reinit)
 {
-	struct iavf_adapter *adapter = netdev_priv(netdev);
+	struct net_device *netdev = adapter->netdev;
 	int err;
 
 	netdev_assert_locked(netdev);
 
-	if (adapter->flags & IAVF_FLAG_PF_COMMS_FAILED) {
-		dev_err(&adapter->pdev->dev, "Unable to open device due to PF driver failure.\n");
-		return -EIO;
-	}
-
-	if (adapter->state != __IAVF_DOWN)
-		return -EBUSY;
-
-	if (adapter->state == __IAVF_RUNNING &&
-	    !test_bit(__IAVF_VSI_DOWN, adapter->vsi.state)) {
-		dev_dbg(&adapter->pdev->dev, "VF is already open.\n");
-		return 0;
+	if (reinit) {
+		err = iavf_reinit_mac_filters(adapter);
+		if (err)
+			return err;
 	}
 
 	/* allocate transmit descriptors */
@@ -4518,7 +4589,7 @@ static int iavf_open(struct net_device *netdev)
 	/* clear any pending interrupts, may auto mask */
 	err = iavf_request_traffic_irqs(adapter, netdev->name);
 	if (err)
-		goto err_req_irq;
+		goto err_setup_rx;
 
 	spin_lock_bh(&adapter->mac_vlan_list_lock);
 	iavf_add_filter(adapter, adapter->hw.mac.addr);
@@ -4534,15 +4605,41 @@ static int iavf_open(struct net_device *netdev)
 
 	return 0;
 
-err_req_irq:
-	iavf_down(adapter);
-	iavf_free_traffic_irqs(adapter);
 err_setup_rx:
 	iavf_free_all_rx_resources(adapter);
 err_setup_tx:
 	iavf_free_all_tx_resources(adapter);
 
 	return err;
+}
+
+/**
+ * iavf_open - Called when a network interface is made active
+ * @netdev: network interface device structure
+ *
+ * Returns 0 on success, negative value on failure
+ *
+ * The open entry point is called when a network interface is made
+ * active by the system (IFF_UP).  At this point all resources needed
+ * for transmit and receive operations are allocated, the interrupt
+ * handler is registered with the OS, the watchdog is started,
+ * and the stack is notified that the interface is ready.
+ **/
+static int iavf_open(struct net_device *netdev)
+{
+	struct iavf_adapter *adapter = netdev_priv(netdev);
+
+	netdev_assert_locked(netdev);
+
+	if (adapter->flags & IAVF_FLAG_PF_COMMS_FAILED) {
+		dev_err(&adapter->pdev->dev, "Unable to open device due to PF driver failure.\n");
+		return -EIO;
+	}
+
+	if (adapter->state != __IAVF_DOWN)
+		return -EBUSY;
+
+	return iavf_start_queues(adapter, false);
 }
 
 /**
@@ -5518,22 +5615,27 @@ static int iavf_resume(struct device *dev_d)
 	pci_set_master(pdev);
 
 	rtnl_lock();
+	netdev_lock(adapter->netdev);
 	err = iavf_set_interrupt_capability(adapter);
 	if (err) {
-		rtnl_unlock();
 		dev_err(&pdev->dev, "Cannot enable MSI-X interrupts.\n");
-		return err;
+		goto out;
 	}
 	err = iavf_request_misc_irq(adapter);
-	rtnl_unlock();
 	if (err) {
 		dev_err(&pdev->dev, "Cannot get interrupt vector.\n");
-		return err;
+		goto out;
 	}
 
+	/* Block finish_config until the resume reset has completed. */
+	adapter->flags |= IAVF_FLAG_RESET_PENDING;
 	queue_work(adapter->wq, &adapter->reset_task);
 
-	netif_device_attach(adapter->netdev);
+out:
+	netdev_unlock(adapter->netdev);
+	rtnl_unlock();
+	if (!err)
+		netif_device_attach(adapter->netdev);
 
 	return err;
 }

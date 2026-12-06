@@ -24,6 +24,7 @@
 #include <linux/export.h>
 #include <linux/slab.h>
 #include <linux/completion.h>
+#include <linux/sched/signal.h>
 
 #include <drm/drm_print.h>
 #include <drm/gpu_scheduler.h>
@@ -130,7 +131,7 @@ int drm_sched_entity_init(struct drm_sched_entity *entity,
 
 	INIT_LIST_HEAD(&entity->list);
 	entity->guilty = guilty;
-	entity->last_user = current->group_leader;
+	entity->last_user = task_group_leader(current);
 	entity->num_sched_list = num_sched_list;
 	entity->sched_list = num_sched_list > 1 ? sched_list : NULL;
 	RB_CLEAR_NODE(&entity->rb_tree_node);
@@ -374,8 +375,8 @@ long drm_sched_entity_flush(struct drm_sched_entity *entity, long timeout)
 	}
 
 	/* For a killed process disallow further enqueueing of jobs. */
-	last_user = cmpxchg(&entity->last_user, current->group_leader, NULL);
-	if (last_user == current->group_leader &&
+	last_user = cmpxchg(&entity->last_user, task_group_leader(current), NULL);
+	if (last_user == task_group_leader(current) &&
 	    (current->flags & PF_EXITING) && (current->exit_code == SIGKILL))
 		drm_sched_entity_kill(entity);
 
@@ -632,7 +633,7 @@ void drm_sched_entity_push_job(struct drm_sched_job *sched_job)
 			trace_drm_sched_job_add_dep(sched_job, entry);
 	}
 	atomic_inc(entity->rq->sched->score);
-	WRITE_ONCE(entity->last_user, current->group_leader);
+	WRITE_ONCE(entity->last_user, task_group_leader(current));
 
 	/*
 	 * After the sched_job is pushed into the entity queue, it may be

@@ -2366,7 +2366,7 @@ mt7530_setup_mdio(struct mt7530_priv *priv)
 
 	ret = devm_of_mdiobus_register(dev, bus, mnp);
 	if (ret) {
-		dev_err(dev, "failed to register MDIO bus: %d\n", ret);
+		dev_err_probe(dev, ret, "failed to register MDIO bus\n");
 		if (priv->irq_domain && !mnp)
 			mt7530_free_mdio_irq(priv);
 	}
@@ -2410,24 +2410,6 @@ mt7530_setup(struct dsa_switch *ds)
 	ds->mtu_enforcement_ingress = true;
 	ds->ageing_time_min = 2 * 1000;
 	ds->ageing_time_max = (AGE_CNT_MAX + 1) * (AGE_UNIT_MAX + 1) * 1000;
-
-	if (priv->id == ID_MT7530) {
-		regulator_set_voltage(priv->core_pwr, 1000000, 1000000);
-		ret = regulator_enable(priv->core_pwr);
-		if (ret < 0) {
-			dev_err(priv->dev,
-				"Failed to enable core power: %d\n", ret);
-			return ret;
-		}
-
-		regulator_set_voltage(priv->io_pwr, 3300000, 3300000);
-		ret = regulator_enable(priv->io_pwr);
-		if (ret < 0) {
-			dev_err(priv->dev, "Failed to enable io pwr: %d\n",
-				ret);
-			return ret;
-		}
-	}
 
 	/* Reset whole chip through gpio pin or memory-mapped registers for
 	 * different type of hardware

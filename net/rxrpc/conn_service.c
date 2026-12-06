@@ -161,6 +161,10 @@ void rxrpc_new_incoming_connection(struct rxrpc_sock *rx,
 	conn->security_ix	= sp->hdr.securityIndex;
 	conn->out_clientflag	= 0;
 	conn->security		= sec;
+
+	/* Activate before changing state, with full ordering for the reaper. */
+	atomic_xchg(&conn->active, 1);
+
 	if (conn->security_ix)
 		conn->state	= RXRPC_CONN_SERVICE_UNSECURED;
 	else
@@ -173,8 +177,6 @@ void rxrpc_new_incoming_connection(struct rxrpc_sock *rx,
 	if (sp->hdr.userStatus == RXRPC_USERSTATUS_SERVICE_UPGRADE &&
 	    conn->service_id == rx->service_upgrade.from)
 		conn->service_id = rx->service_upgrade.to;
-
-	atomic_set(&conn->active, 1);
 
 	/* Make the connection a target for incoming packets. */
 	rxrpc_publish_service_conn(conn->peer, conn);

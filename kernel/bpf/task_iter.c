@@ -80,7 +80,7 @@ retry:
 	if (!next_tid)
 		goto retry;
 
-	if (skip_if_dup_files && task->files == task->group_leader->files)
+	if (skip_if_dup_files && task->files == task_group_leader(task)->files)
 		goto retry;
 
 	*tid = common->pid_visiting = next_tid;
@@ -127,7 +127,7 @@ retry:
 			++*tid;
 			goto retry;
 		} else if (skip_if_dup_files && !thread_group_leader(task) &&
-			   task->files == task->group_leader->files) {
+			   task->files == task_group_leader(task)->files) {
 			put_task_struct(task);
 			task = NULL;
 			++*tid;
@@ -920,7 +920,13 @@ __bpf_kfunc int bpf_iter_task_vma_new(struct bpf_iter_task_vma *it,
 	if (!kit->data)
 		return -ENOMEM;
 
-	kit->data->task = get_task_struct(task);
+	/* Programs can still reach a group leader whose refcount is zero. */
+	kit->data->task = tryget_task_struct(task);
+	if (!kit->data->task) {
+		err = -ENOENT;
+		goto err_free_iter;
+	}
+
 	/*
 	 * Safely read task->mm and acquire an mm reference.
 	 *
@@ -951,6 +957,7 @@ __bpf_kfunc int bpf_iter_task_vma_new(struct bpf_iter_task_vma *it,
 
 err_cleanup_iter:
 	put_task_struct(kit->data->task);
+err_free_iter:
 	bpf_mem_free(&bpf_global_ma, kit->data);
 	/* NULL kit->data signals failed bpf_iter_task_vma initialization */
 	kit->data = NULL;
@@ -1161,6 +1168,9 @@ __bpf_kfunc int bpf_iter_task_new(struct bpf_iter_task *it,
 	case BPF_TASK_ITER_PROC_THREADS:
 		if (!task__nullable)
 			return -EINVAL;
+		/* ->thread_node of a released task is stale, see next_tid() */
+		if (!pid_alive(task__nullable))
+			return -ESRCH;
 		break;
 	default:
 		return -EINVAL;

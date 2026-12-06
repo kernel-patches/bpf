@@ -195,7 +195,9 @@ Phase offset measurement and adjustment
 Device may provide ability to measure a phase difference between signals
 on a pin and its parent dpll device. If pin-dpll phase offset measurement
 is supported, it shall be provided with ``DPLL_A_PIN_PHASE_OFFSET``
-attribute for each parent dpll device. The reported phase offset may be
+attribute for each parent dpll device. A driver that has no measurement
+for a pin returns ``-ENODATA`` from ``phase_offset_get`` and the attribute
+is left out of that parent device nest. The reported phase offset may be
 computed as the average of prior values and the current measurement, using
 the following formula:
 
@@ -221,6 +223,10 @@ granularity that pin handle shall be provided to the user on
 attributes. Configured phase adjust value is provided with
 ``DPLL_A_PIN_PHASE_ADJUST`` attribute of a pin, and value change can be
 requested with the same attribute with ``DPLL_CMD_PIN_SET`` command.
+A driver that has no value for a pin returns ``-ENODATA`` from
+``phase_adjust_get``; the attribute is then left out, while the minimum,
+maximum and granularity are still provided, and a requested value is
+passed to the driver without a comparison against the old one.
 
   ================================ ==========================================
   ``DPLL_A_PIN_ID``                configured pin id
@@ -260,7 +266,8 @@ In such cases, users can also control the feature using the
 ``DPLL_CMD_DEVICE_SET`` command by setting the ``enum dpll_feature_state``
 values for the attribute.
 Once enabled the phase offset measurements for the input shall be returned
-in the ``DPLL_A_PIN_PHASE_OFFSET`` attribute.
+in the ``DPLL_A_PIN_PHASE_OFFSET`` attribute, except for an input the driver
+has no measurement for (see above).
 
   =============================== ========================
   ``DPLL_A_PHASE_OFFSET_MONITOR`` attr state of a feature

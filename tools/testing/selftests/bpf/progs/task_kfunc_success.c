@@ -356,8 +356,8 @@ int BPF_PROG(task_kfunc_acquire_trusted_walked, struct task_struct *task, u64 cl
 {
 	struct task_struct *acquired;
 
-	/* task->group_leader is listed as a trusted, non-NULL field of task struct. */
-	acquired = bpf_task_acquire(task->group_leader);
+	/* signal and group_leader are listed as trusted, non-NULL fields. */
+	acquired = bpf_task_acquire(task->signal->group_leader);
 	if (acquired)
 		bpf_task_release(acquired);
 	else

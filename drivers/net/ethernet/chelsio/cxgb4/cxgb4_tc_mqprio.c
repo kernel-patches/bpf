@@ -332,7 +332,7 @@ static int cxgb4_mqprio_alloc_tc(struct net_device *dev,
 	u8 i;
 
 	tc_port_mqprio = &adap->tc_mqprio->port_mqprio[pi->port_id];
-	p.u.params.channel = pi->tx_chan;
+	p.u.params.channel = pi->lport;
 	for (i = 0; i < mqprio->qopt.num_tc; i++) {
 		/* Convert from bytes per second to Kbps */
 		p.u.params.minrate = div_u64(mqprio->min_rate[i] * 8, 1000);

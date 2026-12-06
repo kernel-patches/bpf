@@ -99,6 +99,9 @@ struct signal_struct {
 	int			quick_threads;
 	struct list_head	thread_head;
 
+	/* See task_group_leader(). It's init_task once the leader is gone. */
+	struct task_struct	*group_leader;
+
 	wait_queue_head_t	wait_chldexit;	/* for wait4() */
 
 	/* current thread group signal load-balancing target: */
@@ -211,8 +214,8 @@ struct signal_struct {
 	 * because there is no reader checking a limit that actually needs
 	 * to get both rlim_cur and rlim_max atomically, and either one
 	 * alone is a single word that can safely be read normally.
-	 * getrlimit/setrlimit use task_lock(current->group_leader) to
-	 * protect this instead of the siglock, because they really
+	 * getrlimit/setrlimit use task_lock(task_group_leader(current))
+	 * to protect this instead of the siglock, because they really
 	 * have no need to disable irqs.
 	 */
 	struct rlimit rlim[RLIM_NLIMITS];
@@ -663,8 +666,8 @@ extern void flush_itimer_signals(void);
 extern bool current_is_single_threaded(void);
 
 /*
- * Without tasklist/siglock it is only rcu-safe if g can't exit/exec,
- * otherwise next_thread(t) will never reach g after list_del_rcu(g).
+ * Needs tasklist/siglock, otherwise next_thread(t) may never reach g
+ * after g has been released. Use for_each_thread() under RCU.
  */
 #define while_each_thread(g, t) \
 	while ((t = next_thread(t)) != g)
@@ -745,6 +748,21 @@ static inline bool thread_group_leader(struct task_struct *p)
 	return p->exit_signal >= 0;
 }
 
+/*
+ * Another process's leader can exit, or be replaced by exec, at any time. So
+ * hold RCU or tasklist_lock while you use it, and check pid_alive(@p) before
+ * you take a reference on it.
+ */
+static inline struct task_struct *task_group_leader(const struct task_struct *p)
+{
+	RCU_LOCKDEP_WARN(p->signal != current->signal &&
+			 !rcu_read_lock_any_held() &&
+			 !lockdep_tasklist_lock_is_held(),
+			 "another process's leader needs RCU or tasklist_lock");
+
+	return READ_ONCE(p->signal->group_leader);
+}
+
 static inline
 bool same_thread_group(struct task_struct *p1, struct task_struct *p2)
 {
@@ -764,7 +782,7 @@ static inline struct task_struct *__next_thread(struct task_struct *p)
 
 static inline struct task_struct *next_thread(struct task_struct *p)
 {
-	return __next_thread(p) ?: p->group_leader;
+	return __next_thread(p) ?: task_group_leader(p);
 }
 
 static inline int thread_group_empty(struct task_struct *p)

@@ -28,6 +28,7 @@
 #include <linux/bitfield.h>
 #include <linux/phylink.h>
 #include <linux/prefetch.h>
+#include <linux/realtek_phy.h>
 #include <linux/ipv6.h>
 #include <linux/unaligned.h>
 #include <linux/u64_stats_sync.h>
@@ -884,6 +885,7 @@ struct rtl8169_private {
 	struct mutex led_lock;	/* serialize LED ctrl RMW access */
 
 	unsigned supports_gmii:1;
+	unsigned supports_giga_lite:1;
 	unsigned aspm_manageable:1;
 	unsigned dash_enabled:1;
 	dma_addr_t counters_phys_addr;
@@ -1075,7 +1077,7 @@ int rtl8168_led_mod_ctrl(struct rtl8169_private *tp, u16 mask, u16 val)
 	RTL_W16(tp, LED_CTRL, (RTL_R16(tp, LED_CTRL) & ~mask) | val);
 	mutex_unlock(&tp->led_lock);
 
-	pm_runtime_put_sync(dev);
+	pm_runtime_put_autosuspend(dev);
 
 	return 0;
 }
@@ -1091,7 +1093,7 @@ int rtl8168_get_led_mode(struct rtl8169_private *tp)
 
 	ret = RTL_R16(tp, LED_CTRL);
 
-	pm_runtime_put_sync(dev);
+	pm_runtime_put_autosuspend(dev);
 
 	return ret;
 }
@@ -1119,7 +1121,7 @@ int rtl8125_set_led_mode(struct rtl8169_private *tp, int index, u16 mode)
 	RTL_W16(tp, reg, val | mode);
 	mutex_unlock(&tp->led_lock);
 
-	pm_runtime_put_sync(dev);
+	pm_runtime_put_autosuspend(dev);
 
 	return 0;
 }
@@ -1136,7 +1138,7 @@ int rtl8125_get_led_mode(struct rtl8169_private *tp, int index)
 
 	ret = RTL_R16(tp, reg);
 
-	pm_runtime_put_sync(dev);
+	pm_runtime_put_autosuspend(dev);
 
 	return ret;
 }
@@ -2290,6 +2292,7 @@ static const struct rtl_coalesce_info rtl_coalesce_info_8169[] = {
 
 static const struct rtl_coalesce_info rtl_coalesce_info_8168_8136[] = {
 	{ SPEED_1000,	COALESCE_DELAY(5000) },
+	{ SPEED_500,	COALESCE_DELAY(5000) },
 	{ SPEED_100,	COALESCE_DELAY(2560) },
 	{ SPEED_10,	COALESCE_DELAY(40960) },
 	{ 0 },
@@ -2660,6 +2663,20 @@ static const struct rtl_chip_info *rtl8169_get_chip_version(u32 xid, bool gmii)
 		return &rtl8107e_info;
 
 	return p;
+}
+
+static bool rtl_supports_giga_lite(struct rtl8169_private *tp, u32 xid)
+{
+	switch (tp->mac_version) {
+	case RTL_GIGA_MAC_VER_46:
+		/* RTL8168M */
+		return (xid & 0x7cf) != 0x6c0;
+	case RTL_GIGA_MAC_VER_51:
+	case RTL_GIGA_MAC_VER_52:
+		return true;
+	default:
+		return false;
+	}
 }
 
 static const struct rtl_chip_info *rtl8169_get_extended_chip_version(u32 xid2)
@@ -3905,11 +3922,14 @@ static void rtl_hw_start_8168h_1(struct rtl8169_private *tp)
 
 	rtl_pcie_state_l2l3_disable(tp);
 
-	rg_saw_cnt = phy_read_paged(tp->phydev, 0x0c42, 0x13) & 0x3fff;
+	rg_saw_cnt = phy_read_paged(tp->phydev, 0x0c42, 0x13);
+	if (rg_saw_cnt < 0)
+		rg_saw_cnt = 0;
+	rg_saw_cnt &= 0x3fff;
 	if (rg_saw_cnt > 0) {
 		u16 sw_cnt_1ms_ini;
 
-		sw_cnt_1ms_ini = 16000000/rg_saw_cnt;
+		sw_cnt_1ms_ini = 16000000 / rg_saw_cnt;
 		sw_cnt_1ms_ini &= 0x0fff;
 		r8168_mac_ocp_modify(tp, 0xd412, 0x0fff, sw_cnt_1ms_ini);
 	}
@@ -4043,7 +4063,10 @@ static void rtl_hw_start_8117(struct rtl8169_private *tp)
 	rtl_pcie_state_l2l3_disable(tp);
 
 	if (tp->phydev) {
-		rg_saw_cnt = phy_read_paged(tp->phydev, 0x0c42, 0x13) & 0x3fff;
+		rg_saw_cnt = phy_read_paged(tp->phydev, 0x0c42, 0x13);
+		if (rg_saw_cnt < 0)
+			rg_saw_cnt = 0;
+		rg_saw_cnt &= 0x3fff;
 		if (rg_saw_cnt > 0) {
 			u16 sw_cnt_1ms_ini;
 
@@ -5228,6 +5251,7 @@ static void rtl_tx(struct net_device *dev, struct rtl8169_private *tp,
 		   int budget)
 {
 	unsigned int dirty_tx, bytes_compl = 0, pkts_compl = 0;
+	bool recheck = tp->irq_nvecs > 1;
 	struct sk_buff *skb;
 
 	dirty_tx = tp->dirty_tx;
@@ -5237,8 +5261,18 @@ static void rtl_tx(struct net_device *dev, struct rtl8169_private *tp,
 		u32 status;
 
 		status = le32_to_cpu(READ_ONCE(tp->TxDescArray[entry].opts1));
-		if (status & DescOwn)
-			break;
+		if (status & DescOwn) {
+			/* The vector-map TX interrupt can arrive before the
+			 * descriptor write-back is visible. Reading the
+			 * interrupt status register makes it visible, as in
+			 * the legacy handler; look once more.
+			 */
+			if (!recheck)
+				break;
+			recheck = false;
+			RTL_R32(tp, ISR_VEC_MAP_REG);
+			continue;
+		}
 
 		skb = tp->tx_skb[entry].skb;
 		rtl8169_unmap_tx_skb(tp, entry);
@@ -5670,8 +5704,17 @@ static int rtl8169_poll(struct napi_struct *napi, int budget)
 	/* rtl8169_poll() is used only when there is a single RX ring. */
 	work_done = rtl_rx(dev, tp, &tp->rx_ring[0], budget, napi);
 
-	if (work_done < budget && napi_complete_done(napi, work_done))
-		rtl_irq_enable(tp);
+	if (work_done < budget) {
+		/* At least the RTL8125B stops receiving after running out of
+		 * RX descriptors until RxOverflow is cleared. All descriptors
+		 * are back with the chip now, so clear it, also when busy
+		 * polling keeps NAPI from completing.
+		 */
+		rtl_ack_events(tp, RxOverflow);
+
+		if (napi_complete_done(napi, work_done))
+			rtl_irq_enable(tp);
+	}
 
 	return work_done;
 }
@@ -5780,7 +5823,7 @@ static int rtl8169_close(struct net_device *dev)
 	tp->TxDescArray = NULL;
 	rtl8169_free_rx_desc(tp);
 
-	pm_runtime_put_sync(&pdev->dev);
+	pm_runtime_put_autosuspend(&pdev->dev);
 
 	return 0;
 }
@@ -5840,7 +5883,7 @@ static int rtl_open(struct net_device *dev)
 	rtl8169_init_counter_offsets(tp);
 	netif_start_queue(dev);
 out:
-	pm_runtime_put_sync(&pdev->dev);
+	pm_runtime_put_autosuspend(&pdev->dev);
 
 	return retval;
 
@@ -5983,23 +6026,9 @@ static int rtl8169_runtime_suspend(struct device *device)
 	return 0;
 }
 
-static int rtl8169_runtime_idle(struct device *device)
-{
-	struct rtl8169_private *tp = dev_get_drvdata(device);
-
-	if (tp->dash_enabled)
-		return -EBUSY;
-
-	if (!netif_running(tp->dev) || !netif_carrier_ok(tp->dev))
-		pm_schedule_suspend(device, 10000);
-
-	return -EBUSY;
-}
-
 static const struct dev_pm_ops rtl8169_pm_ops = {
 	SYSTEM_SLEEP_PM_OPS(rtl8169_suspend, rtl8169_resume)
-	RUNTIME_PM_OPS(rtl8169_runtime_suspend, rtl8169_runtime_resume,
-		       rtl8169_runtime_idle)
+	RUNTIME_PM_OPS(rtl8169_runtime_suspend, rtl8169_runtime_resume, NULL)
 };
 
 static void rtl_shutdown(struct pci_dev *pdev)
@@ -6034,8 +6063,10 @@ static void rtl_remove_one(struct pci_dev *pdev)
 {
 	struct rtl8169_private *tp = pci_get_drvdata(pdev);
 
-	if (pci_dev_run_wake(pdev))
+	if (pci_dev_run_wake(pdev) && !tp->dash_enabled) {
 		pm_runtime_get_noresume(&pdev->dev);
+		pm_runtime_dont_use_autosuspend(&pdev->dev);
+	}
 
 	disable_work_sync(&tp->wk.work);
 
@@ -6282,6 +6313,9 @@ static int r8169_mdio_register(struct rtl8169_private *tp)
 		return -EUNATCH;
 	}
 
+	if (tp->supports_giga_lite)
+		tp->phydev->dev_flags |= RTL_PHY_F_GIGA_LITE;
+
 	/* Keep EEE off but the version stays EEE-capable so that link-up
 	 * still clears the MAC TX-LPI bits.
 	 */
@@ -6411,7 +6445,7 @@ static void rtl_mac_link_down(struct phylink_config *config, unsigned int mode,
 						  phylink_config);
 
 	tp->speed = SPEED_UNKNOWN;
-	pm_runtime_idle(tp_to_dev(tp));
+	pm_runtime_put_autosuspend(tp_to_dev(tp));
 }
 
 static void rtl_mac_link_up(struct phylink_config *config,
@@ -6437,7 +6471,7 @@ static void rtl_mac_link_up(struct phylink_config *config,
 	 * handles it automatically based on PHY result; if autoneg is OFF,
 	 * hardware forces pause to be disabled. No software override exists.
 	 */
-	pm_request_resume(d);
+	pm_runtime_get(d);
 }
 
 static struct phylink_pcs *rtl_mac_select_pcs(struct phylink_config *config,
@@ -6655,6 +6689,9 @@ static int rtl_init_phylink(struct rtl8169_private *tp)
 			if (tp->supports_gmii)
 				tp->phylink_config.mac_capabilities |= MAC_1000FD;
 
+		if (tp->supports_giga_lite)
+			tp->phylink_config.mac_capabilities |= MAC_500FD;
+
 		if (tp->mac_version < RTL_GIGA_MAC_VER_61)
 			phy_mode = tp->supports_gmii ? PHY_INTERFACE_MODE_GMII :
 				   PHY_INTERFACE_MODE_MII;
@@ -6860,6 +6897,7 @@ static int rtl_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
 				     "unknown chip %sXID %x, contact r8169 maintainers (see MAINTAINERS file)\n",
 				     ext_xid_str, xid);
 	tp->mac_version = chip->mac_version;
+	tp->supports_giga_lite = rtl_supports_giga_lite(tp, xid);
 	tp->fw_name = chip->fw_name;
 	tp->speed = SPEED_UNKNOWN;
 
@@ -7054,8 +7092,11 @@ static int rtl_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
 	if (rtl_is_8116af(tp))
 		rtl_lowpower_hidden_functions(tp->pci_dev);
 
-	if (pci_dev_run_wake(pdev))
-		pm_runtime_put_sync(&pdev->dev);
+	if (pci_dev_run_wake(pdev) && !tp->dash_enabled) {
+		pm_runtime_set_autosuspend_delay(&pdev->dev, 10000);
+		pm_runtime_use_autosuspend(&pdev->dev);
+		pm_runtime_put_autosuspend(&pdev->dev);
+	}
 
 	return 0;
 
