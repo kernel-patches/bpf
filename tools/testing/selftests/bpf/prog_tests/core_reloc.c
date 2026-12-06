@@ -384,6 +384,11 @@ static int duration = 0;
 	.output_len = sizeof(struct core_reloc_enumval_pai_output),	\
 }
 
+#define ENUMVAL_PAI_ERR_CASE(name) {					\
+	ENUMVAL_PAI_CASE_COMMON(name),					\
+	.fails = true,							\
+}
+
 #define ENUM64VAL_CASE_COMMON(name)					\
 	.case_name = #name,						\
 	.bpf_obj_file = "test_core_reloc_enum64val.bpf.o",		\
@@ -976,6 +981,10 @@ static const struct core_reloc_test_case test_cases[] = {
 		.anon_val1 = -0x10,
 		.anon_val2 = 0x20,
 	}),
+	ENUMVAL_PAI_ERR_CASE(___err_too_big),
+	ENUMVAL_PAI_ERR_CASE(___err_too_small),
+	ENUMVAL_PAI_ERR_CASE(___err_int),
+	ENUMVAL_PAI_ERR_CASE(___err_uint),
 
 	/* 64bit enumerator value existence and value relocations */
 	ENUM64VAL_CASE(enum64val, {
