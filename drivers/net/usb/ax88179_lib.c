@@ -347,6 +347,20 @@ free:
 	return ret;
 }
 
+void ax88179_deferred_multicast_write(struct work_struct *param)
+{
+	struct ax88179_data *data = container_of(param, struct ax88179_data, set_multicast);
+	struct usbnet *dev = data->dev;
+	u8 *m_filter;
+
+	m_filter = ((u8 *)dev->data);
+
+	ax88179_write_cmd(dev, AX_ACCESS_MAC, AX_MULFLTARY,
+			  AX_MCAST_FLTSIZE, AX_MCAST_FLTSIZE, m_filter);
+
+	ax88179_write_u16(dev, AX_ACCESS_MAC, AX_RX_CTL, 2, READ_ONCE(data->rxctl));
+}
+
 void ax88179_set_multicast(struct net_device *net)
 {
 	struct usbnet *dev = netdev_priv(net);
@@ -356,6 +370,7 @@ void ax88179_set_multicast(struct net_device *net)
 
 	data = dev->driver_priv;
 
+	spin_lock(&data->rx_ctl_lock);
 	if (data->chip_version >= AX_VERSION_AX88179A) {
 		rxctl = READ_ONCE(data->rxctl);
 		rxctl &= ~(AX_RX_CTL_IPE | AX_RX_CTL_DROPCRCERR | AX_RX_CTL_PRO |
@@ -390,16 +405,15 @@ void ax88179_set_multicast(struct net_device *net)
 			*(m_filter + (crc_bits >> 3)) |= (1 << (crc_bits & 7));
 		}
 
-		ax88179_write_cmd_async(dev, AX_ACCESS_MAC, AX_MULFLTARY,
-					AX_MCAST_FLTSIZE, AX_MCAST_FLTSIZE,
-					m_filter);
-
 		rxctl |= AX_RX_CTL_AM;
 	}
 
 	WRITE_ONCE(data->rxctl, rxctl);
-	ax88179_write_cmd_async(dev, AX_ACCESS_MAC, AX_RX_CTL,
-				2, 2, &data->rxctl);
+
+	spin_unlock(&data->rx_ctl_lock);
+
+	/* defer register writes to a sleepable context */
+	schedule_work(&data->set_multicast);
 }
 
 int ax88179_set_features(struct net_device *net, netdev_features_t features)
