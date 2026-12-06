@@ -370,6 +370,20 @@ static int duration = 0;
 	.fails = true,							\
 }
 
+#define ENUMVAL_PAI_CASE_COMMON(name)					\
+	.case_name = "enumval_pai" #name,				\
+	.bpf_obj_file = "test_core_reloc_enumval_pai.bpf.o",		\
+	.btf_src_file = "btf__core_reloc_enumval" #name ".bpf.o",	\
+	.raw_tp_name = "sys_enter",					\
+	.prog_name = "test_core_enumval_pai"
+
+#define ENUMVAL_PAI_CASE(name, ...) {					\
+	ENUMVAL_PAI_CASE_COMMON(name),					\
+	.output = STRUCT_TO_CHAR_PTR(core_reloc_enumval_pai_output)	\
+			__VA_ARGS__,					\
+	.output_len = sizeof(struct core_reloc_enumval_pai_output),	\
+}
+
 #define ENUM64VAL_CASE_COMMON(name)					\
 	.case_name = #name,						\
 	.bpf_obj_file = "test_core_reloc_enum64val.bpf.o",		\
@@ -932,6 +946,36 @@ static const struct core_reloc_test_case test_cases[] = {
 		.anon_val2 = 0x222,
 	}),
 	ENUMVAL_ERR_CASE(enumval___err_missing),
+
+	/* Relocations of enumerators of enums with preserve_access_index */
+	ENUMVAL_PAI_CASE(, {
+		.named_val1 = 1,
+		.named_val2 = 2,
+		.anon_val1 = 0x10,
+		.anon_val2 = 0x20,
+		.uint_val1 = 0x80000001,
+		.uint_val2 = 0xffffffff,
+		.int_val1 = -2,
+		.int_val2 = -3,
+	}),
+	ENUMVAL_PAI_CASE(___diff, {
+		.named_val1 = 101,
+		.named_val2 = 202,
+		.anon_val1 = 0x11,
+		.anon_val2 = 0x22,
+	}),
+	ENUMVAL_PAI_CASE(___enum64, {
+		.named_val1 = 1001,
+		.named_val2 = 2002,
+		.anon_val1 = 0x11,
+		.anon_val2 = 0x22,
+	}),
+	ENUMVAL_PAI_CASE(___negative, {
+		.named_val1 = 1,
+		.named_val2 = 2,
+		.anon_val1 = -0x10,
+		.anon_val2 = 0x20,
+	}),
 
 	/* 64bit enumerator value existence and value relocations */
 	ENUM64VAL_CASE(enum64val, {
