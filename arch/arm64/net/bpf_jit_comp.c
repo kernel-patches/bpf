@@ -3231,8 +3231,8 @@ out_free_hdr:
 		prog->jited_len = 0;
 	}
 	if (header) {
-		bpf_arch_text_copy(&ro_header->size, &header->size,
-				   sizeof(header->size));
+		bpf_arch_text_copy_nosync(&ro_header->size, &header->size,
+					  sizeof(header->size));
 		bpf_jit_binary_pack_free(ro_header, header);
 		/* The private stack goes with the image, see out_off */
 		ro_header = NULL;
@@ -3286,6 +3286,18 @@ void *bpf_arch_text_copy(void *dst, void *src, size_t len)
 	if (!aarch64_insn_copy(dst, src, len))
 		return ERR_PTR(-EINVAL);
 	return dst;
+}
+
+void *bpf_arch_text_copy_nosync(void *dst, void *src, size_t len)
+{
+	if (!aarch64_insn_copy_nosync(dst, src, len))
+		return ERR_PTR(-EINVAL);
+	return dst;
+}
+
+void bpf_arch_text_synchronize(void)
+{
+	kick_all_cpus_sync();
 }
 
 u64 bpf_jit_alloc_exec_limit(void)
