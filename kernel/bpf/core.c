@@ -194,6 +194,10 @@ void bpf_prog_jit_attempt_done(struct bpf_prog *prog)
 
 	bpf_free_kfunc_tab(prog->aux->kfunc_tab);
 	prog->aux->kfunc_tab = NULL;
+
+	/* Synchronize instructions for all online CPUs */
+	if (prog->jited)
+		bpf_arch_text_synchronize();
 }
 
 /* The jit engine is responsible to provide an array
@@ -1559,7 +1563,8 @@ int bpf_jit_binary_pack_finalize(struct bpf_binary_header *ro_header,
 {
 	void *ptr;
 
-	ptr = bpf_arch_text_copy(ro_header, rw_header, rw_header->size);
+	/* Synchronization is deferred to bpf_prog_jit_attempt_done() */
+	ptr = bpf_arch_text_copy_nosync(ro_header, rw_header, rw_header->size);
 
 	kvfree(rw_header);
 
@@ -4070,6 +4075,16 @@ int __weak bpf_arch_text_poke(void *ip, enum bpf_text_poke_type old_t,
 void * __weak bpf_arch_text_copy(void *dst, void *src, size_t len)
 {
 	return ERR_PTR(-ENOTSUPP);
+}
+
+void * __weak bpf_arch_text_copy_nosync(void *dst, void *src, size_t len)
+{
+	/* Fall back to sync copy if the arch does not override this hook */
+	return bpf_arch_text_copy(dst, src, len);
+}
+
+void __weak bpf_arch_text_synchronize(void)
+{
 }
 
 int __weak bpf_arch_text_invalidate(void *dst, size_t len)

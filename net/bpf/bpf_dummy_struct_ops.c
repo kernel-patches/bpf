@@ -186,6 +186,9 @@ int bpf_struct_ops_test_run(struct bpf_prog *prog, const union bpf_attr *kattr,
 	err = arch_protect_bpf_trampoline(image, PAGE_SIZE);
 	if (err)
 		goto out;
+
+	bpf_arch_text_synchronize();
+
 	prog_ret = dummy_ops_call_op(image, args);
 
 	err = dummy_ops_copy_args(args);

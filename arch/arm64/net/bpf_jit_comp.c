@@ -353,7 +353,7 @@ static void jit_fill_hole(void *area, unsigned int size)
 
 int bpf_arch_text_invalidate(void *dst, size_t len)
 {
-	if (!aarch64_insn_set(dst, AARCH64_BREAK_FAULT, len))
+	if (!aarch64_insn_set_nosync(dst, AARCH64_BREAK_FAULT, len))
 		return -EINVAL;
 
 	return 0;
@@ -3231,8 +3231,8 @@ out_free_hdr:
 		prog->jited_len = 0;
 	}
 	if (header) {
-		bpf_arch_text_copy(&ro_header->size, &header->size,
-				   sizeof(header->size));
+		bpf_arch_text_copy_nosync(&ro_header->size, &header->size,
+					  sizeof(header->size));
 		bpf_jit_binary_pack_free(ro_header, header);
 		/* The private stack goes with the image, see out_off */
 		ro_header = NULL;
@@ -3286,6 +3286,18 @@ void *bpf_arch_text_copy(void *dst, void *src, size_t len)
 	if (!aarch64_insn_copy(dst, src, len))
 		return ERR_PTR(-EINVAL);
 	return dst;
+}
+
+void *bpf_arch_text_copy_nosync(void *dst, void *src, size_t len)
+{
+	if (!aarch64_insn_copy_nosync(dst, src, len))
+		return ERR_PTR(-EINVAL);
+	return dst;
+}
+
+void bpf_arch_text_synchronize(void)
+{
+	kick_all_cpus_sync();
 }
 
 u64 bpf_jit_alloc_exec_limit(void)
@@ -3990,6 +4002,8 @@ int arch_prepare_bpf_trampoline(struct bpf_tramp_image *im, void *ro_image,
 	if (ret)
 		goto out;
 	ret = prepare_trampoline(&ctx, im, tnodes, func_addr, m, &aaux, flags);
+	if (ret < 0)
+		goto out;
 
 	if (ret > 0 && validate_code(&ctx) < 0) {
 		ret = -EINVAL;
@@ -3999,7 +4013,7 @@ int arch_prepare_bpf_trampoline(struct bpf_tramp_image *im, void *ro_image,
 	if (ret > 0)
 		ret *= AARCH64_INSN_SIZE;
 
-	tmp = bpf_arch_text_copy(ro_image, image, size);
+	tmp = bpf_arch_text_copy_nosync(ro_image, image, size);
 	if (IS_ERR(tmp)) {
 		ret = PTR_ERR(tmp);
 		goto out;
