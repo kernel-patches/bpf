@@ -172,7 +172,7 @@ static int rcar_fcp_probe(struct platform_device *pdev)
 
 	dma_set_max_seg_size(fcp->dev, UINT_MAX);
 
-	fcp->rstc = devm_reset_control_get_optional_exclusive(&pdev->dev, NULL);
+	fcp->rstc = devm_reset_control_get_optional_shared(&pdev->dev, NULL);
 	if (IS_ERR(fcp->rstc))
 		return dev_err_probe(&pdev->dev, PTR_ERR(fcp->rstc),
 				     "failed to get reset control\n");
