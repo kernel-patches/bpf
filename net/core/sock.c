@@ -3328,8 +3328,12 @@ void __release_sock(struct sock *sk)
 	__acquires(&sk->sk_lock.slock)
 {
 	struct sk_buff *skb, *next;
+	int last_resched_nb = 0;
 	int nb = 0;
 
+	/* Call cond_resched() at least once per non-empty backlog drain.
+	 * Space subsequent calls 16 SKBs apart.
+	 */
 	while ((skb = sk->sk_backlog.head) != NULL) {
 		sk->sk_backlog.head = sk->sk_backlog.tail = NULL;
 
@@ -3344,9 +3348,21 @@ void __release_sock(struct sock *sk)
 
 			skb = next;
 
-			if (!(++nb & 15))
+			if (++nb - last_resched_nb == 16) {
 				cond_resched();
+				last_resched_nb = nb;
+			}
 		} while (skb);
+
+		if (!last_resched_nb) {
+			/* The first batch had fewer than 16 SKBs, so
+			 * cond_resched() was not called. Call it now to ensure
+			 * at least one call, even if the backlog is not
+			 * refilled.
+			 */
+			cond_resched();
+			last_resched_nb = nb;
+		}
 
 		spin_lock_bh(&sk->sk_lock.slock);
 	}
