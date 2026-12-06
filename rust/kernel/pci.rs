@@ -103,6 +103,7 @@ unsafe impl<T: Driver> driver::RegistrationOps for Adapter<T> {
             (*pdrv.get()).name = name.as_char_ptr();
             (*pdrv.get()).probe = Some(Self::probe_callback);
             (*pdrv.get()).id_table = T::ID_TABLE.as_ptr();
+            (*pdrv.get()).driver.support_driver_override = T::SUPPORT_DRIVER_OVERRIDE;
             (*pdrv.get()).driver_managed_dma = T::DRIVER_MANAGED_DMA.is_some();
             if T::HAS_ERROR_DETECTED || T::HAS_RESET_PREPARE || T::HAS_RESET_DONE {
                 (*pdrv.get()).err_handler = &Self::ERROR_HANDLERS;
@@ -476,6 +477,14 @@ pub trait Driver {
 
     /// The table of device ids supported by the driver.
     const ID_TABLE: IdTable<Self::IdInfo>;
+
+    /// Allow matching this driver through the `driver_override` sysfs attribute.
+    ///
+    /// An override can select this driver even if no static or dynamic ID matches the device.
+    /// In that case, [`Self::probe`] receives `None` for `id_info`.
+    ///
+    /// Drivers should only enable this when strictly necessary, for example for VFIO drivers.
+    const SUPPORT_DRIVER_OVERRIDE: bool = false;
 
     /// Set if the driver manages DMA ownership of its devices by itself, instead of using the
     /// default DMA domain. Construct with [`DriverManagedDma::new`].
