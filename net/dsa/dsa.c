@@ -177,10 +177,13 @@ unsigned int dsa_bridge_num_get(const struct net_device *bridge_dev, int max)
 void dsa_bridge_num_put(const struct net_device *bridge_dev,
 			unsigned int bridge_num)
 {
-	/* Since we refcount bridges, we know that when we call this function
-	 * it is no longer in use, so we can just go ahead and remove it from
-	 * the bit mask.
+	/* The bridge is no longer offloaded by the tree that calls this, but
+	 * the number is global: another tree may still offload the bridge
+	 * under it.
 	 */
+	if (dsa_bridge_num_find(bridge_dev) == bridge_num)
+		return;
+
 	clear_bit(bridge_num, &dsa_fwd_offloading_bridges);
 }
 
