@@ -554,7 +554,14 @@ out_rollback_unoffload:
 					&dsa_user_switchdev_blocking_notifier);
 	dsa_flush_workqueue();
 out_rollback_unbridge:
+	/* Undo the join as dsa_port_bridge_leave() does: drivers see the port
+	 * out of the bridge, and the bridge as it is now
+	 */
+	info.bridge = *dp->bridge;
+	dsa_port_bridge_destroy(dp, br);
 	dsa_broadcast(DSA_NOTIFIER_BRIDGE_LEAVE, &info);
+	dsa_port_switchdev_unsync_attrs(dp, info.bridge);
+	return err;
 out_rollback:
 	dsa_port_bridge_destroy(dp, br);
 	return err;
