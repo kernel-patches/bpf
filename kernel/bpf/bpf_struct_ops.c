@@ -1133,6 +1133,10 @@ static long __bpf_struct_ops_map_update_elem(struct bpf_map *map, void *key,
 			goto reset_unlock;
 	}
 
+	/* Synchronize all member trampolines before handing them to the subsystem. */
+	if (st_map->image_pages_cnt)
+		bpf_arch_text_synchronize();
+
 	if (st_map->map.map_flags & BPF_F_LINK) {
 		err = 0;
 		/* Let bpf_link handle registration & unregistration.

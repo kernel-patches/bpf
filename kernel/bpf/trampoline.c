@@ -794,6 +794,9 @@ again:
 	if (err)
 		goto out_free;
 
+	/* Synchronize the trampoline image before publishing it. */
+	bpf_arch_text_synchronize();
+
 	if (tr->cur_image)
 		/* progs already running at this address */
 		err = ops->modify_fentry(tr, orig_flags, im, lock_direct_mutex, data);
