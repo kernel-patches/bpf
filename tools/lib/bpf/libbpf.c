@@ -3736,58 +3736,83 @@ static bool map_needs_vmlinux_btf(struct bpf_map *map)
 	return bpf_map__is_struct_ops(map);
 }
 
-static bool obj_needs_vmlinux_btf(const struct bpf_object *obj)
+enum vmlinux_btf_need {
+	VMLINUX_BTF_NONE,
+	/* Only weak typed ksyms use it. Without kernel BTF they are left
+	 * unresolved, as on a kernel with BTF that lacks them.
+	 */
+	VMLINUX_BTF_OPTIONAL,
+	VMLINUX_BTF_REQUIRED,
+};
+
+static enum vmlinux_btf_need obj_needs_vmlinux_btf(const struct bpf_object *obj)
 {
 	struct bpf_program *prog;
 	struct bpf_map *map;
+	bool weak_ksyms = false;
 	int i;
 
 	/* CO-RE relocations need kernel BTF, only when btf_custom_path
 	 * is not specified
 	 */
 	if (obj->btf_ext && obj->btf_ext->core_relo_info.len && !obj->btf_custom_path)
-		return true;
+		return VMLINUX_BTF_REQUIRED;
 
-	/* Support for typed ksyms needs kernel BTF */
+	/* Support for typed ksyms needs kernel BTF, except for weak ones */
 	for (i = 0; i < obj->nr_extern; i++) {
 		const struct extern_desc *ext;
 
 		ext = &obj->externs[i];
-		if (ext->type == EXT_KSYM && ext->ksym.type_id)
-			return true;
+		if (ext->type != EXT_KSYM || !ext->ksym.type_id)
+			continue;
+		if (!ext->is_weak)
+			return VMLINUX_BTF_REQUIRED;
+		weak_ksyms = true;
 	}
 
 	bpf_object__for_each_program(prog, obj) {
 		if (prog->load_strategy == BPF_PROG_LOAD_STRATEGY_DISABLED)
 			continue;
 		if (prog_needs_vmlinux_btf(prog))
-			return true;
+			return VMLINUX_BTF_REQUIRED;
 	}
 
 	bpf_object__for_each_map(map, obj) {
 		if (map_needs_vmlinux_btf(map))
-			return true;
+			return VMLINUX_BTF_REQUIRED;
 	}
 
-	return false;
+	return weak_ksyms ? VMLINUX_BTF_OPTIONAL : VMLINUX_BTF_NONE;
 }
 
 static int bpf_object__load_vmlinux_btf(struct bpf_object *obj, bool force)
 {
+	enum vmlinux_btf_need need = VMLINUX_BTF_REQUIRED;
 	int err;
 
 	/* btf_vmlinux could be loaded earlier */
 	if (obj->btf_vmlinux || obj->gen_loader)
 		return 0;
 
-	if (!force && !obj_needs_vmlinux_btf(obj))
+	if (!force)
+		need = obj_needs_vmlinux_btf(obj);
+	if (need == VMLINUX_BTF_NONE)
 		return 0;
 
 	obj->btf_vmlinux = btf__load_vmlinux_btf();
 	err = libbpf_get_error(obj->btf_vmlinux);
 	if (err) {
-		pr_warn("Error loading vmlinux BTF: %s\n", errstr(err));
 		obj->btf_vmlinux = NULL;
+		/* -ESRCH means libbpf found no usable kernel BTF, neither in
+		 * sysfs nor in a vmlinux image. Any other error comes from
+		 * /sys/kernel/btf/vmlinux, which exists but could not be read:
+		 * going on would silently drop kfuncs the kernel has.
+		 */
+		if (need == VMLINUX_BTF_OPTIONAL && err == -ESRCH) {
+			pr_info("no usable kernel BTF, weak typed ksyms are left unresolved\n");
+			return 0;
+		}
+		pr_warn("Error loading vmlinux BTF: %s\n", errstr(err));
 		return err;
 	}
 	return 0;
@@ -9769,7 +9794,6 @@ static int kallsyms_cb(unsigned long long sym_addr, char sym_type,
 		       const char *sym_name, void *ctx)
 {
 	struct bpf_object *obj = ctx;
-	const struct btf_type *t;
 	struct extern_desc *ext;
 	const char *res;
 
@@ -9781,8 +9805,10 @@ static int kallsyms_cb(unsigned long long sym_addr, char sym_type,
 	if (!ext || ext->type != EXT_KSYM)
 		return 0;
 
-	t = btf__type_by_id(obj->btf, ext->btf_id);
-	if (!btf_is_var(t))
+	/* Typed ksyms, variables and functions, are resolved through kernel
+	 * BTF only.
+	 */
+	if (ext->ksym.type_id)
 		return 0;
 
 	if (ext->is_set && ext->ksym.addr != sym_addr) {
@@ -10077,7 +10103,10 @@ static int bpf_object__resolve_externs(struct bpf_object *obj,
 		if (err)
 			return -EINVAL;
 	}
-	if (need_vmlinux_btf) {
+	/* Without vmlinux BTF every typed ksym is weak, see
+	 * obj_needs_vmlinux_btf(), and is left unresolved.
+	 */
+	if (need_vmlinux_btf && obj->btf_vmlinux) {
 		err = bpf_object__resolve_ksyms_btf_id(obj);
 		if (err)
 			return -EINVAL;
