@@ -3922,11 +3922,14 @@ static void rtl_hw_start_8168h_1(struct rtl8169_private *tp)
 
 	rtl_pcie_state_l2l3_disable(tp);
 
-	rg_saw_cnt = phy_read_paged(tp->phydev, 0x0c42, 0x13) & 0x3fff;
+	rg_saw_cnt = phy_read_paged(tp->phydev, 0x0c42, 0x13);
+	if (rg_saw_cnt < 0)
+		rg_saw_cnt = 0;
+	rg_saw_cnt &= 0x3fff;
 	if (rg_saw_cnt > 0) {
 		u16 sw_cnt_1ms_ini;
 
-		sw_cnt_1ms_ini = 16000000/rg_saw_cnt;
+		sw_cnt_1ms_ini = 16000000 / rg_saw_cnt;
 		sw_cnt_1ms_ini &= 0x0fff;
 		r8168_mac_ocp_modify(tp, 0xd412, 0x0fff, sw_cnt_1ms_ini);
 	}
@@ -4060,7 +4063,10 @@ static void rtl_hw_start_8117(struct rtl8169_private *tp)
 	rtl_pcie_state_l2l3_disable(tp);
 
 	if (tp->phydev) {
-		rg_saw_cnt = phy_read_paged(tp->phydev, 0x0c42, 0x13) & 0x3fff;
+		rg_saw_cnt = phy_read_paged(tp->phydev, 0x0c42, 0x13);
+		if (rg_saw_cnt < 0)
+			rg_saw_cnt = 0;
+		rg_saw_cnt &= 0x3fff;
 		if (rg_saw_cnt > 0) {
 			u16 sw_cnt_1ms_ini;
 
