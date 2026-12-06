@@ -33,6 +33,11 @@
 #define DSA_MAX_NUM_OFFLOADING_BRIDGES		BITS_PER_LONG
 
 static DEFINE_MUTEX(dsa2_mutex);
+
+/* Trees are added to and removed from dsa_tree_list, ports to and from
+ * dst->ports and switch notifiers to and from dst->nh, with both dsa2_mutex
+ * and rtnl_lock() held, so either lock is enough to walk them.
+ */
 LIST_HEAD(dsa_tree_list);
 
 static struct workqueue_struct *dsa_owq;
@@ -234,7 +239,9 @@ static struct dsa_switch_tree *dsa_tree_alloc(int index)
 	INIT_LIST_HEAD(&dst->ports);
 
 	INIT_LIST_HEAD(&dst->list);
+	rtnl_lock();
 	list_add_tail(&dst->list, &dsa_tree_list);
+	rtnl_unlock();
 
 	kref_init(&dst->refcount);
 
@@ -245,7 +252,9 @@ static void dsa_tree_free(struct dsa_switch_tree *dst)
 {
 	if (dst->tag_ops)
 		dsa_tag_driver_put(dst->tag_ops);
+	rtnl_lock();
 	list_del(&dst->list);
+	rtnl_unlock();
 	kfree(dst);
 }
 
@@ -1130,7 +1139,9 @@ static struct dsa_port *dsa_port_touch(struct dsa_switch *ds, int index)
 	INIT_LIST_HEAD(&dp->mdbs);
 	INIT_LIST_HEAD(&dp->vlans); /* also initializes &dp->user_vlans */
 	INIT_LIST_HEAD(&dp->list);
+	rtnl_lock();
 	list_add_tail(&dp->list, &dst->ports);
+	rtnl_unlock();
 
 	return dp;
 }
@@ -1550,7 +1561,9 @@ static void dsa_switch_release_ports(struct dsa_switch *ds)
 			kfree(v);
 		}
 
+		rtnl_lock();
 		list_del(&dp->list);
+		rtnl_unlock();
 		kfree(dp);
 	}
 }

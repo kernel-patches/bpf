@@ -1128,16 +1128,25 @@ int dsa_broadcast(unsigned long e, void *v)
 
 int dsa_switch_register_notifier(struct dsa_switch *ds)
 {
+	int err;
+
 	ds->nb.notifier_call = dsa_switch_event;
 
-	return raw_notifier_chain_register(&ds->dst->nh, &ds->nb);
+	/* dsa_broadcast() walks the chains of all trees under rtnl_lock() */
+	rtnl_lock();
+	err = raw_notifier_chain_register(&ds->dst->nh, &ds->nb);
+	rtnl_unlock();
+
+	return err;
 }
 
 void dsa_switch_unregister_notifier(struct dsa_switch *ds)
 {
 	int err;
 
+	rtnl_lock();
 	err = raw_notifier_chain_unregister(&ds->dst->nh, &ds->nb);
+	rtnl_unlock();
 	if (err)
 		dev_err(ds->dev, "failed to unregister notifier (%d)\n", err);
 }
