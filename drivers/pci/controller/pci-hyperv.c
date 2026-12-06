@@ -3410,6 +3410,7 @@ static int hv_pci_allocate_bridge_windows(struct hv_pcibus_device *hbus)
 
 release_low_mmio:
 	if (hbus->low_mmio_res) {
+		hbus->low_mmio_res->flags |= IORESOURCE_BUSY;
 		vmbus_free_mmio(hbus->low_mmio_res->start,
 				resource_size(hbus->low_mmio_res));
 	}
