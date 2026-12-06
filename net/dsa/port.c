@@ -527,13 +527,18 @@ int dsa_port_bridge_join(struct dsa_port *dp, struct net_device *br,
 	if (err)
 		goto out_rollback;
 
-	/* Drivers which support bridge TX forwarding should set this */
-	dp->bridge->tx_fwd_offload = info.tx_fwd_offload;
+	/* Drivers which support bridge TX forwarding should set this. The
+	 * bridge is shared by the ports of all switches of the tree: one
+	 * switch whose port cannot offload TX forwarding must not clear what
+	 * another switch's port set up and has to undo when it leaves.
+	 */
+	if (info.tx_fwd_offload)
+		dp->bridge->tx_fwd_offload = true;
 
 	err = switchdev_bridge_port_offload(brport_dev, dev, dp,
 					    &dsa_user_switchdev_notifier,
 					    &dsa_user_switchdev_blocking_notifier,
-					    dp->bridge->tx_fwd_offload, extack);
+					    info.tx_fwd_offload, extack);
 	if (err)
 		goto out_rollback_unbridge;
 
