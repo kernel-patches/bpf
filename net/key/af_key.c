@@ -2491,6 +2491,7 @@ static int parse_sockaddr_pair(struct sockaddr *sa, int ext_len,
 			       xfrm_address_t *saddr, xfrm_address_t *daddr,
 			       u16 *family)
 {
+	struct sockaddr *sa2;
 	int af, socklen;
 
 	if (ext_len < 2 || ext_len < pfkey_sockaddr_pair_size(sa->sa_family))
@@ -2501,8 +2502,10 @@ static int parse_sockaddr_pair(struct sockaddr *sa, int ext_len,
 		return -EINVAL;
 
 	socklen = pfkey_sockaddr_len(af);
-	if (pfkey_sockaddr_extract((struct sockaddr *) (((u8 *)sa) + socklen),
-				   daddr) != af)
+	sa2 = (struct sockaddr *)(((u8 *)sa) + socklen);
+	if (ext_len < socklen + pfkey_sockaddr_len(sa2->sa_family))
+		return -EINVAL;
+	if (pfkey_sockaddr_extract(sa2, daddr) != af)
 		return -EINVAL;
 
 	*family = af;

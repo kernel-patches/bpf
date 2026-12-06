@@ -85,6 +85,27 @@ void dev_set_group(struct net_device *dev, int new_group)
 	netdev_unlock_ops(dev);
 }
 
+/**
+ * dev_addr_set_sync() - publish a driver-selected device address
+ * @dev: device whose address is being updated
+ * @addr: new address, with dev->addr_len bytes
+ *
+ * Serialize the update with sysfs and SIOCGIFHWADDR readers.
+ * The caller holds RTNL and must hold neither dev_addr_sem nor the
+ * device instance lock.
+ */
+void dev_addr_set_sync(struct net_device *dev, const u8 *addr)
+{
+	ASSERT_RTNL();
+	lockdep_assert_not_held(&dev_addr_sem);
+	lockdep_assert_not_held(&dev->lock);
+
+	down_write(&dev_addr_sem);
+	dev_addr_set(dev, addr);
+	up_write(&dev_addr_sem);
+}
+EXPORT_SYMBOL_GPL(dev_addr_set_sync);
+
 int dev_set_mac_address_user(struct net_device *dev,
 			     struct sockaddr_storage *ss,
 			     struct netlink_ext_ack *extack)

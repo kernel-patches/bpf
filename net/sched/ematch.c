@@ -506,9 +506,12 @@ int __tcf_em_tree_match(struct sk_buff *skb, struct tcf_ematch_tree *tree,
 	int stackp = 0, match_idx = 0, res = 0;
 	struct tcf_ematch *cur_match;
 	int stack[CONFIG_NET_EMATCH_STACK];
+	unsigned int budget = 2 * tree->hdr.nmatches + CONFIG_NET_EMATCH_STACK;
 
 proceed:
 	while (match_idx < tree->hdr.nmatches) {
+		if (unlikely(!budget--))
+			goto match_limit;
 		cur_match = tcf_em_get_match(tree, match_idx);
 
 		if (tcf_em_is_container(cur_match)) {
@@ -545,6 +548,10 @@ pop_stack:
 	}
 
 	return res;
+
+match_limit:
+	net_warn_ratelimited("tc ematch: match limit exceeded\n");
+	return 0;
 
 stack_overflow:
 	net_warn_ratelimited("tc ematch: local stack overflow, increase NET_EMATCH_STACK\n");

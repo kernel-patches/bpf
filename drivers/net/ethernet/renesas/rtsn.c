@@ -514,22 +514,23 @@ static int rtsn_request_irq(unsigned int irq, irq_handler_t handler,
 	char *name;
 	int ret;
 
-	name = devm_kasprintf(&priv->pdev->dev, GFP_KERNEL, "%s:%s",
-			      priv->ndev->name, ch);
+	name = kasprintf(GFP_KERNEL, "%s:%s", priv->ndev->name, ch);
 	if (!name)
 		return -ENOMEM;
 
 	ret = request_irq(irq, handler, flags, name, priv);
-	if (ret)
+	if (ret) {
 		netdev_err(priv->ndev, "Cannot request IRQ %s\n", name);
+		kfree(name);
+	}
 
 	return ret;
 }
 
 static void rtsn_free_irqs(struct rtsn_private *priv)
 {
-	free_irq(priv->tx_data_irq, priv);
-	free_irq(priv->rx_data_irq, priv);
+	kfree(free_irq(priv->tx_data_irq, priv));
+	kfree(free_irq(priv->rx_data_irq, priv));
 }
 
 static int rtsn_request_irqs(struct rtsn_private *priv)
@@ -550,7 +551,7 @@ static int rtsn_request_irqs(struct rtsn_private *priv)
 
 	ret = rtsn_request_irq(priv->rx_data_irq, rtsn_irq, 0, priv, "rx");
 	if (ret) {
-		free_irq(priv->tx_data_irq, priv);
+		kfree(free_irq(priv->tx_data_irq, priv));
 		return ret;
 	}
 

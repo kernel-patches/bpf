@@ -601,21 +601,35 @@ int mcs_free_ctrlpktrule(struct mcs *mcs, struct mcs_free_ctrl_pkt_rule_req *req
 		return 0;
 	}
 
+	if (req->rule_idx >= map->ctrlpktrule.max)
+		return -EINVAL;
+
 	rc = mcs_free_rsrc(&map->ctrlpktrule, map->ctrlpktrule2pf_map, req->rule_idx, pcifunc);
+	if (rc)
+		return rc;
+
 	dis = mcs_reg_read(mcs, reg);
 	dis &= ~BIT_ULL(req->rule_idx);
 	mcs_reg_write(mcs, reg, dis);
 
-	return rc;
+	return 0;
 }
 
 int mcs_ctrlpktrule_write(struct mcs *mcs, struct mcs_ctrl_pkt_rule_write_req *req)
 {
+	struct mcs_rsrc_map *map;
 	u64 reg, enb;
 	u64 idx;
 
+	map = (req->dir == MCS_RX) ? &mcs->rx : &mcs->tx;
+	if (req->rule_idx >= map->ctrlpktrule.max ||
+	    map->ctrlpktrule2pf_map[req->rule_idx] != req->hdr.pcifunc)
+		return -EINVAL;
+
 	switch (req->rule_type) {
 	case MCS_CTRL_PKT_RULE_TYPE_ETH:
+		if (req->rule_idx >= MCS_CTRLPKT_ETYPE_RULE_MAX)
+			return -EINVAL;
 		req->data0 &= GENMASK(15, 0);
 		if (req->data0 != ETH_P_PAE)
 			return -EINVAL;
@@ -627,6 +641,10 @@ int mcs_ctrlpktrule_write(struct mcs *mcs, struct mcs_ctrl_pkt_rule_write_req *r
 		mcs_reg_write(mcs, reg, req->data0);
 		break;
 	case MCS_CTRL_PKT_RULE_TYPE_DA:
+		if (req->rule_idx < MCS_CTRLPKT_DA_RULE_OFFSET ||
+		    req->rule_idx >= MCS_CTRLPKT_DA_RULE_OFFSET +
+				     MCS_CTRLPKT_DA_RULE_MAX)
+			return -EINVAL;
 		if (!(req->data0 & BIT_ULL(40)))
 			return -EINVAL;
 
@@ -637,6 +655,10 @@ int mcs_ctrlpktrule_write(struct mcs *mcs, struct mcs_ctrl_pkt_rule_write_req *r
 		mcs_reg_write(mcs, reg, req->data0 & GENMASK_ULL(47, 0));
 		break;
 	case MCS_CTRL_PKT_RULE_TYPE_RANGE:
+		if (req->rule_idx < MCS_CTRLPKT_DA_RANGE_RULE_OFFSET ||
+		    req->rule_idx >= MCS_CTRLPKT_DA_RANGE_RULE_OFFSET +
+				     MCS_CTRLPKT_DA_RANGE_RULE_MAX)
+			return -EINVAL;
 		if (!(req->data0 & BIT_ULL(40)) || !(req->data1 & BIT_ULL(40)))
 			return -EINVAL;
 
@@ -654,6 +676,10 @@ int mcs_ctrlpktrule_write(struct mcs *mcs, struct mcs_ctrl_pkt_rule_write_req *r
 		}
 		break;
 	case MCS_CTRL_PKT_RULE_TYPE_COMBO:
+		if (req->rule_idx < MCS_CTRLPKT_COMBO_RULE_OFFSET ||
+		    req->rule_idx >= MCS_CTRLPKT_COMBO_RULE_OFFSET +
+				     MCS_CTRLPKT_COMBO_RULE_MAX)
+			return -EINVAL;
 		req->data2 &= GENMASK(15, 0);
 		if (req->data2 != ETH_P_PAE || !(req->data0 & BIT_ULL(40)) ||
 		    !(req->data1 & BIT_ULL(40)))
@@ -677,15 +703,18 @@ int mcs_ctrlpktrule_write(struct mcs *mcs, struct mcs_ctrl_pkt_rule_write_req *r
 		}
 		break;
 	case MCS_CTRL_PKT_RULE_TYPE_MAC:
+		if (req->rule_idx != MCS_CTRLPKT_MAC_EN_RULE_OFFSET)
+			return -EINVAL;
 		if (!(req->data0 & BIT_ULL(40)))
 			return -EINVAL;
 
-		idx = req->rule_idx - MCS_CTRLPKT_MAC_EN_RULE_OFFSET;
 		reg = (req->dir == MCS_RX) ? MCSX_PEX_RX_SLAVE_RULE_MAC :
 		      MCSX_PEX_TX_SLAVE_RULE_MAC;
 
 		mcs_reg_write(mcs, reg, req->data0 & GENMASK_ULL(47, 0));
 		break;
+	default:
+		return -EINVAL;
 	}
 
 	reg = (req->dir == MCS_RX) ? MCSX_PEX_RX_SLAVE_RULE_ENABLE : MCSX_PEX_TX_SLAVE_RULE_ENABLE;

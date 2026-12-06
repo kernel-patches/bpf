@@ -430,7 +430,7 @@ static int xgmac_mdio_probe(struct platform_device *pdev)
 	else
 		ret = -EINVAL;
 	if (ret) {
-		dev_err(&pdev->dev, "cannot register MDIO bus\n");
+		dev_err_probe(&pdev->dev, ret, "cannot register MDIO bus\n");
 		return ret;
 	}
 

@@ -1945,7 +1945,8 @@ ip_vs_in_icmp(struct netns_ipvs *ipvs, struct sk_buff *skb, int *related,
 
 				dest_dst = rcu_dereference(dest->dest_dst);
 				if (dest_dst)
-					mtu = dst_mtu(dest_dst->dst_cache);
+					mtu = ip_dst_mtu_maybe_forward(dest_dst->dst_cache,
+								       true);
 			}
 			if (mtu > 68 + hlen_ipip + ulen)
 				mtu -= hlen_ipip + ulen;

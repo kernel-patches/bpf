@@ -435,6 +435,7 @@ static inline void tcp_dec_quickack_mode(struct sock *sk)
 #define	TCP_ECN_DEMAND_CWR	BIT(2)
 #define	TCP_ECN_SEEN		BIT(3)
 #define	TCP_ECN_MODE_ACCECN	BIT(4)
+#define	TCP_ECN_SEND_ECT_1	BIT(5)
 
 #define	TCP_ECN_DISABLED	0
 #define	TCP_ECN_MODE_PENDING	(TCP_ECN_MODE_RFC3168 | TCP_ECN_MODE_ACCECN)
@@ -523,6 +524,13 @@ int __tcp_set_rcvlowat(struct sock *sk, int val, bool wakeup);
 int tcp_set_rcvlowat(struct sock *sk, int val);
 void tcp_set_rcvbuf(struct sock *sk, int val);
 int tcp_set_window_clamp(struct sock *sk, int val);
+
+static inline bool tcp_want_rx_tstamp_cmsg(const struct sock *sk)
+{
+	return READ_ONCE(sk->sk_flags) &
+		((1UL << SOCK_RCVTSTAMP) |
+		 (1UL << SOCK_TIMESTAMPING_ANY));
+}
 
 static inline void
 tcp_update_recv_tstamps(struct sk_buff *skb,
@@ -829,10 +837,32 @@ static inline void tcp_check_space(struct sock *sk)
 
 void tcp_sack_compress_send_ack(struct sock *sk);
 
-static inline void tcp_cleanup_skb(struct sk_buff *skb)
+/* Drop what the receive queue does not need, here on the RX CPU: dst and
+ * skb extensions. MPTCP may just have attached its own extension, and PSP
+ * checks queued skbs against a new association (psp_sock_set_tx_key()),
+ * so with either one only the secpath goes.
+ */
+static inline bool tcp_skb_keep_ext(const struct sk_buff *skb,
+				    const struct sock *sk)
+{
+	if (sk_is_mptcp(sk))
+		return true;
+#if IS_ENABLED(CONFIG_INET_PSP)
+	if (skb_ext_exist(skb, SKB_EXT_PSP))
+		return true;
+#endif
+	return false;
+}
+
+static inline void tcp_cleanup_skb(struct sk_buff *skb, const struct sock *sk)
 {
 	skb_dst_drop(skb);
-	secpath_reset(skb);
+	if (unlikely(skb_has_extensions(skb))) {
+		if (tcp_skb_keep_ext(skb, sk))
+			secpath_reset(skb);
+		else
+			skb_ext_reset(skb);
+	}
 }
 
 static inline void tcp_add_receive_queue(struct sock *sk, struct sk_buff *skb)
@@ -857,6 +887,7 @@ static inline void tcp_clear_xmit_timers(struct sock *sk)
 
 unsigned int tcp_sync_mss(struct sock *sk, u32 pmtu);
 unsigned int tcp_current_mss(struct sock *sk);
+unsigned int tcp_update_mss_ceiling(struct sock *sk);
 u32 tcp_clamp_probe0_to_user_timeout(const struct sock *sk, u32 when);
 
 u32 tcp_tso_autosize(const struct sock *sk, unsigned int mss_now,
@@ -1362,6 +1393,13 @@ struct rate_sample {
 	long rtt_us;		/* RTT of last (S)ACKed packet (or -1) */
 	int  losses;		/* number of packets marked lost upon ACK */
 	u32  acked_sacked;	/* number of packets newly (S)ACKed upon ACK */
+	/*
+	 * Number of packets newly (S)ACked associated with congestion
+	 * signalling upon ACK.
+	 * For AccECN, this is the number of newly CE-marked packets.
+	 * For RFC3168, this equals acked_sacked when the ECE flag is present.
+	 */
+	u32  acked_sacked_ce;
 	u32  prior_in_flight;	/* in flight before this ACK */
 	u32  last_end_seq;	/* end_seq of most recently ACKed packet */
 	bool is_app_limited;	/* is sample from packet with bubble in pipe? */
@@ -1423,6 +1461,12 @@ struct tcp_congestion_ops {
 	u32  (*undo_cwnd)(struct sock *sk);
 	/* returns the multiplier used in tcp_sndbuf_expand (optional) */
 	u32 (*sndbuf_expand)(struct sock *sk);
+
+	/*
+	 * Return the maximum value allowed for tp->mss_cache (optional)
+	 * The returned value uses the same units and semantics as mss_cache.
+	 */
+	u32 (*mss_ceiling)(struct sock *sk);
 
 /* control/slow paths put last */
 	/* get info for inet_diag (optional) */

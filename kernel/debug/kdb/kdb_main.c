@@ -2351,7 +2351,7 @@ static int kdb_kill(int argc, const char **argv)
 		kdb_printf("The specified process isn't found.\n");
 		return 0;
 	}
-	p = p->group_leader;
+	p = task_group_leader(p);
 	kdb_send_sig(p, sig);
 	return 0;
 }

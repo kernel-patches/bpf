@@ -11,6 +11,7 @@ static struct link_capabilities link_caps[__LINK_CAPA_MAX] __ro_after_init = {
 	{ SPEED_10, DUPLEX_FULL, {0} }, /* LINK_CAPA_10FD */
 	{ SPEED_100, DUPLEX_HALF, {0} }, /* LINK_CAPA_100HD */
 	{ SPEED_100, DUPLEX_FULL, {0} }, /* LINK_CAPA_100FD */
+	{ SPEED_500, DUPLEX_FULL, {0} }, /* LINK_CAPA_500FD */
 	{ SPEED_1000, DUPLEX_HALF, {0} }, /* LINK_CAPA_1000HD */
 	{ SPEED_1000, DUPLEX_FULL, {0} }, /* LINK_CAPA_1000FD */
 	{ SPEED_2500, DUPLEX_FULL, {0} }, /* LINK_CAPA_2500FD */
@@ -40,6 +41,8 @@ static int speed_duplex_to_capa(int speed, unsigned int duplex)
 			      LINK_CAPA_10FD : LINK_CAPA_10HD;
 	case SPEED_100: return duplex == DUPLEX_FULL ?
 			       LINK_CAPA_100FD : LINK_CAPA_100HD;
+	case SPEED_500: return duplex == DUPLEX_FULL ?
+			       LINK_CAPA_500FD : -EINVAL;
 	case SPEED_1000: return duplex == DUPLEX_FULL ?
 				LINK_CAPA_1000FD : LINK_CAPA_1000HD;
 	case SPEED_2500: return LINK_CAPA_2500FD;
@@ -294,6 +297,10 @@ EXPORT_SYMBOL_GPL(phy_caps_linkmodes);
 unsigned long phy_caps_from_interface(phy_interface_t interface)
 {
 	unsigned long link_caps = 0;
+
+	/* The only PHYs known to support 500baseT2 are attached over GMII */
+	if (interface == PHY_INTERFACE_MODE_GMII)
+		link_caps |= BIT(LINK_CAPA_500FD);
 
 	switch (interface) {
 	case PHY_INTERFACE_MODE_USXGMII:

@@ -209,18 +209,50 @@ mt7530_probe(struct mdio_device *mdiodev)
 		priv->io_pwr = devm_regulator_get(&mdiodev->dev, "io");
 		if (IS_ERR(priv->io_pwr))
 			return PTR_ERR(priv->io_pwr);
+
+		regulator_set_voltage(priv->core_pwr, 1000000, 1000000);
+		ret = regulator_enable(priv->core_pwr);
+		if (ret < 0) {
+			dev_err(&mdiodev->dev,
+				"Failed to enable core power: %d\n", ret);
+			return ret;
+		}
+
+		regulator_set_voltage(priv->io_pwr, 3300000, 3300000);
+		ret = regulator_enable(priv->io_pwr);
+		if (ret < 0) {
+			dev_err(&mdiodev->dev,
+				"Failed to enable io pwr: %d\n", ret);
+			goto err_disable_core_pwr;
+		}
 	}
 
 	rc.lock_arg = &priv->bus->mdio_lock;
 	priv->regmap = devm_regmap_init(priv->dev, &mt7530_regmap_bus,
 					priv, &rc);
-	if (IS_ERR(priv->regmap))
-		return PTR_ERR(priv->regmap);
+	if (IS_ERR(priv->regmap)) {
+		ret = PTR_ERR(priv->regmap);
+		goto err_disable_powers;
+	}
 
 	if (priv->id == ID_MT7531)
 		priv->create_sgmii = mt7531_create_sgmii;
 
-	return dsa_register_switch(priv->ds);
+	ret = dsa_register_switch(priv->ds);
+	if (ret)
+		goto err_disable_powers;
+
+	return 0;
+
+err_disable_powers:
+	if (priv->id == ID_MT7530)
+		regulator_disable(priv->io_pwr);
+
+err_disable_core_pwr:
+	if (priv->id == ID_MT7530)
+		regulator_disable(priv->core_pwr);
+
+	return ret;
 }
 
 static void

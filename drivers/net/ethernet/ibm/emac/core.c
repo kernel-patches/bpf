@@ -2587,8 +2587,8 @@ static int emac_dt_mdio_probe(struct emac_instance *dev)
 	snprintf(bus->id, MII_BUS_ID_SIZE, "%s", dev->ofdev->name);
 	res = devm_of_mdiobus_register(&dev->ofdev->dev, bus, mii_np);
 	if (res) {
-		dev_err(&dev->ofdev->dev, "cannot register MDIO bus %s (%d)",
-			bus->name, res);
+		dev_err_probe(&dev->ofdev->dev, res, "cannot register MDIO bus %s",
+			      bus->name);
 	}
 
  put_node:

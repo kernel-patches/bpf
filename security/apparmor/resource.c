@@ -199,7 +199,7 @@ void __aa_transition_rlimits(struct aa_label *old_l, struct aa_label *new_l)
 			if (j == RLIMIT_CPU &&
 			    rlim->rlim_cur != RLIM_INFINITY &&
 			    IS_ENABLED(CONFIG_POSIX_TIMERS))
-				(void) update_rlimit_cpu(current->group_leader,
+				(void) update_rlimit_cpu(task_group_leader(current),
 							 rlim->rlim_cur);
 		}
 	}

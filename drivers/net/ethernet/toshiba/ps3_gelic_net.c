@@ -1801,6 +1801,7 @@ static int ps3_gelic_driver_probe(struct ps3_system_bus_device *dev)
 	result = gelic_wl_driver_probe(card);
 	if (result) {
 		dev_dbg(&dev->core, "%s: WL init failed\n", __func__);
+		unregister_netdev(netdev);
 		goto fail_setup_netdev;
 	}
 #endif

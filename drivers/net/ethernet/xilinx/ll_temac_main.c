@@ -329,9 +329,7 @@ static int temac_dma_bd_init(struct net_device *ndev)
 	dma_addr_t skb_dma_addr;
 	int i;
 
-	lp->rx_skb = devm_kzalloc_objs(&ndev->dev, *lp->rx_skb, lp->rx_bd_num);
-	if (!lp->rx_skb)
-		goto out;
+	memset(lp->rx_skb, 0, sizeof(*lp->rx_skb) * lp->rx_bd_num);
 
 	/* allocate the tx and rx ring buffer descriptors. */
 	/* returns a virtual address and a physical address. */
@@ -1423,6 +1421,10 @@ static int temac_probe(struct platform_device *pdev)
 	lp->tx_bd_num = TX_BD_NUM_DEFAULT;
 	spin_lock_init(&lp->rx_lock);
 	INIT_DELAYED_WORK(&lp->restart_work, ll_temac_restart_work_func);
+
+	lp->rx_skb = devm_kzalloc_objs(&pdev->dev, *lp->rx_skb, RX_BD_NUM_MAX);
+	if (!lp->rx_skb)
+		return -ENOMEM;
 
 	/* Setup mutex for synchronization of indirect register access */
 	if (pdata) {

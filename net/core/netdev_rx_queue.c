@@ -10,6 +10,8 @@
 #include "dev.h"
 #include "page_pool_priv.h"
 
+static void netif_rxq_cleanup_unlease(struct netdev_rx_queue *phys_rxq);
+
 void netdev_rx_queue_lease(struct netdev_rx_queue *rxq_dst,
 			   struct netdev_rx_queue *rxq_src)
 {
@@ -28,7 +30,7 @@ void netdev_rx_queue_unlease(struct netdev_rx_queue *rxq_dst,
 	netdev_assert_locked(rxq_dst->dev);
 	netdev_assert_locked(rxq_src->dev);
 
-	netif_rxq_cleanup_unlease(rxq_src, rxq_dst);
+	netif_rxq_cleanup_unlease(rxq_src);
 
 	WRITE_ONCE(rxq_src->lease, NULL);
 	WRITE_ONCE(rxq_dst->lease, NULL);
@@ -184,9 +186,9 @@ int netdev_rx_queue_restart(struct net_device *dev, unsigned int rxq_idx)
 }
 EXPORT_SYMBOL_NS_GPL(netdev_rx_queue_restart, "NETDEV_INTERNAL");
 
-static int __netif_mp_open_rxq(struct net_device *dev, unsigned int rxq_idx,
-			       const struct pp_memory_provider_params *p,
-			       struct netlink_ext_ack *extack)
+int __netif_mp_open_rxq(struct net_device *dev, unsigned int rxq_idx,
+			const struct pp_memory_provider_params *p,
+			struct netlink_ext_ack *extack)
 {
 	const struct netdev_queue_mgmt_ops *qops = dev->queue_mgmt_ops;
 	struct netdev_queue_config qcfg[2];
@@ -269,14 +271,17 @@ int netif_mp_open_rxq(struct net_device *dev, unsigned int rxq_idx,
 		return -EOPNOTSUPP;
 	}
 
-	netdev_lock(dev);
+	if (!netdev_lock_if_alive(dev)) {
+		NL_SET_ERR_MSG(extack, "Device is being unregistered");
+		return -ENODEV;
+	}
 	ret = __netif_mp_open_rxq(dev, rxq_idx, p, extack);
 	netdev_unlock(dev);
 	return ret;
 }
 
-static void __netif_mp_close_rxq(struct net_device *dev, unsigned int rxq_idx,
-				 const struct pp_memory_provider_params *old_p)
+int __netif_mp_close_rxq(struct net_device *dev, unsigned int rxq_idx,
+			 const struct pp_memory_provider_params *old_p)
 {
 	struct netdev_queue_config qcfg[2];
 	struct netdev_rx_queue *rxq;
@@ -284,66 +289,85 @@ static void __netif_mp_close_rxq(struct net_device *dev, unsigned int rxq_idx,
 
 	rxq = __netif_get_rx_queue(dev, rxq_idx);
 
-	/* Callers holding a netdev ref may get here after we already
-	 * went thru shutdown via dev_memory_provider_uninstall().
+	/* Callers holding a netdev ref may get here after the device entered
+	 * unregistration, either before or after
+	 * dev_memory_provider_uninstall() ran. The device is already closed,
+	 * so clear mp_params without reconfiguring the queue.
 	 */
-	if (dev->reg_state > NETREG_REGISTERED &&
-	    !rxq->mp_params.mp_ops)
-		return;
+	if (!netif_is_alive(dev) && !rxq->mp_params.mp_ops)
+		return 0;
 
 	if (WARN_ON_ONCE(rxq->mp_params.mp_ops != old_p->mp_ops ||
 			 rxq->mp_params.mp_priv != old_p->mp_priv))
-		return;
+		return -EINVAL;
+
+	if (!netif_is_alive(dev)) {
+		memset(&rxq->mp_params, 0, sizeof(rxq->mp_params));
+		return 0;
+	}
 
 	netdev_queue_config(dev, rxq_idx, &qcfg[0]);
 	memset(&rxq->mp_params, 0, sizeof(rxq->mp_params));
 	netdev_queue_config(dev, rxq_idx, &qcfg[1]);
 
 	err = netdev_rx_queue_reconfig(dev, rxq_idx, &qcfg[0], &qcfg[1]);
-	WARN_ON(err && err != -ENETDOWN);
+	if (err == -ENETDOWN)
+		return 0;
+	WARN_ON(err);
+	return err;
 }
 
-void netif_mp_close_rxq(struct net_device *dev, unsigned int rxq_idx,
-			const struct pp_memory_provider_params *old_p)
+int netif_mp_close_rxq(struct net_device *dev, unsigned int rxq_idx,
+		       const struct pp_memory_provider_params *old_p)
 {
+	int ret;
+
 	if (WARN_ON_ONCE(rxq_idx >= dev->real_num_rx_queues))
-		return;
+		return -EINVAL;
 	if (!netif_rxq_is_leased(dev, rxq_idx))
 		return __netif_mp_close_rxq(dev, rxq_idx, old_p);
 
 	if (!__netif_get_rx_queue_lease(&dev, &rxq_idx, NETIF_VIRT_TO_PHYS)) {
 		WARN_ON_ONCE(1);
-		return;
+		return -EINVAL;
 	}
 	netdev_lock(dev);
-	__netif_mp_close_rxq(dev, rxq_idx, old_p);
+	ret = __netif_mp_close_rxq(dev, rxq_idx, old_p);
 	netdev_unlock(dev);
+	return ret;
 }
 
 void __netif_mp_uninstall_rxq(struct netdev_rx_queue *rxq,
-			      const struct pp_memory_provider_params *p)
+			      const struct pp_memory_provider_params *p,
+			      bool busy)
 {
-	if (p->mp_ops && p->mp_ops->uninstall)
-		p->mp_ops->uninstall(p->mp_priv, rxq);
+	struct pp_memory_provider_params tmp = *p;
+
+	if (!tmp.mp_ops)
+		return;
+
+	memset(&rxq->mp_params, 0, sizeof(rxq->mp_params));
+	if (tmp.mp_ops->uninstall)
+		tmp.mp_ops->uninstall(tmp.mp_priv, rxq, busy);
 }
 
 /* Clean up memory provider state when a queue lease is torn down. If
- * a memory provider was installed on the physical queue via the lease,
+ * a memory provider was installed on the physical queue while leased,
  * close it now. The memory provider is a property of the queue itself,
- * and it was _guaranteed_ to be installed on the physical queue via
- * the lease redirection. The extra __netif_mp_close_rxq is needed
+ * and it was _guaranteed_ to be installed on the physical queue while
+ * the lease was active. The extra __netif_mp_close_rxq is needed
  * since the physical queue can outlive the virtual queue in the lease
  * case, so it needs to be reconfigured to clear the memory provider.
  */
-void netif_rxq_cleanup_unlease(struct netdev_rx_queue *phys_rxq,
-			       struct netdev_rx_queue *virt_rxq)
+static void netif_rxq_cleanup_unlease(struct netdev_rx_queue *phys_rxq)
 {
 	unsigned int rxq_idx = get_netdev_rx_queue_index(phys_rxq);
 	struct pp_memory_provider_params p = phys_rxq->mp_params;
+	int err;
 
 	if (!p.mp_ops)
 		return;
 
-	__netif_mp_close_rxq(phys_rxq->dev, rxq_idx, &p);
-	__netif_mp_uninstall_rxq(virt_rxq, &p);
+	err = __netif_mp_close_rxq(phys_rxq->dev, rxq_idx, &p);
+	__netif_mp_uninstall_rxq(phys_rxq, &p, !!err);
 }

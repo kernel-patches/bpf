@@ -129,7 +129,7 @@ static void rx(struct net_device *dev, int bufnum,
 
 	arc_printk(D_DURING, dev, "it's a raw packet (length=%d)\n", length);
 
-	if (length >= MinTU)
+	if (length > MTU)
 		ofs = 512 - length;
 	else
 		ofs = 256 - length;
@@ -224,7 +224,7 @@ static int prepare_tx(struct net_device *dev, struct archdr *pkt, int length,
 			   length, XMTU);
 		length = XMTU;
 	}
-	if (length > MinTU) {
+	if (length >= MinTU) {
 		hard->offset[0] = 0;
 		hard->offset[1] = ofs = 512 - length;
 	} else if (length > MTU) {

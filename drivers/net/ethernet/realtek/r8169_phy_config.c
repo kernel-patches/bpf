@@ -798,6 +798,7 @@ static void rtl8168h_2_hw_phy_config(struct rtl8169_private *tp,
 {
 	u16 ioffset, rlen;
 	u32 data;
+	int ret;
 
 	r8169_apply_firmware(tp);
 
@@ -815,13 +816,15 @@ static void rtl8168h_2_hw_phy_config(struct rtl8169_private *tp,
 		phy_write_paged(phydev, 0x0bcf, 0x16, ioffset);
 
 	/* Modify rlen (TX LPF corner frequency) level */
-	data = phy_read_paged(phydev, 0x0bcd, 0x16);
-	data &= 0x000f;
-	rlen = 0;
-	if (data > 3)
-		rlen = data - 3;
-	data = rlen | (rlen << 4) | (rlen << 8) | (rlen << 12);
-	phy_write_paged(phydev, 0x0bcd, 0x17, data);
+	ret = phy_read_paged(phydev, 0x0bcd, 0x16);
+	if (ret >= 0) {
+		data = ret & 0x000f;
+		rlen = 0;
+		if (data > 3)
+			rlen = data - 3;
+		data = rlen | (rlen << 4) | (rlen << 8) | (rlen << 12);
+		phy_write_paged(phydev, 0x0bcd, 0x17, data);
+	}
 
 	/* disable phy pfm mode */
 	phy_modify_paged(phydev, 0x0a44, 0x11, BIT(7), 0);

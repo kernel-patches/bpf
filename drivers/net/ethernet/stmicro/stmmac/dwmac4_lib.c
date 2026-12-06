@@ -188,8 +188,6 @@ int dwmac4_dma_interrupt(struct stmmac_priv *priv, void __iomem *ioaddr,
 		ret |= handle_tx;
 	}
 
-	if (unlikely(intr_status & DMA_CHAN_STATUS_TBU))
-		ret |= handle_tx;
 	if (unlikely(intr_status & DMA_CHAN_STATUS_ERI))
 		x->rx_early_irq++;
 

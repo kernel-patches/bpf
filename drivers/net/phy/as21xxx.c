@@ -47,7 +47,7 @@
 #define   VEND1_SPEED_2500		FIELD_PREP_CONST(VEND1_SPEED_MASK, 0x9)
 #define   VEND1_SPEED_1000		FIELD_PREP_CONST(VEND1_SPEED_MASK, 0x10)
 #define   VEND1_SPEED_100		FIELD_PREP_CONST(VEND1_SPEED_MASK, 0x20)
-#define   VEND1_SPEED_10		FIELD_PREP_CONST(VEND1_SPEED_MASK, 0x0)
+#define   VEND1_SPEED_10		FIELD_PREP_CONST(VEND1_SPEED_MASK, 0x40)
 
 #define VEND1_IPC_CMD			0x5801
 #define   AEON_IPC_CMD_PARITY		BIT(15)
@@ -111,6 +111,18 @@
 #define IPC_CFG_PARAM_DIRECT_SDS_RESTART_AN 0x10
 #define IPC_CFG_PARAM_DIRECT_TEMP_MON	0x11
 #define IPC_CFG_PARAM_DIRECT_WOL	0x12
+
+/* Sub command of IPC_CFG_PARAM_DIRECT_CU_AN */
+#define IPC_CU_AN_RESTART		0xa
+#define IPC_CU_AN_TOP_SPD		0xc
+
+/* Argument of IPC_CU_AN_TOP_SPD */
+#define IPC_CU_AN_TOP_SPD_10		BIT(1)
+#define IPC_CU_AN_TOP_SPD_100		BIT(2)
+#define IPC_CU_AN_TOP_SPD_1000		BIT(3)
+#define IPC_CU_AN_TOP_SPD_2500		BIT(4)
+#define IPC_CU_AN_TOP_SPD_5000		BIT(5)
+#define IPC_CU_AN_TOP_SPD_10000		BIT(6)
 
 /* Sub command of CMD_TEMP_MON */
 #define IPC_CMD_TEMP_MON_GET		0x4
@@ -186,6 +198,11 @@ struct as21xxx_priv {
 	bool parity_status;
 	/* Protect concurrent IPC access */
 	struct mutex ipc_lock;
+	/* Top speed last handed to the firmware, 0 when it has to be sent
+	 * again. Updated under phydev->lock, or while the state machine is
+	 * stopped.
+	 */
+	u16 top_spd;
 };
 
 static struct as21xxx_led_pattern_info as21xxx_led_supported_pattern[] = {
@@ -323,9 +340,11 @@ static int aeon_firmware_boot(struct phy_device *phydev, const u8 *data,
 		return -EINVAL;
 	}
 
-	/* Firmware is always aligned to u16 */
+	/* Firmware should be u16 aligned, zero-pad a trailing odd byte */
 	for (i = 0; i < size; i += 2) {
-		val = data[i + 1] << 8 | data[i];
+		val = data[i];
+		if (i + 1 < size)
+			val |= data[i + 1] << 8;
 
 		ret = phy_write_mmd(phydev, MDIO_MMD_VEND1,
 				    VEND1_GLB_REG_MDIO_INDIRECT_LOAD, val);
@@ -462,20 +481,30 @@ static int aeon_ipc_send_msg(struct phy_device *phydev,
 	int ret;
 	int i;
 
+	if (data_len && !data)
+		return -EINVAL;
+
 	/* IPC have a max of 8 register to transfer data,
 	 * make sure we never exceed this.
 	 */
 	if (data_len > AEON_IPC_DATA_MAX)
 		return -EINVAL;
 
-	for (i = 0; i < data_len / sizeof(u16); i++)
-		phy_write_mmd(phydev, MDIO_MMD_VEND1, VEND1_IPC_DATA(i),
-			      data[i]);
+	/* Data is transferred in 16-bit words, so the length must be even. */
+	if (data_len % sizeof(u16))
+		return -EINVAL;
+
+	mutex_lock(&priv->ipc_lock);
+
+	for (i = 0; i < data_len / sizeof(u16); i++) {
+		ret = phy_write_mmd(phydev, MDIO_MMD_VEND1, VEND1_IPC_DATA(i),
+				    data[i]);
+		if (ret < 0)
+			goto out;
+	}
 
 	cmd = FIELD_PREP(AEON_IPC_CMD_SIZE, data_len) |
 	      FIELD_PREP(AEON_IPC_CMD_OPCODE, opcode);
-
-	mutex_lock(&priv->ipc_lock);
 
 	ret = aeon_ipc_send_cmd(phydev, priv, cmd, &ret_sts);
 	if (ret) {
@@ -484,13 +513,13 @@ static int aeon_ipc_send_msg(struct phy_device *phydev,
 		goto out;
 	}
 
-	if (!data)
-		goto out;
-
 	if ((ret_sts & AEON_IPC_STS_STATUS) == AEON_IPC_STS_STATUS_ERROR) {
 		ret = -EINVAL;
 		goto out;
 	}
+
+	if (!ret_data)
+		goto out;
 
 	/* Prevent IPC from stack smashing the kernel.
 	 * We can't trust IPC to return a good value and we always
@@ -632,22 +661,77 @@ static int as21xxx_probe(struct phy_device *phydev)
 	return aeon_dpc_ra_enable(phydev);
 }
 
-static int as21xxx_read_link(struct phy_device *phydev, int *bmcr)
+static int as21xxx_get_features(struct phy_device *phydev)
 {
-	int status;
+	int ret, adv, ctrl1000;
+
+	/* Only the Clause 45 ability registers describe the 2.5G, 5G and 10G
+	 * speeds.
+	 */
+	ret = genphy_c45_pma_read_abilities(phydev);
+	if (ret)
+		return ret;
+
+	/* The C45 registers hold a single bit each for 10BASE-T and 100BASE-TX,
+	 * so phylib sets both duplex modes. The firmware doesn't update the
+	 * ability bits of the C22 BMSR/ESTATUS mapped in the AN MMD, but its
+	 * default advertisement in the mapped ADVERTISE and CTRL1000 reflects
+	 * the modes it actually supports, so take the 10M, 100M and 1G link
+	 * modes from there.
+	 */
+	adv = phy_read_mmd(phydev, MDIO_MMD_AN,
+			   AS21XXX_MDIO_AN_C22 + MII_ADVERTISE);
+	if (adv < 0)
+		return adv;
+
+	ctrl1000 = phy_read_mmd(phydev, MDIO_MMD_AN,
+				AS21XXX_MDIO_AN_C22 + MII_CTRL1000);
+	if (ctrl1000 < 0)
+		return ctrl1000;
+
+	/* If the firmware defaults are not available, keep the C45-derived
+	 * modes rather than dropping all 10/100/1000 link modes.
+	 */
+	if (!(adv & ADVERTISE_ALL) ||
+	    !(ctrl1000 & (ADVERTISE_1000HALF | ADVERTISE_1000FULL))) {
+		phydev_warn(phydev,
+			    "Empty C22 advertisement, using C45 abilities\n");
+		return 0;
+	}
+
+	linkmode_mod_bit(ETHTOOL_LINK_MODE_10baseT_Half_BIT,
+			 phydev->supported, adv & ADVERTISE_10HALF);
+	linkmode_mod_bit(ETHTOOL_LINK_MODE_10baseT_Full_BIT,
+			 phydev->supported, adv & ADVERTISE_10FULL);
+	linkmode_mod_bit(ETHTOOL_LINK_MODE_100baseT_Half_BIT,
+			 phydev->supported, adv & ADVERTISE_100HALF);
+	linkmode_mod_bit(ETHTOOL_LINK_MODE_100baseT_Full_BIT,
+			 phydev->supported, adv & ADVERTISE_100FULL);
+
+	linkmode_mod_bit(ETHTOOL_LINK_MODE_1000baseT_Half_BIT,
+			 phydev->supported, ctrl1000 & ADVERTISE_1000HALF);
+	linkmode_mod_bit(ETHTOOL_LINK_MODE_1000baseT_Full_BIT,
+			 phydev->supported, ctrl1000 & ADVERTISE_1000FULL);
+
+	return 0;
+}
+
+static int as21xxx_read_link(struct phy_device *phydev)
+{
+	int bmcr, status;
 
 	/* Normal C22 BMCR report inconsistent data, use
 	 * the mapped C22 in C45 to have more consistent link info.
 	 */
-	*bmcr = phy_read_mmd(phydev, MDIO_MMD_AN,
-			     AS21XXX_MDIO_AN_C22 + MII_BMCR);
-	if (*bmcr < 0)
-		return *bmcr;
+	bmcr = phy_read_mmd(phydev, MDIO_MMD_AN,
+			    AS21XXX_MDIO_AN_C22 + MII_BMCR);
+	if (bmcr < 0)
+		return bmcr;
 
 	/* Autoneg is being started, therefore disregard current
 	 * link status and report link as down.
 	 */
-	if (*bmcr & BMCR_ANRESTART) {
+	if (bmcr & BMCR_ANRESTART) {
 		phydev->link = 0;
 		return 0;
 	}
@@ -657,13 +741,20 @@ static int as21xxx_read_link(struct phy_device *phydev, int *bmcr)
 		return status;
 
 	phydev->link = !!(status & MDIO_STAT1_LSTATUS);
+	phydev->autoneg_complete = !!(status & MDIO_AN_STAT1_COMPLETE);
+
+	/* Consider the case that autoneg was started and "aneg complete"
+	 * bit has been reset, but "link up" bit not yet.
+	 */
+	if (phydev->autoneg == AUTONEG_ENABLE && !phydev->autoneg_complete)
+		phydev->link = 0;
 
 	return 0;
 }
 
-static int as21xxx_read_c22_lpa(struct phy_device *phydev)
+static int as21xxx_read_lpa(struct phy_device *phydev)
 {
-	int lpagb;
+	int lpagb, lpa;
 
 	/* MII_STAT1000 are only filled in the mapped C22
 	 * in C45, use that to fill lpagb values and check.
@@ -690,15 +781,107 @@ static int as21xxx_read_c22_lpa(struct phy_device *phydev)
 	mii_stat1000_mod_linkmode_lpa_t(phydev->lp_advertising,
 					lpagb);
 
+	/* Same goes for the base page of the link partner */
+	lpa = phy_read_mmd(phydev, MDIO_MMD_AN,
+			   AS21XXX_MDIO_AN_C22 + MII_LPA);
+	if (lpa < 0)
+		return lpa;
+
+	mii_lpa_mod_linkmode_lpa_t(phydev->lp_advertising, lpa);
+
+	lpagb = phy_read_mmd(phydev, MDIO_MMD_AN, MDIO_AN_10GBT_STAT);
+	if (lpagb < 0)
+		return lpagb;
+
+	mii_10gbt_stat_mod_linkmode_lpa_t(phydev->lp_advertising, lpagb);
+
 	return 0;
+}
+
+static int as21xxx_read_speed(struct phy_device *phydev)
+{
+	int val;
+
+	val = phy_read_mmd(phydev, MDIO_MMD_VEND1, VEND1_SPEED_STATUS);
+	if (val < 0)
+		return val;
+
+	switch (val & VEND1_SPEED_MASK) {
+	case VEND1_SPEED_10000:
+		phydev->speed = SPEED_10000;
+		break;
+	case VEND1_SPEED_5000:
+		phydev->speed = SPEED_5000;
+		break;
+	case VEND1_SPEED_2500:
+		phydev->speed = SPEED_2500;
+		break;
+	case VEND1_SPEED_1000:
+		phydev->speed = SPEED_1000;
+		break;
+	case VEND1_SPEED_100:
+		phydev->speed = SPEED_100;
+		break;
+	case VEND1_SPEED_10:
+		phydev->speed = SPEED_10;
+		break;
+	default:
+		dev_warn_once(&phydev->mdio.dev,
+			      "Unknown speed status 0x%04x\n", val);
+		phydev->speed = SPEED_UNKNOWN;
+		break;
+	}
+
+	return 0;
+}
+
+/* Pick the duplex mode negotiated for the speed the link came up at */
+static void as21xxx_resolve_duplex(struct phy_device *phydev)
+{
+	__ETHTOOL_DECLARE_LINK_MODE_MASK(common);
+	int full, half;
+
+	switch (phydev->speed) {
+	case SPEED_1000:
+		full = ETHTOOL_LINK_MODE_1000baseT_Full_BIT;
+		half = ETHTOOL_LINK_MODE_1000baseT_Half_BIT;
+		break;
+	case SPEED_100:
+		full = ETHTOOL_LINK_MODE_100baseT_Full_BIT;
+		half = ETHTOOL_LINK_MODE_100baseT_Half_BIT;
+		break;
+	case SPEED_10:
+		full = ETHTOOL_LINK_MODE_10baseT_Full_BIT;
+		half = ETHTOOL_LINK_MODE_10baseT_Half_BIT;
+		break;
+	default:
+		/* 2.5GBASE-T and above are full duplex only */
+		phydev->duplex = DUPLEX_FULL;
+		return;
+	}
+
+	linkmode_and(common, phydev->lp_advertising, phydev->advertising);
+
+	if (linkmode_test_bit(full, common)) {
+		phydev->duplex = DUPLEX_FULL;
+	} else if (linkmode_test_bit(half, common)) {
+		phydev->duplex = DUPLEX_HALF;
+	} else {
+		/* No partner abilities, i.e. parallel detection at 10/100M,
+		 * which implies half duplex, unless the PHY lacks it.
+		 */
+		phydev->duplex = phydev->speed != SPEED_1000 &&
+			linkmode_test_bit(half, phydev->supported) ?
+				DUPLEX_HALF : DUPLEX_FULL;
+	}
 }
 
 static int as21xxx_read_status(struct phy_device *phydev)
 {
-	int bmcr, old_link = phydev->link;
+	int old_link = phydev->link;
 	int ret;
 
-	ret = as21xxx_read_link(phydev, &bmcr);
+	ret = as21xxx_read_link(phydev);
 	if (ret)
 		return ret;
 
@@ -706,63 +889,185 @@ static int as21xxx_read_status(struct phy_device *phydev)
 	if (phydev->autoneg == AUTONEG_ENABLE && old_link && phydev->link)
 		return 0;
 
-	phydev->speed = SPEED_UNKNOWN;
-	phydev->duplex = DUPLEX_UNKNOWN;
 	phydev->pause = 0;
 	phydev->asym_pause = 0;
 
-	if (phydev->autoneg == AUTONEG_ENABLE) {
-		ret = genphy_c45_read_lpa(phydev);
+	if (phydev->autoneg == AUTONEG_DISABLE) {
+		ret = genphy_c45_read_pma(phydev);
 		if (ret)
 			return ret;
 
-		ret = as21xxx_read_c22_lpa(phydev);
-		if (ret)
-			return ret;
+		if (phydev->link) {
+			ret = as21xxx_read_speed(phydev);
 
-		phy_resolve_aneg_linkmode(phydev);
-	} else {
-		int speed;
-
-		linkmode_zero(phydev->lp_advertising);
-
-		speed = phy_read_mmd(phydev, MDIO_MMD_VEND1,
-				     VEND1_SPEED_STATUS);
-		if (speed < 0)
-			return speed;
-
-		switch (speed & VEND1_SPEED_STATUS) {
-		case VEND1_SPEED_10000:
-			phydev->speed = SPEED_10000;
-			phydev->duplex = DUPLEX_FULL;
-			break;
-		case VEND1_SPEED_5000:
-			phydev->speed = SPEED_5000;
-			phydev->duplex = DUPLEX_FULL;
-			break;
-		case VEND1_SPEED_2500:
-			phydev->speed = SPEED_2500;
-			phydev->duplex = DUPLEX_FULL;
-			break;
-		case VEND1_SPEED_1000:
-			phydev->speed = SPEED_1000;
-			if (bmcr & BMCR_FULLDPLX)
-				phydev->duplex = DUPLEX_FULL;
-			else
-				phydev->duplex = DUPLEX_HALF;
-			break;
-		case VEND1_SPEED_100:
-			phydev->speed = SPEED_100;
-			phydev->duplex = DUPLEX_FULL;
-			break;
-		case VEND1_SPEED_10:
-			phydev->speed = SPEED_10;
-			phydev->duplex = DUPLEX_FULL;
-			break;
-		default:
-			return -EINVAL;
+			/* Hold the link down until the speed status settles */
+			if (!ret && phydev->speed == SPEED_UNKNOWN)
+				phydev->link = 0;
 		}
+
+		return ret;
 	}
+
+	phydev->speed = SPEED_UNKNOWN;
+	phydev->duplex = DUPLEX_UNKNOWN;
+	linkmode_zero(phydev->lp_advertising);
+
+	/* as21xxx_read_link() reports link up only once autoneg completed */
+	if (!phydev->link)
+		return 0;
+
+	/* The firmware advertises every speed up to the highest one in
+	 * phydev->advertising, hence resolving the advertisements may not
+	 * match the link.  Take the speed from VEND1_SPEED_STATUS instead.
+	 */
+	ret = as21xxx_read_speed(phydev);
+	if (ret)
+		return ret;
+
+	/* Hold the link down until the speed status settles */
+	if (phydev->speed == SPEED_UNKNOWN) {
+		phydev->link = 0;
+		return 0;
+	}
+
+	ret = as21xxx_read_lpa(phydev);
+	if (ret)
+		return ret;
+
+	as21xxx_resolve_duplex(phydev);
+	phy_resolve_aneg_pause(phydev);
+
+	return 0;
+}
+
+static int aeon_restart_aneg(struct phy_device *phydev)
+{
+	u16 data[3];
+
+	data[0] = IPC_CFG_PARAM_DIRECT;
+	data[1] = IPC_CFG_PARAM_DIRECT_CU_AN;
+	data[2] = IPC_CU_AN_RESTART;
+
+	return aeon_ipc_send_msg(phydev, IPC_CMD_CFG_PARAM, data,
+				 sizeof(data), NULL);
+}
+
+static int aeon_set_top_speed(struct phy_device *phydev, u16 top_spd)
+{
+	u16 data[4];
+
+	data[0] = IPC_CFG_PARAM_DIRECT;
+	data[1] = IPC_CFG_PARAM_DIRECT_CU_AN;
+	data[2] = IPC_CU_AN_TOP_SPD;
+	data[3] = top_spd;
+
+	return aeon_ipc_send_msg(phydev, IPC_CMD_CFG_PARAM, data,
+				 sizeof(data), NULL);
+}
+
+/* Highest speed first, the firmware is given the fastest advertised one */
+static const struct {
+	u16 top_spd;
+	int linkmode;
+} aeon_top_speeds[] = {
+	{ IPC_CU_AN_TOP_SPD_10000, ETHTOOL_LINK_MODE_10000baseT_Full_BIT },
+	{ IPC_CU_AN_TOP_SPD_5000, ETHTOOL_LINK_MODE_5000baseT_Full_BIT },
+	{ IPC_CU_AN_TOP_SPD_2500, ETHTOOL_LINK_MODE_2500baseT_Full_BIT },
+	{ IPC_CU_AN_TOP_SPD_1000, ETHTOOL_LINK_MODE_1000baseT_Full_BIT },
+	{ IPC_CU_AN_TOP_SPD_1000, ETHTOOL_LINK_MODE_1000baseT_Half_BIT },
+	{ IPC_CU_AN_TOP_SPD_100, ETHTOOL_LINK_MODE_100baseT_Full_BIT },
+	{ IPC_CU_AN_TOP_SPD_100, ETHTOOL_LINK_MODE_100baseT_Half_BIT },
+	{ IPC_CU_AN_TOP_SPD_10, ETHTOOL_LINK_MODE_10baseT_Full_BIT },
+	{ IPC_CU_AN_TOP_SPD_10, ETHTOOL_LINK_MODE_10baseT_Half_BIT },
+};
+
+static int as21xxx_config_init(struct phy_device *phydev)
+{
+	struct as21xxx_priv *priv = phydev->priv;
+
+	/* The firmware might have lost the top speed, e.g. across a
+	 * suspend/resume cycle, make sure the next .config_aneg sends it.
+	 */
+	priv->top_spd = 0;
+
+	return 0;
+}
+
+static int as21xxx_config_aneg(struct phy_device *phydev)
+{
+	struct as21xxx_priv *priv = phydev->priv;
+	u16 top_spd;
+	int ret, i;
+
+	if (phydev->autoneg == AUTONEG_DISABLE) {
+		/* Make sure autoneg is restarted once enabled again */
+		priv->top_spd = 0;
+
+		return genphy_c45_pma_setup_forced(phydev);
+	}
+
+	/* The firmware doesn't properly support the C45 autoneg registers, so
+	 * it has to be told over the IPC instead. Only the highest speed can
+	 * be described at the moment, the slower ones the PHY supports are
+	 * implicitly advertised along with it.
+	 */
+	for (i = 0; i < ARRAY_SIZE(aeon_top_speeds); i++)
+		if (linkmode_test_bit(aeon_top_speeds[i].linkmode,
+				      phydev->advertising))
+			break;
+
+	/* None of the BASE-T speeds is advertised, e.g. after
+	 * "ethtool -s ... autoneg on speed 10" on a PHY lacking 10M. The IPC
+	 * cannot advertise nothing, and an error would only put the PHY in
+	 * the error state, so fall back to the slowest supported speed.
+	 */
+	if (i == ARRAY_SIZE(aeon_top_speeds)) {
+		while (--i >= 0 &&
+		       !linkmode_test_bit(aeon_top_speeds[i].linkmode,
+					  phydev->supported))
+			;
+
+		if (i < 0)
+			return -EINVAL;
+	}
+
+	top_spd = aeon_top_speeds[i].top_spd;
+
+	/* Let the advertisement reflect the slower speeds which go on the
+	 * wire along with the highest one.
+	 */
+	for (i = 0; i < ARRAY_SIZE(aeon_top_speeds); i++)
+		if (aeon_top_speeds[i].top_spd <= top_spd &&
+		    linkmode_test_bit(aeon_top_speeds[i].linkmode,
+				      phydev->supported))
+			linkmode_set_bit(aeon_top_speeds[i].linkmode,
+					 phydev->advertising);
+
+	/* Restarting autoneg takes the link down, so only do it when the
+	 * advertisement changed, or has to be sent again.
+	 */
+	if (top_spd == priv->top_spd)
+		return 0;
+
+	ret = aeon_set_top_speed(phydev, top_spd);
+	if (ret)
+		return ret;
+
+	if (!priv->top_spd) {
+		/* genphy_c45_pma_setup_forced() clears MDIO_AN_CTRL1_ENABLE,
+		 * which restarting autoneg over the IPC doesn't set back.
+		 */
+		ret = phy_set_bits_mmd(phydev, MDIO_MMD_AN, MDIO_CTRL1,
+				       MDIO_AN_CTRL1_ENABLE);
+		if (ret)
+			return ret;
+	}
+
+	ret = aeon_restart_aneg(phydev);
+	if (ret)
+		return ret;
+
+	priv->top_spd = top_spd;
 
 	return 0;
 }
@@ -772,7 +1077,7 @@ static int as21xxx_led_brightness_set(struct phy_device *phydev,
 {
 	u16 val = VEND1_LED_REG_A_EVENT_OFF;
 
-	if (index > AEON_MAX_LEDS)
+	if (index >= AEON_MAX_LEDS)
 		return -EINVAL;
 
 	if (value)
@@ -789,7 +1094,7 @@ static int as21xxx_led_hw_is_supported(struct phy_device *phydev, u8 index,
 {
 	int i;
 
-	if (index > AEON_MAX_LEDS)
+	if (index >= AEON_MAX_LEDS)
 		return -EINVAL;
 
 	for (i = 0; i < ARRAY_SIZE(as21xxx_led_supported_pattern); i++)
@@ -804,7 +1109,7 @@ static int as21xxx_led_hw_control_get(struct phy_device *phydev, u8 index,
 {
 	int i, val;
 
-	if (index > AEON_MAX_LEDS)
+	if (index >= AEON_MAX_LEDS)
 		return -EINVAL;
 
 	val = phy_read_mmd(phydev, MDIO_MMD_VEND1, VEND1_LED_REG(index));
@@ -825,10 +1130,10 @@ static int as21xxx_led_hw_control_get(struct phy_device *phydev, u8 index,
 static int as21xxx_led_hw_control_set(struct phy_device *phydev, u8 index,
 				      unsigned long rules)
 {
-	u16 val = 0;
+	u16 val;
 	int i;
 
-	if (index > AEON_MAX_LEDS)
+	if (index >= AEON_MAX_LEDS)
 		return -EINVAL;
 
 	for (i = 0; i < ARRAY_SIZE(as21xxx_led_supported_pattern); i++)
@@ -836,6 +1141,9 @@ static int as21xxx_led_hw_control_set(struct phy_device *phydev, u8 index,
 			val = as21xxx_led_supported_pattern[i].val;
 			break;
 		}
+
+	if (i == ARRAY_SIZE(as21xxx_led_supported_pattern))
+		return -EOPNOTSUPP;
 
 	return phy_modify_mmd(phydev, MDIO_MMD_VEND1,
 			      VEND1_LED_REG(index),
@@ -850,7 +1158,7 @@ static int as21xxx_led_polarity_set(struct phy_device *phydev, int index,
 	u16 mask, val = 0;
 	u32 mode;
 
-	if (index > AEON_MAX_LEDS)
+	if (index >= AEON_MAX_LEDS)
 		return -EINVAL;
 
 	for_each_set_bit(mode, &modes, __PHY_LED_MODES_NUM) {
@@ -887,6 +1195,12 @@ static int as21xxx_match_phy_device(struct phy_device *phydev,
 	if (!phy_id_compare_vendor(phydev->c45_ids.device_ids[MDIO_MMD_PCS],
 				   PHY_VENDOR_AEONSEMI))
 		return genphy_match_phy_device(phydev, phydrv);
+
+	/* phy_remove() leaves the PHY in reset and only phy_probe() releases
+	 * it, so release it here to be able to read the ID on rebind. No-op
+	 * if there is no reset or it is already released.
+	 */
+	phy_device_reset(phydev, 0);
 
 	/* Read PHY ID to handle firmware loaded or HW reset */
 	ret = phy_read_mmd(phydev, MDIO_MMD_PCS, MII_PHYSID1);
@@ -959,6 +1273,9 @@ static struct phy_driver as21xxx_drivers[] = {
 		.probe		= as21xxx_probe,
 		.match_phy_device = as21xxx_match_phy_device,
 		.read_status	= as21xxx_read_status,
+		.get_features	= as21xxx_get_features,
+		.config_init	= as21xxx_config_init,
+		.config_aneg	= as21xxx_config_aneg,
 		.led_brightness_set = as21xxx_led_brightness_set,
 		.led_hw_is_supported = as21xxx_led_hw_is_supported,
 		.led_hw_control_set = as21xxx_led_hw_control_set,
@@ -971,6 +1288,9 @@ static struct phy_driver as21xxx_drivers[] = {
 		.probe		= as21xxx_probe,
 		.match_phy_device = as21xxx_match_phy_device,
 		.read_status	= as21xxx_read_status,
+		.get_features	= as21xxx_get_features,
+		.config_init	= as21xxx_config_init,
+		.config_aneg	= as21xxx_config_aneg,
 		.led_brightness_set = as21xxx_led_brightness_set,
 		.led_hw_is_supported = as21xxx_led_hw_is_supported,
 		.led_hw_control_set = as21xxx_led_hw_control_set,
@@ -983,6 +1303,9 @@ static struct phy_driver as21xxx_drivers[] = {
 		.probe		= as21xxx_probe,
 		.match_phy_device = as21xxx_match_phy_device,
 		.read_status	= as21xxx_read_status,
+		.get_features	= as21xxx_get_features,
+		.config_init	= as21xxx_config_init,
+		.config_aneg	= as21xxx_config_aneg,
 		.led_brightness_set = as21xxx_led_brightness_set,
 		.led_hw_is_supported = as21xxx_led_hw_is_supported,
 		.led_hw_control_set = as21xxx_led_hw_control_set,
@@ -995,6 +1318,9 @@ static struct phy_driver as21xxx_drivers[] = {
 		.probe		= as21xxx_probe,
 		.match_phy_device = as21xxx_match_phy_device,
 		.read_status	= as21xxx_read_status,
+		.get_features	= as21xxx_get_features,
+		.config_init	= as21xxx_config_init,
+		.config_aneg	= as21xxx_config_aneg,
 		.led_brightness_set = as21xxx_led_brightness_set,
 		.led_hw_is_supported = as21xxx_led_hw_is_supported,
 		.led_hw_control_set = as21xxx_led_hw_control_set,
@@ -1007,6 +1333,9 @@ static struct phy_driver as21xxx_drivers[] = {
 		.probe		= as21xxx_probe,
 		.match_phy_device = as21xxx_match_phy_device,
 		.read_status	= as21xxx_read_status,
+		.get_features	= as21xxx_get_features,
+		.config_init	= as21xxx_config_init,
+		.config_aneg	= as21xxx_config_aneg,
 		.led_brightness_set = as21xxx_led_brightness_set,
 		.led_hw_is_supported = as21xxx_led_hw_is_supported,
 		.led_hw_control_set = as21xxx_led_hw_control_set,
@@ -1019,6 +1348,9 @@ static struct phy_driver as21xxx_drivers[] = {
 		.probe		= as21xxx_probe,
 		.match_phy_device = as21xxx_match_phy_device,
 		.read_status	= as21xxx_read_status,
+		.get_features	= as21xxx_get_features,
+		.config_init	= as21xxx_config_init,
+		.config_aneg	= as21xxx_config_aneg,
 		.led_brightness_set = as21xxx_led_brightness_set,
 		.led_hw_is_supported = as21xxx_led_hw_is_supported,
 		.led_hw_control_set = as21xxx_led_hw_control_set,
@@ -1031,6 +1363,9 @@ static struct phy_driver as21xxx_drivers[] = {
 		.probe		= as21xxx_probe,
 		.match_phy_device = as21xxx_match_phy_device,
 		.read_status	= as21xxx_read_status,
+		.get_features	= as21xxx_get_features,
+		.config_init	= as21xxx_config_init,
+		.config_aneg	= as21xxx_config_aneg,
 		.led_brightness_set = as21xxx_led_brightness_set,
 		.led_hw_is_supported = as21xxx_led_hw_is_supported,
 		.led_hw_control_set = as21xxx_led_hw_control_set,
@@ -1043,6 +1378,9 @@ static struct phy_driver as21xxx_drivers[] = {
 		.probe		= as21xxx_probe,
 		.match_phy_device = as21xxx_match_phy_device,
 		.read_status	= as21xxx_read_status,
+		.get_features	= as21xxx_get_features,
+		.config_init	= as21xxx_config_init,
+		.config_aneg	= as21xxx_config_aneg,
 		.led_brightness_set = as21xxx_led_brightness_set,
 		.led_hw_is_supported = as21xxx_led_hw_is_supported,
 		.led_hw_control_set = as21xxx_led_hw_control_set,
@@ -1055,6 +1393,9 @@ static struct phy_driver as21xxx_drivers[] = {
 		.probe		= as21xxx_probe,
 		.match_phy_device = as21xxx_match_phy_device,
 		.read_status	= as21xxx_read_status,
+		.get_features	= as21xxx_get_features,
+		.config_init	= as21xxx_config_init,
+		.config_aneg	= as21xxx_config_aneg,
 		.led_brightness_set = as21xxx_led_brightness_set,
 		.led_hw_is_supported = as21xxx_led_hw_is_supported,
 		.led_hw_control_set = as21xxx_led_hw_control_set,
@@ -1067,6 +1408,9 @@ static struct phy_driver as21xxx_drivers[] = {
 		.probe		= as21xxx_probe,
 		.match_phy_device = as21xxx_match_phy_device,
 		.read_status	= as21xxx_read_status,
+		.get_features	= as21xxx_get_features,
+		.config_init	= as21xxx_config_init,
+		.config_aneg	= as21xxx_config_aneg,
 		.led_brightness_set = as21xxx_led_brightness_set,
 		.led_hw_is_supported = as21xxx_led_hw_is_supported,
 		.led_hw_control_set = as21xxx_led_hw_control_set,

@@ -153,7 +153,7 @@ static int iproc_mdio_probe(struct platform_device *pdev)
 
 	rc = of_mdiobus_register(bus, pdev->dev.of_node);
 	if (rc) {
-		dev_err(&pdev->dev, "MDIO bus registration failed\n");
+		dev_err_probe(&pdev->dev, rc, "MDIO bus registration failed\n");
 		goto err_iproc_mdio;
 	}
 

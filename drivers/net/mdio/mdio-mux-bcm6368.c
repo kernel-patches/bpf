@@ -130,7 +130,7 @@ static int bcm6368_mdiomux_probe(struct platform_device *pdev)
 
 	rc = mdiobus_register(bus);
 	if (rc) {
-		dev_err(&pdev->dev, "mdiomux registration failed\n");
+		dev_err_probe(&pdev->dev, rc, "mdiomux registration failed\n");
 		return rc;
 	}
 

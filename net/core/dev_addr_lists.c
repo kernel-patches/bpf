@@ -25,8 +25,14 @@
  */
 static void __hw_addr_changed(struct netdev_hw_addr_list *list)
 {
-	if (list->mc_dev)
-		atomic_inc(&dev_net(list->mc_dev)->dev_mc_genid);
+	struct net_device *dev;
+
+	if (!list->is_dev_mc)
+		return;
+	dev = container_of(list, struct net_device, mc);
+	rcu_read_lock();
+	atomic_inc(&dev_net_rcu(dev)->dev_mc_genid);
+	rcu_read_unlock();
 }
 
 static void __hw_addr_count_add(struct netdev_hw_addr_list *list, int value)
@@ -96,15 +102,15 @@ __hw_addr_create(const unsigned char *addr, int addr_len,
 	alloc_size = sizeof(*ha);
 	if (alloc_size < L1_CACHE_BYTES)
 		alloc_size = L1_CACHE_BYTES;
-	ha = kmalloc(alloc_size, GFP_ATOMIC);
+	ha = kzalloc(alloc_size, GFP_ATOMIC);
 	if (!ha)
 		return NULL;
 	memcpy(ha->addr, addr, addr_len);
+	ha->addr_len = addr_len;
 	ha->type = addr_type;
 	ha->refcount = 1;
 	ha->global_use = global;
 	ha->synced = sync ? 1 : 0;
-	ha->sync_cnt = 0;
 
 	return ha;
 }
@@ -141,7 +147,7 @@ static int __hw_addr_add_ex(struct netdev_hw_addr_list *list,
 				if (ha->global_use)
 					return 0;
 				else
-					ha->global_use = true;
+					WRITE_ONCE(ha->global_use, true);
 			}
 			if (sync) {
 				if (ha->synced && sync_count)
@@ -149,7 +155,7 @@ static int __hw_addr_add_ex(struct netdev_hw_addr_list *list,
 				else
 					ha->synced++;
 			}
-			ha->refcount++;
+			WRITE_ONCE(ha->refcount, ha->refcount + 1);
 			return 0;
 		}
 	}
@@ -186,12 +192,13 @@ static int __hw_addr_del_entry(struct netdev_hw_addr_list *list,
 		return -ENOENT;
 
 	if (global)
-		ha->global_use = false;
+		WRITE_ONCE(ha->global_use, false);
 
 	if (sync)
 		ha->synced--;
 
-	if (--ha->refcount)
+	WRITE_ONCE(ha->refcount, ha->refcount - 1);
+	if (ha->refcount)
 		return 0;
 
 	rb_erase(&ha->node, &list->tree);
@@ -259,7 +266,7 @@ static int __hw_addr_sync_one(struct netdev_hw_addr_list *to_list,
 
 	if (!err) {
 		ha->sync_cnt++;
-		ha->refcount++;
+		WRITE_ONCE(ha->refcount, ha->refcount + 1);
 	}
 
 	return 0;
@@ -383,7 +390,7 @@ int __hw_addr_sync_dev(struct netdev_hw_addr_list *list,
 			return err;
 
 		ha->sync_cnt++;
-		ha->refcount++;
+		WRITE_ONCE(ha->refcount, ha->refcount + 1);
 	}
 
 	return 0;
@@ -427,7 +434,7 @@ int __hw_addr_ref_sync_dev(struct netdev_hw_addr_list *list,
 		if (unsync && unsync(dev, ha->addr, ref_cnt))
 			continue;
 
-		ha->refcount = (ref_cnt << 1) + 1;
+		WRITE_ONCE(ha->refcount, (ref_cnt << 1) + 1);
 		ha->sync_cnt = ref_cnt;
 		__hw_addr_del_entry(list, ha, false, false);
 	}
@@ -443,7 +450,7 @@ int __hw_addr_ref_sync_dev(struct netdev_hw_addr_list *list,
 		if (err)
 			return err;
 
-		ha->refcount = ref_cnt << 1;
+		WRITE_ONCE(ha->refcount, ref_cnt << 1);
 		ha->sync_cnt = ref_cnt;
 	}
 
@@ -480,7 +487,7 @@ void __hw_addr_ref_unsync_dev(struct netdev_hw_addr_list *list,
 		if (unsync && unsync(dev, ha->addr, ha->sync_cnt))
 			continue;
 
-		ha->refcount -= ha->sync_cnt - 1;
+		WRITE_ONCE(ha->refcount, ha->refcount - (ha->sync_cnt - 1));
 		ha->sync_cnt = 0;
 		__hw_addr_del_entry(list, ha, false, false);
 	}
@@ -538,7 +545,7 @@ void __hw_addr_init(struct netdev_hw_addr_list *list)
 	INIT_LIST_HEAD(&list->list);
 	list->_count = 0;
 	list->tree = RB_ROOT;
-	list->mc_dev = NULL;
+	list->is_dev_mc = false;
 }
 EXPORT_SYMBOL(__hw_addr_init);
 
@@ -576,6 +583,7 @@ int __hw_addr_list_snapshot(struct netdev_hw_addr_list *snap,
 			list_del(&entry->list);
 			__hw_addr_count_dec(cache);
 			memcpy(entry->addr, ha->addr, addr_len);
+			entry->addr_len = addr_len;
 			entry->type = ha->type;
 			entry->global_use = false;
 			entry->synced = 0;
@@ -655,7 +663,7 @@ void __hw_addr_list_reconcile(struct netdev_hw_addr_list *real_list,
 		}
 
 		real_ha->sync_cnt += delta;
-		real_ha->refcount += delta;
+		WRITE_ONCE(real_ha->refcount, real_ha->refcount + delta);
 		if (!real_ha->refcount) {
 			rb_erase(&real_ha->node, &real_list->tree);
 			list_del_rcu(&real_ha->list);
@@ -1215,13 +1223,14 @@ EXPORT_SYMBOL(dev_mc_flush);
 void dev_mc_init(struct net_device *dev)
 {
 	__hw_addr_init(&dev->mc);
-	dev->mc.mc_dev = dev;
+	dev->mc.is_dev_mc = true;
 }
 EXPORT_SYMBOL(dev_mc_init);
 
 static int dev_mc_fill_addr(struct sk_buff *skb, const struct net_device *dev,
-			    const struct netdev_hw_addr *ha, u32 portid,
-			    u32 seq, unsigned int flags, int netnsid)
+			    const struct netdev_hw_addr *ha, int refcount,
+			    u32 portid, u32 seq, unsigned int flags,
+			    int netnsid)
 {
 	struct ifaddrmsg *ifm;
 	struct nlmsghdr *nlh;
@@ -1240,9 +1249,10 @@ static int dev_mc_fill_addr(struct sk_buff *skb, const struct net_device *dev,
 
 	if ((netnsid >= 0 &&
 	     nla_put_s32(skb, IFA_TARGET_NETNSID, netnsid)) ||
-	    nla_put(skb, IFA_MULTICAST, dev->addr_len, ha->addr) ||
-	    nla_put_u32(skb, IFA_MC_USERS, ha->refcount) ||
-	    nla_put_u32(skb, IFA_FLAGS, ha->global_use ? IFA_F_GLOBAL : 0)) {
+	    nla_put(skb, IFA_MULTICAST, ha->addr_len, ha->addr) ||
+	    nla_put_u32(skb, IFA_MC_USERS, refcount) ||
+	    nla_put_u32(skb, IFA_FLAGS,
+			READ_ONCE(ha->global_use) ? IFA_F_GLOBAL : 0)) {
 		nlmsg_cancel(skb, nlh);
 		return -EMSGSIZE;
 	}
@@ -1271,21 +1281,25 @@ static int dev_mc_dump_dev(struct net_device *dev, struct sk_buff *skb,
 {
 	struct netdev_hw_addr *ha;
 	int addr_idx = 0;
+	int refcount;
 	int err = 0;
 
-	netif_addr_lock_bh(dev);
-	netdev_for_each_mc_addr(ha, dev) {
+	list_for_each_entry_rcu(ha, &dev->mc.list, list) {
+		/* The last user is gone, the entry is about to be unlinked */
+		refcount = READ_ONCE(ha->refcount);
+		if (refcount <= 0)
+			continue;
 		if (addr_idx < *s_addr_idx) {
 			addr_idx++;
 			continue;
 		}
-		err = dev_mc_fill_addr(skb, dev, ha, NETLINK_CB(cb->skb).portid,
+		err = dev_mc_fill_addr(skb, dev, ha, refcount,
+				       NETLINK_CB(cb->skb).portid,
 				       cb->nlh->nlmsg_seq, flags, netnsid);
 		if (err < 0)
 			break;
 		addr_idx++;
 	}
-	netif_addr_unlock_bh(dev);
 
 	*s_addr_idx = err < 0 ? addr_idx : 0;
 
@@ -1563,6 +1577,27 @@ static void netif_rx_mode_queue(struct net_device *dev)
 {
 	__netdev_work_core_sched(dev, NETDEV_WORK_RX_MODE);
 }
+
+/**
+ * netif_rx_mode_schedule_update() - schedule a new receive-mode update
+ * @dev: network device
+ *
+ * Cancel any pending retry and reset its backoff before scheduling an
+ * immediate receive-mode update. This does not reset address-list
+ * synchronization state. Callers which need to replay lost device state must
+ * unsynchronize the affected address lists before scheduling the update.
+ *
+ * Context: sleepable. The caller must hold the device operations lock, or
+ * RTNL for a device which still uses RTNL-compatible operations.
+ */
+void netif_rx_mode_schedule_update(struct net_device *dev)
+{
+	might_sleep();
+	netdev_assert_locked_ops_compat(dev);
+	netif_rx_mode_cancel_retry(dev);
+	netif_rx_mode_queue(dev);
+}
+EXPORT_SYMBOL_GPL(netif_rx_mode_schedule_update);
 
 static void netif_rx_mode_retry(struct timer_list *t)
 {

@@ -80,7 +80,7 @@ struct mii_bus *devm_mdio_regmap_register(struct device *dev,
 
 	rc = devm_mdiobus_register(dev, mii);
 	if (rc) {
-		dev_err(config->parent, "Cannot register MDIO bus![%s] (%d)\n", mii->id, rc);
+		dev_err_probe(config->parent, rc, "Cannot register MDIO bus![%s]\n", mii->id);
 		return ERR_PTR(rc);
 	}
 

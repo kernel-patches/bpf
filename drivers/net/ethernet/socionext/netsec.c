@@ -1960,7 +1960,7 @@ static int netsec_register_mdio(struct netsec_priv *priv, u32 phy_addr)
 		of_node_put(mdio_node);
 
 		if (ret) {
-			dev_err(priv->dev, "mdiobus register err(%d)\n", ret);
+			dev_err_probe(priv->dev, ret, "mdiobus register err\n");
 			return ret;
 		}
 	} else {
@@ -1968,7 +1968,7 @@ static int netsec_register_mdio(struct netsec_priv *priv, u32 phy_addr)
 		bus->phy_mask = ~0;
 		ret = mdiobus_register(bus);
 		if (ret) {
-			dev_err(priv->dev, "mdiobus register err(%d)\n", ret);
+			dev_err_probe(priv->dev, ret, "mdiobus register err\n");
 			return ret;
 		}
 

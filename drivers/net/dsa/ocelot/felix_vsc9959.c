@@ -1012,7 +1012,7 @@ static int vsc9959_mdio_bus_alloc(struct ocelot *ocelot)
 	/* Needed in order to initialize the bus mutex lock */
 	rc = mdiobus_register(bus);
 	if (rc < 0) {
-		dev_err(dev, "failed to register MDIO bus\n");
+		dev_err_probe(dev, rc, "failed to register MDIO bus\n");
 		mdiobus_free(bus);
 		return rc;
 	}

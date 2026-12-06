@@ -19,17 +19,20 @@
 static void hinic3_txq_clean_stats(struct hinic3_txq_stats *txq_stats)
 {
 	u64_stats_update_begin(&txq_stats->syncp);
-	txq_stats->bytes = 0;
-	txq_stats->packets = 0;
-	txq_stats->busy = 0;
-	txq_stats->dropped = 0;
+	u64_stats_set(&txq_stats->bytes, 0);
+	u64_stats_set(&txq_stats->packets, 0);
+	u64_stats_set(&txq_stats->busy, 0);
+	u64_stats_set(&txq_stats->dropped, 0);
 
-	txq_stats->skb_pad_err = 0;
-	txq_stats->frag_len_overflow = 0;
-	txq_stats->offload_cow_skb_err = 0;
-	txq_stats->map_frag_err = 0;
-	txq_stats->unknown_tunnel_pkt = 0;
-	txq_stats->frag_size_err = 0;
+	u64_stats_set(&txq_stats->skb_pad_err, 0);
+	u64_stats_set(&txq_stats->offload_cow_skb_err, 0);
+	u64_stats_set(&txq_stats->map_frag_err, 0);
+	u64_stats_set(&txq_stats->unknown_tunnel_pkt, 0);
+	u64_stats_set(&txq_stats->gso_wire_packets, 0);
+	u64_stats_set(&txq_stats->gso_wire_bytes, 0);
+	u64_stats_set(&txq_stats->gso_packets, 0);
+	u64_stats_set(&txq_stats->gso_bytes, 0);
+	u64_stats_set(&txq_stats->wake, 0);
 	u64_stats_update_end(&txq_stats->syncp);
 }
 
@@ -97,8 +100,12 @@ static int hinic3_tx_map_skb(struct net_device *netdev, struct sk_buff *skb,
 
 	dma_info[0].dma = dma_map_single(&pdev->dev, skb->data,
 					 skb_headlen(skb), DMA_TO_DEVICE);
-	if (dma_mapping_error(&pdev->dev, dma_info[0].dma))
+	if (dma_mapping_error(&pdev->dev, dma_info[0].dma)) {
+		u64_stats_update_begin(&txq->txq_stats.syncp);
+		u64_stats_inc(&txq->txq_stats.map_frag_err);
+		u64_stats_update_end(&txq->txq_stats.syncp);
 		return -EFAULT;
+	}
 
 	dma_info[0].len = skb_headlen(skb);
 
@@ -117,6 +124,9 @@ static int hinic3_tx_map_skb(struct net_device *netdev, struct sk_buff *skb,
 						     skb_frag_size(frag),
 						     DMA_TO_DEVICE);
 		if (dma_mapping_error(&pdev->dev, dma_info[idx].dma)) {
+			u64_stats_update_begin(&txq->txq_stats.syncp);
+			u64_stats_inc(&txq->txq_stats.map_frag_err);
+			u64_stats_update_end(&txq->txq_stats.syncp);
 			err = -EFAULT;
 			goto err_unmap_page;
 		}
@@ -260,6 +270,9 @@ static int hinic3_tx_csum(struct hinic3_txq *txq, struct hinic3_sq_task *task,
 		if (l4_proto != IPPROTO_UDP ||
 		    ((struct udphdr *)skb_transport_header(skb))->dest !=
 		    VXLAN_OFFLOAD_PORT_LE) {
+			u64_stats_update_begin(&txq->txq_stats.syncp);
+			u64_stats_inc(&txq->txq_stats.unknown_tunnel_pkt);
+			u64_stats_update_end(&txq->txq_stats.syncp);
 			/* Unsupported tunnel packet, disable csum offload */
 			return skb_checksum_help(skb);
 		}
@@ -531,6 +544,7 @@ static netdev_tx_t hinic3_send_one_skb(struct sk_buff *skb,
 				       struct hinic3_txq *txq)
 {
 	struct hinic3_sq_wqe_combo wqe_combo = {};
+	struct hinic3_io_queue *sq = txq->sq;
 	struct hinic3_tx_info *tx_info;
 	struct hinic3_sq_task task;
 	u16 wqebb_cnt, num_sge;
@@ -539,33 +553,45 @@ static netdev_tx_t hinic3_send_one_skb(struct sk_buff *skb,
 	u16 owner, pi = 0;
 	u8 saved_sq_owner;
 	u32 offload;
+	u32 pkt_len;
 	int err;
 
-	if (skb_put_padto(skb, MIN_SKB_LEN))
+	if (skb_put_padto(skb, MIN_SKB_LEN)) {
+		u64_stats_update_begin(&txq->txq_stats.syncp);
+		u64_stats_inc(&txq->txq_stats.skb_pad_err);
+		u64_stats_update_end(&txq->txq_stats.syncp);
 		goto err_out;
+	}
 
 	offload = hinic3_tx_offload(skb, &task, &queue_info, txq);
 	num_sge = skb_shinfo(skb)->nr_frags + 1;
 	/* assume normal wqe format + 1 wqebb for task info */
 	wqebb_cnt = num_sge + 1;
+	pkt_len = skb->len;
 
-	if (unlikely(hinic3_wq_free_wqebbs(&txq->sq->wq) < wqebb_cnt)) {
+	if (unlikely(hinic3_wq_free_wqebbs(&sq->wq) < wqebb_cnt)) {
 		if (likely(wqebb_cnt > txq->tx_stop_thrs))
 			txq->tx_stop_thrs = min(wqebb_cnt, txq->tx_start_thrs);
 
-		netif_subqueue_try_stop(netdev, txq->sq->q_id,
-					hinic3_wq_free_wqebbs(&txq->sq->wq),
-					txq->tx_start_thrs);
-
+		if (!netif_subqueue_try_stop(netdev, txq->sq->q_id,
+					     hinic3_wq_free_wqebbs(&sq->wq),
+					     txq->tx_start_thrs)) {
+			u64_stats_update_begin(&txq->txq_stats.syncp);
+			u64_stats_inc(&txq->txq_stats.busy);
+			u64_stats_update_end(&txq->txq_stats.syncp);
+		}
 		return NETDEV_TX_BUSY;
 	}
 
 	if (unlikely(offload == HINIC3_TX_OFFLOAD_INVALID)) {
+		u64_stats_update_begin(&txq->txq_stats.syncp);
+		u64_stats_inc(&txq->txq_stats.offload_cow_skb_err);
+		u64_stats_update_end(&txq->txq_stats.syncp);
 		goto err_drop_pkt;
 	} else if (!offload) {
 		wqebb_cnt -= 1;
 		if (unlikely(num_sge == 1 &&
-			     skb->len > HINIC3_COMPACT_WQEE_SKB_MAX_LEN))
+			     pkt_len > HINIC3_COMPACT_WQEE_SKB_MAX_LEN))
 			goto err_drop_pkt;
 	}
 
@@ -589,11 +615,15 @@ static netdev_tx_t hinic3_send_one_skb(struct sk_buff *skb,
 	tx_info->skb = skb;
 	tx_info->wqebb_cnt = wqebb_cnt;
 
-	netif_subqueue_sent(netdev, txq->sq->q_id, skb->len);
-	netif_subqueue_maybe_stop(netdev, txq->sq->q_id,
-				  hinic3_wq_free_wqebbs(&txq->sq->wq),
-				  txq->tx_stop_thrs,
-				  txq->tx_start_thrs);
+	netif_subqueue_sent(netdev, txq->sq->q_id, pkt_len);
+	if (!netif_subqueue_maybe_stop(netdev, txq->sq->q_id,
+				       hinic3_wq_free_wqebbs(&sq->wq),
+				       txq->tx_stop_thrs,
+				       txq->tx_start_thrs)) {
+		u64_stats_update_begin(&txq->txq_stats.syncp);
+		u64_stats_inc(&txq->txq_stats.busy);
+		u64_stats_update_end(&txq->txq_stats.syncp);
+	}
 
 	hinic3_prepare_sq_ctrl(&wqe_combo, queue_info, num_sge, owner);
 	hinic3_write_db(txq->sq, 0, DB_CFLAG_DP_SQ,
@@ -604,6 +634,9 @@ static netdev_tx_t hinic3_send_one_skb(struct sk_buff *skb,
 err_drop_pkt:
 	dev_kfree_skb_any(skb);
 err_out:
+	u64_stats_update_begin(&txq->txq_stats.syncp);
+	u64_stats_inc(&txq->txq_stats.dropped);
+	u64_stats_update_end(&txq->txq_stats.syncp);
 	return NETDEV_TX_OK;
 }
 
@@ -611,18 +644,26 @@ netdev_tx_t hinic3_xmit_frame(struct sk_buff *skb, struct net_device *netdev)
 {
 	struct hinic3_nic_dev *nic_dev = netdev_priv(netdev);
 	u16 q_id = skb_get_queue_mapping(skb);
+	struct hinic3_txq *txq;
+
+	if (unlikely(q_id >= nic_dev->q_params.num_qps))
+		goto err_qid_out;
+
+	txq = &nic_dev->txqs[q_id];
 
 	if (unlikely(!netif_carrier_ok(netdev)))
 		goto err_drop_pkt;
 
-	if (unlikely(q_id >= nic_dev->q_params.num_qps))
-		goto err_drop_pkt;
-
-	return hinic3_send_one_skb(skb, netdev, &nic_dev->txqs[q_id]);
+	return hinic3_send_one_skb(skb, netdev, txq);
 
 err_drop_pkt:
-	dev_kfree_skb_any(skb);
+	u64_stats_update_begin(&txq->txq_stats.syncp);
+	u64_stats_inc(&txq->txq_stats.dropped);
+	u64_stats_update_end(&txq->txq_stats.syncp);
 
+err_qid_out:
+	dev_core_stats_tx_dropped_inc(netdev);
+	dev_kfree_skb_any(skb);
 	return NETDEV_TX_OK;
 }
 
@@ -758,9 +799,19 @@ bool hinic3_tx_poll(struct hinic3_txq *txq, int budget)
 {
 	struct net_device *netdev = txq->netdev;
 	u16 hw_ci, sw_ci, q_id = txq->sq->q_id;
+	unsigned int gso_wire_packets = 0;
+	unsigned int gso_wire_bytes = 0;
 	struct hinic3_tx_info *tx_info;
+	unsigned int wire_packets = 0;
 	unsigned int bytes_compl = 0;
+	unsigned int gso_packets = 0;
+	unsigned int wire_bytes = 0;
+	unsigned int gso_bytes = 0;
 	unsigned int pkts = 0;
+	unsigned int wake = 0;
+	unsigned int gso_segs;
+	unsigned int hdr_len;
+	struct sk_buff *skb;
 	u16 wqebb_cnt = 0;
 
 	hw_ci = hinic3_get_sq_hw_ci(txq->sq);
@@ -769,6 +820,7 @@ bool hinic3_tx_poll(struct hinic3_txq *txq, int budget)
 
 	do {
 		tx_info = &txq->tx_info[sw_ci];
+		skb = tx_info->skb;
 
 		/* Did all wqebb of this wqe complete? */
 		if (hw_ci == sw_ci ||
@@ -779,8 +831,32 @@ bool hinic3_tx_poll(struct hinic3_txq *txq, int budget)
 		net_prefetch(&txq->tx_info[sw_ci]);
 
 		wqebb_cnt += tx_info->wqebb_cnt;
-		bytes_compl += tx_info->skb->len;
+		bytes_compl += skb->len;
 		pkts++;
+
+		gso_segs = skb_is_gso(skb) ?
+			max_t(u32, skb_shinfo(skb)->gso_segs, 1) : 1;
+		wire_packets += gso_segs;
+		if (skb_is_gso(skb)) {
+			u32 wire_len = skb->len;
+
+			gso_packets++;
+			gso_bytes += skb->len;
+			gso_wire_packets += gso_segs;
+
+			/* Only TCP GSO repeats a TCP header per segment. */
+			if (skb_shinfo(skb)->gso_type &
+			    (SKB_GSO_TCPV4 | SKB_GSO_TCPV6)) {
+				hdr_len = skb->encapsulation ?
+					skb_inner_tcp_all_headers(skb) :
+					skb_tcp_all_headers(skb);
+				wire_len += (gso_segs - 1) * hdr_len;
+			}
+			wire_bytes += wire_len;
+			gso_wire_bytes += wire_len;
+		} else {
+			wire_bytes += skb->len;
+		}
 
 		hinic3_tx_unmap_skb(netdev, tx_info->skb, tx_info->dma_info);
 		napi_consume_skb(tx_info->skb, budget);
@@ -789,9 +865,45 @@ bool hinic3_tx_poll(struct hinic3_txq *txq, int budget)
 
 	hinic3_wq_put_wqebbs(&txq->sq->wq, wqebb_cnt);
 
-	netif_subqueue_completed_wake(netdev, q_id, pkts, bytes_compl,
-				      hinic3_wq_free_wqebbs(&txq->sq->wq),
-				      txq->tx_start_thrs);
+	if (!netif_subqueue_completed_wake(netdev, q_id, pkts, bytes_compl,
+					   hinic3_wq_free_wqebbs(&txq->sq->wq),
+					   txq->tx_start_thrs)) {
+		wake = 1;
+	}
+
+	if (pkts || wake) {
+		u64_stats_update_begin(&txq->txq_stats.syncp);
+		u64_stats_add(&txq->txq_stats.bytes, wire_bytes);
+		u64_stats_add(&txq->txq_stats.packets, wire_packets);
+		u64_stats_add(&txq->txq_stats.gso_bytes, gso_bytes);
+		u64_stats_add(&txq->txq_stats.gso_packets, gso_packets);
+		u64_stats_add(&txq->txq_stats.gso_wire_bytes, gso_wire_bytes);
+		u64_stats_add(&txq->txq_stats.gso_wire_packets,
+			      gso_wire_packets);
+		u64_stats_add(&txq->txq_stats.wake, wake);
+		u64_stats_update_end(&txq->txq_stats.syncp);
+	}
 
 	return pkts == HINIC3_TX_POLL_WEIGHT;
+}
+
+void hinic3_txq_get_stats(struct hinic3_txq *txq,
+			  struct hinic3_txq_stats *stats)
+{
+	struct hinic3_txq_stats *txq_stats = &txq->txq_stats;
+	unsigned int start;
+
+	do {
+		start = u64_stats_fetch_begin(&txq_stats->syncp);
+		u64_stats_set(&stats->busy,
+			      u64_stats_read(&txq_stats->busy));
+		u64_stats_set(&stats->skb_pad_err,
+			      u64_stats_read(&txq_stats->skb_pad_err));
+		u64_stats_set(&stats->offload_cow_skb_err,
+			      u64_stats_read(&txq_stats->offload_cow_skb_err));
+		u64_stats_set(&stats->map_frag_err,
+			      u64_stats_read(&txq_stats->map_frag_err));
+		u64_stats_set(&stats->unknown_tunnel_pkt,
+			      u64_stats_read(&txq_stats->unknown_tunnel_pkt));
+	} while (u64_stats_fetch_retry(&txq_stats->syncp, start));
 }

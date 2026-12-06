@@ -146,6 +146,7 @@ struct mana_txq {
 	atomic_t pending_sends;
 
 	bool napi_initialized;
+	bool napi_disabled;
 
 	struct mana_stats_tx stats;
 };
@@ -297,6 +298,12 @@ struct mana_rxcomp_oob {
 	u32 rx_wqe_offset;
 }; /* HW DATA */
 
+struct mana_xdp_buff {
+	struct xdp_buff xdp;
+	const struct mana_rxcomp_oob *cqe;
+	u32 pkt_hash;
+};
+
 struct mana_tx_comp_oob {
 	struct mana_cqe_header cqe_hdr;
 
@@ -347,6 +354,8 @@ struct mana_cq {
 	/* Cumulative TX completions fed to DIM. Updated and read only in
 	 * NAPI context (mana_poll_tx_cq() / mana_update_tx_dim()), so they
 	 * measure the hardware completion rate and need no u64_stats_sync.
+	 * The TX drain in mana_dealloc_queues() also updates them, but only
+	 * after NAPI is disabled and the DIM work is cancelled.
 	 */
 	u64 tx_dim_pkts;
 	u64 tx_dim_bytes;
@@ -717,6 +726,7 @@ void mana_pre_dealloc_rxbufs(struct mana_port_context *apc);
 void mana_unmap_skb(struct sk_buff *skb, struct mana_port_context *apc);
 
 extern const struct ethtool_ops mana_ethtool_ops;
+extern const struct xdp_metadata_ops mana_xdp_metadata_ops;
 extern struct dentry *mana_debugfs_root;
 
 /* A CQ can be created not associated with any EQ */

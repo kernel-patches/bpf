@@ -1145,7 +1145,7 @@ static int r6040_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
 
 	err = mdiobus_register(lp->mii_bus);
 	if (err) {
-		dev_err(&pdev->dev, "failed to register MII bus\n");
+		dev_err_probe(&pdev->dev, err, "failed to register MII bus\n");
 		goto err_out_mdio;
 	}
 

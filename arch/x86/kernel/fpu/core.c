@@ -243,7 +243,7 @@ static void fpu_lock_guest_permissions(void)
 		return;
 
 	spin_lock_irq(&current->sighand->siglock);
-	fpuperm = &x86_task_fpu(current->group_leader)->guest_perm;
+	fpuperm = &x86_task_fpu(task_group_leader(current))->guest_perm;
 	perm = fpuperm->__state_perm;
 
 	/* First fpstate allocation locks down permissions. */
@@ -636,7 +636,7 @@ void fpstate_reset(struct fpu *fpu)
 static inline void fpu_inherit_perms(struct fpu *dst_fpu)
 {
 	if (fpu_state_size_dynamic()) {
-		struct fpu *src_fpu = x86_task_fpu(current->group_leader);
+		struct fpu *src_fpu = x86_task_fpu(task_group_leader(current));
 
 		spin_lock_irq(&current->sighand->siglock);
 		/* Fork also inherits the permissions of the parent */
