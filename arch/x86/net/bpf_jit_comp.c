@@ -862,7 +862,7 @@ static void emit_bpf_tail_call_indirect(struct bpf_prog *bpf_prog,
 	EMIT4(0x48, 0x83, 0x00, 0x01);            /* add qword ptr [rax], 1 */
 
 	pop_callee_regs(&prog, callee_regs_used);
-	if (bpf_prog_uses_arena_insns(bpf_prog))
+	if (bpf_prog_sets_arena_base(bpf_prog))
 		pop_r12(&prog);
 
 	/* Pop tail_call_cnt_ptr. */
@@ -923,7 +923,7 @@ static void emit_bpf_tail_call_direct(struct bpf_prog *bpf_prog,
 	EMIT4(0x48, 0x83, 0x00, 0x01);                /* add qword ptr [rax], 1 */
 
 	pop_callee_regs(&prog, callee_regs_used);
-	if (bpf_prog_uses_arena_insns(bpf_prog))
+	if (bpf_prog_sets_arena_base(bpf_prog))
 		pop_r12(&prog);
 
 	/* Pop tail_call_cnt_ptr. */
@@ -2689,7 +2689,8 @@ static int do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int *
 	u8 temp[BPF_MAX_INSN_SIZE + BPF_INSN_SAFETY];
 	void __percpu *priv_frame_ptr = NULL;
 	u16 out_stack_arg_cnt, outgoing_rsp;
-	u64 arena_vm_start = 0, user_vm_start = 0;
+	bool sets_arena_base = bpf_prog_sets_arena_base(bpf_prog);
+	u64 arena_vm_start, user_vm_start = 0;
 	void __percpu *priv_stack_ptr;
 	int i, excnt = 0;
 	int ilen, moved, proglen = 0;
@@ -2767,10 +2768,8 @@ static int do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int *
 	 *   [below]             BPF_REG_ARENA_SP, when it's used and there are calls
 	 *   [below]             outgoing args 7+ (= rsp)
 	 */
-	if (bpf_prog_uses_arena_insns(bpf_prog)) {
-		arena_vm_start = bpf_arena_get_kern_vm_start(bpf_prog->aux->arena);
+	if (bpf_prog_uses_arena_insns(bpf_prog))
 		user_vm_start = bpf_arena_get_user_vm_start(bpf_prog->aux->arena);
-	}
 
 	detect_reg_usage(insn, insn_cnt, callee_regs_used);
 
@@ -2781,13 +2780,13 @@ static int do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int *
 	bpf_prog->aux->ksym.fp_start = prog - temp - cfi_get_offset();
 	bpf_prog->aux->ksym.fp_end = U32_MAX;
 
-	if (arena_vm_start)
+	if (sets_arena_base)
 		push_r12(&prog);
 	push_callee_regs(&prog, callee_regs_used);
 
 	/* Compute callee-saved register area size. */
 	callee_saved_size = 0;
-	if (arena_vm_start)
+	if (sets_arena_base)
 		callee_saved_size += 8; /* r12 */
 	for (i = 0; i < 4; i++)
 		if (callee_regs_used[i])
@@ -2822,9 +2821,11 @@ static int do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int *
 		outgoing_rsp = out_stack_arg_cnt * 8;
 	emit_sub_rsp(&prog, outgoing_rsp);
 
-	if (arena_vm_start)
+	if (sets_arena_base) {
+		arena_vm_start = bpf_arena_get_kern_vm_start(bpf_prog->aux->arena);
 		emit_mov_imm64(&prog, X86_REG_R12,
 			       arena_vm_start >> 32, (u32) arena_vm_start);
+	}
 
 	if (priv_frame_ptr)
 		emit_priv_frame_ptr(&prog, priv_frame_ptr);
@@ -4133,7 +4134,7 @@ emit_jmp:
 			/* Deallocate outgoing args 7+ area and the slot of BPF_REG_ARENA_SP. */
 			emit_add_rsp(&prog, outgoing_rsp + (arena_sp_save ? 8 : 0));
 			pop_callee_regs(&prog, callee_regs_used);
-			if (arena_vm_start)
+			if (sets_arena_base)
 				pop_r12(&prog);
 			EMIT1(0xC9);         /* leave */
 			bpf_prog->aux->ksym.fp_ret = proglen + (prog - temp) - cfi_get_offset();

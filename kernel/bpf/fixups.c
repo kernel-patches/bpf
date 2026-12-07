@@ -2209,6 +2209,8 @@ static int jit_subprogs(struct bpf_verifier_env *env)
 	int err, num_exentries;
 	bool main;
 
+	prog->aux->uses_arena_insns = bpf_prog_has_arena_insns(prog);
+
 	err = bpf_prog_alloc_jited_linfo(prog);
 	if (err)
 		goto out_done;
@@ -2309,6 +2311,9 @@ static int jit_subprogs(struct bpf_verifier_env *env)
 		func[i]->aux->arena_stack_size = prog->aux->arena_stack_size;
 		func[i]->aux->arena_stack_entry = env->subprog_info[i].arena_stack_entry;
 		func[i]->aux->uses_arena_insns = bpf_prog_has_arena_insns(func[i]);
+		/* callx, helpers and kfuncs call nothing but subprogs with addr_taken */
+		func[i]->aux->direct_calls_only = !main && !env->subprog_info[i].addr_taken &&
+						  !env->subprog_info[i].is_exception_cb;
 		func[i]->aux->used_maps = env->insn_array_maps;
 		func[i]->aux->used_map_cnt = env->insn_array_map_cnt;
 		num_exentries = 0;

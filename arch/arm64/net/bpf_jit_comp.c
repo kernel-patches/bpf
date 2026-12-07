@@ -857,7 +857,7 @@ static void find_used_callee_regs(struct jit_ctx *ctx)
 	if (reg_used & 32)
 		ctx->used_callee_reg[i++] = bpf2a64[MAY_GOTO_STATE];
 
-	if (ctx->arena_vm_start)
+	if (bpf_prog_sets_arena_base(prog))
 		ctx->used_callee_reg[i++] = bpf2a64[ARENA_VM_START];
 
 	/* subprogs get it from the caller and leave it as it was, unless the kernel calls them */
@@ -1025,8 +1025,8 @@ static int build_prologue(struct jit_ctx *ctx, bool ebpf_from_cbpf)
 	if (ctx->stack_arg_size)
 		emit(A64_SUB_I(1, A64_SP, A64_SP, ctx->stack_arg_size), ctx);
 
-	if (ctx->arena_vm_start)
-		emit_a64_mov_i64(arena_vm_base, ctx->arena_vm_start, ctx);
+	if (bpf_prog_sets_arena_base(prog))
+		emit_a64_mov_i64(arena_vm_base, bpf_arena_get_kern_vm_start(prog->aux->arena), ctx);
 
 	return 0;
 }
