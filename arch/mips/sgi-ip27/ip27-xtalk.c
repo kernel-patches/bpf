@@ -100,6 +100,8 @@ static void bridge_platform_create(nasid_t nasid, int widget, int masterwid,
 			  (type == XTALK_PIC_BUS1 ? PIC_BUS1_OFFSET : 0);
 	bd->intr_addr	= BIT_ULL(47) + 0x01800000 + PI_INT_PEND_MOD;
 	bd->cpu_intr_offset = ip27_cpu_intr_offset;
+	/* A Bedrock hub takes the target node id at XIO bit 39, a Hub at 38. */
+	bd->intr_nasid_shift = system_is_ip35 ? 39 : 38;
 	bd->nasid	= nasid;
 	bd->masterwid	= masterwid;
 	bd->is_xbridge	= type == XTALK_XBRIDGE;
