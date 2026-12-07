@@ -44,6 +44,7 @@ Contents:
    arcnet
    atm
    bonding
+   bpf_nic
    cdc_mbim
    dctcp
    devmem

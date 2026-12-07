@@ -5210,6 +5210,14 @@ F:	net/core/filter.c
 F:	net/sched/act_bpf.c
 F:	net/sched/cls_bpf.c
 
+BPF [NIC DRIVERS]
+M:	Alexei Starovoitov <ast@kernel.org>
+L:	bpf@vger.kernel.org
+L:	netdev@vger.kernel.org
+S:	Maintained
+F:	Documentation/networking/bpf_nic.rst
+F:	drivers/net/bpf_nic/
+
 BPF [RINGBUF]
 M:	Andrii Nakryiko <andrii@kernel.org>
 L:	bpf@vger.kernel.org
