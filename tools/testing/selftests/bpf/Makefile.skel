@@ -21,7 +21,7 @@ BPF_SRCS := $(notdir $(wildcard progs/*.c))
 BPF_OBJS := $(patsubst %.c,$(RDIR)/%.bpf.o,$(BPF_SRCS))
 
 SKEL_BLACKLIST := btf__% test_pinning_invalid.c test_sk_assign.c	\
-		  arena_data_ptrs_fail.c
+		  arena_data_ptrs_fail.c bpf_nic_%
 
 LINKED_SKELS := test_static_linked.skel.h linked_funcs.skel.h		\
 		linked_vars.skel.h linked_maps.skel.h linked_arena.skel.h \
@@ -86,6 +86,13 @@ progs/btf_dump_test_case_namespacing.c-bpf_gcc-CFLAGS := -Wno-error
 progs/btf_dump_test_case_packing.c-bpf_gcc-CFLAGS := -Wno-error
 progs/btf_dump_test_case_padding.c-bpf_gcc-CFLAGS := -Wno-error
 progs/btf_dump_test_case_syntax.c-bpf_gcc-CFLAGS := -Wno-error
+
+# These include the NIC drivers, which include headers of the drivers in C
+NIC_DIR := $(TOOLSDIR)/../drivers/net/bpf_nic
+NIC_OBJS := $(filter $(RDIR)/bpf_nic_%,$(BPF_OBJS))
+$(NIC_OBJS): $(wildcard $(NIC_DIR)/ops.h $(NIC_DIR)/progs/*.[ch])
+$(NIC_OBJS): BPF_CFLAGS += -fno-builtin -fno-jump-tables -Wno-gnu	\
+			   -iquote $(NIC_DIR)/.. -iquote $(TOOLSDIR)/../include
 
 cmd_bpf_compile = $(BPF_CC) $(BPF_CFLAGS) $(BPF_SYS_INCLUDES) $(BPF_DEFINES) \
 	$($<-CFLAGS) $($<-$(FLAVOR)-CFLAGS) $(BPF_CC_FLAGS) -c $< -o $@ $(call skip_on_fail,BPF)

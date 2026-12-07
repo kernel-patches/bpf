@@ -5217,6 +5217,7 @@ L:	netdev@vger.kernel.org
 S:	Maintained
 F:	Documentation/networking/bpf_nic.rst
 F:	drivers/net/bpf_nic/
+F:	tools/testing/selftests/bpf/*/bpf_nic*
 
 BPF [RINGBUF]
 M:	Andrii Nakryiko <andrii@kernel.org>
