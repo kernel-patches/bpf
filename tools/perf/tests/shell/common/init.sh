@@ -49,12 +49,13 @@ print_overall_results()
 	TASK_COMMENT="$*"
 	test -n "$TASK_COMMENT" && TASK_COMMENT=":: $TASK_COMMENT"
 
-	if [ $RETVAL -eq 0 ]; then
+	if [ "$RETVAL" -eq 0 ]; then
 		_echo "$MALLPASS## [ PASS ] ##$MEND $TEST_NAME :: $THIS_TEST_NAME SUMMARY"
+		return 0
 	else
 		_echo "$MALLFAIL## [ FAIL ] ##$MEND $TEST_NAME :: $THIS_TEST_NAME SUMMARY :: $RETVAL failures found $TASK_COMMENT"
+		return 1
 	fi
-	return $RETVAL
 }
 
 print_testcase_skipped()
