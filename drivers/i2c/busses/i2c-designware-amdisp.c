@@ -9,12 +9,13 @@
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
+#include <linux/units.h>
+
 #include <linux/soc/amd/isp4_misc.h>
 
 #include "i2c-designware-core.h"
 
 #define DRV_NAME		"amd_isp_i2c_designware"
-#define AMD_ISP_I2C_INPUT_CLK	100 /* Mhz */
 
 static void amd_isp_dw_i2c_plat_pm_cleanup(struct dw_i2c_dev *i2c_dev)
 {
@@ -23,7 +24,7 @@ static void amd_isp_dw_i2c_plat_pm_cleanup(struct dw_i2c_dev *i2c_dev)
 
 static inline u32 amd_isp_dw_i2c_get_clk_rate(struct dw_i2c_dev *i2c_dev)
 {
-	return AMD_ISP_I2C_INPUT_CLK * 1000;
+	return 100 * KHZ_PER_MHZ;
 }
 
 static int amd_isp_dw_i2c_plat_probe(struct platform_device *pdev)

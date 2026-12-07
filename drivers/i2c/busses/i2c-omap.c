@@ -31,6 +31,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/property.h>
+#include <linux/units.h>
 
 /* I2C controller revisions */
 #define OMAP_I2C_OMAP1_REV_2		0x20
@@ -1371,7 +1372,7 @@ omap_i2c_probe(struct platform_device *pdev)
 
 		of_property_read_u32(node, "clock-frequency", &freq);
 		/* convert DT freq value in Hz into kHz for speed */
-		omap->speed = freq / 1000;
+		omap->speed = freq / HZ_PER_KHZ;
 	} else if (pdata != NULL) {
 		omap->speed = pdata->clkrate;
 		omap->flags = pdata->flags;
