@@ -53,10 +53,15 @@ struct bpf_nic_queue {
 struct bpf_nic {
 	struct net_device *dev;
 	struct pci_dev *pdev;
+	void __iomem *regs;
 
 	/* Under the device lock. @ops changes while the driver is halted */
 	const struct bpf_nic_ops *ops;
+	const struct bpf_link *link;
 	bool probed;
+	bool suspended;			/* a reset does not start the driver */
+	unsigned long restarted;	/* jiffies of the last restart */
+	unsigned long pause;		/* shortest time to the next one */
 
 	/* The device needs a reset. Any context can set this */
 	bool failed;
@@ -76,6 +81,13 @@ struct bpf_nic {
 	u32 nr_queues;
 	struct bpf_nic_queue queues[];
 };
+
+/* pci.c */
+extern struct pci_driver bpf_nic_pci_driver;
+int bpf_nic_attach(struct pci_dev *pdev, const struct bpf_nic_ops *ops,
+		   const struct bpf_link *link);
+int bpf_nic_replace(struct bpf_nic *nic, const struct bpf_nic_ops *ops);
+void bpf_nic_detach(struct bpf_nic *nic);
 
 /* dma.c */
 int bpf_nic_check_isolation(struct pci_dev *pdev);
