@@ -2104,12 +2104,16 @@ nvmet_fc_alloc_tgt_pgs(struct nvmet_fc_fcp_iod *fod)
 	if (!sg)
 		goto out;
 
+	/* note: write from initiator perspective */
+	if (!fc_dma_map_sg(fod->tgtport->dev, sg, nent,
+			   fod->io_dir == NVMET_FCP_WRITE ?
+				DMA_FROM_DEVICE : DMA_TO_DEVICE)) {
+		sgl_free(sg);
+		goto out;
+	}
+
 	fod->data_sg = sg;
 	fod->data_sg_cnt = nent;
-	fod->data_sg_cnt = fc_dma_map_sg(fod->tgtport->dev, sg, nent,
-				((fod->io_dir == NVMET_FCP_WRITE) ?
-					DMA_FROM_DEVICE : DMA_TO_DEVICE));
-				/* note: write from initiator perspective */
 	fod->next_sg = fod->data_sg;
 
 	return 0;
