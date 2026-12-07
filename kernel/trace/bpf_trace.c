@@ -2881,10 +2881,14 @@ static void kprobe_multi_split(struct bpf_kprobe_multi_link *link)
 /*
  * Register kprobes for link's addresses that are not ftrace
  * locations, returns the number of registered kprobes or error.
+ *
+ * It's all or none, unless there's BPF_F_KPROBE_MULTI_SKIP flag, which
+ * skips addresses that kprobes refuse and removes them from the link.
  */
 static int kprobe_multi_register_kprobes(struct bpf_kprobe_multi_link *link)
 {
-	u32 i, idx, kp_cnt = link->cnt - link->fp_cnt;
+	bool skip = link->link.flags & BPF_F_KPROBE_MULTI_SKIP;
+	u32 i, idx, kp_cnt = link->cnt - link->fp_cnt, kps_cnt = 0;
 	struct bpf_kprobe_multi_kprobe *mkp;
 	int err;
 
@@ -2903,10 +2907,11 @@ static int kprobe_multi_register_kprobes(struct bpf_kprobe_multi_link *link)
 	for (i = 0; i < kp_cnt; i++) {
 		idx = link->fp_cnt + i;
 		/*
-		 * The kprobe keeps its own address and cookie, so two entries
-		 * with the same address can have different cookies.
+		 * The previous address might have been skipped. The kprobe
+		 * keeps its own address and cookie, so two entries with the
+		 * same address can have different cookies.
 		 */
-		mkp = &link->kprobes[i];
+		mkp = &link->kprobes[kps_cnt];
 		mkp->link = link;
 		mkp->addr = link->addrs[idx];
 		mkp->cookie = link->cookies ? link->cookies[idx] : 0;
@@ -2918,14 +2923,41 @@ static int kprobe_multi_register_kprobes(struct bpf_kprobe_multi_link *link)
 		 * trace, same as for kprobe events.
 		 */
 		if (kprobe_within_notrace_func(mkp->addr))
-			return -EINVAL;
+			err = -EINVAL;
+		else
+			err = register_kprobe(&mkp->kp);
 
-		link->kps[i] = &mkp->kp;
+		if (err) {
+			/*
+			 * Skip only addresses that kprobes refuse, not the
+			 * failure to allocate the kprobe resources.
+			 *
+			 * The module of the skipped address stays referenced
+			 * by the link (get_modules_for_addrs).
+			 */
+			if (skip && err != -ENOMEM) {
+				/* The kprobe is reused for the next address. */
+				memset(mkp, 0, sizeof(*mkp));
+				continue;
+			}
+			unregister_kprobes(link->kps, kps_cnt);
+			return err;
+		}
+
+		/*
+		 * No kprobe is enabled yet, so it's safe to change link's
+		 * addresses. They change only when some of the previous
+		 * addresses got skipped.
+		 */
+		idx = link->fp_cnt + kps_cnt;
+		link->addrs[idx] = mkp->addr;
+		if (link->cookies)
+			link->cookies[idx] = mkp->cookie;
+		link->kps[kps_cnt++] = &mkp->kp;
 	}
 
-	/* All or none. */
-	err = register_kprobes(link->kps, kp_cnt);
-	return err ?: kp_cnt;
+	link->cnt = link->fp_cnt + kps_cnt;
+	return kps_cnt;
 }
 
 static int kprobe_multi_register(struct bpf_kprobe_multi_link *link)
@@ -2939,6 +2971,9 @@ static int kprobe_multi_register(struct bpf_kprobe_multi_link *link)
 			return err;
 		kps_cnt = err;
 	}
+
+	if (!kps_cnt && !link->fp_cnt)
+		return -ENOENT;
 
 	if (link->fp_cnt) {
 		err = register_fprobe_ips(&link->fp, link->addrs, link->fp_cnt);
@@ -2993,7 +3028,7 @@ int bpf_kprobe_multi_link_attach(const union bpf_attr *attr, struct bpf_prog *pr
 	}
 
 	flags = attr->link_create.kprobe_multi.flags;
-	if (flags & ~BPF_F_KPROBE_MULTI_RETURN) {
+	if (flags & ~(BPF_F_KPROBE_MULTI_RETURN | BPF_F_KPROBE_MULTI_SKIP)) {
 		bpf_log(log, "Invalid kprobe_multi.flags.\n");
 		return -EINVAL;
 	}
