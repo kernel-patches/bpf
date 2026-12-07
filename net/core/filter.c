@@ -4029,6 +4029,14 @@ BPF_CALL_4(bpf_skb_adjust_room, struct sk_buff *, skb, s32, len_diff,
 	if (!ret && !(flags & BPF_F_ADJ_ROOM_NO_CSUM_RESET))
 		__skb_reset_checksum_unnecessary(skb);
 
+	if (!ret && skb_is_gso(skb) && skb->ip_summed == CHECKSUM_PARTIAL &&
+	    !skb->encapsulation) {
+		int thoff = skb_checksum_start_offset(skb);
+
+		/* While the header is removed, csum_start is in front of off. */
+		skb_set_transport_header(skb, max_t(int, thoff, off));
+	}
+
 	bpf_compute_data_pointers(skb);
 	return ret;
 }
