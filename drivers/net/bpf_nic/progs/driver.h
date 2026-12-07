@@ -29,6 +29,7 @@ typedef __s32 s32;
 #define __arena		__attribute__((address_space(1), btf_type_tag("arena")))
 #define __cacheline	__attribute__((aligned(64)))
 
+#define ARRAY_SIZE(a)		(sizeof(a) / sizeof((a)[0]))
 #define BIT(n)			(1UL << (n))
 #define DIV_ROUND_UP(x, d)	(((x) + (d) - 1) / (d))
 #define ALIGN(x, a)		(DIV_ROUND_UP(x, a) * (a))
