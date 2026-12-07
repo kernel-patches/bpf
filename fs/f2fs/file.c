@@ -86,7 +86,12 @@ static int f2fs_zero_post_eof_page(struct inode *inode,
 	if (lock)
 		filemap_invalidate_unlock(inode->i_mapping);
 
-	if (!writeback)
+	/*
+	 * Don't zero post-EOF data of atomic file via the original inode, its
+	 * last block may hold uncommitted data, and atomic data will be
+	 * committed from cow_inode.
+	 */
+	if (!writeback || f2fs_is_atomic_file(inode))
 		return 0;
 
 	return do_zero_post_eof_page(inode, new_size);
