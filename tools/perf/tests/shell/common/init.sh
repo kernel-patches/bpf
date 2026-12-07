@@ -121,6 +121,14 @@ detect_amd()
 }
 
 # base probe utility
+require_root()
+{
+	if [ "$(id -u)" -ne 0 ]; then
+		print_overall_skipped
+		exit 2
+	fi
+}
+
 check_kprobes_available()
 {
 	test -e /sys/kernel/debug/tracing/kprobe_events
