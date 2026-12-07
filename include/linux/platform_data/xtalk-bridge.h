@@ -13,6 +13,8 @@ struct xtalk_bridge_platform_data {
 	struct resource io;
 	unsigned long bridge_addr;
 	unsigned long intr_addr;
+	/* added to intr_addr to interrupt a given CPU */
+	unsigned long (*cpu_intr_offset)(int cpu);
 	unsigned long mem_offset;
 	unsigned long io_offset;
 	nasid_t	nasid;

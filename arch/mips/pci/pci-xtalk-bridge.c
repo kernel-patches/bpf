@@ -332,9 +332,19 @@ static int bridge_set_affinity(struct irq_data *d, const struct cpumask *mask,
 	int pin = d->hwirq;
 	int ret, cpu;
 
-	ret = irq_chip_set_affinity_parent(d, mask, force);
+	/*
+	 * b_int_addr[] holds XIO address bits 47:38 only, the rest comes from
+	 * the b_wid_int registers shared by all pins, so a pin can only reach
+	 * the CPUs at no offset from intr_addr.
+	 */
+	for_each_cpu_and(cpu, mask, cpu_online_mask)
+		if (!data->bc->cpu_intr_offset(cpu))
+			break;
+	if (cpu >= nr_cpu_ids)
+		return -EINVAL;
+
+	ret = irq_chip_set_affinity_parent(d, cpumask_of(cpu), force);
 	if (ret >= 0) {
-		cpu = cpumask_first_and(mask, cpu_online_mask);
 		data->nasid = cpu_to_node(cpu);
 		bridge_write(data->bc, b_int_addr[pin].addr,
 			     (((data->bc->intr_addr >> 30) & 0x30000) |
@@ -935,6 +945,7 @@ static int bridge_probe(struct platform_device *pdev)
 	bc->baddr = (u64)bd->masterwid << 60 | PCI64_ATTR_BAR;
 	bc->base = (struct bridge_regs *)bd->bridge_addr;
 	bc->intr_addr = bd->intr_addr;
+	bc->cpu_intr_offset = bd->cpu_intr_offset;
 
 	/*
 	 * Clear all pending interrupts.

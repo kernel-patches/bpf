@@ -805,6 +805,7 @@ struct bridge_controller {
 	struct bridge_regs	*base;
 	unsigned long		baddr;
 	unsigned long		intr_addr;
+	unsigned long		(*cpu_intr_offset)(int cpu);
 	struct irq_domain	*domain;
 	unsigned int		pci_int[8][2];
 	unsigned int		int_mapping[8][2];

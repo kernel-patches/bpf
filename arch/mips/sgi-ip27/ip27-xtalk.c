@@ -23,6 +23,12 @@
 #define XXBOW_WIDGET_PART_NUM	0xd000	/* Xbow in Xbridge */
 #define BASE_XBOW_PORT		8     /* Lowest external port */
 
+/* A CPU takes interrupts through INT_PEND_MOD in its own PI block. */
+static unsigned long ip27_cpu_intr_offset(int cpu)
+{
+	return cputosubnode(cpu) ? HUBPI_OFFSET : 0;
+}
+
 static void bridge_platform_create(nasid_t nasid, int widget, int masterwid)
 {
 	struct xtalk_bridge_platform_data *bd;
@@ -83,6 +89,7 @@ static void bridge_platform_create(nasid_t nasid, int widget, int masterwid)
 
 	bd->bridge_addr = RAW_NODE_SWIN_BASE(nasid, widget);
 	bd->intr_addr	= BIT_ULL(47) + 0x01800000 + PI_INT_PEND_MOD;
+	bd->cpu_intr_offset = ip27_cpu_intr_offset;
 	bd->nasid	= nasid;
 	bd->masterwid	= masterwid;
 
