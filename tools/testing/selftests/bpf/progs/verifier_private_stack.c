@@ -543,7 +543,7 @@ __msg("subprog 3 (subprog2) static {{.*}} stack 0")
 __arch_x86_64
 __jited("	subq	$0x100, %rsp")
 __arch_arm64
-__jited("	sub	sp, sp, #0x100")
+__jited("	stp	x29, x30, [sp, #-0x110]!")
 __arch_riscv64
 __jited("	addi	sp, sp, -0x120")
 __jited("...")

@@ -634,6 +634,12 @@ u32 aarch64_insn_gen_load_store_pair(enum aarch64_insn_register reg1,
 	case AARCH64_INSN_LDST_STORE_PAIR_POST_INDEX:
 		insn = aarch64_insn_get_stp_post_value();
 		break;
+	case AARCH64_INSN_LDST_LOAD_PAIR_OFFSET:
+		insn = aarch64_insn_get_ldp_value();
+		break;
+	case AARCH64_INSN_LDST_STORE_PAIR_OFFSET:
+		insn = aarch64_insn_get_stp_value();
+		break;
 	default:
 		pr_err("%s: unknown load/store encoding %d\n", __func__, type);
 		return AARCH64_BREAK_FAULT;
@@ -666,9 +672,9 @@ u32 aarch64_insn_gen_load_store_pair(enum aarch64_insn_register reg1,
 	 * CONSTRAINED UNPREDICTABLE: LDP with Rt == Rt2, and a base written
 	 * back that is Rt or Rt2
 	 */
-	if ((reg1 == reg2 && (type == AARCH64_INSN_LDST_LOAD_PAIR_PRE_INDEX ||
-			      type == AARCH64_INSN_LDST_LOAD_PAIR_POST_INDEX)) ||
-	    (base != AARCH64_INSN_REG_SP && (reg1 == base || reg2 == base))) {
+	if ((reg1 == reg2 && aarch64_insn_is_load_pair(insn)) ||
+	    (base != AARCH64_INSN_REG_SP && (reg1 == base || reg2 == base) &&
+	     !aarch64_insn_is_ldp(insn) && !aarch64_insn_is_stp(insn))) {
 		pr_err("%s: overlapping registers %d, %d, %d\n", __func__,
 		       reg1, reg2, base);
 		return AARCH64_BREAK_FAULT;
