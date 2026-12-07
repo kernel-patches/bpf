@@ -1181,7 +1181,7 @@ static int reap_child_test(struct child_test *child)
 }
 
 static void finish_test(struct child_test **child_tests, int running_test, int child_test_num,
-		int width)
+		int width, int *last_suite_printed)
 {
 	struct child_test *child_test = child_tests[running_test];
 	struct test_suite *t;
@@ -1206,9 +1206,10 @@ static void finish_test(struct child_test **child_tests, int running_test, int c
 	 * For test suites with subtests, display the suite name ahead of the
 	 * sub test names.
 	 */
-	if (test_suite__num_test_cases(t) > 1 && curr_test_case == 0)
+	if (test_suite__num_test_cases(t) > 1 && *last_suite_printed != curr_suite)
 		pr_info("%3d: %-*.*s:\n", curr_suite + 1, width, width,
 			test_description(t, -1));
+	*last_suite_printed = curr_suite;
 
 	/*
 	 * Busy loop reading from the child's stdout/stderr that are set to be
@@ -1420,7 +1421,8 @@ static void handle_child_pipe_activity(struct child_test *child, short revents)
 	}
 }
 
-static int finish_tests_parallel(struct child_test **child_tests, size_t num_tests, int width)
+static int finish_tests_parallel(struct child_test **child_tests, size_t num_tests, int width,
+				 int *last_suite_printed)
 {
 	size_t next_to_print = 0;
 	struct pollfd *pfds;
@@ -1428,7 +1430,6 @@ static int finish_tests_parallel(struct child_test **child_tests, size_t num_tes
 	size_t num_pfds = 0;
 	int last_running = -1;
 	size_t i;
-	int last_suite_printed = -1;
 	sigset_t set, oldset;
 
 	width = get_max_desc_width(width);
@@ -1506,13 +1507,13 @@ static int finish_tests_parallel(struct child_test **child_tests, size_t num_tes
 
 			if (next_child) {
 				if (test_suite__num_test_cases(next_child->test) > 1 &&
-				    last_suite_printed != next_child->suite_num) {
+				    *last_suite_printed != next_child->suite_num) {
 					pr_info("%3d: %-*.*s:\n",
 						next_child->suite_num + 1,
 						width, width,
 						test_description(
 							next_child->test, -1));
-					last_suite_printed = next_child->suite_num;
+					*last_suite_printed = next_child->suite_num;
 				}
 				print_test_result(next_child->test, next_child->suite_num,
 						  next_child->test_case_num, TEST_RUNNING, width,
@@ -1572,12 +1573,12 @@ static int finish_tests_parallel(struct child_test **child_tests, size_t num_tes
 			}
 
 			if (test_suite__num_test_cases(child->test) > 1 &&
-			    last_suite_printed != child->suite_num) {
+			    *last_suite_printed != child->suite_num) {
 				pr_info("%3d: %-*.*s:\n", child->suite_num + 1,
 					width, width,
 					test_description(child->test, -1));
-				last_suite_printed = child->suite_num;
 			}
+			*last_suite_printed = child->suite_num;
 
 			if (verbose > 1) {
 				if (test_suite__num_test_cases(child->test) > 1) {
@@ -1620,7 +1621,7 @@ static int finish_tests_parallel(struct child_test **child_tests, size_t num_tes
 }
 
 static int start_test(struct test_suite *test, int curr_suite, int curr_test_case,
-		struct child_test **child, int width, int pass)
+		struct child_test **child, int width, int pass, int *last_suite_printed)
 {
 	int err;
 
@@ -1630,6 +1631,15 @@ static int start_test(struct test_suite *test, int curr_suite, int curr_test_cas
 			struct timespec start_time, end_time;
 			double elapsed;
 
+			if (test_suite__num_test_cases(test) > 1 &&
+			    *last_suite_printed != curr_suite) {
+				int hdr_width = get_max_desc_width(width);
+
+				pr_info("%3d: %-*.*s:\n", curr_suite + 1,
+					hdr_width, hdr_width,
+					test_description(test, -1));
+			}
+			*last_suite_printed = curr_suite;
 			clock_gettime(CLOCK_MONOTONIC, &start_time);
 			pr_debug("--- start ---\n");
 			err = test_function(test, curr_test_case)(test, curr_test_case);
@@ -1683,7 +1693,8 @@ static int start_test(struct test_suite *test, int curr_suite, int curr_test_cas
 	 */
 	setpgid((*child)->process.pid, (*child)->process.pid);
 	if (sequential || pass == 2) {
-		finish_test(child, /*running_test=*/0, /*child_test_num=*/1, width);
+		finish_test(child, /*running_test=*/0, /*child_test_num=*/1,
+			    width, last_suite_printed);
 		return 0;
 	}
 	return 0;
@@ -1816,6 +1827,7 @@ static int __cmd_test(struct test_suite **suites, int argc, const char *argv[],
 	static int width = 0;
 	struct timespec suite_start_time;
 	time_t suite_start_realtime;
+	int last_suite_printed;
 	int err = 0;
 
 	clock_gettime(CLOCK_MONOTONIC, &suite_start_time);
@@ -1869,6 +1881,8 @@ static int __cmd_test(struct test_suite **suites, int argc, const char *argv[],
 	 * runs the exclusive tests sequentially. In other modes all tests are
 	 * run in pass 1.
 	 */
+	last_suite_printed = -1;
+
 	for (int pass = 1; pass <= 2; pass++) {
 		int child_test_num = 0;
 		int curr_suite = 0;
@@ -1914,6 +1928,7 @@ static int __cmd_test(struct test_suite **suites, int argc, const char *argv[],
 						append_junit_testcase(desc, desc, TEST_SKIP,
 								      "user override", NULL, 0.0);
 					}
+					last_suite_printed = -1;
 				}
 				continue;
 			}
@@ -1926,7 +1941,7 @@ static int __cmd_test(struct test_suite **suites, int argc, const char *argv[],
 						continue;
 					err = start_test(*t, curr_suite, curr_test_case,
 							 &child_tests[child_test_num++],
-							 width, pass);
+							 width, pass, &last_suite_printed);
 					if (err)
 						goto err_out;
 				}
@@ -1934,7 +1949,8 @@ static int __cmd_test(struct test_suite **suites, int argc, const char *argv[],
 		}
 		if (!sequential) {
 			/* Parallel mode starts tests but doesn't finish them. Do that now. */
-			err = finish_tests_parallel(child_tests, num_tests, width);
+			err = finish_tests_parallel(child_tests, num_tests, width,
+						    &last_suite_printed);
 			if (err)
 				goto err_out;
 		}
@@ -1943,9 +1959,11 @@ err_out:
 	signal(SIGINT, SIG_DFL);
 	signal(SIGTERM, SIG_DFL);
 	if (err) {
+		int err_last_suite = -1;
+
 		pr_err("Internal test harness failure. Completing any started tests:\n:");
 		for (size_t x = 0; x < num_tests; x++)
-			finish_test(child_tests, x, num_tests, width);
+			finish_test(child_tests, x, num_tests, width, &err_last_suite);
 	}
 	print_tests_summary(&suite_start_time, suite_start_realtime);
 	free(global_pfds);
@@ -2265,18 +2283,25 @@ static struct test_suite **build_suites(void)
 	if (!result)
 		return NULL;
 
-	for (int pass = 1; pass <= 2; pass++) {
+	/*
+	 * Order suites as: purely parallel, mixed (both parallel and
+	 * exclusive subtests), and purely exclusive. This keeps suite
+	 * numbering aligned with pass 1 (parallel) and pass 2 (exclusive).
+	 */
+	for (int pass = 1; pass <= 3; pass++) {
 		for_each_suite(t) {
-			bool exclusive = false;
+			bool has_parallel = false, has_exclusive = false;
 			int curr_test_case;
 
 			test_suite__for_each_test_case(t, curr_test_case) {
-				if (test_exclusive(t, curr_test_case)) {
-					exclusive = true;
-					break;
-				}
+				if (test_exclusive(t, curr_test_case))
+					has_exclusive = true;
+				else
+					has_parallel = true;
 			}
-			if ((!exclusive && pass == 1) || (exclusive && pass == 2))
+			if ((pass == 1 && !has_exclusive) ||
+			    (pass == 2 && has_parallel && has_exclusive) ||
+			    (pass == 3 && !has_parallel && has_exclusive))
 				result[n++] = t;
 		}
 	}
