@@ -2885,18 +2885,26 @@ static void kprobe_multi_split(struct bpf_kprobe_multi_link *link)
  * It's all or none, unless there's BPF_F_KPROBE_MULTI_SKIP flag, which
  * skips addresses that kprobes refuse and removes them from the link.
  */
-static int kprobe_multi_register_kprobes(struct bpf_kprobe_multi_link *link)
+static int kprobe_multi_register_kprobes(struct bpf_kprobe_multi_link *link,
+					 struct bpf_verifier_log *log)
 {
 	bool skip = link->link.flags & BPF_F_KPROBE_MULTI_SKIP;
 	u32 i, idx, kp_cnt = link->cnt - link->fp_cnt, kps_cnt = 0;
 	struct bpf_kprobe_multi_kprobe *mkp;
+	bool is_notrace;
 	int err;
 
-	if (!IS_ENABLED(CONFIG_HAVE_KPROBE_MULTI_INLINE))
+	if (!IS_ENABLED(CONFIG_HAVE_KPROBE_MULTI_INLINE)) {
+		bpf_log(log, "%pS is not function entry, that's not supported on this architecture.\n",
+			(void *)link->addrs[link->fp_cnt]);
 		return -ENOENT;
+	}
 
-	if (link->fp.exit_handler || link->link.prog->kprobe_override)
+	if (link->fp.exit_handler || link->link.prog->kprobe_override) {
+		bpf_log(log, "%pS is not function entry, it can't be attached with return, session or override program.\n",
+			(void *)link->addrs[link->fp_cnt]);
 		return -ENOENT;
+	}
 
 	/* bpf_kprobe_multi_link_dealloc() frees both. */
 	link->kprobes = kvcalloc(kp_cnt, sizeof(*link->kprobes), GFP_KERNEL);
@@ -2922,10 +2930,8 @@ static int kprobe_multi_register_kprobes(struct bpf_kprobe_multi_link *link)
 		 * The program can't run in function that ftrace can't
 		 * trace, same as for kprobe events.
 		 */
-		if (kprobe_within_notrace_func(mkp->addr))
-			err = -EINVAL;
-		else
-			err = register_kprobe(&mkp->kp);
+		is_notrace = kprobe_within_notrace_func(mkp->addr);
+		err = is_notrace ? -EINVAL : register_kprobe(&mkp->kp);
 
 		if (err) {
 			/*
@@ -2940,6 +2946,12 @@ static int kprobe_multi_register_kprobes(struct bpf_kprobe_multi_link *link)
 				memset(mkp, 0, sizeof(*mkp));
 				continue;
 			}
+			if (is_notrace)
+				bpf_log(log, "Failed to attach kprobe to %pS: it is in notrace function.\n",
+					(void *)mkp->addr);
+			else
+				bpf_log(log, "Failed to attach kprobe to %pS: %d.\n",
+					(void *)mkp->addr, err);
 			unregister_kprobes(link->kps, kps_cnt);
 			return err;
 		}
@@ -2960,20 +2972,23 @@ static int kprobe_multi_register_kprobes(struct bpf_kprobe_multi_link *link)
 	return kps_cnt;
 }
 
-static int kprobe_multi_register(struct bpf_kprobe_multi_link *link)
+static int kprobe_multi_register(struct bpf_kprobe_multi_link *link,
+				 struct bpf_verifier_log *log)
 {
 	u32 kps_cnt = 0;
 	int err;
 
 	if (link->cnt > link->fp_cnt) {
-		err = kprobe_multi_register_kprobes(link);
+		err = kprobe_multi_register_kprobes(link, log);
 		if (err < 0)
 			return err;
 		kps_cnt = err;
 	}
 
-	if (!kps_cnt && !link->fp_cnt)
+	if (!kps_cnt && !link->fp_cnt) {
+		bpf_log(log, "All addresses were skipped, nothing to attach.\n");
 		return -ENOENT;
+	}
 
 	if (link->fp_cnt) {
 		err = register_fprobe_ips(&link->fp, link->addrs, link->fp_cnt);
@@ -3154,7 +3169,7 @@ int bpf_kprobe_multi_link_attach(const union bpf_attr *attr, struct bpf_prog *pr
 	}
 	link->mods_cnt = err;
 
-	err = kprobe_multi_register(link);
+	err = kprobe_multi_register(link, log);
 	if (err) {
 		kprobe_multi_put_modules(link->mods, link->mods_cnt);
 		bpf_link_cleanup(&link_primer);
