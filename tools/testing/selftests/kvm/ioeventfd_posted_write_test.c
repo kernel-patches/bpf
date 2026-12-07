@@ -25,7 +25,7 @@ static void assert_ucall(struct kvm_vcpu *vcpu, uint64_t expected_cmd,
 {
 	struct ucall uc;
 
-	TEST_ASSERT_KVM_EXIT_REASON(vcpu, KVM_EXIT_IO);
+	TEST_ASSERT_KVM_EXIT_REASON(vcpu, UCALL_EXIT_REASON);
 
 	switch (get_ucall(vcpu, &uc)) {
 	case UCALL_ABORT:
