@@ -63,6 +63,18 @@ int BPF_PROG(task_kfunc_perf_event)
 	return 0;
 }
 
+SEC("kprobe")
+__success
+int BPF_PROG(task_kfunc_kprobe)
+{
+	struct task_struct *leader;
+
+	leader = bpf_task_from_pid_rcu(bpf_get_current_task_btf()->tgid);
+	if (leader)
+		bpf_task_pt_regs(leader);
+	return 0;
+}
+
 /*****************
  * cgroup kfuncs *
  *****************/

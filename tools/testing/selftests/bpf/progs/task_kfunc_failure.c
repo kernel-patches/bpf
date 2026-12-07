@@ -317,6 +317,55 @@ int BPF_PROG(task_kfunc_from_lsm_task_free, struct task_struct *task)
 }
 
 SEC("tp_btf/task_newtask")
+__failure __msg("R1 type=untrusted_ptr_ expected=ptr_, trusted_ptr_, rcu_ptr_")
+int BPF_PROG(task_untrusted_real_parent, struct task_struct *task, u64 clone_flags)
+{
+	/* Once a task has been released, its parent can be freed. */
+	bpf_task_pt_regs(task->real_parent);
+	return 0;
+}
+
+SEC("tp_btf/task_newtask")
+__failure __msg("R1 type=untrusted_ptr_ expected=ptr_, trusted_ptr_, rcu_ptr_")
+int BPF_PROG(task_untrusted_parent, struct task_struct *task, u64 clone_flags)
+{
+	bpf_task_pt_regs(task->parent);
+	return 0;
+}
+
+SEC("tp_btf/task_newtask")
+__failure __msg("R1 type=untrusted_ptr_ expected=ptr_, trusted_ptr_, rcu_ptr_")
+int BPF_PROG(task_untrusted_group_leader, struct task_struct *task, u64 clone_flags)
+{
+	bpf_task_pt_regs(task->group_leader);
+	return 0;
+}
+
+SEC("fentry/__set_task_comm")
+__failure __msg("R1 type=untrusted_ptr_ expected=ptr_, trusted_ptr_, rcu_ptr_")
+int BPF_PROG(task_untrusted_group_leader_legacy, struct task_struct *task, const char *buf,
+	     bool exec)
+{
+	/* The task is a legacy ptr_to_btf_id, but its leader isn't. */
+	bpf_task_pt_regs(task->group_leader);
+	return 0;
+}
+
+SEC("tp_btf/task_newtask")
+__failure __msg("R1 must be a rcu pointer")
+int BPF_PROG(task_kfunc_acquire_group_leader, struct task_struct *task, u64 clone_flags)
+{
+	struct task_struct *acquired;
+
+	/* Can't invoke bpf_task_acquire() on group_leader, which is untrusted. */
+	acquired = bpf_task_acquire(task->group_leader);
+	if (acquired)
+		bpf_task_release(acquired);
+
+	return 0;
+}
+
+SEC("tp_btf/task_newtask")
 __failure __msg("access beyond the end of member comm")
 int BPF_PROG(task_access_comm1, struct task_struct *task, u64 clone_flags)
 {

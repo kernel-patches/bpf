@@ -176,6 +176,7 @@ static const char * const success_tests[] = {
 	"test_task_from_pid_current",
 	"test_task_from_pid_invalid",
 	"test_task_from_pid_rcu",
+	"test_task_from_pid_rcu_ancestors",
 	"task_kfunc_acquire_after_spin_unlock_non_sleepable",
 	"task_kfunc_acquire_after_spin_unlock_explicit_rcu",
 	"task_kfunc_acquire_after_spin_unlock_preempt_disabled",

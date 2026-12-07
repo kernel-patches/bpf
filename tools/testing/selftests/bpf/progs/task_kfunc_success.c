@@ -374,6 +374,28 @@ int BPF_PROG(test_task_from_pid_rcu, struct task_struct *task, u64 clone_flags)
 	return 0;
 }
 
+SEC("tp_btf/task_newtask")
+int BPF_PROG(test_task_from_pid_rcu_ancestors, struct task_struct *task, u64 clone_flags)
+{
+	struct task_struct *ancestor, *t = task;
+
+	if (!is_test_kfunc_task())
+		return 0;
+
+	err = 1;
+	bpf_repeat(100) {
+		if (!t->pid)
+			break;
+		/* If this process is gone, its parent may still be there. */
+		ancestor = bpf_task_from_pid_rcu(t->tgid);
+		if (ancestor && ancestor->pid == pid)
+			err = 0;
+		t = t->real_parent;
+	}
+
+	return 0;
+}
+
 SEC("fentry/" SYS_PREFIX "sys_getpgid")
 int BPF_PROG(task_kfunc_acquire_after_spin_unlock_non_sleepable)
 {
