@@ -99,7 +99,8 @@ fi
 #     dirs will be used for that
 PERFSUITE_RUN_DIR=$(readlink -f "$PERFSUITE_RUN_DIR")
 export PERFSUITE_RUN_DIR
-export CURRENT_TEST_DIR="$PERFSUITE_RUN_DIR/$TEST_NAME"
+CURRENT_TEST_DIR="$PERFSUITE_RUN_DIR/$TEST_NAME/$(basename "$0" .sh).$$"
+export CURRENT_TEST_DIR
 export MAKE_TARGET_DIR="$CURRENT_TEST_DIR/examples"
 export LOGS_DIR="$CURRENT_TEST_DIR/logs"
 export HEADER_TAR_DIR="$CURRENT_TEST_DIR/header_tar"
