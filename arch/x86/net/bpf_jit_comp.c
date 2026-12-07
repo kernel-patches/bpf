@@ -2690,6 +2690,37 @@ static int emit_may_goto_slowpath(u8 *code, u8 *ip, u8 *next_ip)
 	return prog - code;
 }
 
+/*
+ * Can a function that is called get the address of something in the frame?
+ * The check of a recursive subprog has r10 as an operand too, see emit_stack_check().
+ */
+static bool frame_escapes(const struct bpf_prog *prog)
+{
+	const struct bpf_insn *insn = prog->insnsi;
+	int i;
+
+	for (i = 0; i < prog->len; i++, insn++)
+		if (insn->src_reg == BPF_REG_FP && BPF_CLASS(insn->code) != BPF_LDX)
+			return true;
+	return false;
+}
+
+/* Is exit all that is left to do at insn @i? A call that doesn't return can be the last insn. */
+static bool leads_to_exit(const struct bpf_prog *prog, int i)
+{
+	const struct bpf_insn *insn = &prog->insnsi[i];
+
+	if (i == prog->len)
+		return false;
+	if (bpf_is_cancel_goto(insn) && bpf_pad_is_empty(insn))
+		insn++;
+	if (insn->code == (BPF_JMP | BPF_JA))
+		insn += insn->off + 1;
+	else if (insn->code == (BPF_JMP32 | BPF_JA))
+		insn += insn->imm + 1;
+	return insn->code == (BPF_JMP | BPF_EXIT) && !insn->src_reg;
+}
+
 /* R11 as a temporary. The JIT fails if insn_preserves_r11() is true for the insn. */
 #define AUX_REG ({ r11_used = true; X86_REG_R11; })
 
@@ -2729,6 +2760,7 @@ static int do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int *
 	int after_call_len = 0, after_call_cancel_len = 0;
 	/* the number of landings in this pass, and their size in bytes so far */
 	int nr_landings = 0, tail = 0;
+	bool sibling_calls;
 	int err;
 
 	stack_depth = bpf_prog->aux->stack_depth;
@@ -2850,6 +2882,10 @@ static int do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int *
 
 	if (r11_off && !bpf_prog->aux->may_goto_in_reg)
 		emit_stx(&prog, BPF_DW, BPF_REG_FP, X86_REG_R11, r11_off);
+
+	/* Only callee-saved regs are below the frame, and the callee needs nothing from it */
+	sibling_calls = bpf_prog->aux->direct_calls_only && !tail_call_reachable && !arena_sp &&
+			!priv_frame_ptr && !outgoing_rsp && !frame_escapes(bpf_prog);
 
 	ilen = prog - temp;
 	if (rw_image)
@@ -3675,6 +3711,25 @@ populate_extable:
 			if (err)
 				return err;
 			func = (u8 *)addr;
+			/* A mispredicted unwind_exit must not find the pad of our caller */
+			if (src_reg == BPF_PSEUDO_CALL && sibling_calls &&
+			    !env->subprog_info[imm32].can_unwind && leads_to_exit(bpf_prog, i) &&
+			    !call_needs_may_goto_fill(bpf_prog, insn)) {
+				u8 *start = prog;
+
+				/*
+				 * It returns to our caller. That is BPF code, rbp is its frame
+				 * at the jump: an unwinder misses nothing but its name.
+				 */
+				if (r11_off && !bpf_prog->aux->may_goto_in_reg)
+					emit_ldx(&prog, BPF_DW, X86_REG_R11, BPF_REG_FP, r11_off);
+				pop_callee_regs(&prog, callee_regs_used);
+				EMIT1(0xC9);         /* leave */
+				if (emit_jump(&prog, func, ip + (prog - start)))
+					return -EINVAL;
+				after_call_len = after_call_cancel_len = 0;
+				break;
+			}
 			if (src_reg == BPF_PSEUDO_CALL && tail_call_reachable) {
 				u8 *tcc_load = prog;
 
