@@ -21,4 +21,17 @@
 #define BEDR_LRI_SYSTEM_SIZE(id)	(((id) >> 46) & 0x3)
 #define BEDR_LRI_SYSTEM_SIZE_NMODE	2
 
+#define BEDR_NIBASE		0x00680000
+
+/*
+ * Network interface port reset: bit 0 sends a link reset, bit 2 resets
+ * the local Bedrock.  Bit 0 of the reset enable register lets a reset
+ * arriving over the link reset this Bedrock.
+ */
+#define BEDR_NI_PORT_RESET	(BEDR_NIBASE + 0x000008)
+#define BEDR_NI_RESET_ACTION	0x01
+#define BEDR_NI_RESET_LOCAL	0x04
+#define BEDR_NI_RESET_ENABLE	(BEDR_NIBASE + 0x000010)
+#define BEDR_NI_RESET_OK	0x01
+
 #endif /* _ASM_SN_SN1_BEDROCK_H */
