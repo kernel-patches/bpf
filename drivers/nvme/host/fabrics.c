@@ -54,7 +54,14 @@ static struct nvmf_host *nvmf_host_add(const char *hostnqn, uuid_t *id)
 		bool same_hostid = uuid_equal(&host->id, id);
 
 		if (same_hostnqn && same_hostid) {
-			kref_get(&host->ref);
+			/*
+			 * Skip a host that is being freed: its last reference
+			 * was dropped and nvmf_host_destroy() is waiting for
+			 * nvmf_hosts_mutex to unlink it. Taking a new reference
+			 * would revive a doomed structure.
+			 */
+			if (!kref_get_unless_zero(&host->ref))
+				continue;
 			goto out_unlock;
 		}
 		if (same_hostnqn) {
