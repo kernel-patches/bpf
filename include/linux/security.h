@@ -550,6 +550,7 @@ int security_create_user_ns(const struct cred *cred);
 int security_namespace_init(struct ns_common *ns);
 void security_namespace_free(struct ns_common *ns);
 int security_namespace_install(const struct nsset *nsset, struct ns_common *ns);
+int security_namespace_use(struct ns_common *ns);
 int security_ipc_permission(struct kern_ipc_perm *ipcp, short flag);
 void security_ipc_getlsmprop(struct kern_ipc_perm *ipcp, struct lsm_prop *prop);
 int security_msg_msg_alloc(struct msg_msg *msg);
@@ -1455,6 +1456,11 @@ static inline int security_namespace_init(struct ns_common *ns)
 
 static inline void security_namespace_free(struct ns_common *ns)
 {
+}
+
+static inline int security_namespace_use(struct ns_common *ns)
+{
+	return 0;
 }
 
 static inline int security_namespace_install(const struct nsset *nsset,
