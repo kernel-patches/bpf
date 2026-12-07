@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: GPL-2.0
+obj-$(CONFIG_BPF_NIC) += bpf_nic.o
+bpf_nic-y := dma.o

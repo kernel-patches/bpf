@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0
+config BPF_NIC
+	bool "NIC drivers written in BPF"
+	depends on BPF_SYSCALL && BPF_JIT && DEBUG_INFO_BTF
+	depends on INET && PCI_MSI && IOMMU_DMA && !PREEMPT_RT
+	# To unwind a cancelled program, and to survive a kfunc that faults in
+	# the arena
+	depends on (X86_64 && UNWINDER_ORC) || ARM64_CONTPTE
+	help
+	  Lets a BPF program drive a PCI network card. This makes the kernel
+	  more secure: most bugs in such a driver do not crash it, and a fixed
+	  driver is loaded without a reboot. The card has to be behind an IOMMU
+	  that remaps interrupts.
+
+	  See Documentation/networking/bpf_nic.rst. If unsure, say N.

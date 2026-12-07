@@ -234,3 +234,4 @@ Reference
 =========
 
 .. kernel-doc:: drivers/net/bpf_nic/ops.h
+.. kernel-doc:: drivers/net/bpf_nic/dma.c
