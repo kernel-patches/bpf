@@ -176,24 +176,6 @@ int unregister_module_notifier(struct notifier_block *nb)
 }
 EXPORT_SYMBOL(unregister_module_notifier);
 
-/*
- * We require a truly strong try_module_get(): 0 means success.
- * Otherwise an error is returned due to ongoing or failed
- * initialization etc.
- */
-static inline int strong_try_module_get(struct module *mod)
-{
-	if (mod && mod->state == MODULE_STATE_COMING)
-		return -EBUSY;
-	/* try_module_get() accepts MODULE_STATE_UNFORMED */
-	if (mod && mod->state != MODULE_STATE_LIVE)
-		return -ENOENT;
-	if (try_module_get(mod))
-		return 0;
-	else
-		return -ENOENT;
-}
-
 /**
  * add_taint_module: add a taint flag if not already set for a specific module
  * @mod: pointer to the module that caused the problem
