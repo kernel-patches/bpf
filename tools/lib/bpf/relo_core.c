@@ -1032,6 +1032,20 @@ static int insn_bytes_to_bpf_size(__u32 sz)
 }
 
 /*
+ * ALU zero-extends imm, ALU64 sign-extends it. BTF before v6.0 has no sign of
+ * an enum, so accept both forms when bit 31 of the local value is set.
+ */
+static bool insn_imm_fits(const struct bpf_insn *insn, __u64 val)
+{
+	bool zext = val == (__u32)val;
+	bool sext = (__s64)val == (__s32)val;
+
+	if (insn->imm < 0)
+		return zext || sext;
+	return BPF_CLASS(insn->code) == BPF_ALU ? zext : sext;
+}
+
+/*
  * Patch relocatable BPF instruction.
  *
  * Patched value is determined by relocation kind and target specification.
@@ -1073,6 +1087,11 @@ int bpf_core_patch_insn(const char *prog_name, struct bpf_insn *insn,
 				insn_idx, insn->imm, (unsigned long long)orig_val,
 				(unsigned long long)new_val);
 			return -EINVAL;
+		}
+		if (!insn_imm_fits(insn, new_val)) {
+			pr_warn("prog '%s': relo #%d: insn #%d (ALU/ALU64) value out of range: 0x%llx\n",
+				prog_name, relo_idx, insn_idx, (unsigned long long)new_val);
+			return bpf_core_poison_insn(prog_name, relo_idx, insn, insn_idx);
 		}
 		orig_val = insn->imm;
 		insn->imm = new_val;
