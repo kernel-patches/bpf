@@ -2127,14 +2127,91 @@ static ssize_t managed_show(struct kobject *kobj, struct kobj_attribute *attr,
 			  !test_bit(NVME_TCP_Q_IO_CPU_USER, &queue->flags));
 }
 
+static inline int ipv4_address_show(char *buf, struct sockaddr_in *sip,
+		struct sockaddr_in *dip)
+{
+	return sysfs_emit(buf, "sip=%pI4,sport=%hu,dip=%pI4,dport=%hu\n",
+			  &sip->sin_addr.s_addr, ntohs(sip->sin_port),
+			  &dip->sin_addr.s_addr, ntohs(dip->sin_port));
+}
+
+static inline int ipv6_addr_to_string(char *buf, size_t size,
+		const struct sockaddr_in6 *addr)
+{
+	if (addr->sin6_scope_id)
+		return scnprintf(buf, size, "%pI6c%%%u",
+			&addr->sin6_addr, addr->sin6_scope_id);
+
+	return scnprintf(buf, size, "%pI6c", &addr->sin6_addr);
+}
+
+static inline int ipv6_address_show(char *buf, struct sockaddr_in6 *sip6,
+		struct sockaddr_in6 *dip6)
+{
+	char sip[64];
+	char dip[64];
+
+	ipv6_addr_to_string(sip, sizeof(sip), sip6);
+	ipv6_addr_to_string(dip, sizeof(dip), dip6);
+
+	return sysfs_emit(buf, "sip=%s,sport=%hu,dip=%s,dport=%hu\n",
+			  sip, ntohs(sip6->sin6_port),
+			  dip, ntohs(dip6->sin6_port));
+}
+
+static ssize_t address_show(struct kobject *kobj, struct kobj_attribute *attr,
+			    char *buf)
+{
+	struct nvme_tcp_queue *queue = nvme_queue_info_data(kobj);
+	struct sockaddr_storage src, dst;
+	int ret = 0;
+
+	mutex_lock(&queue->queue_lock);
+
+	if (!test_bit(NVME_TCP_Q_LIVE, &queue->flags))
+		goto out;
+
+	ret = kernel_getsockname(queue->sock, (struct sockaddr *)&src);
+	if (ret <= 0)
+		goto out;
+
+	ret = kernel_getpeername(queue->sock, (struct sockaddr *)&dst);
+	if (ret <= 0)
+		goto out;
+
+	if (src.ss_family != dst.ss_family) {
+		ret = -EAFNOSUPPORT;
+		goto out;
+	}
+
+	switch (src.ss_family) {
+	case AF_INET:
+		ret = ipv4_address_show(buf, (struct sockaddr_in *)&src,
+				(struct sockaddr_in *)&dst);
+		break;
+	case AF_INET6:
+		ret = ipv6_address_show(buf, (struct sockaddr_in6 *)&src,
+				(struct sockaddr_in6 *)&dst);
+		break;
+	default:
+		ret = -EAFNOSUPPORT;
+	}
+out:
+	mutex_unlock(&queue->queue_lock);
+	return ret;
+}
+
 static struct kobj_attribute nvme_tcp_io_cpu_attr =
 	__ATTR(io_cpu, 0644, io_cpu_show, io_cpu_store);
 static struct kobj_attribute nvme_tcp_managed_attr =
 	__ATTR_RO(managed);
+static struct kobj_attribute nvme_tcp_address_attr =
+	__ATTR_RO(address);
 
 static struct attribute *nvme_tcp_queue_attrs[] = {
 	&nvme_tcp_io_cpu_attr.attr,
 	&nvme_tcp_managed_attr.attr,
+	&nvme_tcp_address_attr.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(nvme_tcp_queue);
