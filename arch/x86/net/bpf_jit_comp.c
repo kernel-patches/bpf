@@ -530,6 +530,21 @@ static void emit_prologue_tail_call(u8 **pprog, bool is_subprog)
 	*pprog = prog;
 }
 
+/* No indirect branch comes here, and no tail call: no hash, no ENDBR */
+static void emit_short_prologue(u8 **pprog, u32 stack_depth)
+{
+	u8 *prog = *pprog;
+
+	for (int i = 0; i < cfi_get_offset(); i++)
+		EMIT1(0xCC);
+	emit_nops(&prog, X86_PATCH_SIZE);
+	EMIT1(0x55);             /* push rbp */
+	EMIT3(0x48, 0x89, 0xE5); /* mov rbp, rsp */
+	emit_sub_rsp(&prog, round_up(stack_depth, 8));
+
+	*pprog = prog;
+}
+
 /*
  * Emit x86-64 prologue code for BPF program.
  * bpf_tail_call helper will skip the first X86_TAIL_CALL_OFFSET bytes
@@ -2773,9 +2788,12 @@ static int do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int *
 
 	detect_reg_usage(insn, insn_cnt, callee_regs_used);
 
-	emit_prologue(&prog, image, stack_depth,
-		      bpf_prog_was_classic(bpf_prog), tail_call_reachable,
-		      bpf_is_subprog(bpf_prog));
+	if (bpf_prog->aux->direct_calls_only && !tail_call_reachable)
+		emit_short_prologue(&prog, stack_depth);
+	else
+		emit_prologue(&prog, image, stack_depth,
+			      bpf_prog_was_classic(bpf_prog), tail_call_reachable,
+			      bpf_is_subprog(bpf_prog));
 
 	bpf_prog->aux->ksym.fp_start = prog - temp - cfi_get_offset();
 	bpf_prog->aux->ksym.fp_end = U32_MAX;
