@@ -82,6 +82,17 @@ void cpu_node_probe(void)
 		highest = node_scan_cpus(nasid, highest);
 	}
 
+	/* The boot CPU must be CPU 0 wherever the board list puts it. */
+	if (system_is_ip35) {
+		for (i = 1; i <= highest; i++) {
+			if (cputonasid(i) == master_nasid &&
+			    cputoslice(i) == LOCAL_HUB_L(PI_CPU_NUM)) {
+				swap(sn_cpu_info[0], sn_cpu_info[i]);
+				break;
+			}
+		}
+	}
+
 	printk("Discovered %d cpus on %d nodes\n", highest + 1, num_online_nodes());
 }
 
@@ -184,9 +195,9 @@ static void __init ip27_smp_setup(void)
 	replicate_kernel_text();
 
 	/*
-	 * PROM sets up system, that boot cpu is always first CPU on nasid 0
+	 * The boot CPU is CPU 0, on the node it booted from
 	 */
-	cputonasid(0) = 0;
+	cputonasid(0) = master_nasid;
 	cputoslice(0) = LOCAL_HUB_L(PI_CPU_NUM);
 }
 
