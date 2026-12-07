@@ -91,6 +91,8 @@ void test_bpf_nic(void)
 
 	if (test__start_subtest("igb"))
 		load_driver("bpf_nic_igb.bpf.o");
+	if (test__start_subtest("mlx5"))
+		load_driver("bpf_nic_mlx5.bpf.o");
 
 	for (i = 0; i < ARRAY_SIZE(refusals); i++)
 		if (test__start_subtest(refusals[i].map))

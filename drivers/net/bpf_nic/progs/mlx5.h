@@ -50,6 +50,9 @@
 	MLX5_GET(cmd_hca_cap, (mdev)->caps.gen_max, cap)
 #define MLX5_CAP_ETH(mdev, cap) \
 	MLX5_GET(per_protocol_networking_offload_caps, (mdev)->caps.eth, cap)
+#define MLX5_CAP_FLOWTABLE_NIC_RX(mdev, cap) \
+	MLX5_GET(flow_table_nic_cap, (mdev)->caps.flow_table, \
+		 flow_table_properties_nic_receive.cap)
 
 #define PCI_VENDOR_ID_MELLANOX		0x15b3
 #define MLX5_DEV_ID_CONNECTX6_DX	0x101d
@@ -86,12 +89,16 @@
 #define MLX5_EQN_SHIFT			24
 
 /* Registers of the command ACCESS_REG */
+#define MLX5_REG_PMTU			0x5003
+#define MLX5_REG_PTYS			0x5004
+#define MLX5_REG_PAOS			0x5006
 #define MLX5_REG_HOST_ENDIANNESS	0x7004
 #define MLX5_HOST_ENDIANNESS_SZ		16
 
 /* Capabilities */
 #define MLX5_CAP_GENERAL		0
 #define MLX5_CAP_ETHERNET_OFFLOADS	1
+#define MLX5_CAP_FLOW_TABLE		7
 #define MLX5_LOG_MAX_QP			12
 #define MLX5_LOG_MAX_LSO		16
 
@@ -327,12 +334,86 @@ struct mlx5_db {
 	DIV_ROUND_UP(MLX5_INLINE_OFFSET + BPF_NIC_TX_MAX_HDR + \
 		     sizeof(struct mlx5_wqe_data_seg), MLX5_SEND_WQE_BB)
 
+/* The port and the vport */
+#define MLX5E_ETH_HARD_MTU		(ETH_HLEN + VLAN_HLEN + ETH_FCS_LEN)
+#define MLX5_PORT_UP			1
+#define MLX5_PORT_DOWN			2
+#define MLX5_PTYS_EN			BIT(2)
+#define VPORT_STATE_UP			1
+#define MLX5_VPORT_ADMIN_STATE_DOWN	0
+#define MLX5_VPORT_ADMIN_STATE_AUTO	2
+#define MLX5_NVPRT_LIST_TYPE_UC		0
+#define MLX5_NVPRT_LIST_TYPE_MC		1
+
+/* RSS */
+#define MLX5_RQT_SIZE			256
+#define MLX5_RSS_KEY_SIZE	MLX5_FLD_SZ_BYTES(tirc, rx_hash_toeplitz_key)
+#define MLX5_L3_PROT_TYPE_IPV6		1
+#define MLX5_L4_PROT_TYPE_UDP		1
+#define MLX5_HASH_IP			0x03
+#define MLX5_HASH_IP_L4PORTS		0x0f
+#define MLX5_HASH_IP_IPSEC_SPI		0x13
+
+/* Steering. Addresses are in the format of ether_addr_to_u64(). */
+#define MLX5_MATCH_OUTER_HEADERS	BIT(0)
+#define MLX5_ADDR_MULTICAST		0x010000000000
+#define MLX5_ADDR_BROADCAST		0xffffffffffff
+#define MLX5_MAX_ADDRS			(2 + BPF_NIC_MAX_MC)
+
+/* A table can only forward to a higher level */
+#define MLX5_L2_FT_LEVEL		1
+#define MLX5_TTC_FT_LEVEL		2
+#define MLX5_ANCHOR_FT_LEVEL		3
+
+/* The entries of the L2 table: one for each address, then these two */
+#define MLX5_L2_ALLMULTI		MLX5_MAX_ADDRS
+#define MLX5_L2_PROMISC			(MLX5_MAX_ADDRS + 1)
+#define MLX5_LOG_L2_FT_SIZE		8
+
+/* The entries of the TTC table, the classifier of traffic types */
+enum mlx5_traffic_types {
+	MLX5_TT_IPV4_TCP,
+	MLX5_TT_IPV6_TCP,
+	MLX5_TT_IPV4_UDP,
+	MLX5_TT_IPV6_UDP,
+	MLX5_TT_IPV4_IPSEC_AH,
+	MLX5_TT_IPV6_IPSEC_AH,
+	MLX5_TT_IPV4_IPSEC_ESP,
+	MLX5_TT_IPV6_IPSEC_ESP,
+	MLX5_TT_IPV4,
+	MLX5_TT_IPV6,
+	MLX5_TT_ANY,
+	MLX5_NUM_TT,
+};
+
+#define MLX5_LOG_TTC_FT_SIZE		4
+
+/* A flow group is a range of entries that have the same mask */
+enum {
+	MLX5_FG_ADDRS,
+	MLX5_FG_ALLMULTI,
+	MLX5_FG_PROMISC,
+	MLX5_FG_TTC_L4,
+	MLX5_FG_TTC_L3,
+	MLX5_FG_TTC_ANY,
+	MLX5_NUM_FG,
+};
+
+/* The value of an entry, or the mask of a group */
+struct mlx5_match {
+	u16 ethertype;
+	u8 ip_version;
+	u8 ip_protocol;
+	u64 dmac;
+};
+
 /* The rest is the state of the driver. Counters of rings are free running. */
 
 /* Something that a command has created in the card */
 struct mlx5_obj {
 	struct mlx5_obj __arena *prev;
 	u32 id;
+	u32 table_id;		/* of a flow group */
 	u16 destroy_opcode;
 	bool exists;
 };
@@ -417,6 +498,7 @@ struct mlx5_dev {
 		u32 gen[MLX5_ST_SZ_DW(cmd_hca_cap)];
 		u32 gen_max[MLX5_ST_SZ_DW(cmd_hca_cap)];
 		u32 eth[MLX5_ST_SZ_DW(cmd_hca_cap)];
+		u32 flow_table[MLX5_ST_SZ_DW(cmd_hca_cap)];
 	} caps;
 
 	struct mlx5_obj __arena *last_obj;
@@ -424,6 +506,7 @@ struct mlx5_dev {
 	struct mlx5_obj uar;
 	struct mlx5_eq pages_eq;	/* polled, never armed */
 
+	struct mlx5_eq async_eq;	/* from open() to close() */
 	struct mlx5_obj pd;
 	struct mlx5_obj td;
 	struct mlx5_obj mkey;
@@ -432,8 +515,29 @@ struct mlx5_dev {
 	u32 out_of_buffer;
 	u32 inline_mode;
 	u32 min_inline;
+	bool queue_error;
+	bool up;
 	u32 num_channels;
 	struct mlx5_channel channels[BPF_NIC_MAX_QUEUES];
+
+	struct mlx5_obj rqt;
+	struct mlx5_obj tirs[MLX5_NUM_TT];
+	u32 rss_key[MLX5_RSS_KEY_SIZE / sizeof(u32)];
+
+	struct mlx5_obj anchor_ft;
+	struct mlx5_obj l2_ft;
+	struct mlx5_obj ttc_ft;
+	struct mlx5_obj groups[MLX5_NUM_FG];
+	u32 num_ttc_rules;
+	u64 addrs[MLX5_MAX_ADDRS];	/* by entry of l2_ft, 0 if free */
+	u64 new_addrs[MLX5_MAX_ADDRS];
+	bool allmulti;
+	bool promisc;
+
+	u64 perm_addr;
+	u32 max_mtu;
+	u32 mtu;
+	bool link_changed;
 
 	/* pages_cmd can run while cmd does, see mlx5_cmd_run() */
 	struct mlx5_cmd cmd;
