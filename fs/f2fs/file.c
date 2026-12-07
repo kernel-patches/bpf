@@ -1398,6 +1398,22 @@ err_out:
 	return err;
 }
 
+/*
+ * f2fs_dirty_inode() doesn't block, so timestamps can be updated for
+ * IOCB_NOWAIT as well, generic_update_time() refuses that for any
+ * filesystem w/ ->dirty_inode.
+ */
+static int f2fs_file_update_time(struct inode *inode,
+				 enum fs_update_time type, unsigned int flags)
+{
+	int dirty = inode_update_time(inode, type, flags);
+
+	if (dirty <= 0)
+		return dirty;
+	__mark_inode_dirty(inode, dirty);
+	return 0;
+}
+
 const struct inode_operations f2fs_file_inode_operations = {
 	.getattr	= f2fs_getattr,
 	.setattr	= f2fs_setattr,
@@ -1407,6 +1423,7 @@ const struct inode_operations f2fs_file_inode_operations = {
 	.fiemap		= f2fs_fiemap,
 	.fileattr_get	= f2fs_fileattr_get,
 	.fileattr_set	= f2fs_fileattr_set,
+	.update_time	= f2fs_file_update_time,
 };
 
 static int fill_zero(struct inode *inode, pgoff_t bidx,
@@ -5785,7 +5802,7 @@ static ssize_t f2fs_write_checks(struct kiocb *iocb, struct iov_iter *from)
 	 * Do it after zeroing post-EOF data, so that a failed write won't
 	 * update timestamps or remove suid/sgid.
 	 */
-	err = file_modified(file);
+	err = kiocb_modified(iocb);
 	return err ? err : count;
 }
 
