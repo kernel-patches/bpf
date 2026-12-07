@@ -3408,7 +3408,7 @@ static int bpf_skb_generic_pop(struct sk_buff *skb, u32 off, u32 len)
  * bytes at @off. Both move the bytes in front of @off together with skb->data,
  * and leave the rest of the packet where it is. Return true if the transport
  * header is in the part that moves. A transport header that is equal to the
- * network header stays equal to it.
+ * network header stays equal to it, unless it was removed.
  */
 static bool bpf_skb_trans_hdr_moves(const struct sk_buff *skb, u32 off)
 {
@@ -3422,6 +3422,10 @@ static bool bpf_skb_trans_hdr_moves(const struct sk_buff *skb, u32 off)
 static int bpf_skb_net_hdr_push(struct sk_buff *skb, u32 off, u32 len)
 {
 	bool trans_moves = bpf_skb_trans_hdr_moves(skb, off);
+	/* bpf_skb_net_hdr_pop() leaves a removed transport header at @off. */
+	bool trans_removed = skb->ip_summed == CHECKSUM_PARTIAL &&
+			     skb->transport_header == skb_headroom(skb) + off &&
+			     skb->transport_header >= skb->csum_start;
 	int ret;
 
 	/* There's no need for __skb_push()/__skb_pull() pair to
@@ -3432,7 +3436,10 @@ static int bpf_skb_net_hdr_push(struct sk_buff *skb, u32 off, u32 len)
 	if (likely(!ret)) {
 		skb->mac_header -= len;
 		skb->network_header -= len;
-		if (trans_moves)
+		if (trans_removed)
+			skb_set_transport_header(skb,
+				max_t(int, skb_checksum_start_offset(skb), off));
+		else if (trans_moves)
 			skb->transport_header -= len;
 	}
 
