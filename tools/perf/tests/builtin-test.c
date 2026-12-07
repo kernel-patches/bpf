@@ -1950,9 +1950,22 @@ static int perf_test__list(FILE *fp, struct test_suite **suites, int argc, const
 
 	for (struct test_suite **t = suites; *t; t++, curr_suite++) {
 		int curr_test_case;
+		bool suite_matched = perf_test__matches(test_description(*t, -1),
+							curr_suite, argc, argv);
 
-		if (!perf_test__matches(test_description(*t, -1), curr_suite, argc, argv))
-			continue;
+		if (!suite_matched) {
+			bool skip = true;
+
+			test_suite__for_each_test_case(*t, curr_test_case) {
+				if (perf_test__matches(test_description(*t, curr_test_case),
+						       curr_suite, argc, argv)) {
+					skip = false;
+					break;
+				}
+			}
+			if (skip)
+				continue;
+		}
 
 		fprintf(fp, "%3d: %s", curr_suite + 1, test_description(*t, -1));
 		if (list_requisites)
@@ -1963,6 +1976,11 @@ static int perf_test__list(FILE *fp, struct test_suite **suites, int argc, const
 			continue;
 
 		test_suite__for_each_test_case(*t, curr_test_case) {
+			if (!suite_matched &&
+			    !perf_test__matches(test_description(*t, curr_test_case),
+						curr_suite, argc, argv))
+				continue;
+
 			fprintf(fp, "%3d.%1d: %s", curr_suite + 1, curr_test_case + 1,
 				test_description(*t, curr_test_case));
 			if (list_requisites)
