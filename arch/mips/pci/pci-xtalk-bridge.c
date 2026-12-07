@@ -809,6 +809,10 @@ static void bridge_setup_slot(struct bridge_controller *bc,
 	unsigned long flags = 0;
 	int i;
 
+	/*
+	 * A slot is left as the PROM set it up if any of its functions has a
+	 * resource, so a function the PROM did not configure stays without one.
+	 */
 	list_for_each_entry(pdev, &bus->devices, bus_list) {
 		if (PCI_SLOT(pdev->devfn) != slot)
 			continue;
