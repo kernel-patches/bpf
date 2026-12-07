@@ -9,6 +9,7 @@
 #include <linux/mount.h>
 #include <linux/fs.h>
 #include <linux/nsproxy.h>
+#include <linux/user_namespace.h>
 #include <uapi/linux/mount.h>
 #include "internal.h"
 #include "pnode.h"
@@ -271,6 +272,32 @@ static bool need_secondary(struct mount *m, struct mountpoint *dest_mp)
 	return true;
 }
 
+/*
+ * A secondary in a user namespace without privilege over @src_user_ns must not
+ * reveal what non-expiring submounts of the source tree cover. Copies chain
+ * from earlier copies, so decide once for the whole propagation: a copy that
+ * silently dropped a submount for a privileged peer must not become the
+ * source for an unprivileged one.
+ */
+static bool need_lock_source(struct mount *dest_mnt, struct mountpoint *dest_mp,
+			     struct user_namespace *src_user_ns)
+{
+	struct mount *m, *n;
+
+	if (!src_user_ns)
+		return false;
+
+	for (m = dest_mnt; m; m = next_group(m, dest_mnt)) {
+		n = m;
+		do {
+			if (n != dest_mnt && need_secondary(n, dest_mp) &&
+			    !in_userns(n->mnt_ns->user_ns, src_user_ns))
+				return true;
+		} while ((n = next_peer(n)) != m);
+	}
+	return false;
+}
+
 static struct mount *find_master(struct mount *m,
 				struct mount *last_copy,
 				struct mount *original)
@@ -302,6 +329,7 @@ static struct mount *find_master(struct mount *m,
  * @dest_mp:     destination mountpoint.
  * @source_mnt:  source mount.
  * @tree_list:   list of secondaries to be attached.
+ * @src_user_ns: owning user namespace of a foreign @source_mnt, or NULL.
  *
  * Create secondary copies for attaching a tree with root @source_mnt
  * at mount @dest_mnt with mountpoint @dest_mp.  Link all new mounts
@@ -309,10 +337,14 @@ static struct mount *find_master(struct mount *m,
  * link their roots into @tree_list via ->mnt_hash.
  */
 int propagate_mnt(struct mount *dest_mnt, struct mountpoint *dest_mp,
-		  struct mount *source_mnt, struct hlist_head *tree_list)
+		  struct mount *source_mnt, struct hlist_head *tree_list,
+		  struct user_namespace *src_user_ns)
 {
 	struct mount *m, *n, *copy, *this;
-	int err = 0, type;
+	int err = 0, type, lock_flag;
+
+	lock_flag = need_lock_source(dest_mnt, dest_mp, src_user_ns) ?
+		    CL_LOCK_SOURCE : 0;
 
 	if (dest_mnt->mnt_master)
 		SET_MNT_MARK(dest_mnt->mnt_master);
@@ -337,7 +369,8 @@ int propagate_mnt(struct mount *dest_mnt, struct mountpoint *dest_mp,
 				continue;
 			if (type & CL_SLAVE) // first in this peer group
 				copy = find_master(n, copy, source_mnt);
-			this = copy_tree(copy, copy->mnt.mnt_root, type);
+			this = copy_tree(copy, copy->mnt.mnt_root,
+					 type | lock_flag);
 			if (IS_ERR(this)) {
 				err = PTR_ERR(this);
 				break;
