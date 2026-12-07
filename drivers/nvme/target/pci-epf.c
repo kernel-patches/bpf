@@ -1773,7 +1773,7 @@ static void nvmet_pci_epf_cq_work(struct work_struct *work)
 
 		/* Check that the CQ is not full. */
 		cq->head = nvmet_pci_epf_bar_read32(ctrl, cq->db);
-		if (cq->head == cq->tail + 1) {
+		if (cq->head == (cq->tail + 1) % cq->depth) {
 			ret = -EAGAIN;
 			break;
 		}
