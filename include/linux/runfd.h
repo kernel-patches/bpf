@@ -17,12 +17,18 @@ struct task_struct;
 
 #ifdef CONFIG_RUNFD
 bool runfd_is_file(struct file *file);
+struct nsproxy *runfd_get_nsproxy(struct file *file);
 void runfd_copy(struct pid *pid, struct file *file);
 void runfd_exit(struct pid_namespace *pid_ns, struct task_struct *tsk);
 #else
 static inline bool runfd_is_file(struct file *file)
 {
 	return false;
+}
+
+static inline struct nsproxy *runfd_get_nsproxy(struct file *file)
+{
+	return NULL;
 }
 
 static inline void runfd_copy(struct pid *pid, struct file *file)
