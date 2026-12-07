@@ -3984,6 +3984,36 @@ static void scrub_special_slot(struct bpf_func_state *state, int spi)
 			scrub_spilled_slot(&slot->slot_type[i]);
 }
 
+/* The low (@upper false) or the high (@upper true) 32 bits of @s */
+static void scalar_half32(const struct scalar *s, bool upper, struct tnum *t,
+			  u32 *min, u32 *max)
+{
+	if (upper) {
+		*t = tnum_rshift(s->var_off, 32);
+		*min = cnum64_umin(s->r64) >> 32;
+		*max = cnum64_umax(s->r64) >> 32;
+	} else {
+		*t = tnum_subreg(s->var_off);
+		*min = cnum32_umin(s->r32);
+		*max = cnum32_umax(s->r32);
+	}
+}
+
+/*
+ * A 64-bit number from its low (@lo) and high (@hi) 32 bits. E.g. lo in
+ * [0, 1] and hi = 3 give a number in [0x300000000, 0x300000001].
+ */
+static void scalar_from_halves32(struct scalar *s, struct tnum lo, u32 lo_min,
+				 u32 lo_max, struct tnum hi, u32 hi_min, u32 hi_max)
+{
+	scalar_set_unknown(s);
+	s->var_off = tnum_or(tnum_lshift(tnum_subreg(hi), 32), tnum_subreg(lo));
+	s->r64 = cnum64_from_urange((u64)hi_min << 32 | lo_min,
+				    (u64)hi_max << 32 | lo_max);
+	s->r32 = cnum32_from_urange(lo_min, lo_max);
+	scalar_bounds_sync(s);
+}
+
 /* check_stack_{read,write}_fixed_off functions track spill/fill of registers,
  * stack boundary and alignment are checked in check_mem_access()
  */
@@ -4368,6 +4398,22 @@ static int check_stack_read_fixed_off(struct bpf_verifier_env *env,
 				/* coerce_scalar_to_size will adjust the boundaries. */
 				state->regs[dst_regno] = *reg;
 				bpf_equations_fill(env, reg_state, spi, size);
+			} else if (spill_size == BPF_REG_SIZE && size == BPF_REG_SIZE / 2 &&
+				   (off & (BPF_REG_SIZE - 1)) == BPF_REG_SIZE / 2 &&
+				   !IS_ENABLED(CONFIG_CPU_BIG_ENDIAN)) {
+				/* the half closer to FP: the high 32 bits on little endian */
+				struct bpf_reg_state *dst;
+				struct tnum t;
+				u32 min, max;
+
+				if (dst_regno < 0)
+					return 0;
+				dst = &state->regs[dst_regno];
+				scalar_half32(scalar_of(reg), true, &t, &min, &max);
+				*dst = *reg;
+				dst->id = 0;
+				scalar_from_halves32(scalar_of(dst), t, min, max,
+						     tnum_const(0), 0, 0);
 			} else {
 				/* the low bytes are from the spill */
 				bool fill_exceeds_spill =
