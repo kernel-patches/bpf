@@ -231,10 +231,14 @@ static int devpts_parse_param(struct fs_context *fc, struct fs_parameter *param)
 
 	switch (opt) {
 	case Opt_uid:
+		if (!kuid_has_mapping(fc->user_ns, result.uid))
+			return invalf(fc, "Invalid uid");
 		opts->uid = result.uid;
 		opts->setuid = 1;
 		break;
 	case Opt_gid:
+		if (!kgid_has_mapping(fc->user_ns, result.gid))
+			return invalf(fc, "Invalid gid");
 		opts->gid = result.gid;
 		opts->setgid = 1;
 		break;
@@ -268,6 +272,20 @@ static int mknod_ptmx(struct super_block *sb, struct fs_context *fc)
 	struct pts_mount_opts *opts = &fsi->mount_opts;
 	kuid_t ptmx_uid = current_fsuid();
 	kgid_t ptmx_gid = current_fsgid();
+
+	/*
+	 * A run-bound instance is created by a manager outside the run, whose
+	 * fsuid may be unmapped in the run. Prefer root of the run instead.
+	 */
+	if (fc->run_bound) {
+		kuid_t uid = make_kuid(sb->s_user_ns, 0);
+		kgid_t gid = make_kgid(sb->s_user_ns, 0);
+
+		if (uid_valid(uid))
+			ptmx_uid = uid;
+		if (gid_valid(gid))
+			ptmx_gid = gid;
+	}
 
 	dentry = simple_start_creating(root, "ptmx");
 	if (IS_ERR(dentry)) {
@@ -434,6 +452,8 @@ static int devpts_init_fs_context(struct fs_context *fc)
 	fsi->mount_opts.max     = NR_UNIX98_PTY_MAX;
 
 	if (fc->purpose == FS_CONTEXT_FOR_MOUNT &&
+	    !fc->run_bound &&
+	    fc->user_ns == &init_user_ns &&
 	    current->nsproxy->mnt_ns == init_task.nsproxy->mnt_ns)
 		fsi->mount_opts.reserve = true;
 
@@ -457,7 +477,7 @@ static struct file_system_type devpts_fs_type = {
 	.init_fs_context = devpts_init_fs_context,
 	.parameters	= devpts_param_specs,
 	.kill_sb	= devpts_kill_sb,
-	.fs_flags	= FS_USERNS_MOUNT,
+	.fs_flags	= FS_USERNS_MOUNT | FS_RUNFD_MOUNT,
 };
 
 /*

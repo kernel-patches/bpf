@@ -13,9 +13,14 @@
 #include <linux/security.h>
 #include <linux/anon_inodes.h>
 #include <linux/namei.h>
+#include <linux/capability.h>
+#include <linux/runfd.h>
+#include <linux/nsproxy.h>
+#include <linux/user_namespace.h>
 #include <linux/file.h>
 #include <uapi/linux/mount.h>
 #include <linux/audit.h>
+#include <net/net_namespace.h>
 #include "internal.h"
 #include "mount.h"
 
@@ -39,6 +44,68 @@ static inline const char *fetch_message_locked(struct fc_log *log, size_t len,
 	log->tail++;
 
 	return p;
+}
+
+static int fsconfig_set_run(struct fs_context *fc, struct fs_parameter *param)
+{
+	struct nsproxy *ns __free(put_nsproxy) =
+		runfd_get_nsproxy(param->file);
+	struct user_namespace *user_ns;
+	int ret;
+
+	if (!ns)
+		return -EINVAL;
+
+	user_ns = ns->mnt_ns->user_ns;
+	if (!ns_capable(user_ns, CAP_SYS_ADMIN))
+		return -EPERM;
+	if (!(fc->fs_type->fs_flags &
+	      (FS_RUNFD_MOUNT | FS_USERNS_DELEGATABLE)))
+		return -EOPNOTSUPP;
+
+	if (fc->need_free && fc->ops && fc->ops->free)
+		fc->ops->free(fc);
+	fc->need_free = false;
+	fc->fs_private = NULL;
+	fc->s_fs_info = NULL;
+	fc->ops = NULL;
+	fc->sb_flags = 0;
+	fc->global = false;
+	security_free_mnt_opts(&fc->security);
+
+	put_cred(fc->cred);
+	fc->cred = get_current_cred();
+	put_net(fc->net_ns);
+	fc->net_ns = get_net(ns->net_ns);
+	put_user_ns(fc->user_ns);
+	fc->user_ns = get_user_ns(user_ns);
+
+	fc->run_bound = true;
+	fc->run_mnt_id = ns->mnt_ns->ns.ns_id;
+
+	ret = fc->fs_type->init_fs_context(fc);
+	if (ret < 0)
+		goto err;
+	fc->need_free = true;
+
+	if (fc->ops->set_ns) {
+		ret = fc->ops->set_ns(fc, ns);
+		if (ret < 0)
+			goto err;
+		ret = -EPERM;
+		if (!ns_capable(fc->user_ns, CAP_SYS_ADMIN))
+			goto err;
+	} else if (fc->user_ns != user_ns) {
+		ret = -EOPNOTSUPP;
+		goto err;
+	}
+	fc->phase = FS_CONTEXT_CREATE_PARAMS;
+	return 0;
+
+err:
+	fc->run_bound = false;
+	fc->phase = FS_CONTEXT_FAILED;
+	return ret;
 }
 
 /*
@@ -123,9 +190,11 @@ SYSCALL_DEFINE2(fsopen, const char __user *, _fs_name, unsigned int, flags)
 	struct file_system_type *fs_type;
 	struct fs_context *fc;
 	const char *fs_name;
+	bool priv;
 	int ret;
 
-	if (!may_mount())
+	priv = may_mount();
+	if (!priv && !IS_ENABLED(CONFIG_RUNFD))
 		return -EPERM;
 
 	if (flags & ~FSOPEN_CLOEXEC)
@@ -137,17 +206,23 @@ SYSCALL_DEFINE2(fsopen, const char __user *, _fs_name, unsigned int, flags)
 
 	audit_log_fsopen(fs_name);
 
-	fs_type = get_fs_type(fs_name);
+	fs_type = priv ? get_fs_type(fs_name) : get_fs_type_noload(fs_name);
 	kfree(fs_name);
 	if (!fs_type)
-		return -ENODEV;
+		return priv ? -ENODEV : -EPERM;
 
-	fc = fs_context_for_mount(fs_type, 0);
+	if (!priv && !(fs_type->fs_flags & FS_RUNFD_MOUNT)) {
+		put_filesystem(fs_type);
+		return -EPERM;
+	}
+
+	fc = priv ? fs_context_for_mount(fs_type, 0) :
+		    fs_context_for_unpriv_mount(fs_type);
 	put_filesystem(fs_type);
 	if (IS_ERR(fc))
 		return PTR_ERR(fc);
 
-	fc->phase = FS_CONTEXT_CREATE_PARAMS;
+	fc->phase = priv ? FS_CONTEXT_CREATE_NS : FS_CONTEXT_AWAITING_NS;
 
 	ret = fscontext_alloc_log(fc);
 	if (ret < 0)
@@ -222,7 +297,8 @@ static int vfs_cmd_create(struct fs_context *fc, bool exclusive)
 	struct super_block *sb;
 	int ret;
 
-	if (fc->phase != FS_CONTEXT_CREATE_PARAMS)
+	if (fc->phase != FS_CONTEXT_CREATE_NS &&
+	    fc->phase != FS_CONTEXT_CREATE_PARAMS)
 		return -EBUSY;
 
 	if (!mount_capable(fc))
@@ -291,6 +367,8 @@ static int vfs_fsconfig_locked(struct fs_context *fc, int cmd,
 	ret = finish_clean_context(fc);
 	if (ret)
 		return ret;
+	if (fc->phase == FS_CONTEXT_AWAITING_NS && cmd != FSCONFIG_SET_RUNFD)
+		return -EPERM;
 	switch (cmd) {
 	case FSCONFIG_CMD_CREATE:
 		return vfs_cmd_create(fc, false);
@@ -298,9 +376,17 @@ static int vfs_fsconfig_locked(struct fs_context *fc, int cmd,
 		return vfs_cmd_create(fc, true);
 	case FSCONFIG_CMD_RECONFIGURE:
 		return vfs_cmd_reconfigure(fc);
+	case FSCONFIG_SET_RUNFD:
+		if (fc->phase != FS_CONTEXT_AWAITING_NS &&
+		    fc->phase != FS_CONTEXT_CREATE_NS)
+			return -EBUSY;
+		return fsconfig_set_run(fc, param);
+
 	default:
-		if (fc->phase != FS_CONTEXT_CREATE_PARAMS &&
-		    fc->phase != FS_CONTEXT_RECONF_PARAMS)
+		if (fc->phase == FS_CONTEXT_CREATE_NS)
+			fc->phase = FS_CONTEXT_CREATE_PARAMS;
+		else if (fc->phase != FS_CONTEXT_CREATE_PARAMS &&
+			 fc->phase != FS_CONTEXT_RECONF_PARAMS)
 			return -EBUSY;
 
 		return vfs_parse_fs_param(fc, param);
@@ -349,6 +435,16 @@ static int vfs_fsconfig_locked(struct fs_context *fc, int cmd,
  *
  * (*) fsconfig_set_fd: An open file descriptor is specified.  @_value must be
  *     NULL and @aux indicates the file descriptor.
+ *
+ * (*) fsconfig_set_runfd: Bind a fresh fsopen() context to the run fd in @aux.
+ *     @_key and @_value must be NULL. The caller needs CAP_SYS_ADMIN in the
+ *     run's user namespace and in any different user namespace selected by
+ *     the filesystem. Once parsing a parameter starts, even if parsing
+ *     fails, or the context has already been bound, binding returns -EBUSY.
+ *     If filesystem initialization or namespace selection fails during
+ *     binding, close the context and open a new one.
+ *
+ * Return: 0 on success or a negative error code.
  */
 SYSCALL_DEFINE5(fsconfig,
 		int, fd,
@@ -388,6 +484,12 @@ SYSCALL_DEFINE5(fsconfig,
 		break;
 	case FSCONFIG_SET_FD:
 		if (!_key || _value || aux < 0)
+			return -EINVAL;
+		break;
+	case FSCONFIG_SET_RUNFD:
+		if (!IS_ENABLED(CONFIG_RUNFD))
+			return -EOPNOTSUPP;
+		if (_key || _value || aux < 0)
 			return -EINVAL;
 		break;
 	case FSCONFIG_CMD_CREATE:
@@ -457,6 +559,12 @@ SYSCALL_DEFINE5(fsconfig,
 			goto out_key;
 		param.dirfd = aux;
 		break;
+	case FSCONFIG_SET_RUNFD:
+		ret = -EBADF;
+		param.file = fget(aux);
+		if (!param.file)
+			goto out_key;
+		break;
 	default:
 		break;
 	}
@@ -482,6 +590,7 @@ SYSCALL_DEFINE5(fsconfig,
 			putname(param.name);
 		break;
 	case FSCONFIG_SET_FD:
+	case FSCONFIG_SET_RUNFD:
 		if (param.file)
 			fput(param.file);
 		break;
