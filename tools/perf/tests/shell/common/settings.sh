@@ -70,6 +70,23 @@ DIR_PATH=`dirname "$(readlink -e "$0")"`
 
 TEST_NAME=`basename $DIR_PATH | sed 's/base/perf/'`; export TEST_NAME
 MY_ARCH=`arch`; export MY_ARCH
+MY_HOSTNAME=${MY_HOSTNAME:-$(uname -n)}
+export MY_HOSTNAME
+MY_KERNEL_VERSION=${MY_KERNEL_VERSION:-$(uname -r)}
+export MY_KERNEL_VERSION
+MY_CPUS_ONLINE=${MY_CPUS_ONLINE:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc)}
+export MY_CPUS_ONLINE
+if [ -z "${MY_CPUS_AVAILABLE:-}" ]; then
+	if [ -r /sys/devices/system/cpu/present ]; then
+		MY_CPUS_AVAILABLE=$(awk -F'[-,]' \
+			'NF { v = $NF + 1 } END { if (v) print v }' \
+			/sys/devices/system/cpu/present)
+	fi
+	if [ -z "${MY_CPUS_AVAILABLE:-}" ]; then
+		MY_CPUS_AVAILABLE=$(getconf _NPROCESSORS_CONF 2>/dev/null || nproc --all)
+	fi
+fi
+export MY_CPUS_AVAILABLE
 
 # storing logs and temporary files variables
 _PERFTEST_TMP_DIR=""

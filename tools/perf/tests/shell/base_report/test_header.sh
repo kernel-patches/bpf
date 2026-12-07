@@ -31,16 +31,21 @@ $CMD_PERF report -i "$CURRENT_TEST_DIR/perf.data" --stdio --header-only \
 	> "$LOGS_DIR/basic_header.log"
 PERF_EXIT_CODE=$?
 
+escape_re()
+{
+	printf '%s' "$1" | sed 's/[][\.^$*+?(){}|/]/\\&/g'
+}
+
 REGEX_LINE_TIMESTAMP="#\s+captured on\s*:\s*$RE_DATE_TIME"
-REGEX_LINE_HOSTNAME="#\s+hostname\s*:\s*$MY_HOSTNAME"
-REGEX_LINE_KERNEL="#\s+os release\s*:\s*${MY_KERNEL_VERSION//+/\\+}"
-REGEX_LINE_PERF="#\s+perf version\s*:\s*"
-REGEX_LINE_ARCH="#\s+arch\s*:\s*$MY_ARCH"
-REGEX_LINE_CPUS_ONLINE="#\s+nrcpus online\s*:\s*$MY_CPUS_ONLINE"
-REGEX_LINE_CPUS_AVAIL="#\s+nrcpus avail\s*:\s*$MY_CPUS_AVAILABLE"
+REGEX_LINE_HOSTNAME="#\s+hostname\s*:\s*$(escape_re "$MY_HOSTNAME")\$"
+REGEX_LINE_KERNEL="#\s+os release\s*:\s*$(escape_re "$MY_KERNEL_VERSION")\$"
+REGEX_LINE_PERF="#\s+perf version\s*:\s*\S+"
+REGEX_LINE_ARCH="#\s+arch\s*:\s*$(escape_re "$MY_ARCH")\$"
+REGEX_LINE_CPUS_ONLINE="#\s+nrcpus online\s*:\s*$(escape_re "$MY_CPUS_ONLINE")\$"
+REGEX_LINE_CPUS_AVAIL="#\s+nrcpus avail\s*:\s*$(escape_re "$MY_CPUS_AVAILABLE")\$"
 # disable precise check for "nrcpus avail" in BASIC runmode
 if [ "$PERFTOOL_TESTSUITE_RUNMODE" -lt "$RUNMODE_STANDARD" ]; then
-	REGEX_LINE_CPUS_AVAIL="#\s+nrcpus avail\s*:\s*$RE_NUMBER"
+	REGEX_LINE_CPUS_AVAIL="#\s+nrcpus avail\s*:\s*$RE_NUMBER\$"
 fi
 "$DIR_PATH/../common/check_all_patterns_found.pl" \
 	"$REGEX_LINE_TIMESTAMP" "$REGEX_LINE_HOSTNAME" "$REGEX_LINE_KERNEL" \
