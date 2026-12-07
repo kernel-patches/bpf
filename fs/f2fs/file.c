@@ -5769,15 +5769,24 @@ static ssize_t f2fs_write_checks(struct kiocb *iocb, struct iov_iter *from)
 	if (count <= 0)
 		return count;
 
-	err = file_modified(file);
-	if (err)
-		return err;
+	/*
+	 * No-wait direct write can't extend i_size, see f2fs_dio_write_iter(),
+	 * so back off before f2fs_zero_post_eof_page(), which may block.
+	 */
+	if ((iocb->ki_flags & IOCB_NOWAIT) &&
+	    iocb->ki_pos + count > i_size_read(inode))
+		return -EAGAIN;
 
 	err = f2fs_zero_post_eof_page(inode,
 		iocb->ki_pos + iov_iter_count(from), true, true);
 	if (err)
 		return err;
-	return count;
+	/*
+	 * Do it after zeroing post-EOF data, so that a failed write won't
+	 * update timestamps or remove suid/sgid.
+	 */
+	err = file_modified(file);
+	return err ? err : count;
 }
 
 /*
