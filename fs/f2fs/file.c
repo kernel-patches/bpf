@@ -3596,10 +3596,11 @@ static int f2fs_move_file_range(struct file *file_in, loff_t pos_in,
 	filemap_invalidate_lock_two(src->i_mapping, dst->i_mapping);
 
 	/*
-	 * Zero the cached data past the old EOF of dst, such as mmap stores
-	 * past EOF, before the move extends dst over it.
+	 * Zero post-EOF data in dst's last block and write it back, so that
+	 * stale data on disk won't be exposed once dst is extended, even if
+	 * src has a hole there and dst's block is kept.
 	 */
-	ret = f2fs_zero_post_eof_page(dst, dst_end, false, false);
+	ret = f2fs_zero_post_eof_page(dst, dst_end, false, true);
 	if (ret)
 		goto out_inval;
 
