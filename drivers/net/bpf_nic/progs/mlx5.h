@@ -29,6 +29,12 @@
 
 #define USEC_PER_MSEC		1000
 #define NSEC_PER_MSEC		1000000ULL
+#define VLAN_HLEN		4
+
+/* linux-next renames these fields. Use the new names once that is merged. */
+#define pci_relaxed_ordered_read	relaxed_ordering_read
+#define order_write_after_write		relaxed_ordering_write
+#define mkc_order_write_after_write_ro	relaxed_ordering_write
 
 #include "linux/mlx5/mlx5_ifc.h"
 #include "linux/mlx5/mlx5_ifc_macros.h"
@@ -72,8 +78,10 @@
 #define MLX5_ISEG_HEALTH_COUNTER	0x1010
 
 /* Registers in a UAR, which is a page of BAR 0 */
+#define MLX5_CQ_DOORBELL		0x020
 #define MLX5_EQ_DOORBELL_ARM		0x040
 #define MLX5_EQ_DOORBELL		0x048
+#define MLX5_BF_OFFSET			0x800
 #define MLX5_CI_MASK			0xffffff
 #define MLX5_EQN_SHIFT			24
 
@@ -151,6 +159,7 @@ struct mlx5_cmd_prot_block {
 #define MLX5_LOG_EQ_SIZE		8
 #define MLX5_EQ_SIZE			BIT(MLX5_LOG_EQ_SIZE)
 #define MLX5_EQ_POLLING_BUDGET		64
+#define MLX5_NUM_ASYNC_EQS		2
 #define MLX5_EQE_OWNER_INIT_VAL		1
 #define EC_FUNCTION_MASK		BIT(31)
 
@@ -165,6 +174,158 @@ struct mlx5_eqe {
 	u8	rsvd3[3];
 	u8	owner;
 };
+
+/* Completion queues */
+#define MLX5_RX_CQ_MODERATION_USEC	8	/* short, for low latency */
+#define MLX5_TX_CQ_MODERATION_USEC	32
+#define MLX5_CQ_MODERATION_PKTS		128
+#define MLX5_CQ_MODIFY_PERIOD		BIT(0)
+#define MLX5_CQ_MODIFY_COUNT		BIT(1)
+#define MLX5_CQN_MASK			0xffffff
+#define MLX5_CQ_SN_SHIFT		28
+#define MLX5_CQ_SN_MASK			3
+#define MLX5_CQ_INIT_CMD_SN		(2 << MLX5_CQ_SN_SHIFT)
+
+#define CQE_TUNNELED			BIT(0)
+#define CQE_RSS_HTYPE_IP		0x0c
+#define CQE_RSS_HTYPE_L4		0xc0
+#define CQE_L3_OK			BIT(1)
+#define CQE_L4_OK			BIT(2)
+#define CQE_L4_HDR_TYPE			0x70
+#define CQE_FILLER			0x8000
+#define CQE_CONSUMED_STRIDES		0x7fff
+#define CQE_OPCODE_SHIFT		4
+#define MLX5_CQE_OWNER_MASK		1
+
+#define MLX5_CQE_SYNDROME_LOCAL_QP_OP_ERR	2
+#define MLX5_CQE_SYNDROME_LOCAL_PROT_ERR	4
+#define MLX5_CQE_SYNDROME_WR_FLUSH_ERR		5
+
+struct mlx5_cqe64 {
+	u8	tls_outer_l3_tunneled;
+	u8	rsvd0;
+	__be16	wqe_id;
+	u8	rsvd1[8];
+	__be32	rss_hash_result;
+	u8	rss_hash_type;
+	u8	rsvd2[11];
+	u8	hds_ip_ext;
+	u8	l4_l3_hdr_type;
+	u8	rsvd3[14];
+	__be16	filler_consumed_strides;
+	__be16	byte_cnt;
+	u8	rsvd4[7];
+	u8	syndrome;	/* the reason, in a CQE for an error */
+	__be32	sop_drop_qpn;
+	__be16	wqe_counter;	/* in a striding RQ: the first stride */
+	u8	validity_iteration_count;
+	u8	op_own;
+};
+
+/* Work queues */
+#define MLX5_SEND_WQE_DS		16
+#define MLX5_LOG_SEND_WQE_BB		6
+#define MLX5_SEND_WQE_BB		BIT(MLX5_LOG_SEND_WQE_BB)
+#define MLX5_SEND_WQEBB_NUM_DS		(MLX5_SEND_WQE_BB / MLX5_SEND_WQE_DS)
+#define MLX5_WQE_CTRL_WQE_INDEX_SHIFT	8
+#define MLX5_WQE_CTRL_QPN_SHIFT		8
+#define MLX5_WQE_CTRL_CQ_UPDATE		(2 << 2)
+#define MLX5_ETH_WQE_L3_CSUM		BIT(6)
+#define MLX5_ETH_WQE_L4_CSUM		BIT(7)
+#define MLX5_MKEY_INDEX_SHIFT		8
+
+#define MLX5_CAP_INLINE_MODE_L2			0
+#define MLX5_CAP_INLINE_MODE_VPORT_CONTEXT	1
+#define MLX5_INLINE_MODE_NONE			0
+#define MLX5_INLINE_MODE_L2			1
+#define MLX5_INLINE_MODE_IP			2
+#define MLX5_INLINE_L2_SIZE			(ETH_HLEN + 2 * VLAN_HLEN)
+#define MLX5_INLINE_L4_SIZE			128
+
+#define MLX5_LOG_RX_WQE_SIZE			5
+#define MLX5_MPWQE_LOG_NUM_STRIDES_BASE		9
+#define MLX5_MPWQE_LOG_STRIDE_SZ_BASE		6
+
+struct mlx5_wqe_ctrl_seg {
+	__be32	opmod_idx_opcode;
+	__be32	qpn_ds;
+	__be32	fm_ce_se;
+	__be32	general_id;
+};
+
+struct mlx5_wqe_eth_seg {
+	__be32	swp_offsets;
+	u8	cs_flags;
+	u8	swp_flags;
+	__be16	mss;
+	__be32	flow_table_metadata;
+	__be16	inline_hdr_sz;
+	u8	inline_hdr[2];	/* it goes on in the next segments */
+};
+
+struct mlx5_wqe_data_seg {
+	__be32	byte_count;
+	__be32	lkey;
+	__be64	addr;
+};
+
+/* A basic block (WQEBB) of the SQ. A WQE can take more than one. */
+struct mlx5_tx_wqe {
+	struct mlx5_wqe_ctrl_seg ctrl;
+	struct mlx5_wqe_eth_seg eth;
+	struct mlx5_wqe_data_seg data[2];
+};
+
+struct mlx5_rx_wqe {
+	u8	rsvd0[2];
+	__be16	next_wqe_index;
+	u8	rsvd1[12];
+	struct mlx5_wqe_data_seg data;
+};
+
+/* Doorbell records: counters that the card reads from memory */
+struct mlx5_cq_db {
+	__be32	set_ci;
+	__be32	arm;
+} __cacheline;
+
+struct mlx5_wq_db {
+	__be32	rcv;
+	__be32	snd;
+} __cacheline;
+
+struct mlx5_db {
+	struct mlx5_cq_db rx_cq;
+	struct mlx5_cq_db tx_cq;
+	struct mlx5_wq_db rq;
+	struct mlx5_wq_db sq;
+};
+
+/*
+ * A WQE of the RQ is a buffer for many frames. Each frame takes as many strides
+ * as it needs:
+ *
+ *   |<--------------- MLX5_RX_BUF_SIZE --------------->|
+ *   | stride | stride | stride | stride | ... | stride |
+ *   | frame 0         | frame 1| frame 2  ... | unused |
+ */
+#define MLX5_LOG_RQ_SIZE	3
+#define MLX5_LOG_NUM_STRIDES	10
+#define MLX5_LOG_STRIDE_SIZE	8
+#define MLX5_RQ_SIZE		BIT(MLX5_LOG_RQ_SIZE)
+#define MLX5_NUM_STRIDES	BIT(MLX5_LOG_NUM_STRIDES)
+#define MLX5_STRIDE_SIZE	BIT(MLX5_LOG_STRIDE_SIZE)
+#define MLX5_RX_BUF_SIZE	(MLX5_NUM_STRIDES * MLX5_STRIDE_SIZE)
+#define MLX5_RX_CQ_SIZE		(MLX5_RQ_SIZE * MLX5_NUM_STRIDES)
+#define MLX5_CQ_BATCH		64
+
+#define MLX5_LOG_SQ_SIZE	10
+#define MLX5_SQ_SIZE		BIT(MLX5_LOG_SQ_SIZE)
+#define MLX5_TX_CQ_SIZE		MLX5_SQ_SIZE
+#define MLX5_INLINE_OFFSET	offsetof(struct mlx5_tx_wqe, eth.inline_hdr)
+#define MLX5_MAX_WQEBBS \
+	DIV_ROUND_UP(MLX5_INLINE_OFFSET + BPF_NIC_TX_MAX_HDR + \
+		     sizeof(struct mlx5_wqe_data_seg), MLX5_SEND_WQE_BB)
 
 /* The rest is the state of the driver. Counters of rings are free running. */
 
@@ -199,6 +360,50 @@ struct mlx5_eq {
 	u32 cons_index;
 };
 
+struct mlx5_cq {
+	struct mlx5_obj obj;
+	struct mlx5_cqe64 __arena *cqes;
+	struct mlx5_cq_db __arena *db;
+	u32 size;
+	u32 cons_index;
+	u32 prod_index;		/* end of the batch that poll() has found */
+	u32 arm_sn;		/* number of events, to arm the CQ with */
+};
+
+struct mlx5_rq {
+	struct mlx5_obj obj;
+	struct mlx5_rx_wqe __arena *wqes;
+	struct mlx5_wq_db __arena *db;
+	struct rx_buf bufs[MLX5_RQ_SIZE];
+	u32 tail;		/* WQEs that were used up */
+	u32 consumed_strides[MLX5_RQ_SIZE];
+};
+
+struct mlx5_sq {
+	struct mlx5_obj obj;
+	struct mlx5_tx_wqe __arena *wqes;
+	struct mlx5_wq_db __arena *db;
+	struct mlx5_tx_wqe __arena *last;	/* NULL after tx_flush() */
+	struct tx_buf buf;
+	u32 pc;
+	u32 frames_sent;
+	/* For a WQE that gets a CQE: how many frames were sent up to it */
+	u32 frames_at[MLX5_SQ_SIZE];
+};
+
+/* What the kernel calls a queue */
+struct mlx5_channel {
+	/* poll() */
+	struct mlx5_eq eq __cacheline;
+	struct mlx5_cq rx_cq;
+	struct mlx5_cq tx_cq;
+	struct mlx5_rq rq;
+	u32 frames_done;
+
+	/* xmit() */
+	struct mlx5_sq sq __cacheline;
+};
+
 struct mlx5_dev {
 	bool enabled;		/* from ENABLE_HCA to DISABLE_HCA */
 	bool initialized;	/* INIT_HCA has run */
@@ -215,8 +420,20 @@ struct mlx5_dev {
 	} caps;
 
 	struct mlx5_obj __arena *last_obj;
+	struct mlx5_obj __arena *last_probe_obj;
 	struct mlx5_obj uar;
 	struct mlx5_eq pages_eq;	/* polled, never armed */
+
+	struct mlx5_obj pd;
+	struct mlx5_obj td;
+	struct mlx5_obj mkey;
+	struct mlx5_obj tis;
+	struct mlx5_obj q_counter;
+	u32 out_of_buffer;
+	u32 inline_mode;
+	u32 min_inline;
+	u32 num_channels;
+	struct mlx5_channel channels[BPF_NIC_MAX_QUEUES];
 
 	/* pages_cmd can run while cmd does, see mlx5_cmd_run() */
 	struct mlx5_cmd cmd;
