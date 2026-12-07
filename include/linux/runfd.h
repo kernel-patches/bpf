@@ -14,6 +14,7 @@ struct nsproxy;
 struct pid;
 struct pid_namespace;
 struct rusage;
+struct siginfo;
 struct task_struct;
 struct waitid_info;
 
@@ -24,6 +25,8 @@ void runfd_copy(struct pid *pid, struct file *file);
 void runfd_exit(struct pid_namespace *pid_ns, struct task_struct *tsk);
 long runfd_waitid(int upid, struct waitid_info *infop, int options,
 		  struct rusage *ru);
+int runfd_send_signal(struct file *file, int sig,
+		      struct siginfo __user *info, unsigned int flags);
 #else
 static inline bool runfd_is_file(struct file *file)
 {
@@ -48,6 +51,13 @@ static inline long runfd_waitid(int upid, struct waitid_info *infop,
 				int options, struct rusage *ru)
 {
 	return -EINVAL;
+}
+
+static inline int runfd_send_signal(struct file *file, int sig,
+				    struct siginfo __user *info,
+				    unsigned int flags)
+{
+	return -EBADF;
 }
 #endif /* CONFIG_RUNFD */
 
