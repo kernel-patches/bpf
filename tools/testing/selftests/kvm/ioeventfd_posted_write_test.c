@@ -13,12 +13,89 @@
 #include "processor.h"
 #include "ucall_common.h"
 
+#ifdef __s390x__
+#include <asm/virtio-ccw.h>
+#endif
+
 #define MMIO_GPA	(1UL << 30)
 #define PIO_PORT	0xe000
 #define TEST_VAL	0xDEADBEEFCAFEFEEDULL
 #define MATCH_VAL	0x42U
 #define NOMATCH_VAL	(MATCH_VAL + 1)
 #define POISON_VAL	0xFFFFFFFFU
+
+#ifdef __s390x__
+/*
+ * s390 has no MMIO.  ioeventfds are triggered by virtio-ccw notifications,
+ * i.e. DIAGNOSE 0x500 with the subchannel id in gpr 2 as address and the
+ * 8-byte value in gpr 3 (the virtqueue index for virtio-ccw) as data.
+ */
+#define IO_ADDR		0x00010000UL	/* subchannel id 0.0.0000 */
+#define IO_FLAGS	KVM_IOEVENTFD_FLAG_VIRTIO_CCW_NOTIFY
+typedef uint64_t io_val_t;
+
+static inline void guest_io_write(uint64_t val)
+{
+	register unsigned long r1 asm("1") = KVM_S390_VIRTIO_CCW_NOTIFY;
+	register unsigned long r2 asm("2") = IO_ADDR;
+	register unsigned long r3 asm("3") = val;
+	register unsigned long r4 asm("4") = 0;	/* cookie */
+
+	asm volatile("diag 2,4,0x500"
+		     : "+d" (r2)
+		     : "d" (r1), "d" (r3), "d" (r4)
+		     : "memory", "cc");
+}
+
+static void setup_io(struct kvm_vm *vm, struct kvm_vcpu *vcpu)
+{
+	/* DIAGNOSE 0x500 is only handled in the kernel with CSS support. */
+	vcpu_enable_cap(vcpu, KVM_CAP_S390_CSS_SUPPORT, 0);
+}
+
+/* A write no ioeventfd claimed exits to userspace as DIAGNOSE intercept. */
+static void assert_unclaimed_io_write(struct kvm_vcpu *vcpu)
+{
+	struct kvm_run *run = vcpu->run;
+
+	TEST_ASSERT_KVM_EXIT_REASON(vcpu, KVM_EXIT_S390_SIEIC);
+	TEST_ASSERT(run->s390_sieic.icptcode == 4 &&
+		    run->s390_sieic.ipa == 0x8324 &&
+		    (run->s390_sieic.ipb >> 16) == 0x500,
+		    "expected DIAG 0x500 intercept, got icptcode %u ipa 0x%x ipb 0x%x",
+		    run->s390_sieic.icptcode, run->s390_sieic.ipa,
+		    run->s390_sieic.ipb);
+	TEST_ASSERT(run->s.regs.gprs[2] == IO_ADDR,
+		    "expected subchannel id 0x%lx, got 0x%llx",
+		    IO_ADDR, run->s.regs.gprs[2]);
+}
+#else
+#define IO_ADDR		MMIO_GPA
+#define IO_FLAGS	0
+typedef uint32_t io_val_t;
+
+static inline void guest_io_write(uint32_t val)
+{
+	*(volatile uint32_t *)MMIO_GPA = val;
+}
+
+static void setup_io(struct kvm_vm *vm, struct kvm_vcpu *vcpu)
+{
+	virt_map(vm, MMIO_GPA, MMIO_GPA, 1);
+}
+
+/* A write no ioeventfd claimed exits to userspace as MMIO exit. */
+static void assert_unclaimed_io_write(struct kvm_vcpu *vcpu)
+{
+	struct kvm_run *run = vcpu->run;
+
+	TEST_ASSERT_KVM_EXIT_REASON(vcpu, KVM_EXIT_MMIO);
+	TEST_ASSERT(run->mmio.is_write, "expected MMIO write");
+	TEST_ASSERT(run->mmio.phys_addr == MMIO_GPA,
+		    "expected MMIO at 0x%lx, got 0x%llx",
+		    MMIO_GPA, run->mmio.phys_addr);
+}
+#endif
 
 static void assert_ucall(struct kvm_vcpu *vcpu, uint64_t expected_cmd,
                          uint64_t expected_stage)
@@ -113,10 +190,19 @@ static void guest_code_w##suffix(void) {         \
 	GUEST_DONE();                                \
 }
 
+#ifdef __s390x__
+/* DIAGNOSE 0x500 always passes 8 bytes. */
+static void guest_code_w8(void)
+{
+	guest_io_write(TEST_VAL);
+	GUEST_DONE();
+}
+#else
 DEFINE_GUEST_WRITE_FN(1, uint8_t)
 DEFINE_GUEST_WRITE_FN(2, uint16_t)
 DEFINE_GUEST_WRITE_FN(4, uint32_t)
 DEFINE_GUEST_WRITE_FN(8, uint64_t)
+#endif
 
 /*
  * Verify that ioeventfd_write copies exactly @width bytes to post_addr for
@@ -137,15 +223,15 @@ static void test_post_write_width(int width, void (*guest_fn)(void))
 	expected = 0;
 
 	vm = vm_create_with_one_vcpu(&vcpu, guest_fn);
-	virt_map(vm, MMIO_GPA, MMIO_GPA, 1);
+	setup_io(vm, vcpu);
 
 	fd = kvm_new_eventfd();
 
 	ioeventfd = (struct kvm_ioeventfd) {
-		.addr = MMIO_GPA,
+		.addr = IO_ADDR,
 		.len = width,
 		.fd = fd,
-		.flags = KVM_IOEVENTFD_FLAG_POST_WRITE,
+		.flags = KVM_IOEVENTFD_FLAG_POST_WRITE | IO_FLAGS,
 		.post_addr = (u64)&actual,
 	};
 
@@ -168,9 +254,9 @@ static void test_post_write_width(int width, void (*guest_fn)(void))
 
 static void guest_code_datamatch(void)
 {
-	*(volatile uint32_t *)MMIO_GPA = MATCH_VAL;
+	guest_io_write(MATCH_VAL);
 	GUEST_SYNC(1);
-	*(volatile uint32_t *)MMIO_GPA = NOMATCH_VAL;
+	guest_io_write(NOMATCH_VAL);
 	GUEST_SYNC(2);
 	GUEST_DONE();
 }
@@ -179,35 +265,33 @@ static void guest_code_datamatch(void)
  * Test the interaction between DATAMATCH and POST_WRITE.  When both flags are
  * set, ioeventfd_write should only fire (signal eventfd + copy value) when the
  * written value matches datamatch.  A non-matching write must leave the eventfd
- * unsignaled and post_addr untouched, and fall through to KVM_EXIT_MMIO.
+ * unsignaled and post_addr untouched, and exit to userspace instead.
  */
 static void test_post_write_datamatch(void)
 {
 	struct kvm_ioeventfd ioeventfd;
 	struct kvm_vcpu *vcpu;
-	struct kvm_run *run;
 	struct kvm_vm *vm;
 	struct pollfd pfd;
 	uint64_t count;
-	uint32_t actual;
+	io_val_t actual;
 	int fd, ret;
 
 	actual = POISON_VAL;
 
 	vm = vm_create_with_one_vcpu(&vcpu, guest_code_datamatch);
-	virt_map(vm, MMIO_GPA, MMIO_GPA, 1);
-	run = vcpu->run;
+	setup_io(vm, vcpu);
 
 	fd = kvm_new_eventfd();
 	pfd = (struct pollfd){ .fd = fd, .events = POLLIN };
 
 	ioeventfd = (struct kvm_ioeventfd) {
 		.datamatch = MATCH_VAL,
-		.addr = MMIO_GPA,
-		.len = 4,
+		.addr = IO_ADDR,
+		.len = sizeof(io_val_t),
 		.fd = fd,
 		.flags = KVM_IOEVENTFD_FLAG_POST_WRITE |
-			 KVM_IOEVENTFD_FLAG_DATAMATCH,
+			 KVM_IOEVENTFD_FLAG_DATAMATCH | IO_FLAGS,
 		.post_addr = (u64)&actual,
 	};
 
@@ -228,22 +312,18 @@ static void test_post_write_datamatch(void)
 
 	/*
 	 * Guest writes NOMATCH_VAL → ioeventfd_in_range() returns false, bus
-	 * returns -EOPNOTSUPP → KVM_EXIT_MMIO to userspace.
+	 * returns -EOPNOTSUPP → exit to userspace.
 	 */
 	vcpu_run(vcpu);
-	TEST_ASSERT_KVM_EXIT_REASON(vcpu, KVM_EXIT_MMIO);
-	TEST_ASSERT(run->mmio.is_write, "expected MMIO write");
-	TEST_ASSERT(run->mmio.phys_addr == MMIO_GPA,
-	            "expected MMIO at 0x%lx, got 0x%llx",
-	            MMIO_GPA, run->mmio.phys_addr);
+	assert_unclaimed_io_write(vcpu);
 
-	/* Re-enter: KVM completes the MMIO, guest runs to GUEST_SYNC(2). */
+	/* Re-enter: the guest runs to GUEST_SYNC(2). */
 	vcpu_run(vcpu);
 	assert_ucall(vcpu, UCALL_SYNC, 2);
 
 	TEST_ASSERT(poll(&pfd, 1, 0) == 0,
 	            "eventfd should not be signaled after non-matching write");
-	TEST_ASSERT_EQ(actual, (uint32_t)POISON_VAL);
+	TEST_ASSERT_EQ(actual, (io_val_t)POISON_VAL);
 
 	vcpu_run(vcpu);
 	assert_ucall(vcpu, UCALL_DONE, 0);
@@ -254,45 +334,45 @@ static void test_post_write_datamatch(void)
 
 static void guest_code_multi(void)
 {
-	*(volatile uint32_t *)MMIO_GPA = 0x11111111;
+	guest_io_write(0x11111111);
 	GUEST_SYNC(1);
-	*(volatile uint32_t *)MMIO_GPA = 0x22222222;
+	guest_io_write(0x22222222);
 	GUEST_SYNC(2);
-	*(volatile uint32_t *)MMIO_GPA = 0x33333333;
+	guest_io_write(0x33333333);
 	GUEST_SYNC(3);
 	GUEST_DONE();
 }
 
 /*
- * Verify that post_addr is updated on every MMIO write, not just the first.
+ * Verify that post_addr is updated on every write, not just the first.
  * The guest writes three distinct values in sequence; the host checks after
  * each one that post_addr holds the latest value and the eventfd is signaled
  * each time.
  */
 static void test_post_write_multi(void)
 {
-	static const uint32_t expected[] = {
+	static const io_val_t expected[] = {
 		0x11111111, 0x22222222, 0x33333333,
 	};
 	struct kvm_ioeventfd ioeventfd;
 	struct kvm_vcpu *vcpu;
 	struct kvm_vm *vm;
 	uint64_t count;
-	uint32_t actual;
+	io_val_t actual;
 	int fd, ret, i;
 
 	actual = POISON_VAL;
 
 	vm = vm_create_with_one_vcpu(&vcpu, guest_code_multi);
-	virt_map(vm, MMIO_GPA, MMIO_GPA, 1);
+	setup_io(vm, vcpu);
 
 	fd = kvm_new_eventfd();
 
 	ioeventfd = (struct kvm_ioeventfd) {
-		.addr = MMIO_GPA,
-		.len = 4,
+		.addr = IO_ADDR,
+		.len = sizeof(io_val_t),
 		.fd = fd,
-		.flags = KVM_IOEVENTFD_FLAG_POST_WRITE,
+		.flags = KVM_IOEVENTFD_FLAG_POST_WRITE | IO_FLAGS,
 		.post_addr = (u64)&actual,
 	};
 
@@ -316,15 +396,15 @@ static void test_post_write_multi(void)
 
 static void guest_code_multi_nosync(void)
 {
-	*(volatile uint32_t *)MMIO_GPA = 0x11111111;
-	*(volatile uint32_t *)MMIO_GPA = 0x22222222;
-	*(volatile uint32_t *)MMIO_GPA = 0x33333333;
+	guest_io_write(0x11111111);
+	guest_io_write(0x22222222);
+	guest_io_write(0x33333333);
 	GUEST_DONE();
 }
 
 /*
  * Variant of the multi-write test where the guest performs three consecutive
- * MMIO writes with no GUEST_SYNC in between.  All three are handled in-kernel
+ * writes with no GUEST_SYNC in between.  All three are handled in-kernel
  * by ioeventfd before the vCPU exits at GUEST_DONE.  Verify that:
  *   - post_addr reflects the last written value (0x33333333).
  *   - A single eventfd read() returns a counter of 3 (one signal per write).
@@ -335,21 +415,21 @@ static void test_post_write_multi_nosync(void)
 	struct kvm_vcpu *vcpu;
 	struct kvm_vm *vm;
 	uint64_t count;
-	uint32_t actual;
+	io_val_t actual;
 	int fd, ret;
 
 	actual = POISON_VAL;
 
 	vm = vm_create_with_one_vcpu(&vcpu, guest_code_multi_nosync);
-	virt_map(vm, MMIO_GPA, MMIO_GPA, 1);
+	setup_io(vm, vcpu);
 
 	fd = kvm_new_eventfd();
 
 	ioeventfd = (struct kvm_ioeventfd) {
-		.addr = MMIO_GPA,
-		.len = 4,
+		.addr = IO_ADDR,
+		.len = sizeof(io_val_t),
 		.fd = fd,
-		.flags = KVM_IOEVENTFD_FLAG_POST_WRITE,
+		.flags = KVM_IOEVENTFD_FLAG_POST_WRITE | IO_FLAGS,
 		.post_addr = (u64)&actual,
 	};
 
@@ -363,7 +443,7 @@ static void test_post_write_multi_nosync(void)
 	TEST_ASSERT(ret == sizeof(count),
 		    "eventfd read failed: ret=%d errno=%d", ret, errno);
 	TEST_ASSERT_EQ(count, (uint64_t)3);
-	TEST_ASSERT_EQ(actual, (uint32_t)0x33333333);
+	TEST_ASSERT_EQ(actual, (io_val_t)0x33333333);
 
 	close(fd);
 	kvm_vm_free(vm);
@@ -371,9 +451,9 @@ static void test_post_write_multi_nosync(void)
 
 static void guest_code_deassign(void)
 {
-	*(volatile uint32_t *)MMIO_GPA = MATCH_VAL;
+	guest_io_write(MATCH_VAL);
 	GUEST_SYNC(1);
-	*(volatile uint32_t *)MMIO_GPA = MATCH_VAL;
+	guest_io_write(MATCH_VAL);
 	GUEST_DONE();
 }
 
@@ -385,27 +465,25 @@ static void test_post_write_deassign(void)
 {
 	struct kvm_ioeventfd ioeventfd;
 	struct kvm_vcpu *vcpu;
-	struct kvm_run *run;
 	struct kvm_vm *vm;
 	struct pollfd pfd;
 	uint64_t count;
-	uint32_t actual;
+	io_val_t actual;
 	int fd, ret;
 
 	actual = POISON_VAL;
 
 	vm = vm_create_with_one_vcpu(&vcpu, guest_code_deassign);
-	virt_map(vm, MMIO_GPA, MMIO_GPA, 1);
-	run = vcpu->run;
+	setup_io(vm, vcpu);
 
 	fd = kvm_new_eventfd();
 	pfd = (struct pollfd){ .fd = fd, .events = POLLIN };
 
 	ioeventfd = (struct kvm_ioeventfd) {
-		.addr = MMIO_GPA,
-		.len = 4,
+		.addr = IO_ADDR,
+		.len = sizeof(io_val_t),
 		.fd = fd,
-		.flags = KVM_IOEVENTFD_FLAG_POST_WRITE,
+		.flags = KVM_IOEVENTFD_FLAG_POST_WRITE | IO_FLAGS,
 		.post_addr = (u64)&actual,
 	};
 
@@ -430,22 +508,18 @@ static void test_post_write_deassign(void)
 
 	/*
 	 * Guest writes MATCH_VAL again → no handler on the bus →
-	 * KVM_EXIT_MMIO to userspace.
+	 * exit to userspace.
 	 */
 	vcpu_run(vcpu);
-	TEST_ASSERT_KVM_EXIT_REASON(vcpu, KVM_EXIT_MMIO);
-	TEST_ASSERT(run->mmio.is_write, "expected MMIO write");
-	TEST_ASSERT(run->mmio.phys_addr == MMIO_GPA,
-	            "expected MMIO at 0x%lx, got 0x%llx",
-	            MMIO_GPA, run->mmio.phys_addr);
+	assert_unclaimed_io_write(vcpu);
 
-	/* Re-enter: KVM completes MMIO, guest runs to GUEST_DONE. */
+	/* Re-enter: the guest runs to GUEST_DONE. */
 	vcpu_run(vcpu);
 	assert_ucall(vcpu, UCALL_DONE, 0);
 
 	TEST_ASSERT(poll(&pfd, 1, 0) == 0,
 		    "eventfd should not be signaled after deassign");
-	TEST_ASSERT_EQ(actual, (uint32_t)POISON_VAL);
+	TEST_ASSERT_EQ(actual, (io_val_t)POISON_VAL);
 
 	close(fd);
 	kvm_vm_free(vm);
@@ -596,9 +670,11 @@ int main(void)
 
 	test_post_write_negative();
 
+#ifndef __s390x__
 	test_post_write_width(1, guest_code_w1);
 	test_post_write_width(2, guest_code_w2);
 	test_post_write_width(4, guest_code_w4);
+#endif
 	test_post_write_width(8, guest_code_w8);
 
 	test_post_write_datamatch();
