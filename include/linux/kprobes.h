@@ -280,6 +280,14 @@ extern int arch_populate_kprobe_blacklist(void);
 extern int kprobe_on_func_entry(kprobe_opcode_t *addr, const char *sym, unsigned long offset);
 
 extern bool within_kprobe_blacklist(unsigned long addr);
+#ifdef CONFIG_DYNAMIC_FTRACE
+extern bool kprobe_within_notrace_func(unsigned long addr);
+#else
+static inline bool kprobe_within_notrace_func(unsigned long addr)
+{
+	return false;
+}
+#endif
 extern int kprobe_add_ksym_blacklist(unsigned long entry);
 extern int kprobe_add_area_blacklist(unsigned long start, unsigned long end);
 
@@ -506,6 +514,10 @@ static inline int enable_kprobe(struct kprobe *kp)
 static inline bool within_kprobe_blacklist(unsigned long addr)
 {
 	return true;
+}
+static inline bool kprobe_within_notrace_func(unsigned long addr)
+{
+	return false;
 }
 static inline int kprobe_get_kallsym(unsigned int symnum, unsigned long *value,
 				     char *type, char *sym)
