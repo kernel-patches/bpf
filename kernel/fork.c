@@ -984,6 +984,8 @@ static struct task_struct *dup_task_struct(struct task_struct *orig, int node)
 	tsk->task_frag.page = NULL;
 	tsk->wake_q.next = NULL;
 	tsk->worker_private = NULL;
+	/* __next_thread() returns NULL until the task is on the thread list. */
+	tsk->thread_node.next = &tsk->signal->thread_head;
 
 	kcov_task_init(tsk);
 	kmsan_task_create(tsk);

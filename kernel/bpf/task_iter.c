@@ -1171,6 +1171,10 @@ __bpf_kfunc int bpf_iter_task_new(struct bpf_iter_task *it,
 	else
 		kit->task = &init_task;
 	kit->pos = kit->task;
+	/* The next thread of a released task can already be freed. */
+	if (!pid_alive(kit->task))
+		kit->pos = list_first_or_null_rcu(&kit->task->signal->thread_head,
+						  struct task_struct, thread_node);
 	kit->flags = flags;
 	return 0;
 }
