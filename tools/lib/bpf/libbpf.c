@@ -13924,8 +13924,67 @@ bool btf_type_is_traceable_func(const struct btf *btf, const struct btf_type *t)
 	return true;
 }
 
+/* The names of the symbols of a module, sorted */
+struct module_syms {
+	char **names;
+	size_t cnt;
+};
+
+static void free_module_syms(struct module_syms *syms)
+{
+	size_t i;
+
+	for (i = 0; i < syms->cnt; i++)
+		free(syms->names[i]);
+	free(syms->names);
+}
+
+static int load_module_syms(const char *mod_name, struct module_syms *syms)
+{
+	char line[1024], sym_name[500], sym_mod[64];
+	size_t cap = 0;
+	int err = 0;
+	FILE *f;
+
+	f = fopen("/proc/kallsyms", "re");
+	if (!f) {
+		err = -errno;
+		pr_warn("failed to open /proc/kallsyms: %s\n", errstr(err));
+		return err;
+	}
+
+	while (fgets(line, sizeof(line), f)) {
+		if (sscanf(line, "%*x %*c %499s [%63[^]]]", sym_name, sym_mod) != 2 ||
+		    strcmp(sym_mod, mod_name))
+			continue;
+		err = libbpf_ensure_mem((void **)&syms->names, &cap, sizeof(*syms->names),
+					syms->cnt + 1);
+		if (err)
+			break;
+		syms->names[syms->cnt] = strdup(sym_name);
+		if (!syms->names[syms->cnt]) {
+			err = -ENOMEM;
+			break;
+		}
+		syms->cnt++;
+	}
+	fclose(f);
+
+	if (err) {
+		free_module_syms(syms);
+		return err;
+	}
+	qsort(syms->names, syms->cnt, sizeof(*syms->names), avail_func_cmp);
+	return 0;
+}
+
+/*
+ * mod_syms is NULL for a function of the module itself and the symbols of the
+ * module for a function of vmlinux
+ */
 static int add_func_id_by_glob(const struct btf *btf, __u32 type_id, const char *pattern,
-			       bool skip_own, __u32 **ids, size_t *cap, size_t *cnt)
+			       const struct module_syms *mod_syms, __u32 **ids, size_t *cap,
+			       size_t *cnt)
 {
 	const struct btf_type *t = btf__type_by_id(btf, type_id);
 	const char *name;
@@ -13937,7 +13996,10 @@ static int add_func_id_by_glob(const struct btf *btf, __u32 type_id, const char 
 		return 0;
 	if (!btf_type_is_traceable_func(btf, t))
 		return 0;
-	if (skip_own && btf__find_by_name_kind_own(btf, name, BTF_KIND_FUNC) > 0)
+	if (mod_syms &&
+	    (btf__find_by_name_kind_own(btf, name, BTF_KIND_FUNC) > 0 ||
+	     !bsearch(&name, mod_syms->names, mod_syms->cnt, sizeof(*mod_syms->names),
+		      avail_func_cmp)))
 		return 0;
 
 	if (libbpf_ensure_mem((void **) ids, cap, sizeof(**ids), *cnt + 1))
@@ -13947,10 +14009,12 @@ static int add_func_id_by_glob(const struct btf *btf, __u32 type_id, const char 
 }
 
 static int
-collect_btf_func_ids_by_glob(const struct btf *btf, const char *pattern, __u32 **ids)
+collect_btf_func_ids_by_glob(const struct btf *btf, const char *mod_name, const char *pattern,
+			     __u32 **ids)
 {
 	const struct btf *base_btf = btf__base_btf(btf);
 	__u32 type_id, start_id, nr_types = btf__type_cnt(btf);
+	struct module_syms mod_syms = {};
 	size_t cap = 0, cnt = 0;
 	int err;
 
@@ -13963,15 +14027,25 @@ collect_btf_func_ids_by_glob(const struct btf *btf, const char *pattern, __u32 *
 	 */
 	start_id = base_btf ? btf__type_cnt(base_btf) : 1;
 	for (type_id = start_id; type_id < nr_types; type_id++) {
-		err = add_func_id_by_glob(btf, type_id, pattern, false, ids, &cap, &cnt);
+		err = add_func_id_by_glob(btf, type_id, pattern, NULL, ids, &cap, &cnt);
 		if (err)
 			goto err_out;
 	}
+	if (!base_btf)
+		return cnt;
+
+	/* The FUNCs of vmlinux only for the symbols of the module */
+	err = load_module_syms(mod_name, &mod_syms);
+	if (err)
+		goto err_out;
 	for (type_id = 1; type_id < start_id; type_id++) {
-		err = add_func_id_by_glob(btf, type_id, pattern, true, ids, &cap, &cnt);
+		err = add_func_id_by_glob(btf, type_id, pattern, &mod_syms, ids, &cap, &cnt);
 		if (err)
-			goto err_out;
+			break;
 	}
+	free_module_syms(&mod_syms);
+	if (err)
+		goto err_out;
 
 	return cnt;
 
@@ -13984,8 +14058,8 @@ static int collect_func_ids_by_glob(const struct bpf_program *prog, const char *
 {
 	struct bpf_object *obj = prog->obj;
 	const struct module_btf *mod;
+	const char *sep, *mod_name = NULL;
 	struct btf *btf = NULL;
-	const char *sep;
 	int err;
 
 	err = bpf_object__load_vmlinux_btf(obj, true);
@@ -14001,6 +14075,7 @@ static int collect_func_ids_by_glob(const struct bpf_program *prog, const char *
 			goto cleanup;
 		}
 		btf = mod->btf;
+		mod_name = mod->name;
 		pattern = sep + 1;
 	} else {
 		/* Program is loaded for kernel module. */
@@ -14011,7 +14086,7 @@ static int collect_func_ids_by_glob(const struct bpf_program *prog, const char *
 		btf = obj->btf_vmlinux;
 	}
 
-	err = collect_btf_func_ids_by_glob(btf, pattern, ids);
+	err = collect_btf_func_ids_by_glob(btf, mod_name, pattern, ids);
 
 cleanup:
 	bpf_object_cleanup_btf(obj, false);
