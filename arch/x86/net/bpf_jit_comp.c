@@ -796,8 +796,11 @@ static void emit_return(u8 **pprog, u8 *ip)
 {
 	u8 *prog = *pprog;
 
-	if (cpu_wants_rethunk()) {
+	if (cpu_wants_rethunk_at(ip)) {
 		emit_jump(&prog, x86_return_thunk, ip);
+	} else if (cpu_wants_rethunk()) {
+		/* The size must not depend on the address */
+		EMIT1_off32(0xC3, 0xCCCCCCCC);	/* ret; int3 */
 	} else {
 		EMIT1(0xC3);		/* ret */
 		if (IS_ENABLED(CONFIG_MITIGATION_SLS))
