@@ -22673,6 +22673,16 @@ static int check_ext_args(struct bpf_verifier_log *log, const struct bpf_prog *p
 	return 0;
 }
 
+static bool is_rcu_read_lock_helper(const char *name)
+{
+	/*
+	 * BPF trampolines can call these helpers. The inline implementations
+	 * can have zero or multiple BTF IDs, so match by function name.
+	 */
+	return !strcmp(name, "__rcu_read_lock") ||
+	       !strcmp(name, "__rcu_read_unlock");
+}
+
 int bpf_check_attach_target(struct bpf_verifier_log *log,
 			    const struct bpf_prog *prog,
 			    const struct bpf_prog *tgt_prog,
@@ -22968,6 +22978,12 @@ int bpf_check_attach_target(struct bpf_verifier_log *log,
 				btf_id);
 			return -EINVAL;
 		}
+		if (prog_tracing && !tgt_prog && is_rcu_read_lock_helper(tname)) {
+			bpf_log(log,
+				"Attaching tracing programs to function '%s' is rejected.\n",
+				tname);
+			return -EINVAL;
+		}
 		if (prog_extension &&
 		    (btf_check_type_match(log, prog, btf, t) ||
 		     check_ext_args(log, prog, tgt_prog, subprog)))
@@ -23088,10 +23104,6 @@ BTF_ID(func, rcu_read_unlock_strict)
 #if defined(CONFIG_DEBUG_PREEMPT) || defined(CONFIG_TRACE_PREEMPT_TOGGLE)
 BTF_ID(func, preempt_count_add)
 BTF_ID(func, preempt_count_sub)
-#endif
-#ifdef CONFIG_PREEMPT_RCU
-BTF_ID(func, __rcu_read_lock)
-BTF_ID(func, __rcu_read_unlock)
 #endif
 BTF_SET_END(btf_id_deny)
 
@@ -23285,7 +23297,7 @@ int bpf_check_attach_btf_id_multi(struct btf *btf, struct bpf_prog *prog, u32 bt
 	if (!t)
 		return -EINVAL;
 	tname = btf_name_by_offset(btf, t->name_off);
-	if (!tname)
+	if (!tname || is_rcu_read_lock_helper(tname))
 		return -EINVAL;
 	t = btf_attach_func_proto(NULL, btf, btf_id);
 	if (!t || !btf_type_is_func_proto(t))
