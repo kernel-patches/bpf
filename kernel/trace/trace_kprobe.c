@@ -438,9 +438,8 @@ static int disable_trace_kprobe(struct trace_event_call *call,
 	if (file)
 		/*
 		 * Synchronization is done in below function. For perf event,
-		 * file == NULL and perf_trace_event_unreg() calls
-		 * tracepoint_synchronize_unregister() to ensure synchronize
-		 * event. We don't need to care about it.
+		 * file == NULL and perf_trace_event_unreg() waits for an RCU
+		 * grace period. We don't need to care about it.
 		 */
 		trace_probe_remove_file(tp, file);
 
