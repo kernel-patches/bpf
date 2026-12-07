@@ -352,17 +352,24 @@ int BPF_PROG(test_task_from_pid_invalid, struct task_struct *task, u64 clone_fla
 }
 
 SEC("tp_btf/task_newtask")
-int BPF_PROG(task_kfunc_acquire_trusted_walked, struct task_struct *task, u64 clone_flags)
+int BPF_PROG(test_task_from_pid_rcu, struct task_struct *task, u64 clone_flags)
 {
-	struct task_struct *acquired;
+	struct task_struct *leader, *acquired;
 
-	/* task->group_leader is listed as a trusted, non-NULL field of task struct. */
-	acquired = bpf_task_acquire(task->group_leader);
+	if (!is_test_kfunc_task())
+		return 0;
+
+	leader = bpf_task_from_pid_rcu(task->tgid);
+	if (!leader || leader->pid != task->group_leader->pid) {
+		err = 1;
+		return 0;
+	}
+
+	acquired = bpf_task_acquire(leader);
 	if (acquired)
 		bpf_task_release(acquired);
 	else
-		err = 1;
-
+		err = 2;
 
 	return 0;
 }

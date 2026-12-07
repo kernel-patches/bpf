@@ -6993,8 +6993,6 @@ struct bpf_func_ptr *bpf_map_func_ptrs(struct bpf_verifier_env *env,
 BTF_TYPE_SAFE_RCU(struct task_struct) {
 	const cpumask_t *cpus_ptr;
 	struct css_set __rcu *cgroups;
-	struct task_struct __rcu *real_parent;
-	struct task_struct *group_leader;
 };
 
 BTF_TYPE_SAFE_RCU(struct cgroup) {
@@ -7086,6 +7084,13 @@ BTF_TYPE_SAFE_TRUSTED_OR_NULL(struct vm_area_struct) {
 	struct file *vm_file;
 };
 
+/* These can point to freed tasks, so programs can only read through them. */
+static const char * const untrusted_task_ptrs[] = {
+	"real_parent",
+	"parent",
+	"group_leader",
+};
+
 static bool type_is_rcu(struct bpf_verifier_env *env,
 			struct bpf_reg_state *reg,
 			const char *field_name, u32 btf_id)
@@ -7136,6 +7141,17 @@ static bool type_is_trusted_or_null(struct bpf_verifier_env *env,
 
 	return btf_nested_type_is_trusted(&env->log, reg, field_name, btf_id,
 					  "__safe_trusted_or_null");
+}
+
+static bool is_untrusted_task_ptr(const struct btf *btf, const char *tname,
+				  const char *field_name, u32 btf_id)
+{
+	const struct btf_type *t = btf_type_by_id(btf, btf_id);
+
+	/* Compare names, as a module's BTF can have its own task_struct. */
+	return !strcmp(tname, "task_struct") &&
+	       !strcmp(btf_name_by_offset(btf, t->name_off), "task_struct") &&
+	       match_string(untrusted_task_ptrs, ARRAY_SIZE(untrusted_task_ptrs), field_name) >= 0;
 }
 
 /*
@@ -7292,9 +7308,11 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 	if (ret != PTR_TO_BTF_ID) {
 		/* just mark; */
 
-	} else if (type_flag(reg->type) & PTR_UNTRUSTED) {
+	} else if (type_flag(reg->type) & PTR_UNTRUSTED ||
+		   is_untrusted_task_ptr(reg->btf, tname, field_name, btf_id)) {
 		/* If this is an untrusted pointer, all pointers formed by walking it
-		 * also inherit the untrusted flag.
+		 * also inherit the untrusted flag. Those in untrusted_task_ptrs always
+		 * get it.
 		 */
 		flag = PTR_UNTRUSTED;
 

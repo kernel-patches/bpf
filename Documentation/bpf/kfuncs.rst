@@ -94,8 +94,6 @@ or
 	BTF_TYPE_SAFE_RCU(struct task_struct) {
 		const cpumask_t *cpus_ptr;
 		struct css_set __rcu *cgroups;
-		struct task_struct __rcu *real_parent;
-		struct task_struct *group_leader;
 	};
 
 In other words, you must:
@@ -920,6 +918,11 @@ Here is an example of it being used:
 		bpf_task_release(lookup);
 		return 0;
 	}
+
+bpf_task_from_pid_rcu() does the same without a reference:
+
+.. kernel-doc:: kernel/bpf/helpers.c
+   :identifiers: bpf_task_from_pid_rcu
 
 4.2 struct cgroup * kfuncs
 --------------------------

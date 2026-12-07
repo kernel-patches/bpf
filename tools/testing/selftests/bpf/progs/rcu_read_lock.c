@@ -36,6 +36,8 @@ void bpf_rcu_read_lock(void) __ksym;
 void bpf_rcu_read_unlock(void) __ksym;
 struct task_struct *bpf_task_acquire(struct task_struct *p) __ksym;
 void bpf_task_release(struct task_struct *p) __ksym;
+struct task_struct *bpf_task_from_pid_rcu(s32 pid) __ksym;
+u32 bpf_cpumask_first(const struct cpumask *cpumask) __ksym;
 
 SEC("?fentry.s/" SYS_PREFIX "sys_getpgid")
 int get_cgroup_id(void *ctx)
@@ -71,7 +73,7 @@ int task_succ(void *ctx)
 
 	bpf_rcu_read_lock();
 	/* region including helper using rcu ptr real_parent */
-	real_parent = task->real_parent;
+	real_parent = bpf_task_from_pid_rcu(task->real_parent->tgid);
 	if (!real_parent)
 		goto out;
 	ptr = bpf_task_storage_get(&map_a, real_parent, &init_val,
@@ -90,12 +92,12 @@ out:
 SEC("?fentry.s/" SYS_PREFIX "sys_nanosleep")
 int no_lock(void *ctx)
 {
-	struct task_struct *task, *real_parent;
+	struct task_struct *task, *last_wakee;
 
 	/* old style ptr_to_btf_id is not allowed in sleepable */
 	task = bpf_get_current_task_btf();
-	real_parent = task->real_parent;
-	(void)bpf_task_storage_get(&map_a, real_parent, 0, 0);
+	last_wakee = task->last_wakee;
+	(void)bpf_task_storage_get(&map_a, last_wakee, 0, 0);
 	return 0;
 }
 
@@ -109,7 +111,7 @@ int two_regions(void *ctx)
 	bpf_rcu_read_lock();
 	bpf_rcu_read_unlock();
 	bpf_rcu_read_lock();
-	real_parent = task->real_parent;
+	real_parent = bpf_task_from_pid_rcu(task->real_parent->tgid);
 	if (!real_parent)
 		goto out;
 	(void)bpf_task_storage_get(&map_a, real_parent, 0, 0);
@@ -125,7 +127,7 @@ int non_sleepable_1(void *ctx)
 
 	task = bpf_get_current_task_btf();
 	bpf_rcu_read_lock();
-	real_parent = task->real_parent;
+	real_parent = bpf_task_from_pid_rcu(task->real_parent->tgid);
 	if (!real_parent)
 		goto out;
 	(void)bpf_task_storage_get(&map_a, real_parent, 0, 0);
@@ -144,7 +146,7 @@ int non_sleepable_2(void *ctx)
 	bpf_rcu_read_unlock();
 
 	bpf_rcu_read_lock();
-	real_parent = task->real_parent;
+	real_parent = bpf_task_from_pid_rcu(task->real_parent->tgid);
 	if (!real_parent)
 		goto out;
 	(void)bpf_task_storage_get(&map_a, real_parent, 0, 0);
@@ -160,12 +162,11 @@ int task_acquire(void *ctx)
 
 	task = bpf_get_current_task_btf();
 	bpf_rcu_read_lock();
-	real_parent = task->real_parent;
+	real_parent = bpf_task_from_pid_rcu(task->real_parent->tgid);
 	if (!real_parent)
 		goto out;
 
-	/* rcu_ptr->rcu_field */
-	gparent = real_parent->real_parent;
+	gparent = bpf_task_from_pid_rcu(real_parent->real_parent->tgid);
 	if (!gparent)
 		goto out;
 
@@ -215,7 +216,7 @@ int non_sleepable_rcu_mismatch(void *ctx)
 	task = bpf_get_current_task_btf();
 	/* non-sleepable: missing bpf_rcu_read_unlock() in one path */
 	bpf_rcu_read_lock();
-	real_parent = task->real_parent;
+	real_parent = bpf_task_from_pid_rcu(task->real_parent->tgid);
 	if (!real_parent)
 		goto out;
 	(void)bpf_task_storage_get(&map_a, real_parent, 0, 0);
@@ -236,7 +237,7 @@ int inproper_sleepable_helper(void *ctx)
 	task = bpf_get_current_task_btf();
 	/* sleepable helper in rcu read lock region */
 	bpf_rcu_read_lock();
-	real_parent = task->real_parent;
+	real_parent = bpf_task_from_pid_rcu(task->real_parent->tgid);
 	if (!real_parent)
 		goto out;
 	regs = (struct pt_regs *)bpf_task_pt_regs(real_parent);
@@ -278,7 +279,7 @@ int nested_rcu_region(void *ctx)
 	task = bpf_get_current_task_btf();
 	bpf_rcu_read_lock();
 	bpf_rcu_read_lock();
-	real_parent = task->real_parent;
+	real_parent = bpf_task_from_pid_rcu(task->real_parent->tgid);
 	if (!real_parent)
 		goto out;
 	(void)bpf_task_storage_get(&map_a, real_parent, 0, 0);
@@ -297,7 +298,7 @@ int nested_rcu_region_unbalanced_1(void *ctx)
 	task = bpf_get_current_task_btf();
 	bpf_rcu_read_lock();
 	bpf_rcu_read_lock();
-	real_parent = task->real_parent;
+	real_parent = bpf_task_from_pid_rcu(task->real_parent->tgid);
 	if (!real_parent)
 		goto out;
 	(void)bpf_task_storage_get(&map_a, real_parent, 0, 0);
@@ -318,7 +319,7 @@ int nested_rcu_region_unbalanced_2(void *ctx)
 	bpf_rcu_read_lock();
 	bpf_rcu_read_lock();
 	bpf_rcu_read_lock();
-	real_parent = task->real_parent;
+	real_parent = bpf_task_from_pid_rcu(task->real_parent->tgid);
 	if (!real_parent)
 		goto out;
 	(void)bpf_task_storage_get(&map_a, real_parent, 0, 0);
@@ -331,13 +332,12 @@ out:
 SEC("?fentry.s/" SYS_PREFIX "sys_getpgid")
 int task_trusted_non_rcuptr(void *ctx)
 {
-	struct task_struct *task, *group_leader;
+	struct task_struct *task;
 
 	task = bpf_get_current_task_btf();
 	bpf_rcu_read_lock();
-	/* the pointer group_leader is explicitly marked as trusted */
-	group_leader = task->real_parent->group_leader;
-	(void)bpf_task_storage_get(&map_a, group_leader, 0, 0);
+	/* the pointer cpus_ptr is explicitly marked as trusted */
+	(void)bpf_cpumask_first(task->cpus_ptr);
 	bpf_rcu_read_unlock();
 	return 0;
 }
@@ -349,7 +349,7 @@ int task_untrusted_rcuptr(void *ctx)
 
 	task = bpf_get_current_task_btf();
 	bpf_rcu_read_lock();
-	real_parent = task->real_parent;
+	real_parent = bpf_task_from_pid_rcu(task->real_parent->tgid);
 	bpf_rcu_read_unlock();
 	/* helper use of rcu ptr outside the rcu read lock region */
 	(void)bpf_task_storage_get(&map_a, real_parent, 0, 0);
@@ -364,7 +364,7 @@ int cross_rcu_region(void *ctx)
 	/* rcu ptr define/use in different regions */
 	task = bpf_get_current_task_btf();
 	bpf_rcu_read_lock();
-	real_parent = task->real_parent;
+	real_parent = bpf_task_from_pid_rcu(task->real_parent->tgid);
 	bpf_rcu_read_unlock();
 	bpf_rcu_read_lock();
 	(void)bpf_task_storage_get(&map_a, real_parent, 0, 0);

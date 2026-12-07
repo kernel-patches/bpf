@@ -11,6 +11,7 @@
 
 extern struct task_struct *bpf_task_acquire(struct task_struct *p) __ksym __weak;
 extern void bpf_task_release(struct task_struct *p) __ksym __weak;
+extern struct task_struct *bpf_task_from_pid_rcu(s32 pid) __ksym __weak;
 
 __weak int subprog_trusted_task_nullable(struct task_struct *task __arg_trusted __arg_nullable)
 {
@@ -318,10 +319,14 @@ __msg("Caller passes invalid args into func#{{.*}}")
 int memrcu_to_trusted(void *ctx)
 {
 	struct task_struct *cur = bpf_get_current_task_btf();
+	struct task_struct *parent;
 
 	if (!cur)
 		return 0;
-	return subprog_trusted_task_nullable(cur->real_parent);
+	parent = bpf_task_from_pid_rcu(cur->real_parent->tgid);
+	if (!parent)
+		return 0;
+	return subprog_trusted_task_nullable(parent);
 }
 
 __weak int subprog_char_untrusted(char *p __arg_untrusted)

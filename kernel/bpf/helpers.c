@@ -3132,6 +3132,33 @@ __bpf_kfunc struct task_struct *bpf_task_from_pid(s32 pid)
 }
 
 /**
+ * bpf_task_from_pid_rcu - Find a struct task_struct from its pid by looking it
+ * up in the root pid namespace idr. This takes no reference, so the task is
+ * only valid until the end of the program's RCU read-side critical section.
+ * @pid: The pid of the task being looked up.
+ *
+ * Programs can only read through a task's real_parent, parent and group_leader.
+ * With this function, they can also pass these tasks to kfuncs and helpers. For
+ * example, this checks a task's process and all parents of it::
+ *
+ *	t = bpf_task_from_pid_rcu(task->tgid) ?: task;
+ *	bpf_repeat(100) {
+ *		if (!t->pid)
+ *			break;
+ *		p = bpf_task_from_pid_rcu(t->tgid);
+ *		if (p)
+ *			check(p);
+ *		t = t->real_parent;
+ *	}
+ */
+__bpf_kfunc struct task_struct *bpf_task_from_pid_rcu(s32 pid)
+{
+	/* For lockdep. The program is in an RCU section already. */
+	guard(rcu)();
+	return find_task_by_pid_ns(pid, &init_pid_ns);
+}
+
+/**
  * bpf_task_from_vpid - Find a struct task_struct from its vpid by looking it up
  * in the pid namespace of the current task. If a task is returned, it must
  * either be stored in a map, or released with bpf_task_release().
@@ -5455,6 +5482,7 @@ BTF_ID_FLAGS(func, bpf_call_rcu_tasks_trace, KF_IMPLICIT_ARGS)
 BTF_ID_FLAGS(func, bpf_dynptr_from_file)
 BTF_ID_FLAGS(func, bpf_dynptr_file_discard, KF_RELEASE)
 BTF_ID_FLAGS(func, bpf_timer_cancel_async)
+BTF_ID_FLAGS(func, bpf_task_from_pid_rcu, KF_RET_NULL | KF_RCU_PROTECTED)
 BTF_KFUNCS_END(common_btf_ids)
 
 static const struct btf_kfunc_id_set common_kfunc_set = {
