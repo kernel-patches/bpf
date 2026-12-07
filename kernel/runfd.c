@@ -21,6 +21,7 @@
 #include <linux/file.h>
 #include <linux/freezer.h>
 #include <linux/fs.h>
+#include <linux/fs_struct.h>
 #include <linux/anon_inodes.h>
 #include <linux/runfd.h>
 #include <linux/sched/signal.h>
@@ -186,6 +187,12 @@ static long runfd_get_nsfd(struct run *run, unsigned long nstype)
 	return open_namespace(ns);
 }
 
+static bool runfd_may_use_ns(struct ns_common *ns)
+{
+	return is_current_namespace(ns) ||
+	       ns_capable(ns->ops->owner(ns), CAP_SYS_ADMIN);
+}
+
 static long runfd_share_nsfd(struct run *c, unsigned long arg)
 {
 	struct ns_common *old_time_children = NULL;
@@ -219,8 +226,7 @@ static long runfd_share_nsfd(struct run *c, unsigned long arg)
 
 	if (!ns_capable(c->user_ns, CAP_SYS_ADMIN))
 		return -EPERM;
-	if (!is_current_namespace(ns) &&
-	    !ns_capable(ns->ops->owner(ns), CAP_SYS_ADMIN))
+	if (!runfd_may_use_ns(ns))
 		return -EPERM;
 
 	ret = security_namespace_use(ns);
@@ -657,4 +663,205 @@ SYSCALL_DEFINE1(runfd, unsigned int, flags)
 		runfd_put(c);
 
 	return fd;
+}
+
+/**
+ * DOC: CLONE_INTO_RUNFD
+ *
+ * Passing ``CLONE_INTO_RUNFD`` in ``struct clone_args.flags`` (with
+ * ``size >= CLONE_ARGS_SIZE_VER3``) spawns the child into the run identified
+ * by ``struct clone_args.runfd`` once ``"/"`` is mounted in its mount
+ * namespace. The first caller bootstraps PID 1 while concurrent bootstrap
+ * callers wait killably; subsequent callers join the running PID namespace
+ * until teardown begins.
+ *
+ * Requires ``CAP_SYS_ADMIN`` and ``CAP_SYS_CHROOT`` in the target user
+ * namespace (plus ``CAP_SYS_CHROOT`` in the caller's user namespace when
+ * chrooted), membership or ``CAP_SYS_ADMIN`` in the owning user namespace of
+ * any shared namespaces, and an ancestor active PID namespace. May be combined
+ * with ``CLONE_VFORK``, ``CLONE_PIDFD``, ``CLONE_PIDFD_AUTOKILL``,
+ * ``CLONE_AUTOREAP``, ``CLONE_CLEAR_SIGHAND``, ``CLONE_INTO_CGROUP``, and
+ * ``CLONE_NNP``.
+ *
+ * When ``current`` is outside the run's user namespace, the child's
+ * credentials are copied from ``current`` and installed into the run's
+ * user namespace with capabilities recomputed as in ``setns(CLONE_NEWUSER)``,
+ * retaining ``current``'s kernel UID, GID, and supplementary groups as mapped
+ * there.
+ *
+ * Other flags are rejected with ``-EINVAL``, including ``CLONE_VM``,
+ * ``CLONE_FILES``, ``CLONE_FS``, and ``CLONE_SIGHAND``, so the child never
+ * shares mutable task state with the caller. Fails with ``-ENOENT`` while
+ * ``"/"`` is not mounted.
+ * Whenever the caller's ``exec_state`` originates outside the run's user
+ * namespace, the child keeps ``exec_state->user_ns`` in that outer user
+ * namespace and resets dumpability to ``suid_dumpable``; until ``execve()``,
+ * ``ptrace_may_access()`` checks ``CAP_SYS_PTRACE`` against the outer user
+ * namespace, preventing processes already running inside the run from
+ * tracing the child or accessing ``/proc/<pid>/{exe,mem,fd}``.
+ */
+static void runfd_abort(struct run *run)
+{
+	scoped_guard(spinlock, &run->lock) {
+		if (run->state == RUNFD_STARTING)
+			WRITE_ONCE(run->state, RUNFD_NEW);
+	}
+	wake_up_all(&run->waitq);
+}
+
+static int runfd_check_namespaces(struct run *run)
+{
+	struct nsproxy *ns = run->ns;
+
+	if (!runfd_may_use_ns(to_ns_common(ns->cgroup_ns)) ||
+	    !runfd_may_use_ns(to_ns_common(ns->ipc_ns)) ||
+	    !runfd_may_use_ns(to_ns_common(ns->uts_ns)) ||
+	    !runfd_may_use_ns(to_ns_common(ns->net_ns)))
+		return -EPERM;
+#ifdef CONFIG_TIME_NS
+	if (!runfd_may_use_ns(to_ns_common(ns->time_ns)))
+		return -EPERM;
+#endif
+	return 0;
+}
+
+static int runfd_check_namespace_use(struct run *run)
+{
+	struct nsproxy *ns = run->ns;
+	struct ns_common *namespaces[] = {
+		to_ns_common(run->user_ns),
+		from_mnt_ns(ns->mnt_ns),
+		to_ns_common(ns->pid_ns_for_children),
+		to_ns_common(ns->cgroup_ns),
+		to_ns_common(ns->ipc_ns),
+		to_ns_common(ns->uts_ns),
+		to_ns_common(ns->net_ns),
+#ifdef CONFIG_TIME_NS
+		to_ns_common(ns->time_ns),
+#endif
+	};
+	size_t i;
+	int ret;
+
+	for (i = 0; i < ARRAY_SIZE(namespaces); i++) {
+		if (is_current_namespace(namespaces[i]))
+			continue;
+
+		ret = security_namespace_use(namespaces[i]);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+int runfd_prepare_fork(struct kernel_clone_args *args)
+{
+	struct file *file __free(fput) = fget(args->run_fd);
+	struct pid_namespace *pid_ns;
+	bool bootstrapping = false;
+	struct run *run;
+	int ret;
+
+	if (!file)
+		return -EBADF;
+	if (!runfd_is_file(file))
+		return -EINVAL;
+
+	run = file->private_data;
+	if (!ns_capable(run->user_ns, CAP_SYS_ADMIN) ||
+	    !ns_capable(run->user_ns, CAP_SYS_CHROOT))
+		return -EPERM;
+	if (current_chrooted() && !ns_capable(current_user_ns(), CAP_SYS_CHROOT))
+		return -EPERM;
+
+	pid_ns = run->ns->pid_ns_for_children;
+	if (!pidns_is_ancestor(pid_ns, task_active_pid_ns(current)))
+		return -EXDEV;
+
+	for (;;) {
+		bool wait = false;
+
+		scoped_guard(spinlock, &run->lock) {
+			switch (run->state) {
+			case RUNFD_NEW:
+				if (!pidns_is_adding(pid_ns))
+					return -ESRCH;
+				if (READ_ONCE(pid_ns->child_reaper))
+					return -EBUSY;
+				WRITE_ONCE(run->state, RUNFD_STARTING);
+				bootstrapping = true;
+				break;
+			case RUNFD_STARTING:
+				wait = true;
+				break;
+			case RUNFD_RUNNING:
+				if (!pidns_is_adding(pid_ns))
+					return -ESRCH;
+				break;
+			case RUNFD_DEAD:
+				return -ESRCH;
+			}
+		}
+		if (!wait)
+			break;
+
+		ret = wait_event_killable(run->waitq,
+					  READ_ONCE(run->state) !=
+					  RUNFD_STARTING);
+		if (ret)
+			return ret;
+	}
+
+	ret = runfd_check_namespaces(run);
+	if (ret)
+		goto err_forking;
+
+	ret = runfd_check_namespace_use(run);
+	if (ret)
+		goto err_forking;
+
+	args->run_file = no_free_ptr(file);
+	args->nsproxy = run->ns;
+	args->user_ns = run->user_ns;
+	args->run_bootstrapping = bootstrapping;
+	return 0;
+
+err_forking:
+	if (bootstrapping)
+		runfd_abort(run);
+	return ret;
+}
+
+int runfd_finish_fork(struct kernel_clone_args *args,
+		      struct task_struct *p)
+{
+	struct file *file __free(fput) = args->run_file;
+	struct run *run = file->private_data;
+	struct pid_namespace *pid_ns = run->ns->pid_ns_for_children;
+	int ret;
+
+	args->run_file = NULL;
+	args->nsproxy = NULL;
+	args->user_ns = NULL;
+	if (!IS_ERR(p)) {
+		if (args->run_bootstrapping)
+			wake_up_all(&run->waitq);
+		if (current->nsproxy->time_ns != run->ns->time_ns)
+			timens_commit(p, run->ns->time_ns);
+		return 0;
+	}
+
+	ret = PTR_ERR(p);
+	if (args->run_bootstrapping) {
+		runfd_abort(run);
+		if (ret == -EINVAL && !args->set_tid_size &&
+		    (READ_ONCE(pid_ns->child_reaper) ||
+		     (READ_ONCE(pid_ns->pid_allocated) & ~PIDNS_ADDING)))
+			ret = -EBUSY;
+	}
+	if ((ret == -ENOMEM || ret == -EBUSY) &&
+	    !pidns_is_adding(pid_ns))
+		return -ESRCH;
+
+	return ret;
 }

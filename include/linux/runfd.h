@@ -10,6 +10,7 @@
 #include <linux/types.h>
 
 struct file;
+struct kernel_clone_args;
 struct nsproxy;
 struct pid;
 struct pid_namespace;
@@ -27,6 +28,9 @@ long runfd_waitid(int upid, struct waitid_info *infop, int options,
 		  struct rusage *ru);
 int runfd_send_signal(struct file *file, int sig,
 		      struct siginfo __user *info, unsigned int flags);
+int runfd_prepare_fork(struct kernel_clone_args *args);
+int runfd_finish_fork(struct kernel_clone_args *args,
+		      struct task_struct *p);
 #else
 static inline bool runfd_is_file(struct file *file)
 {
@@ -58,6 +62,17 @@ static inline int runfd_send_signal(struct file *file, int sig,
 				    unsigned int flags)
 {
 	return -EBADF;
+}
+
+static inline int runfd_prepare_fork(struct kernel_clone_args *args)
+{
+	return -EINVAL;
+}
+
+static inline int runfd_finish_fork(struct kernel_clone_args *args,
+				    struct task_struct *p)
+{
+	return 0;
 }
 #endif /* CONFIG_RUNFD */
 

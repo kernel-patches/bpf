@@ -57,6 +57,16 @@ extern struct pid_namespace init_pid_ns;
 
 #define PIDNS_ADDING (1U << 31)
 
+/* Check that @ns and all of its ancestors still accept new tasks. */
+static inline bool pidns_is_adding(const struct pid_namespace *ns)
+{
+	for (; ns; ns = ns->parent) {
+		if (!(READ_ONCE(ns->pid_allocated) & PIDNS_ADDING))
+			return false;
+	}
+	return true;
+}
+
 #ifdef CONFIG_PID_NS
 static inline struct pid_namespace *to_pid_ns(struct ns_common *ns)
 {

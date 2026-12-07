@@ -12,6 +12,7 @@
 #include <linux/slab.h>
 #include <linux/sched.h>
 #include <linux/sched/coredump.h>
+#include <linux/sched/exec_state.h>
 #include <linux/key.h>
 #include <linux/keyctl.h>
 #include <linux/init_task.h>
@@ -19,6 +20,7 @@
 #include <linux/binfmts.h>
 #include <linux/cn_proc.h>
 #include <linux/uidgid.h>
+#include <linux/user_namespace.h>
 
 #if 0
 #define kdebug(FMT, ...)						\
@@ -260,7 +262,8 @@ struct cred *prepare_exec_creds(void)
  * The new process gets the current process's subjective credentials as its
  * objective and subjective credentials
  */
-int copy_creds(struct task_struct *p, u64 clone_flags)
+int copy_creds(struct task_struct *p, u64 clone_flags,
+	       struct user_namespace *user_ns)
 {
 	struct cred *new;
 	int ret;
@@ -286,6 +289,20 @@ int copy_creds(struct task_struct *p, u64 clone_flags)
 	new = prepare_creds();
 	if (!new)
 		return -ENOMEM;
+
+	if (user_ns) {
+		struct task_exec_state *exec_state;
+
+		if (new->user_ns != user_ns) {
+			ret = install_user_ns_cred(new, user_ns);
+			if (ret < 0)
+				goto error_put;
+		}
+		exec_state = rcu_dereference_protected(p->exec_state, true);
+		if (exec_state->user_ns != user_ns)
+			WRITE_ONCE(exec_state->dumpable,
+				   READ_ONCE(suid_dumpable));
+	}
 
 	if (clone_flags & CLONE_NEWUSER) {
 		ret = create_user_ns(new);
