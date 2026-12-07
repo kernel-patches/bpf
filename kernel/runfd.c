@@ -98,11 +98,8 @@ struct run {
 	enum runfd_state	state;
 };
 
-static void runfd_put(struct run *c)
+static void runfd_free(struct run *c)
 {
-	if (!c || !refcount_dec_and_test(&c->usage))
-		return;
-
 	if (c->ns)
 		put_nsproxy(c->ns);
 	if (c->init_pid)
@@ -112,6 +109,14 @@ static void runfd_put(struct run *c)
 		put_user_ns(c->user_ns);
 	}
 	kfree(c);
+}
+
+static void runfd_put(struct run *c)
+{
+	if (!c || !refcount_dec_and_test(&c->usage))
+		return;
+
+	runfd_free(c);
 }
 
 DEFINE_FREE(runfd_put, struct run *, runfd_put(_T))
@@ -601,20 +606,20 @@ static struct run *runfd_create(unsigned int flags)
 	user_ns = runfd_create_user_ns();
 	if (IS_ERR(user_ns)) {
 		ret = PTR_ERR(user_ns);
-		goto err_put;
+		goto err_free;
 	}
 	c->user_ns = user_ns;
 	ns_ref_active_get(user_ns);
 
 	if (!ns_capable(user_ns, CAP_SYS_ADMIN)) {
 		ret = -EPERM;
-		goto err_put;
+		goto err_free;
 	}
 
 	ns = create_new_namespaces(clone_flags, current, user_ns, NULL);
 	if (IS_ERR(ns)) {
 		ret = PTR_ERR(ns);
-		goto err_put;
+		goto err_free;
 	}
 
 	if (ns->time_ns != ns->time_ns_for_children) {
@@ -625,10 +630,14 @@ static struct run *runfd_create(unsigned int flags)
 	c->ns = ns;
 	nsproxy_ns_active_get(ns);
 
+	ret = security_runfd_alloc(c, flags);
+	if (ret < 0)
+		goto err_free;
+
 	return c;
 
-err_put:
-	runfd_put(c);
+err_free:
+	runfd_free(c);
 	return ERR_PTR(ret);
 }
 
@@ -817,6 +826,10 @@ int runfd_prepare_fork(struct kernel_clone_args *args)
 		goto err_forking;
 
 	ret = runfd_check_namespace_use(run);
+	if (ret)
+		goto err_forking;
+
+	ret = security_runfd_clone(run);
 	if (ret)
 		goto err_forking;
 
