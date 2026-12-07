@@ -2307,7 +2307,7 @@ static void perf_test__setup_mlock_budget(struct test_suite **suites, int argc,
 
 	/* Nothing can be denied the budget, nothing to take turns for. */
 	if (!perf_test__mlock_budget_exhaustible()) {
-		pr_debug("Not taking turns using the perf mlock budget: nothing can exhaust it\n");
+		pr_debug3("Not taking turns using the perf mlock budget: nothing can exhaust it\n");
 		return;
 	}
 
@@ -2333,7 +2333,7 @@ static void perf_test__setup_mlock_budget(struct test_suite **suites, int argc,
 	if (!mutex_init_pshared_robust(&mlock_budget->lock)) {
 		munmap(mlock_budget, size);
 		mlock_budget = NULL;
-		pr_debug("Not taking turns using the perf mlock budget\n");
+		pr_debug3("Not taking turns using the perf mlock budget\n");
 	}
 }
 
