@@ -44,6 +44,55 @@ struct mnt_ns_info {
 #define NS_GET_MNTNS_ID		_IOR(NSIO, 5,  __u64)
 #define NS_GET_ID		_IOR(NSIO, 13, __u64)
 
+/**
+ * struct userns_idmap_extent - user namespace ID mapping range
+ * @first: first ID in the target user namespace
+ * @lower_first: first ID in the parent user namespace
+ * @count: number of IDs in the range
+ * @reserved: reserved for future use, must be zero
+ */
+struct userns_idmap_extent {
+	__u32 first;
+	__u32 lower_first;
+	__u32 count;
+	__u32 reserved;
+};
+
+/**
+ * enum userns_flags - user namespace flags for NS_SET_IDMAP
+ * @USERNS_SETGROUPS_ALLOWED: allow setgroups(2) once a gid mapping exists
+ */
+enum userns_flags {
+	USERNS_SETGROUPS_ALLOWED	= (1 << 0),
+};
+
+/**
+ * struct userns_idmap - NS_SET_IDMAP request structure
+ * @nr_uid_extents: number of entries in @uid_extents
+ * @nr_gid_extents: number of entries in @gid_extents
+ * @nr_projid_extents: number of entries in @projid_extents
+ * @flags: bit mask of userns_flags values
+ * @uid_extents: pointer to an array of uid mapping ranges
+ * @gid_extents: pointer to an array of gid mapping ranges
+ * @projid_extents: pointer to an array of projid mapping ranges
+ *
+ * Structure for passing ID mappings to the NS_SET_IDMAP ioctl.
+ */
+struct userns_idmap {
+	__u32 nr_uid_extents;
+	__u32 nr_gid_extents;
+	__u32 nr_projid_extents;
+	__u32 flags;
+	__aligned_u64 uid_extents;
+	__aligned_u64 gid_extents;
+	__aligned_u64 projid_extents;
+};
+
+#define USERNS_IDMAP_SIZE_VER0 40 /* sizeof first published struct */
+
+/* Set ID mappings of a user namespace. */
+#define NS_SET_IDMAP		_IOW(NSIO, 14, struct userns_idmap)
+
 enum init_ns_ino {
 	IPC_NS_INIT_INO		= 0xEFFFFFFFU,
 	UTS_NS_INIT_INO		= 0xEFFFFFFEU,
