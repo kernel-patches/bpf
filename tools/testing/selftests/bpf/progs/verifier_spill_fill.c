@@ -1610,4 +1610,195 @@ int spill_fill_const_ptr_to_dynptr(void)
 	return spill_fill_dynptr_subprog(&ptr);
 }
 
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+/* A 4-byte spill into the half of a slot closer to FP is tracked */
+SEC("socket")
+__log_level(2)
+__success __retval(0)
+__msg("r2 = *(u32 *)(r10 -4) {{.*}}R2=3")
+__naked void spill32_into_high_half(void)
+{
+	asm volatile (
+	"r6 = 0;"
+	"*(u64 *)(r10 - 16) = r6;"
+	"*(u64 *)(r10 - 8) = r6;"
+	"call %[bpf_get_prandom_u32];"
+	"w1 = 3;"
+	"*(u32 *)(r10 - 4) = r1;"
+	"r2 = *(u32 *)(r10 - 4);"
+	"r0 &= 0xff;"
+	"if r0 > r2 goto 1f;"
+	/* r0 is 0 .. 3: an index into 8 bytes */
+	"r1 = r10;"
+	"r1 += -16;"
+	"r1 += r0;"
+	"r0 = *(u8 *)(r1 + 0);"
+"1:"
+	"r0 = 0;"
+	"exit;"
+	:
+	: __imm(bpf_get_prandom_u32)
+	: __clobber_all);
+}
+
+/* The same with an immediate store */
+SEC("socket")
+__log_level(2)
+__success __retval(0)
+__msg("r2 = *(u32 *)(r10 -4) {{.*}}R2=3")
+__naked void spill32_imm_into_high_half(void)
+{
+	asm volatile (
+	"r6 = 0;"
+	"*(u64 *)(r10 - 8) = r6;"
+	".8byte %[fp4_st_3];" /* LLVM-18+: *(u32 *)(r10 - 4) = 3; */
+	"r2 = *(u32 *)(r10 - 4);"
+	"r0 = 0;"
+	"exit;"
+	:
+	: __imm_insn(fp4_st_3, BPF_ST_MEM(BPF_W, BPF_REG_FP, -4, 3))
+	: __clobber_all);
+}
+
+/*
+ * What is known about the half farther from FP stays known. This passes
+ * without tracking the other half as well: it guards against a regression.
+ */
+SEC("socket")
+__success __retval(0)
+__naked void spill32_into_high_half_keeps_low_half(void)
+{
+	asm volatile (
+	"r6 = 0;"
+	"*(u64 *)(r10 - 16) = r6;"
+	"w1 = 3;"
+	"*(u32 *)(r10 - 8) = r1;"
+	"call %[bpf_get_prandom_u32];"
+	"*(u32 *)(r10 - 4) = r0;"
+	"r2 = *(u32 *)(r10 - 8);"
+	"r1 = r10;"
+	"r1 += -16;"
+	"r1 += r2;"
+	"r0 = *(u8 *)(r1 + 0);"
+	"r0 = 0;"
+	"exit;"
+	:
+	: __imm(bpf_get_prandom_u32)
+	: __clobber_all);
+}
+
+/* A second spill into the same half replaces the first one */
+SEC("socket")
+__failure __msg("access may be outside object bounds")
+__naked void spill32_into_high_half_twice(void)
+{
+	asm volatile (
+	"r6 = 0;"
+	"*(u64 *)(r10 - 8) = r6;"
+	"w1 = 0;"
+	"*(u32 *)(r10 - 4) = r1;"
+	"call %[bpf_get_prandom_u32];"
+	"*(u32 *)(r10 - 4) = r0;"
+	"r7 = *(u32 *)(r10 - 4);"
+	"r1 = %[single_byte_buf] ll;"
+	"r1 += r7;"
+	"r0 = *(u8 *)(r1 + 0);"
+	"r0 = 0;"
+	"exit;"
+	:
+	: __imm(bpf_get_prandom_u32),
+	  __imm_addr(single_byte_buf)
+	: __clobber_all);
+}
+
+/*
+ * Two paths spill distinct values into the half closer to FP: the path
+ * explored first must not stand for the other one. Both halves are read
+ * after the checkpoint, so that both are alive there.
+ */
+SEC("raw_tp")
+__failure __msg("access may be outside object bounds")
+__flag(BPF_F_TEST_STATE_FREQ)
+__naked void spill32_into_high_half_two_paths(void)
+{
+	asm volatile (
+	"r6 = 0;"
+	"*(u64 *)(r10 - 8) = r6;"
+	"call %[bpf_get_prandom_u32];"
+	"if r0 > 42 goto 1f;"
+	"w7 = 0;"
+	"goto 2f;"
+"1:"
+	"w7 = 100500;"
+"2:"
+	"*(u32 *)(r10 - 4) = r7;"
+	"goto +0;"
+	"r7 = *(u32 *)(r10 - 4);"
+	"r6 = *(u32 *)(r10 - 8);"
+	"r1 = %[single_byte_buf] ll;"
+	"r1 += r7;"
+	"r0 = *(u8 *)(r1 + 0);"
+	"exit;"
+	:
+	: __imm(bpf_get_prandom_u32),
+	  __imm_addr(single_byte_buf)
+	: __clobber_all);
+}
+
+/* The spill survives a checkpoint where the half farther from FP is dead */
+SEC("raw_tp")
+__log_level(2)
+__success
+__flag(BPF_F_TEST_STATE_FREQ)
+__msg("r2 = *(u32 *)(r10 -4) {{.*}}R2=3")
+__naked void spill32_into_high_half_checkpoint(void)
+{
+	asm volatile (
+	"r6 = 0;"
+	"*(u64 *)(r10 - 16) = r6;"
+	"*(u64 *)(r10 - 8) = r6;"
+	"call %[bpf_get_prandom_u32];"
+	"w1 = 3;"
+	"*(u32 *)(r10 - 4) = r1;"
+	"goto +0;"
+	"r2 = *(u32 *)(r10 - 4);"
+	"r0 &= 0xff;"
+	"if r0 > r2 goto 1f;"
+	"r1 = r10;"
+	"r1 += -16;"
+	"r1 += r0;"
+	"r0 = *(u8 *)(r1 + 0);"
+"1:"
+	"r0 = 0;"
+	"exit;"
+	:
+	: __imm(bpf_get_prandom_u32)
+	: __clobber_all);
+}
+
+#if (defined(__TARGET_ARCH_arm64) || defined(__TARGET_ARCH_x86) || \
+	(defined(__TARGET_ARCH_riscv) && __riscv_xlen == 64) || \
+	defined(__TARGET_ARCH_arm) || defined(__TARGET_ARCH_s390) || \
+	defined(__TARGET_ARCH_loongarch)) && \
+	(__clang_major__ >= 18 || defined(__BPF_FEATURE_LDSX))
+/* A sign-extending fill of the half closer to FP */
+SEC("socket")
+__log_level(2)
+__success __retval(0)
+__msg("r2 = *(s32 *)(r10 -4) {{.*}}R2=-3")
+__naked void spill32_into_high_half_ldsx(void)
+{
+	asm volatile (
+	"r6 = 0;"
+	"*(u64 *)(r10 - 8) = r6;"
+	"w1 = -3;"
+	"*(u32 *)(r10 - 4) = r1;"
+	"r2 = *(s32 *)(r10 - 4);"
+	"r0 = 0;"
+	"exit;"
+	::: __clobber_all);
+}
+#endif
+#endif
+
 char _license[] SEC("license") = "GPL";
