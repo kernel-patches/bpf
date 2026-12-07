@@ -11,7 +11,6 @@
 #include <linux/lsm_hooks.h>
 #include <linux/ns/ns_common_types.h>
 #include <linux/ns_common.h>
-#include <linux/nsproxy.h>
 #include <uapi/linux/landlock.h>
 
 #include "cred.h"
@@ -92,11 +91,9 @@ static const struct access_masks ns_permission = {
  * @ns: The namespace being allocated or installed.
  * @request_type: Namespace operation reported on denial.
  *
- * Shared check for namespace_init (creation via clone(2), unshare(2),
- * open_tree(2), or fsmount(2)) and namespace_install (use via setns(2)): denies
- * when the namespace type is not in the domain's allowed set.  At allocation
- * time @ns->ns_id is already set even though the namespace is not reachable
- * from user space yet.
+ * Shared check for namespace creation and use. Denies when the namespace
+ * type is outside the domain's allowed set. At allocation time @ns->ns_id
+ * is already set even though the namespace is unreachable from user space.
  *
  * Return: 0 if allowed, -EPERM if denied.
  */
@@ -135,15 +132,14 @@ static int hook_namespace_init(struct ns_common *const ns)
 	return check_ns_type(ns, LANDLOCK_REQUEST_NAMESPACE_CREATE);
 }
 
-static int hook_namespace_install(const struct nsset *const nsset,
-				  struct ns_common *const ns)
+static int hook_namespace_use(struct ns_common *const ns)
 {
 	return check_ns_type(ns, LANDLOCK_REQUEST_NAMESPACE_ENTER);
 }
 
 static struct security_hook_list landlock_hooks[] __ro_after_init = {
 	LSM_HOOK_INIT(namespace_init, hook_namespace_init),
-	LSM_HOOK_INIT(namespace_install, hook_namespace_install),
+	LSM_HOOK_INIT(namespace_use, hook_namespace_use),
 };
 
 __init void landlock_add_ns_hooks(void)
