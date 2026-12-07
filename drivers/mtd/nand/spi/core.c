@@ -672,7 +672,7 @@ static int spinand_erase_op(struct spinand_device *spinand,
  * @s: the pointer to variable to store the value of REG_STATUS
  *
  * This function polls a status register (REG_STATUS) and returns when
- * the STATUS_READY bit is 0 or when the timeout has expired.
+ * the STATUS_BUSY bit is 0 or when the timeout has expired.
  *
  * Return: 0 on success, a negative error code otherwise.
  */
@@ -696,7 +696,7 @@ int spinand_wait(struct spinand_device *spinand, unsigned long initial_delay_us,
 		goto out;
 
 	/*
-	 * Extra read, just in case the STATUS_READY bit has changed
+	 * Extra read, just in case the STATUS_BUSY bit has changed
 	 * since our last check
 	 */
 	ret = spinand_read_status(spinand, &status);
