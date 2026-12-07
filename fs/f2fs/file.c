@@ -1958,7 +1958,13 @@ static int f2fs_zero_range(struct inode *inode, loff_t offset, loff_t len,
 	if (ret)
 		return ret;
 
-	ret = f2fs_zero_post_eof_page(inode, offset + len, true, false);
+	/*
+	 * If i_size will be extended, zero post-EOF data in the last page
+	 * and write it back, so that stale data in range of [i_size, offset)
+	 * won't be exposed after i_size is extended.
+	 */
+	ret = f2fs_zero_post_eof_page(inode, offset + len, true,
+				      !(mode & FALLOC_FL_KEEP_SIZE));
 	if (ret)
 		return ret;
 
