@@ -12,13 +12,26 @@
 struct file;
 struct nsproxy;
 struct pid;
+struct pid_namespace;
+struct task_struct;
 
 #ifdef CONFIG_RUNFD
 bool runfd_is_file(struct file *file);
+void runfd_copy(struct pid *pid, struct file *file);
+void runfd_exit(struct pid_namespace *pid_ns, struct task_struct *tsk);
 #else
 static inline bool runfd_is_file(struct file *file)
 {
 	return false;
+}
+
+static inline void runfd_copy(struct pid *pid, struct file *file)
+{
+}
+
+static inline void runfd_exit(struct pid_namespace *pid_ns,
+			      struct task_struct *tsk)
+{
 }
 #endif /* CONFIG_RUNFD */
 
