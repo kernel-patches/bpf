@@ -3073,7 +3073,7 @@ static bool bpf_prog_select_interpreter(struct bpf_prog *fp)
 
 /*
  * Whether a function has an insn that works with the arena base, which a JIT
- * sets up in the prologue when bpf_prog_uses_arena_insns() says so. Decided on
+ * sets up in the prologue when bpf_prog_sets_arena_base() says so. Decided on
  * the final insns of the function: an access through an arena pointer has been
  * rewritten to a BPF_PROBE_MEM32 form by then, a cast to the user address
  * space keeps BPF_ADDR_SPACE_CAST, and a kfunc call with an __arena argument,

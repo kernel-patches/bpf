@@ -1986,6 +1986,8 @@ struct bpf_prog_aux {
 	bool in_recursion;
 	/* has insns that work with the arena base, see bpf_prog_has_arena_insns() */
 	bool uses_arena_insns;
+	/* a subprog that is entered by call insns of its program only */
+	bool direct_calls_only;
 	/* one of the entries of main_prog_aux, or the func that has its code */
 	bool is_entry;
 	struct {
