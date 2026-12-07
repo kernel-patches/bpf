@@ -2245,23 +2245,30 @@ static int perf_test__config(const char *var, const char *value,
 	return 0;
 }
 
+static void free_suites(struct test_suite **suites)
+{
+	if (!suites)
+		return;
+
+	for (size_t i = 0; suites[i]; i++)
+		free_script_test_suite(suites[i]);
+	free(suites);
+}
+
 static struct test_suite **build_suites(void)
 {
-	/*
-	 * TODO: suites is static to avoid needing to clean up the scripts tests
-	 * for leak sanitizer.
-	 */
-	static struct test_suite **suites[] = {
+	struct test_suite **script_suites = create_script_test_suites();
+	struct test_suite **suites[] = {
 		generic_tests,
 		arch_tests,
-		NULL,
+		script_suites,
 	};
 	struct test_suite **result;
 	struct test_suite *t;
 	size_t n = 0, num_suites = 0;
 
-	if (suites[2] == NULL)
-		suites[2] = create_script_test_suites();
+	if (!script_suites)
+		return NULL;
 
 #define for_each_suite(suite)						\
 	for (size_t i = 0, j = 0; i < ARRAY_SIZE(suites); i++, j = 0)	\
@@ -2272,6 +2279,7 @@ static struct test_suite **build_suites(void)
 			int ret = t->setup(t);
 
 			if (ret < 0) {
+				free_script_test_suites(script_suites);
 				errno = -ret;
 				return NULL;
 			}
@@ -2280,8 +2288,13 @@ static struct test_suite **build_suites(void)
 	}
 
 	result = calloc(num_suites + 1, sizeof(struct test_suite *));
-	if (!result)
+	if (!result) {
+		int saved_errno = errno;
+
+		free_script_test_suites(script_suites);
+		errno = saved_errno;
 		return NULL;
+	}
 
 	/*
 	 * Order suites as: purely parallel, mixed (both parallel and
@@ -2305,6 +2318,7 @@ static struct test_suite **build_suites(void)
 				result[n++] = t;
 		}
 	}
+	free(script_suites);
 	return result;
 #undef for_each_suite
 }
@@ -2476,7 +2490,7 @@ int cmd_test(int argc, const char **argv)
 			return errno ? -errno : -ENOMEM;
 		list_requisites = !strcmp(argv[0], "requisites");
 		ret = perf_test__list(stdout, suites, argc - 1, argv + 1);
-		free(suites);
+		free_suites(suites);
 		return ret;
 	}
 
@@ -2517,7 +2531,7 @@ int cmd_test(int argc, const char **argv)
 	perf_test__setup_mlock_budget(suites, argc, argv, skiplist);
 	ret = __cmd_test(suites, argc, argv, skiplist);
 	perf_test__teardown_mlock_budget();
-	free(suites);
+	free_suites(suites);
 	intlist__delete(skiplist);
 	return ret;
 }

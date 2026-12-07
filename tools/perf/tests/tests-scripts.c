@@ -269,6 +269,23 @@ static int shell_test__run(struct test_suite *test, int subtest)
 	return err == -2 ? TEST_SKIP : TEST_FAIL;
 }
 
+void free_script_test_suite(struct test_suite *suite)
+{
+	if (suite && suite->test_cases &&
+	    suite->test_cases[0].run_case == shell_test__run)
+		free_suite(suite);
+}
+
+void free_script_test_suites(struct test_suite **suites)
+{
+	if (!suites)
+		return;
+
+	for (size_t i = 0; suites[i]; i++)
+		free_suite(suites[i]);
+	free(suites);
+}
+
 /*
  * The requisites are a comma separated list in the parens ending the
  * description line, e.g. "perf stat tests (no_mlock)": "exclusive" is the
