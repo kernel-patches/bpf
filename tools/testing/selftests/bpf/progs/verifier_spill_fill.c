@@ -358,7 +358,12 @@ l0_%=:	r0 = 0;						\
 
 SEC("tc")
 __description("Spill and refill a u32 const scalar at non 8byte aligned stack addr.  Offset to skb->data")
+/* On little endian a 4-byte spill into the half of a slot closer to FP is tracked */
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+__success __retval(0)
+#else
 __failure __msg("invalid access to packet")
+#endif
 __naked void addr_offset_to_skb_data(void)
 {
 	asm volatile ("					\
@@ -369,11 +374,11 @@ __naked void addr_offset_to_skb_data(void)
 	*(u32*)(r10 - 4) = r4;				\
 	r4 = *(u32*)(r10 - 4);				\
 	r0 = r2;					\
-	/* r0 += r4 R0=pkt R2=pkt R3=pkt_end R4=umax=U32_MAX */\
+	/* r0 += r4 R0=pkt R2=pkt R3=pkt_end R4=20 (little endian) */\
 	r0 += r4;					\
-	/* if (r0 > r3) R0=pkt,umax=U32_MAX R2=pkt R3=pkt_end R4= */\
+	/* if (r0 > r3) R0=pkt,off=20 R2=pkt R3=pkt_end R4=20 */\
 	if r0 > r3 goto l0_%=;				\
-	/* r0 = *(u32 *)r2 R0=pkt,umax=U32_MAX R2=pkt R3=pkt_end R4= */\
+	/* r0 = *(u32 *)r2 R0=pkt,off=20,r=20 R2=pkt,r=20 R3=pkt_end R4=20 */\
 	r0 = *(u32*)(r2 + 0);				\
 l0_%=:	r0 = 0;						\
 	exit;						\

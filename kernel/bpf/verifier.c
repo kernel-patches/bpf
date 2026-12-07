@@ -4014,6 +4014,63 @@ static void scalar_from_halves32(struct scalar *s, struct tnum lo, u32 lo_min,
 	scalar_bounds_sync(s);
 }
 
+/*
+ * The low 32 bits of a 4 or 8-byte scalar spill: on little endian, the half
+ * of the slot farther from FP.
+ */
+static bool stack_low_half32(const struct bpf_stack_state *ss, struct tnum *t,
+			     u32 *min, u32 *max)
+{
+	int spill = bpf_is_spilled_scalar_reg(ss) ? bpf_spill_size(ss) : 0;
+
+	if (spill != BPF_REG_SIZE && spill != BPF_REG_SIZE / 2)
+		return false;
+	scalar_half32(scalar_of(&ss->spilled_ptr), false, t, min, max);
+	return true;
+}
+
+/*
+ * On little endian, a 4-byte scalar store into the half of a slot closer to
+ * FP sets the high 32 bits of the slot. When the low 32 bits are those of a
+ * scalar spill, the slot becomes an 8-byte scalar spill of both: otherwise
+ * the stored value would be lost, as only a spill at the start of a slot is
+ * tracked. The slot is not a copy of the stored register, so its equation
+ * is forgotten.
+ */
+static bool stack_write_high_half32(struct bpf_verifier_env *env,
+				    struct bpf_func_state *state, int off, int spi,
+				    struct bpf_reg_state *reg, struct bpf_insn *insn)
+{
+	struct bpf_stack_state *ss = bpf_stack_slot(state, spi);
+	bool stores_scalar = reg ? reg->type == SCALAR_VALUE : is_bpf_st_mem(insn);
+	struct tnum hi, lo;
+	u32 hi_min, hi_max, lo_min, lo_max;
+	struct bpf_reg_state *tmp_reg;
+
+	if (IS_ENABLED(CONFIG_CPU_BIG_ENDIAN) || !env->bpf_capable || !stores_scalar)
+		return false;
+	if (!(off % BPF_REG_SIZE) || !stack_low_half32(ss, &lo, &lo_min, &lo_max))
+		return false;
+
+	if (reg) {
+		scalar_half32(scalar_of(reg), false, &hi, &hi_min, &hi_max);
+	} else {
+		hi = tnum_const((u32)insn->imm);
+		hi_min = (u32)insn->imm;
+		hi_max = hi_min;
+	}
+	tmp_reg = &env->fake_reg[0];
+	memset(tmp_reg, 0, sizeof(*tmp_reg));
+	tmp_reg->type = SCALAR_VALUE;
+	scalar_from_halves32(scalar_of(tmp_reg), lo, lo_min, lo_max, hi, hi_min, hi_max);
+	scalar_of(tmp_reg)->from_unproven = (reg && scalar_of(reg)->from_unproven) ||
+					    scalar_of(&ss->spilled_ptr)->from_unproven;
+	save_register_state(env, state, spi, tmp_reg, BPF_REG_SIZE);
+	bpf_equations_forget_xreg(env, env->cur_state,
+				  bpf_xreg(state->frameno, bpf_spi_to_xreg(spi)));
+	return true;
+}
+
 /* check_stack_{read,write}_fixed_off functions track spill/fill of registers,
  * stack boundary and alignment are checked in check_mem_access()
  */
@@ -4075,6 +4132,9 @@ static int check_stack_write_fixed_off(struct bpf_verifier_env *env,
 		return err;
 
 	mark_stack_slot_scratched(env, spi);
+	if (size == BPF_REG_SIZE / 2 &&
+	    stack_write_high_half32(env, state, off, spi, reg, insn))
+		return 0;
 	if (reg && !(off % BPF_REG_SIZE) && reg->type == SCALAR_VALUE && env->bpf_capable) {
 		save_register_state(env, state, spi, reg, size);
 	} else if (!reg && !(off % BPF_REG_SIZE) && is_bpf_st_mem(insn) &&

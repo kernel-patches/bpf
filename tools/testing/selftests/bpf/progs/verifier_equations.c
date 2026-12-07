@@ -590,12 +590,26 @@ INDEX_TEST(write_over_high_half_of_spill, 8, 7,
 	"r7 = *(u32 *)(r10 - 128);")
 #endif
 
+/*
+ * On little endian the store makes the slot a spill of r6 | 0xffffffff << 32,
+ * so the read gives a known out-of-bounds range. On big endian the slot holds
+ * unknown bytes.
+ */
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+ONE_TEST(write_over_high_half_read_all,
+	 __failure __msg("makes fp pointer be out of bounds"), 8,
+	"r6 &= 7;"
+	"*(u64 *)(r10 - 128) = r6;"
+	"*(u32 *)(r10 - 124) = -1;"
+	"r7 = *(u64 *)(r10 - 128);")
+#else
 ONE_TEST(write_over_high_half_read_all,
 	 __failure __msg("math between fp pointer"), 8,
 	"r6 &= 7;"
 	"*(u64 *)(r10 - 128) = r6;"
 	"*(u32 *)(r10 - 124) = -1;"
 	"r7 = *(u64 *)(r10 - 128);")
+#endif
 
 ONE_TEST(write_into_low_half_of_spill, BAD_WRITE, 8,
 	"r6 &= 7;"
