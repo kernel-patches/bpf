@@ -163,9 +163,13 @@ static void perf_trace_event_unreg(struct perf_event *p_event)
 
 	/*
 	 * Ensure our callback won't be called anymore. The buffers
-	 * will be freed after that.
+	 * will be freed after that. Kprobe handlers run with preemption
+	 * disabled, so a normal RCU grace period is enough for them.
 	 */
-	tracepoint_synchronize_unregister();
+	if (tp_event->flags & TRACE_EVENT_FL_KPROBE)
+		synchronize_rcu();
+	else
+		tracepoint_synchronize_unregister();
 
 	free_percpu(tp_event->perf_events);
 	tp_event->perf_events = NULL;
