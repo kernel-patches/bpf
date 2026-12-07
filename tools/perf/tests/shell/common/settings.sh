@@ -92,14 +92,15 @@ fi
 
 
 #### test parametrization
-if [ ! -d ./common ]; then
+if [ ! -d "$DIR_PATH/common" ]; then
 	# set parameters based on runmode
-	if [ -f ../common/parametrization.$PERFTOOL_TESTSUITE_RUNMODE.sh ]; then
+	if [ -f "$DIR_PATH/../common/parametrization.$PERFTOOL_TESTSUITE_RUNMODE.sh" ]; then
 		# shellcheck source=/dev/null
-		. ../common/parametrization.$PERFTOOL_TESTSUITE_RUNMODE.sh
+		. "$DIR_PATH/../common/parametrization.$PERFTOOL_TESTSUITE_RUNMODE.sh"
 	fi
 	# if some parameters haven't been set until now, set them to default
-	if [ -f ../common/parametrization.sh ]; then
-		. ../common/parametrization.sh
+	if [ -f "$DIR_PATH/../common/parametrization.sh" ]; then
+		# shellcheck source=/dev/null
+		. "$DIR_PATH/../common/parametrization.sh"
 	fi
 fi
