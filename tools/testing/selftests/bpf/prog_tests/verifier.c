@@ -77,6 +77,7 @@
 #include "verifier_iterating_callbacks.skel.h"
 #include "verifier_jeq_infer_not_null.skel.h"
 #include "verifier_jit_convergence.skel.h"
+#include "verifier_jit_subprog.skel.h"
 #include "verifier_jumps_ahead.skel.h"
 #include "verifier_kfunc_packet_access.skel.h"
 #include "verifier_kfunc_uninit.skel.h"
@@ -319,6 +320,11 @@ void serial_test_verifier_jit_inline(void)
 		test__skip();
 	else
 		run_not_blinded("verifier_jit_inline", verifier_jit_inline__elf_bytes);
+}
+
+void serial_test_verifier_jit_subprog(void)
+{
+	run_not_blinded("verifier_jit_subprog", verifier_jit_subprog__elf_bytes);
 }
 
 void test_verifier_jumps_ahead(void)          { RUN(verifier_jumps_ahead); }
