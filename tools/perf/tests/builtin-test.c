@@ -326,30 +326,6 @@ static const char *test_description(const struct test_suite *t, int test_case)
 	return t->desc;
 }
 
-static void requisites__fprintf(FILE *fp, const struct test_suite *t, int test_case)
-{
-	bool needs_mlock = t->needs_mlock, exclusive;
-
-	if (test_case < 0)
-		test_case = test_suite__num_test_cases(t) == 1 ? 0 : -1;
-
-	if (test_case >= 0) {
-		exclusive = t->test_cases[test_case].exclusive;
-		/* The catch-all implies every other requisite. */
-		needs_mlock = needs_mlock || exclusive;
-	} else {
-		exclusive = false;
-	}
-
-	if (!exclusive && !needs_mlock)
-		return;
-
-	fprintf(fp, " (");
-	if (exclusive)
-		fprintf(fp, "exclusive, ");
-	fprintf(fp, "mlock)");
-}
-
 static test_fnptr test_function(const struct test_suite *t, int test_case)
 {
 	if (test_case <= 0)
@@ -364,6 +340,41 @@ static bool test_exclusive(const struct test_suite *t, int test_case)
 		return t->test_cases[0].exclusive;
 
 	return t->test_cases[test_case].exclusive;
+}
+
+static bool test_needs_mlock(const struct test_suite *t, int test_case)
+{
+	if (t->needs_mlock)
+		return true;
+	if (!t->test_cases || test_case < 0)
+		return false;
+
+	return t->test_cases[test_case].needs_mlock;
+}
+
+static void requisites__fprintf(FILE *fp, const struct test_suite *t, int test_case)
+{
+	bool needs_mlock, exclusive;
+
+	if (test_case < 0)
+		test_case = test_suite__num_test_cases(t) == 1 ? 0 : -1;
+
+	if (test_case >= 0) {
+		exclusive = test_exclusive(t, test_case);
+		/* The catch-all implies every other requisite. */
+		needs_mlock = test_needs_mlock(t, test_case) || exclusive;
+	} else {
+		exclusive = false;
+		needs_mlock = t->needs_mlock;
+	}
+
+	if (!exclusive && !needs_mlock)
+		return;
+
+	fprintf(fp, " (");
+	if (exclusive)
+		fprintf(fp, "exclusive, ");
+	fprintf(fp, "mlock)");
 }
 
 static bool perf_test__matches(const char *desc, int suite_num, int argc, const char *argv[])
@@ -1658,7 +1669,8 @@ static int start_test(struct test_suite *test, int curr_suite, int curr_test_cas
 		(*child)->process.stdout_to_stderr = 1;
 	}
 	(*child)->process.no_exec_cmd = run_test_child;
-	if (mlock_budget && test->needs_mlock && !sequential && pass == 1 &&
+	if (mlock_budget && test_needs_mlock(test, curr_test_case) &&
+	    !sequential && pass == 1 &&
 	    mlock_budget->next_slot < mlock_budget->nr_slots)
 		(*child)->mlock_time = &mlock_budget->slots[mlock_budget->next_slot++];
 	clock_gettime(CLOCK_MONOTONIC, &(*child)->start_time);
@@ -2283,13 +2295,14 @@ static size_t perf_test__count_mlock_budget(struct test_suite **suites, int argc
 		int curr_test_case;
 		bool suite_matched;
 
-		if (!t->needs_mlock || intlist__find(skiplist, curr_suite + 1))
+		if (intlist__find(skiplist, curr_suite + 1))
 			continue;
 
 		suite_matched = perf_test__matches(test_description(t, /*test_case=*/-1),
 						   curr_suite, argc, argv);
 		test_suite__for_each_test_case(t, curr_test_case) {
-			if (test_exclusive(t, curr_test_case))
+			if (!test_needs_mlock(t, curr_test_case) ||
+			    test_exclusive(t, curr_test_case))
 				continue;
 
 			if (suite_matched ||

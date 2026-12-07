@@ -281,6 +281,7 @@ static void append_script(int dir_fd, const char *name, char *desc,
 	tests[0].name = strdup_check(name);
 	shell_test__requisites(desc, &exclusive, &needs_mlock);
 	tests[0].exclusive = exclusive;
+	tests[0].needs_mlock = needs_mlock;
 	tests[0].desc = strdup_check(desc);
 	tests[0].run_case = shell_test__run;
 	test_suite = zalloc(sizeof(*test_suite));
@@ -292,7 +293,6 @@ static void append_script(int dir_fd, const char *name, char *desc,
 	test_suite->desc = desc;
 	test_suite->test_cases = tests;
 	test_suite->priv = strdup_check(filename);
-	test_suite->needs_mlock = needs_mlock;
 	/* Realloc is good enough, though we could realloc by chunks, not that
 	 * anyone will ever measure performance here */
 	result_tmp = realloc(*result, (*result_sz + 1) * sizeof(*result_tmp));
