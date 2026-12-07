@@ -237,3 +237,4 @@ Reference
 .. kernel-doc:: drivers/net/bpf_nic/dma.c
 .. kernel-doc:: drivers/net/bpf_nic/netdev.c
 .. kernel-doc:: drivers/net/bpf_nic/txrx.c
+.. kernel-doc:: drivers/net/bpf_nic/struct_ops.c
