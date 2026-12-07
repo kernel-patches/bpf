@@ -4573,9 +4573,9 @@ static int __init nvme_init(void)
 
 static void __exit nvme_exit(void)
 {
-	kfree(nvme_pci_quirk_list);
 	pci_unregister_driver(&nvme_driver);
 	flush_workqueue(nvme_wq);
+	kfree(nvme_pci_quirk_list);
 }
 
 MODULE_AUTHOR("Matthew Wilcox <willy@linux.intel.com>");
