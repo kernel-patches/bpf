@@ -61,14 +61,20 @@ struct thread_info {
 	 */
 	long			kernel_sp;	/* Kernel stack pointer */
 	long			user_sp;	/* User stack pointer */
-	unsigned long		syscall_work;	/* SYSCALL_WORK_ flags */
 #ifdef CONFIG_SMP
+	/*
+	 * Keep the offset and frequently written GPR state on the same
+	 * cache line. Match the state width to pt_regs and assembly accesses.
+	 */
 	unsigned long		pcpu_offset;
+	unsigned long		pcpu_gprs;
 #endif
 #ifdef CONFIG_SHADOW_CALL_STACK
+	/* Keep both pointers on one cache line for shadow-stack checks. */
 	void			*scs_base;
 	void			*scs_sp;
 #endif
+	unsigned long		syscall_work;	/* SYSCALL_WORK_ flags */
 #ifdef CONFIG_64BIT
 	/*
 	 * Used in handle_exception() to save a0, a1 and a2 before knowing if we
