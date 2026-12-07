@@ -1421,8 +1421,15 @@ __naked void partial_fill_from_cleaned_pointer_spill(void)
 }
 
 SEC("raw_tp")
-__failure
-__msg("access may be outside object bounds")
+/*
+ * r10 - 4 holds the high 32 bits of r6 on little endian: 0 on both paths.
+ * On big endian it holds the low 32 bits.
+ */
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+__success
+#else
+__failure __msg("access may be outside object bounds")
+#endif
 __flag(BPF_F_TEST_STATE_FREQ)
 __naked void imprecise_scalar_spill_half_dead(void)
 {
@@ -1443,9 +1450,10 @@ __naked void imprecise_scalar_spill_half_dead(void)
 	"goto +0;"
 	"*(u64 *)(r10 - 8) = r6;"
 	/*
-	 * Force stack cleanup, only the low half of the spill is alive,
-	 * so the dead high half is degraded to raw stack bytes.
-	 * Buggy verifier converted it to STACK_ZERO w/o proper precision propagation.
+	 * Force stack cleanup, only the half of the slot at r10 - 4 is alive.
+	 * Buggy verifier converted it to STACK_ZERO w/o proper precision propagation;
+	 * imprecise_scalar_spill_half_dead_both_halves below checks that the second
+	 * path is not pruned.
 	 */
 	"goto +0;"
 	"r7 = *(u32 *)(r10 - 4);"
@@ -1457,6 +1465,49 @@ __naked void imprecise_scalar_spill_half_dead(void)
 :
 : __imm(bpf_get_prandom_u32),
   __imm_addr(single_byte_buf)
+: __clobber_all);
+}
+
+/* The same, with 100500 in both halves of r6 */
+SEC("raw_tp")
+__failure
+__msg("access may be outside object bounds")
+__flag(BPF_F_TEST_STATE_FREQ)
+__naked void imprecise_scalar_spill_half_dead_both_halves(void)
+{
+	asm volatile (
+	/*
+	 * Fork two paths: the one explored first spills an imprecise zero,
+	 * the one explored second, an imprecise non-zero scalar.
+	 */
+	"call %[bpf_get_prandom_u32];"
+	"if r0 > 42 goto 1f;"
+	"r6 = 0;"
+	"goto 2f;"
+"1:"
+	/* causes out of bounds access on a second path, whatever half is read */
+	"r6 = 100500;"
+	"r1 = r6;"
+	"r1 <<= 32;"
+	"r6 |= r1;"
+"2:"
+	/* Force a checkpoint before the spill. */
+	"goto +0;"
+	"*(u64 *)(r10 - 8) = r6;"
+	/*
+	 * Force stack cleanup, only the half of the slot at r10 - 4 is alive.
+	 * Buggy verifier converted it to STACK_ZERO w/o proper precision propagation.
+	 */
+	"goto +0;"
+	"r7 = *(u32 *)(r10 - 4);"
+	/* Use r7 as an offset into a one-byte buffer. */
+	"r1 = %[single_byte_buf] ll;"
+	"r1 += r7;"
+	"r0 = *(u8 *)(r1 + 0);"
+	"exit;"
+:
+: __imm(bpf_get_prandom_u32),
+	  __imm_addr(single_byte_buf)
 : __clobber_all);
 }
 

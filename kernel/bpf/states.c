@@ -168,6 +168,7 @@ static bool pkt_range_safe(const struct bpf_reg_state *rold, const struct bpf_re
 }
 
 static void __clean_func_state(struct bpf_verifier_env *env,
+			       struct bpf_verifier_state *vst,
 			       struct bpf_func_state *st,
 			       u16 live_regs, int frame)
 {
@@ -246,6 +247,20 @@ static void __clean_func_state(struct bpf_verifier_env *env,
 					/* keep what is known about the low half */
 					if (bpf_register_is_null(spill))
 						continue;
+					/*
+					 * On little endian the live half holds the high
+					 * 32 bits of an 8-byte spill: keep them. The dead
+					 * half stays STACK_SPILL, nothing reads it ahead.
+					 */
+					if (bpf_spill_size(bpf_stack_slot(st, i)) == BPF_REG_SIZE &&
+					    !IS_ENABLED(CONFIG_CPU_BIG_ENDIAN)) {
+						u64 xreg = bpf_xreg(frame, bpf_spi_to_xreg(i));
+
+						spill->id = 0;
+						bpf_scalar_forget_low32(scalar_of(spill));
+						bpf_equations_forget_xreg(env, vst, xreg);
+						continue;
+					}
 					for (j = 0; j < 4; j++) {
 						u8 *t = &bpf_stack_slot(st, i)->slot_type[j];
 
@@ -270,7 +285,7 @@ int bpf_clean_verifier_state(struct bpf_verifier_env *env, struct bpf_verifier_s
 	if (err)
 		return err;
 	for (i = 0; i <= st->curframe; i++)
-		__clean_func_state(env, st->frame[i], bpf_frame_live_regs(env, st, i), i);
+		__clean_func_state(env, st, st->frame[i], bpf_frame_live_regs(env, st, i), i);
 	bpf_equations_clean(env, st);
 	return bpf_renumber_ids(env, st);
 }

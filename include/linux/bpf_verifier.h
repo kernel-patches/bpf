@@ -3126,6 +3126,7 @@ bool bpf_same_memory_origin(const struct bpf_reg_state *reg_a,
 void bpf_blur_far_offset(struct bpf_verifier_env *env, struct bpf_reg_state *reg);
 void bpf_trim_pkt_range(struct bpf_reg_state *reg, s64 smax);
 void scalar_set_unknown(struct scalar *s);
+void bpf_scalar_forget_low32(struct scalar *s);
 void scalar_set_const(struct scalar *s, u64 imm);
 void scalar_step_scale(struct scalar *dst, s64 amount);
 void scalar_add(struct scalar *dst, const struct scalar *a, const struct scalar *b);

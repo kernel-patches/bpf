@@ -4071,6 +4071,16 @@ static bool stack_write_high_half32(struct bpf_verifier_env *env,
 	return true;
 }
 
+/* Forget the low 32 bits of @s, keep its high 32 bits */
+void bpf_scalar_forget_low32(struct scalar *s)
+{
+	struct tnum t;
+	u32 min, max;
+
+	scalar_half32(s, true, &t, &min, &max);
+	scalar_from_halves32(s, tnum_subreg(tnum_unknown), 0, U32_MAX, t, min, max);
+}
+
 /* check_stack_{read,write}_fixed_off functions track spill/fill of registers,
  * stack boundary and alignment are checked in check_mem_access()
  */
