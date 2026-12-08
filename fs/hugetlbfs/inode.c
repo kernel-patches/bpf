@@ -1076,7 +1076,11 @@ static int hugetlbfs_migrate_folio(struct address_space *mapping,
 static int hugetlbfs_error_remove_folio(struct address_space *mapping,
 				struct folio *folio)
 {
-	return 0;
+	/*
+	 * The huge page is kept in the page cache and cannot be released
+	 * here; the cleanup is deferred, so report MF_DELAYED.
+	 */
+	return MF_DELAYED;
 }
 
 /*
