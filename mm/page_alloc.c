@@ -7671,12 +7671,12 @@ struct page *alloc_contig_frozen_pages_noprof(unsigned long nr_pages,
 	struct zoneref *z;
 	bool skip_hugetlb = true;
 	bool skipped_hugetlb = false;
+	enum zone_type highest_zoneidx = gfp_zone(current_gfp_context(gfp_mask));
 
 retry:
 	zonelist = node_zonelist(nid, gfp_mask);
 	zonelist_cookie = zonelist_iter_begin();
-	for_each_zone_zonelist_nodemask(zone, z, zonelist,
-					gfp_zone(gfp_mask), nodemask) {
+	for_each_zone_zonelist_nodemask(zone, z, zonelist, highest_zoneidx, nodemask) {
 		/* A rebuild may have shifted an ineligible zone into this slot. */
 		if (unlikely(check_retry_zonelist(zonelist_cookie)))
 			goto retry;
