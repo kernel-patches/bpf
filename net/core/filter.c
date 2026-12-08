@@ -8278,14 +8278,15 @@ int __bpf_sock_ops_store_hdr_opt(struct bpf_sock_ops_kern *bpf_sock,
 				 const void *from, u32 len, u64 flags)
 {
 	u8 new_kind, new_kind_len, magic_len = 0, *opend;
-	const u8 *op, *new_op, *magic = NULL;
+	u8 new_op[MAX_TCP_OPTION_SPACE];
+	const u8 *op, *magic = NULL;
 	struct sk_buff *skb;
 	bool eol;
 
 	if (len < 2 || flags)
 		return -EINVAL;
 
-	new_op = from;
+	memcpy(new_op, from, min_t(u32, len, sizeof(new_op)));
 	new_kind = new_op[0];
 	new_kind_len = new_op[1];
 
@@ -8293,7 +8294,8 @@ int __bpf_sock_ops_store_hdr_opt(struct bpf_sock_ops_kern *bpf_sock,
 	    new_kind == TCPOPT_EOL)
 		return -EINVAL;
 
-	if (new_kind_len > bpf_sock->remaining_opt_len)
+	if (new_kind_len > sizeof(new_op) ||
+	    new_kind_len > bpf_sock->remaining_opt_len)
 		return -ENOSPC;
 
 	/* 253 is another experimental kind */
@@ -8331,7 +8333,7 @@ int __bpf_sock_ops_store_hdr_opt(struct bpf_sock_ops_kern *bpf_sock,
 		return -ENOSPC;
 
 	/* No duplication found.  Store the header option. */
-	memcpy(opend, from, new_kind_len);
+	memcpy(opend, new_op, new_kind_len);
 
 	bpf_sock->remaining_opt_len -= new_kind_len;
 	bpf_sock->skb_data_end += new_kind_len;
