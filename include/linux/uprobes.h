@@ -124,6 +124,9 @@ struct hprobe {
  * uprobe_task: Metadata of a task while it singlesteps.
  */
 struct uprobe_task {
+#ifdef CONFIG_BPF_EVENTS
+	struct bpf_run_ctx *bpf_run_ctx;
+#endif
 	enum uprobe_task_state		state;
 
 	unsigned int			depth;

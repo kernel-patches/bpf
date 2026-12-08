@@ -995,3 +995,42 @@ mapping performed by these kfuncs.
 
 .. kernel-doc:: kernel/bpf/helpers.c
    :identifiers: bpf_copy_to_user bpf_user_anon_mmap bpf_user_munmap
+
+5. Tracing kfuncs
+=================
+
+5.1 Current user SIMD register kfuncs
+-------------------------------------
+
+A uprobe sees the general-purpose registers in ``struct pt_regs``. To read a
+floating-point parameter or return value that was passed in a SIMD register,
+use ``bpf_get_user_simd_reg()``:
+
+.. kernel-doc:: kernel/trace/bpf_trace.c
+   :identifiers: bpf_get_user_simd_reg
+
+On x86-64, register numbers 0 through 15 select XMM0 through XMM15.
+An 8- or 16-byte read returns the low bytes of the selected register,
+even for AVX or AVX-512 code. There is no vector-length query.
+
+The kfunc requires ``CAP_PERFMON``. It accepts legacy perf-event uprobes,
+uprobe multi and session attachments, including return probes. Kernel
+probes get ``-EAGAIN``. Drop the sample on ``-EAGAIN``.
+To load on kernels without this kfunc, declare it weak and guard the call
+with ``bpf_ksym_exists()``.
+
+.. code-block:: c
+
+	extern int bpf_get_user_simd_reg(void *dst, u32 dst__sz, u32 regno) __weak __ksym;
+
+	SEC("uprobe")
+	int BPF_UPROBE(read_xmm0)
+	{
+		u64 xmm0;
+
+		if (bpf_ksym_exists(bpf_get_user_simd_reg) &&
+		    bpf_get_user_simd_reg(&xmm0, sizeof(xmm0), 0) == sizeof(xmm0))
+			bpf_printk("xmm0 = %llx", xmm0);
+
+		return 0;
+	}

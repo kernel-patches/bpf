@@ -2969,6 +2969,8 @@ static __always_inline void bpf_prog_exit_run_ctx(struct bpf_prog *prog,
 
 typedef u32 (*bpf_prog_run_fn)(const struct bpf_prog *prog, const void *ctx);
 
+u32 bpf_prog_run_uprobe(const struct bpf_prog *prog, const void *ctx);
+
 static __always_inline u32
 bpf_prog_run_array(const struct bpf_prog_array *array,
 		   const void *ctx, bpf_prog_run_fn run_prog)
