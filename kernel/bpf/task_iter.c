@@ -1161,6 +1161,9 @@ __bpf_kfunc int bpf_iter_task_new(struct bpf_iter_task *it,
 	case BPF_TASK_ITER_PROC_THREADS:
 		if (!task__nullable)
 			return -EINVAL;
+		/* The next thread of a reaped or half-forked task can already be freed. */
+		if (!pid_alive(task__nullable) || !refcount_read(&task__nullable->rcu_users))
+			return -ESRCH;
 		break;
 	default:
 		return -EINVAL;
