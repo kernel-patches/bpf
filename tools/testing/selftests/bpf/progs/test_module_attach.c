@@ -56,6 +56,26 @@ int BPF_PROG(handle_fentry,
 	return 0;
 }
 
+/*
+ * bpf_testmod has a function of its own with the name of a vmlinux function
+ * of another prototype
+ */
+SEC("?fentry.multi/bpf_testmod:bpf_fexit_test_ret_ppfile")
+int BPF_PROG(handle_fentry_multi_own_func)
+{
+	return 0;
+}
+
+/*
+ * Matches bpf_fentry_shadow_test() of bpf_testmod, which has the FUNC of
+ * vmlinux, and functions of vmlinux which bpf_testmod doesn't have
+ */
+SEC("?fentry.multi/bpf_testmod:bpf_fentry_*")
+int BPF_PROG(handle_fentry_multi_glob)
+{
+	return 0;
+}
+
 SEC("?fentry")
 int BPF_PROG(handle_fentry_manual,
 	     struct file *file, struct kobject *kobj,
