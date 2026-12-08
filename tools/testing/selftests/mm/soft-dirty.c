@@ -167,11 +167,13 @@ static void test_mprotect(int pagemap_fd, int pagesize, bool anon)
 	ksft_test_result(pagemap_is_softdirty(pagemap_fd, map) == 0,
 			 "Test %s-%s soft-dirty clear after clear_refs\n",
 			 __func__, type[anon]);
-	mprotect(map, pagesize, PROT_READ);
+	if (mprotect(map, pagesize, PROT_READ))
+		ksft_exit_fail_msg("mprotect RO failed\n");
 	ksft_test_result(pagemap_is_softdirty(pagemap_fd, map) == 0,
 			 "Test %s-%s soft-dirty clear after marking RO\n",
 			 __func__, type[anon]);
-	mprotect(map, pagesize, PROT_READ|PROT_WRITE);
+	if (mprotect(map, pagesize, PROT_READ|PROT_WRITE))
+		ksft_exit_fail_msg("mprotect RW failed\n");
 	ksft_test_result(pagemap_is_softdirty(pagemap_fd, map) == 0,
 			 "Test %s-%s soft-dirty clear after marking RW\n",
 			 __func__, type[anon]);
