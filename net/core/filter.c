@@ -8290,8 +8290,8 @@ int __bpf_sock_ops_store_hdr_opt(struct bpf_sock_ops_kern *bpf_sock,
 	new_kind = new_op[0];
 	new_kind_len = new_op[1];
 
-	if (new_kind_len > len || new_kind == TCPOPT_NOP ||
-	    new_kind == TCPOPT_EOL)
+	if (new_kind_len < 2 || new_kind_len > len ||
+	    new_kind == TCPOPT_NOP || new_kind == TCPOPT_EOL)
 		return -EINVAL;
 
 	if (new_kind_len > sizeof(new_op) ||
