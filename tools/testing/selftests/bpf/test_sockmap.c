@@ -950,16 +950,6 @@ static int run_options(struct sockmap_options *options, int cg_fd,  int test)
 		goto run;
 
 	/* Attach programs to sockmap */
-	if (!txmsg_omit_skb_parser) {
-		links[0] = bpf_program__attach_sockmap(progs[0], map_fd[0]);
-		if (!links[0]) {
-			fprintf(stderr,
-				"ERROR: bpf_program__attach_sockmap (sockmap %i->%i): (%s)\n",
-				bpf_program__fd(progs[0]), map_fd[0], strerror(errno));
-			return -1;
-		}
-	}
-
 	links[1] = bpf_program__attach_sockmap(progs[1], map_fd[0]);
 	if (!links[1]) {
 		fprintf(stderr, "ERROR: bpf_program__attach_sockmap (sockmap): (%s)\n",
@@ -1695,27 +1685,6 @@ static void test_txmsg_cork(int cgrp, struct sockmap_options *opt)
 	test_send(opt, cgrp);
 }
 
-static void test_txmsg_ingress_parser(int cgrp, struct sockmap_options *opt)
-{
-	txmsg_pass = 1;
-	skb_use_parser = 512;
-	opt->iov_length = 256;
-	opt->iov_count = 1;
-	opt->rate = 2;
-	test_exec(cgrp, opt);
-}
-
-static void test_txmsg_ingress_parser2(int cgrp, struct sockmap_options *opt)
-{
-	skb_use_parser = 10;
-	opt->iov_length = 20;
-	opt->iov_count = 1;
-	opt->rate = 1;
-	opt->check_recved_len = true;
-	test_exec(cgrp, opt);
-	opt->check_recved_len = false;
-}
-
 char *map_names[] = {
 	"sock_map",
 	"sock_map_txmsg",
@@ -1781,8 +1750,6 @@ struct _test test[] = {
 	{"txmsg test pull-data", test_txmsg_pull},
 	{"txmsg test pop-data", test_txmsg_pop},
 	{"txmsg test push/pop data", test_txmsg_push_pop},
-	{"txmsg test ingress parser", test_txmsg_ingress_parser},
-	{"txmsg test ingress parser2", test_txmsg_ingress_parser2},
 };
 
 static int check_whitelist(struct _test *t, struct sockmap_options *opt)

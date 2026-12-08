@@ -6,7 +6,6 @@
 long process_byte = 0;
 int  verdict_dir = 0;
 int  dropped = 0;
-int  pkt_size = 0;
 struct {
 	__uint(type, BPF_MAP_TYPE_SOCKMAP);
 	__uint(max_entries, 20);
@@ -20,12 +19,6 @@ struct {
 	__type(key, int);
 	__type(value, int);
 } sock_map_tx SEC(".maps");
-
-SEC("sk_skb/stream_parser")
-int prog_skb_parser(struct __sk_buff *skb)
-{
-	return pkt_size;
-}
 
 SEC("sk_skb/stream_verdict")
 int prog_skb_verdict(struct __sk_buff *skb)

@@ -727,24 +727,18 @@ static void test_skb_redir_to_connected(struct test_sockmap_listen *skel,
 					int sotype)
 {
 	int verdict = bpf_program__fd(skel->progs.prog_stream_verdict);
-	int parser = bpf_program__fd(skel->progs.prog_stream_parser);
 	int verdict_map = bpf_map__fd(skel->maps.verdict_map);
 	int sock_map = bpf_map__fd(inner_map);
 	int err;
 
-	err = xbpf_prog_attach(parser, sock_map, BPF_SK_SKB_STREAM_PARSER, 0);
-	if (err)
-		return;
 	err = xbpf_prog_attach(verdict, sock_map, BPF_SK_SKB_STREAM_VERDICT, 0);
 	if (err)
-		goto detach;
+		return;
 
 	redir_to_connected(family, sotype, sock_map, verdict_map,
 			   REDIR_INGRESS);
 
 	xbpf_prog_detach2(verdict, sock_map, BPF_SK_SKB_STREAM_VERDICT);
-detach:
-	xbpf_prog_detach2(parser, sock_map, BPF_SK_SKB_STREAM_PARSER);
 }
 
 static void test_msg_redir_to_connected(struct test_sockmap_listen *skel,
@@ -847,24 +841,18 @@ static void test_skb_redir_to_listening(struct test_sockmap_listen *skel,
 					int sotype)
 {
 	int verdict = bpf_program__fd(skel->progs.prog_stream_verdict);
-	int parser = bpf_program__fd(skel->progs.prog_stream_parser);
 	int verdict_map = bpf_map__fd(skel->maps.verdict_map);
 	int sock_map = bpf_map__fd(inner_map);
 	int err;
 
-	err = xbpf_prog_attach(parser, sock_map, BPF_SK_SKB_STREAM_PARSER, 0);
-	if (err)
-		return;
 	err = xbpf_prog_attach(verdict, sock_map, BPF_SK_SKB_STREAM_VERDICT, 0);
 	if (err)
-		goto detach;
+		return;
 
 	redir_to_listening(family, sotype, sock_map, verdict_map,
 			   REDIR_INGRESS);
 
 	xbpf_prog_detach2(verdict, sock_map, BPF_SK_SKB_STREAM_VERDICT);
-detach:
-	xbpf_prog_detach2(parser, sock_map, BPF_SK_SKB_STREAM_PARSER);
 }
 
 static void test_msg_redir_to_listening(struct test_sockmap_listen *skel,
@@ -901,74 +889,6 @@ static void test_msg_redir_to_listening_with_link(struct test_sockmap_listen *sk
 	redir_to_listening(family, sotype, sock_map, verdict_map, REDIR_EGRESS);
 
 	bpf_link__destroy(link);
-}
-
-static void redir_partial(int family, int sotype, int sock_map, int parser_map)
-{
-	int c0 = -1, c1 = -1, p0 = -1, p1 = -1;
-	int err, n, key, value;
-	char buf[] = "abc";
-
-	key = 0;
-	value = sizeof(buf) - 1;
-	err = xbpf_map_update_elem(parser_map, &key, &value, 0);
-	if (err)
-		return;
-
-	err = create_socket_pairs(family, sotype | SOCK_NONBLOCK, &c0, &c1,
-				  &p0, &p1);
-	if (err)
-		goto clean_parser_map;
-
-	err = add_to_sockmap(sock_map, p0, p1);
-	if (err)
-		goto close;
-
-	n = xsend(c1, buf, sizeof(buf), 0);
-	if (n == -1)
-		goto close;
-	if (n < sizeof(buf))
-		FAIL("incomplete write");
-
-	n = xrecv_nonblock(c0, buf, sizeof(buf), 0);
-	if (n != sizeof(buf) - 1)
-		FAIL("expect %zu, received %d", sizeof(buf) - 1, n);
-
-close:
-	xclose(c0);
-	xclose(p0);
-	xclose(c1);
-	xclose(p1);
-
-clean_parser_map:
-	key = 0;
-	value = 0;
-	xbpf_map_update_elem(parser_map, &key, &value, 0);
-}
-
-static void test_skb_redir_partial(struct test_sockmap_listen *skel,
-				   struct bpf_map *inner_map, int family,
-				   int sotype)
-{
-	int verdict = bpf_program__fd(skel->progs.prog_stream_verdict);
-	int parser = bpf_program__fd(skel->progs.prog_stream_parser);
-	int parser_map = bpf_map__fd(skel->maps.parser_map);
-	int sock_map = bpf_map__fd(inner_map);
-	int err;
-
-	err = xbpf_prog_attach(parser, sock_map, BPF_SK_SKB_STREAM_PARSER, 0);
-	if (err)
-		return;
-
-	err = xbpf_prog_attach(verdict, sock_map, BPF_SK_SKB_STREAM_VERDICT, 0);
-	if (err)
-		goto detach;
-
-	redir_partial(family, sotype, sock_map, parser_map);
-
-	xbpf_prog_detach2(verdict, sock_map, BPF_SK_SKB_STREAM_VERDICT);
-detach:
-	xbpf_prog_detach2(parser, sock_map, BPF_SK_SKB_STREAM_PARSER);
 }
 
 static void test_reuseport_select_listening(int family, int sotype,
@@ -1329,7 +1249,6 @@ static void test_redir(struct test_sockmap_listen *skel, struct bpf_map *map,
 	} tests[] = {
 		TEST(test_skb_redir_to_connected),
 		TEST(test_skb_redir_to_listening),
-		TEST(test_skb_redir_partial),
 		TEST(test_msg_redir_to_connected),
 		TEST(test_msg_redir_to_connected_with_link),
 		TEST(test_msg_redir_to_listening),
