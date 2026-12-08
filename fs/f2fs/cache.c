@@ -32,6 +32,12 @@ void f2fs_cache_wait_writeback_cond(struct f2fs_cached_block *entry,
 
 	/* submit cached bio */
 	f2fs_submit_merged_write_cache(entry->cache->sbi, entry, 0, type);
+	/*
+	 * GC writes meta cache entries w/ DATA bio in move_data_block(),
+	 * submit it as well, or we may wait for a bio cached by GC forever.
+	 */
+	if (type == META)
+		f2fs_submit_merged_write_cache(entry->cache->sbi, entry, 0, DATA);
 
 	wait_on_bit_io(&entry->state, F2FS_BLOCK_WRITEBACK,
 					TASK_UNINTERRUPTIBLE);
