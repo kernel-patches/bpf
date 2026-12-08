@@ -4053,26 +4053,29 @@ static void *get_from_any_partial(struct kmem_cache *s, gfp_t gfp_flags,
 		zonelist = node_zonelist(mempolicy_slab_node(), gfp_flags);
 		for_each_zone_zonelist(zone, z, zonelist, highest_zoneidx) {
 			struct kmem_cache_node *n;
+			void *object;
 
 			n = get_node(s, zone_to_nid(zone));
+			if (!n)
+				continue;
 
-			if (n && cpuset_zone_allowed(zone, gfp_flags) &&
-					n->nr_partial > s->min_partial) {
+			/* Avoid acquiring callback_lock in kmalloc_nolock() */
+			if (allow_spin && !cpuset_zone_allowed(zone, gfp_flags))
+				continue;
 
-				void *object = get_from_partial_node(s, n,
-								gfp_flags, ac);
+			if (n->nr_partial <= s->min_partial)
+				continue;
 
-				if (object) {
-					/*
-					 * Don't check read_mems_allowed_retry()
-					 * here - if mems_allowed was updated in
-					 * parallel, that was a harmless race
-					 * between allocation and the cpuset
-					 * update
-					 */
-					return object;
-				}
-			}
+			object = get_from_partial_node(s, n, gfp_flags, ac);
+			if (object)
+				/*
+				 * Don't check read_mems_allowed_retry()
+				 * here - if mems_allowed was updated in
+				 * parallel, that was a harmless race
+				 * between allocation and the cpuset
+				 * update.
+				 */
+				return object;
 		}
 	} while (allow_spin && read_mems_allowed_retry(cpuset_mems_cookie));
 #endif	/* CONFIG_NUMA */
