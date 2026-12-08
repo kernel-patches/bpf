@@ -5122,6 +5122,7 @@ F:	include/linux/bpf*
 F:	include/linux/btf*
 F:	include/linux/buildid.h
 F:	include/linux/filter.h
+F:	include/linux/simd_regs.h
 F:	include/trace/events/xdp.h
 F:	include/uapi/linux/bpf*
 F:	include/uapi/linux/btf*

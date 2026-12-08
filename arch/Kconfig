@@ -459,6 +459,13 @@ config HAVE_FUNCTION_ARG_ACCESS_API
 	  the API needed to access function arguments from pt_regs,
 	  declared in asm/ptrace.h
 
+config HAVE_USER_SIMD_REG_ACCESS
+	bool
+	help
+	  Select this if the architecture implements arch_read_user_simd_reg().
+	  BPF tracing uses it to read floating-point parameters that the
+	  traced function receives in registers.
+
 config HAVE_HW_BREAKPOINT
 	bool
 	depends on PERF_EVENTS
