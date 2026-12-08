@@ -1177,11 +1177,45 @@ LIBBPF_API struct bpf_map *
 bpf_object__prev_map(const struct bpf_object *obj, const struct bpf_map *map);
 
 /**
+ * The map create strategy:
+ *
+ * - BPF_MAP_CREATE_STRATEGY_DISABLED: the map is never created. The verifier
+ *   rejects any program accessing a disabled map.
+ * - BPF_MAP_CREATE_STRATEGY_AUTO: the map is created when the bpf_object is
+ *   prepared.
+ *
+ * Every map starts as AUTO, except for struct_ops maps declared in a "?"
+ * section, which start as DISABLED.
+ */
+enum bpf_map_create_strategy {
+	BPF_MAP_CREATE_STRATEGY_DISABLED = 0,
+	BPF_MAP_CREATE_STRATEGY_AUTO,
+};
+
+/**
+ * @brief **bpf_map__set_create_strategy()** sets when libbpf creates the map.
+ * @param map the BPF map instance
+ * @param strategy the new create strategy
+ * @return 0 on success; -EBUSY if BPF object was already prepared or loaded,
+ * or if the map already exists, including a map that reuses an existing one
+ * (see bpf_map__reuse_fd()), so set the create strategy first; -EINVAL if the
+ * strategy is not a valid one
+ */
+LIBBPF_API int bpf_map__set_create_strategy(struct bpf_map *map,
+					    enum bpf_map_create_strategy strategy);
+LIBBPF_API enum bpf_map_create_strategy bpf_map__create_strategy(const struct bpf_map *map);
+
+/**
  * @brief **bpf_map__set_autocreate()** sets whether libbpf has to auto-create
  * BPF map during BPF object load phase.
  * @param map the BPF map instance
  * @param autocreate whether to create BPF map during BPF object load
  * @return 0 on success; -EBUSY if BPF object was already loaded
+ *
+ * **bpf_map__set_autocreate(map, true)** is
+ * **bpf_map__set_create_strategy(map, BPF_MAP_CREATE_STRATEGY_AUTO)** and
+ * **bpf_map__set_autocreate(map, false)** is
+ * **bpf_map__set_create_strategy(map, BPF_MAP_CREATE_STRATEGY_DISABLED)**.
  *
  * **bpf_map__set_autocreate()** allows to opt-out from libbpf auto-creating
  * BPF map. By default, libbpf will attempt to create every single BPF map
@@ -1194,6 +1228,8 @@ bpf_object__prev_map(const struct bpf_object *obj, const struct bpf_map *map);
  * a map in the first place. User is still responsible to make sure that their
  * BPF-side code that expects to use such missing BPF map is recognized by BPF
  * verifier as dead code, otherwise BPF verifier will reject such BPF program.
+ *
+ * **bpf_map__autocreate()** returns true for an AUTO map only.
  */
 LIBBPF_API int bpf_map__set_autocreate(struct bpf_map *map, bool autocreate);
 LIBBPF_API bool bpf_map__autocreate(const struct bpf_map *map);
@@ -1219,10 +1255,18 @@ LIBBPF_API bool bpf_map__autoattach(const struct bpf_map *map);
  * @brief **bpf_map__fd()** gets the file descriptor of the passed
  * BPF map
  * @param map the BPF map instance
- * @return the file descriptor; or -EINVAL in case of an error
+ * @return the file descriptor; -1 if the map is not created (see
+ * **bpf_map__created()**); or -EINVAL in case of an error
  */
 LIBBPF_API int bpf_map__fd(const struct bpf_map *map);
 LIBBPF_API int bpf_map__reuse_fd(struct bpf_map *map, int fd);
+/**
+ * @brief **bpf_map__created()** tells whether the passed BPF map exists.
+ * @param map the BPF map instance
+ * @return true, if the map is created by libbpf or reuses an existing map
+ * (see bpf_map__reuse_fd()); false, otherwise
+ */
+LIBBPF_API bool bpf_map__created(const struct bpf_map *map);
 /* get map name */
 LIBBPF_API const char *bpf_map__name(const struct bpf_map *map);
 /* get/set map type */
