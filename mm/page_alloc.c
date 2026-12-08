@@ -755,8 +755,8 @@ compaction_capture(struct capture_control *capc, struct page *page,
 	 * pageblock_order only its own migratetype, or a whole block to
 	 * claim. Do not hand out what they would refuse.
 	 */
-	if ((capc->alloc_flags & ALLOC_NOFRAGMENT) &&
-	    order < pageblock_order && migratetype != capc->migratetype)
+	if (migratetype != capc->migratetype &&
+	    no_partial_pageblock_steal(capc->alloc_flags, order))
 		return false;
 
 	/*
@@ -2415,7 +2415,7 @@ __rmqueue_claim(struct zone *zone, int order, int start_migratetype,
 	 * i.e. orders < pageblock_order. If there are no local zones free,
 	 * the zonelists will be reiterated without ALLOC_NOFRAGMENT.
 	 */
-	if (order < pageblock_order && alloc_flags & ALLOC_NOFRAGMENT)
+	if (no_partial_pageblock_steal(alloc_flags, order))
 		min_order = pageblock_order;
 
 	/*
@@ -3694,8 +3694,8 @@ bool __zone_watermark_ok_mt(struct zone *z, unsigned int order,
 			continue;
 
 		for (mt = 0; mt < MIGRATE_PCPTYPES; mt++) {
-			if ((alloc_flags & ALLOC_NOFRAGMENT) &&
-			    mt != migratetype && o < pageblock_order)
+			if (mt != migratetype &&
+			    no_partial_pageblock_steal(alloc_flags, o))
 				continue;
 			if (!free_area_empty(area, mt))
 				return true;
@@ -3726,8 +3726,8 @@ bool __zone_watermark_ok(struct zone *z, unsigned int order, unsigned long mark,
 			 long free_pages)
 {
 	/* Serving an ALLOC_NOFRAGMENT request needs __zone_watermark_ok_mt() */
-	VM_WARN_ON_ONCE(order && order < pageblock_order &&
-			(alloc_flags & ALLOC_NOFRAGMENT));
+	VM_WARN_ON_ONCE(order && no_partial_pageblock_steal(alloc_flags, order));
+
 	return __zone_watermark_ok_mt(z, order, mark, highest_zoneidx,
 				      alloc_flags & ~ALLOC_NOFRAGMENT,
 				      free_pages, MIGRATE_MOVABLE);

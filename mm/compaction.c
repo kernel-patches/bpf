@@ -2366,8 +2366,7 @@ static enum compact_result __compact_finished(struct compact_control *cc)
 			return COMPACT_SUCCESS;
 #endif
 		/* An ALLOC_NOFRAGMENT request may only claim a whole block */
-		if ((cc->alloc_flags & ALLOC_NOFRAGMENT) &&
-		    order < pageblock_order)
+		if (no_partial_pageblock_steal(cc->alloc_flags, order))
 			continue;
 
 		/*

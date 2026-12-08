@@ -64,6 +64,18 @@
 #define ALLOC_MASK_ATOMIC (ALLOC_NON_BLOCK|ALLOC_MIN_RESERVE)
 
 /*
+ * Under ALLOC_NOFRAGMENT, a request may not take part of another
+ * migratetype's pageblock: that would mix types in the block.  It may
+ * take another migratetype's free page only by claiming a whole free
+ * block, i.e. at pageblock_order or above.
+ */
+static inline bool no_partial_pageblock_steal(unsigned int alloc_flags,
+					      unsigned int order)
+{
+	return (alloc_flags & ALLOC_NOFRAGMENT) && order < pageblock_order;
+}
+
+/*
  * Structure for holding the mostly immutable allocation parameters passed
  * between functions involved in allocations, including the alloc_pages*
  * family of functions.
