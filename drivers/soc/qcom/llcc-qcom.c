@@ -5877,9 +5877,11 @@ static int qcom_llcc_probe(struct platform_device *pdev)
 	}
 
 	drv_data->ecc_irq = platform_get_irq_optional(pdev, 0);
-	if (drv_data->ecc_irq < 0 && drv_data->ecc_irq != -ENXIO)
-		return dev_err_probe(&pdev->dev, drv_data->ecc_irq,
-				     "failed to get IRQ resource\n");
+	if (drv_data->ecc_irq < 0 && drv_data->ecc_irq != -ENXIO) {
+		ret = dev_err_probe(&pdev->dev, drv_data->ecc_irq,
+				    "failed to get IRQ resource\n");
+		goto err;
+	}
 
 	drv_data->edac_reg_offset = cfg->edac_reg_offset;
 	drv_data->ecc_irq_configured = cfg->irq_configured;
@@ -5909,7 +5911,7 @@ static int qcom_llcc_probe(struct platform_device *pdev)
 
 	return 0;
 err:
-	drv_data = ERR_PTR(-ENODEV);
+	drv_data = ERR_PTR(ret == -EPROBE_DEFER ? -EPROBE_DEFER : -ENODEV);
 	return ret;
 }
 
