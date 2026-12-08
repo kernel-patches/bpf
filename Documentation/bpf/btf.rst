@@ -445,7 +445,7 @@ map definition.
 
 ``struct btf_type`` encoding requirement:
   * ``name_off``: offset to a valid name associated with a variable or
-                  one of .data/.bss/.rodata
+                  an ELF section name
   * ``info.kind_flag``: 0
   * ``info.kind``: BTF_KIND_DATASEC
   * ``info.vlen``: # of variables
@@ -1284,3 +1284,30 @@ provides an extensive set of BTF-related tests.
 .. Links
 .. _tools/testing/selftests/bpf/prog_tests/btf.c:
    https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/tools/testing/selftests/bpf/prog_tests/btf.c
+
+8. Kernel global variable information
+=====================================
+
+The kernel's BTF contains definitions for all types it uses. However, the core
+BTF only contains variable entries (of type ``BTF_KIND_VAR`` and
+``BTF_KIND_DATASEC``) for percpu variables. Definitions for all global variables
+can be included by enabling ``CONFIG_DEBUG_INFO_BTF_GLOBAL``. When enabled,
+global variable definitions will be available in a new ``vmlinux.global`` file
+in sysfs (or ``$MODULE.global`` for modules). These ``.global`` files are split
+BTF, generated relative to their corresponding base::
+
+    vmlinux
+    ├─ vmlinux.global
+    └─ $MODULE
+       └─ $MODULE.global
+
+When ``CONFIG_DEBUG_INFO_BTF_GLOBAL`` is built as a module, ``vmlinux.global``
+is embedded into ``btf_vmlinux_global.ko``, which will be loaded on-demand when
+``/sys/kernel/btf/vmlinux.global`` is read. When it is built-in, the data will
+be embedded into the kernel image.
+
+For kernel modules, when ``CONFIG_DEBUG_INFO_BTF_GLOBAL`` is enabled (``y`` or
+``m``), global variable data is placed in the ELF section ``.BTF.global``, and
+the corresponding ``$MODULE.global`` sysfs file is created when the module is
+loaded. External modules' global variable BTF is relocated along with its main
+BTF before being exposed in sysfs.
