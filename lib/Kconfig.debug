@@ -322,6 +322,10 @@ config DEBUG_INFO_DWARF5
 
 endchoice # "Debug information"
 
+config DEBUG_INFO_BTF_INLINE
+	tristate
+	transitional
+
 if DEBUG_INFO
 
 config DEBUG_INFO_REDUCED
@@ -429,13 +433,13 @@ config DEBUG_INFO_BTF_MODULES
 	help
 	  Generate compact split BTF type information for kernel modules.
 
-config DEBUG_INFO_BTF_INLINE
-	tristate "Provide information about inline sites in BTF"
-	default n
+config DEBUG_INFO_BTF_EXTRA
+	tristate "Provide additional BTF data in .BTF.extra sections"
+	default DEBUG_INFO_BTF_INLINE
 	depends on DEBUG_INFO_BTF && PAHOLE_HAS_INLINE && SYSFS
 	select DEBUG_INFO_BTF_MODULES if MODULES
 	help
-	  Generate information about inline sites in .BTF.inline sections.
+	  Generate information about inline sites in .BTF.extra sections.
 	  These sections contain split BTF relative to the kernel or module BTF
 	  and are made available in /sys/kernel/btf with a ".extra" suffix.
 	  The information describes inline locations and how to retrieve their
