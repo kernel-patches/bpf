@@ -478,6 +478,8 @@
 				     <GIC_SPI 27 IRQ_TYPE_LEVEL_HIGH>;
 			resets = <&reset 0>;
 			reset-names = "switch";
+
+			status = "disabled";
 		};
 	};
 };
