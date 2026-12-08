@@ -1522,6 +1522,29 @@ static bool __need_flush_quota(struct f2fs_sb_info *sbi)
 	return ret;
 }
 
+/* Like __need_flush_quota(), but don't clear SBI_QUOTA_NEED_FLUSH. */
+static bool __quota_flush_pending(struct f2fs_sb_info *sbi)
+{
+	bool ret = false;
+
+	if (!is_journalled_quota(sbi))
+		return false;
+
+	/* we gave up flushing quota, don't retry */
+	if (is_sbi_flag_set(sbi, SBI_QUOTA_SKIP_FLUSH))
+		return false;
+
+	/* quota is being updated, e.g. by f2fs_dquot_acquire() */
+	if (!f2fs_down_write_trylock(&sbi->quota_sem))
+		return true;
+	if (!is_sbi_flag_set(sbi, SBI_QUOTA_NEED_REPAIR) &&
+	    (is_sbi_flag_set(sbi, SBI_QUOTA_NEED_FLUSH) ||
+	     get_nr_caches(sbi, F2FS_DIRTY_QDATA)))
+		ret = true;
+	f2fs_up_write(&sbi->quota_sem);
+	return ret;
+}
+
 /*
  * Freeze all the FS-operations for checkpoint.
  */
@@ -1574,7 +1597,12 @@ retry_flush_dents:
 	 */
 	f2fs_down_write(&sbi->node_change);
 
-	if (get_nr_caches(sbi, F2FS_DIRTY_IMETA)) {
+	/*
+	 * F2FS_GET_BLOCK_PRE_AIO allocates blocks w/ node_change only, so it
+	 * may have updated i_blocks and quota since the checks above.
+	 */
+	if (get_nr_caches(sbi, F2FS_DIRTY_IMETA) ||
+	    __quota_flush_pending(sbi)) {
 		f2fs_up_write(&sbi->node_change);
 		f2fs_unlock_all(sbi);
 		err = f2fs_sync_inode_meta(sbi);
