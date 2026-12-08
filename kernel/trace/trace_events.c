@@ -4238,7 +4238,7 @@ find_event_file(struct trace_array *tr, const char *system, const char *event)
  * This function will look it up and return it if found, after calling
  * trace_array_get() to prevent the instance from going away, and
  * increment the event's module refcount to prevent it from being
- * removed.
+ * removed. The function fails while that module is still loading.
  *
  * To release the file, call trace_put_event_file(), which will call
  * trace_array_put() and decrement the event's module refcount.
