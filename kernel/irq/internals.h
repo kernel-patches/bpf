@@ -158,6 +158,12 @@ static inline void irq_proc_update_valid(struct irq_desc *desc) { }
 #endif
 
 struct irq_desc *irq_find_desc_at_or_after(unsigned int offset);
+struct irq_desc *irq_get_next_desc(unsigned int offset);
+
+/* sparse_irq_lock must be held across the walk */
+#define for_each_active_irq_desc(desc)					\
+	for (desc = irq_get_next_desc(0); desc;				\
+	     desc = irq_get_next_desc(irq_desc_get_irq(desc) + 1))
 
 extern bool irq_can_set_affinity_usr(unsigned int irq);
 
