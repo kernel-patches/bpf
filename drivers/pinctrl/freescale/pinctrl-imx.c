@@ -665,20 +665,23 @@ static int imx_pinctrl_parse_functions(struct device_node *np,
 				   sizeof(*group_names), GFP_KERNEL);
 	if (!group_names)
 		return -ENOMEM;
-	i = 0;
-	for_each_child_of_node_scoped(np, child)
-		group_names[i++] = child->name;
-	func->groups = group_names;
-
-	ret = pinmux_generic_add_pinfunction(pctl, func, NULL);
-	if (ret < 0)
-		return ret;
 
 	i = 0;
 	for_each_child_of_node_scoped(np, child) {
 		grp = devm_kzalloc(ipctl->dev, sizeof(*grp), GFP_KERNEL);
 		if (!grp)
 			return -ENOMEM;
+
+		ret = imx_pinctrl_parse_groups(child, grp, ipctl, i);
+		if (ret == -ENOMEM)
+			return ret;
+		if (ret) {
+			devm_kfree(ipctl->dev, grp->data);
+			devm_kfree(ipctl->dev, grp->grp.pins);
+			devm_kfree(ipctl->dev, grp);
+			pctl->num_groups--;
+			continue;
+		}
 
 		mutex_lock(&ipctl->mutex);
 		/*
@@ -689,8 +692,18 @@ static int imx_pinctrl_parse_functions(struct device_node *np,
 				  ipctl->group_index++, grp);
 		mutex_unlock(&ipctl->mutex);
 
-		imx_pinctrl_parse_groups(child, grp, ipctl, i++);
+		group_names[i++] = child->name;
 	}
+
+	if (!i)
+		return -EINVAL;
+
+	func->ngroups = i;
+	func->groups = group_names;
+
+	ret = pinmux_generic_add_pinfunction(pctl, func, NULL);
+	if (ret < 0)
+		return ret;
 
 	return 0;
 }
@@ -719,11 +732,11 @@ static int imx_pinctrl_probe_dt(struct platform_device *pdev,
 				struct imx_pinctrl *ipctl)
 {
 	struct device_node *np = pdev->dev.of_node;
-	struct device_node *child;
 	struct pinctrl_dev *pctl = ipctl->pctl;
 	u32 nfuncs = 0;
 	u32 i = 0;
 	bool flat_funcs;
+	int ret;
 
 	if (!np)
 		return -ENODEV;
@@ -744,16 +757,21 @@ static int imx_pinctrl_probe_dt(struct platform_device *pdev,
 		pctl->num_groups = of_get_child_count(np);
 	} else {
 		pctl->num_groups = 0;
-		for_each_child_of_node(np, child)
+		for_each_child_of_node_scoped(np, child)
 			pctl->num_groups += of_get_child_count(child);
 	}
 
 	if (flat_funcs) {
-		imx_pinctrl_parse_functions(np, ipctl, 0);
+		ret = imx_pinctrl_parse_functions(np, ipctl, 0);
+		if (ret == -ENOMEM)
+			return ret;
 	} else {
 		i = 0;
-		for_each_child_of_node(np, child)
-			imx_pinctrl_parse_functions(child, ipctl, i++);
+		for_each_child_of_node_scoped(np, child) {
+			ret = imx_pinctrl_parse_functions(child, ipctl, i++);
+			if (ret == -ENOMEM)
+				return ret;
+		}
 	}
 
 	return 0;
