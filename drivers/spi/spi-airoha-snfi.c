@@ -132,8 +132,8 @@
 #define REG_SPI_NFI_STA				0x0060
 #define REG_SPI_NFI_FIFOSTA			0x0064
 #define REG_SPI_NFI_STRADDR			0x0080
-#define REG_SPI_NFI_STRADDR_2			0x0088
-#define SPI_NFI_STRADDR_2_ADDR_HI		GENMASK(3, 0)
+#define REG_SPI_NFI_STRADDR_HIGH		0x0088
+#define SPI_NFI_STRADDR_HIGH			GENMASK(3, 0)
 #define REG_SPI_NFI_FDM0L			0x00a0
 #define REG_SPI_NFI_FDM0M			0x00a4
 #define REG_SPI_NFI_FDM7L			0x00d8
@@ -239,11 +239,14 @@ static int airoha_snand_set_dma_addr(struct airoha_snand_ctrl *as_ctrl,
 
 	err = regmap_write(as_ctrl->regmap_nfi, REG_SPI_NFI_STRADDR,
 			   lower_32_bits(dma_addr));
-	if (err || as_ctrl->data->dma_addr_bits <= 32)
+	if (err)
 		return err;
 
-	return regmap_write(as_ctrl->regmap_nfi, REG_SPI_NFI_STRADDR_2,
-			    FIELD_PREP(SPI_NFI_STRADDR_2_ADDR_HI,
+	if (as_ctrl->data->dma_addr_bits <= 32)
+		return 0;
+
+	return regmap_write(as_ctrl->regmap_nfi, REG_SPI_NFI_STRADDR_HIGH,
+			    FIELD_PREP(SPI_NFI_STRADDR_HIGH,
 				       upper_32_bits(dma_addr)));
 }
 
