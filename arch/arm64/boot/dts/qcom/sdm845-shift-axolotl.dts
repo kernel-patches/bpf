@@ -85,7 +85,7 @@
 		compatible = "simple-battery";
 
 		charge-full-design-microamp-hours = <3850000>;
-		voltage-min-design-microvolt = <3600000>;
+		voltage-min-design-microvolt = <3200000>;
 		voltage-max-design-microvolt = <4400000>;
 	};
 
