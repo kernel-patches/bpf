@@ -3132,6 +3132,23 @@ __bpf_kfunc struct task_struct *bpf_task_from_pid(s32 pid)
 }
 
 /**
+ * bpf_task_real_parent - Get the parent of a task. This takes no reference, so
+ * the parent is only valid until the end of the program's RCU read-side critical
+ * section. NULL is returned if the task has been reaped, if fork hasn't set its
+ * parent yet, and for init_task.
+ * @p: The task whose parent is being returned.
+ */
+__bpf_kfunc struct task_struct *bpf_task_real_parent(struct task_struct *p)
+{
+	guard(rcu)();
+	/* copy_process() sets real_parent before rcu_users. */
+	if (!pid_alive(p) || !refcount_read(&p->rcu_users))
+		return NULL;
+	smp_acquire__after_ctrl_dep();
+	return rcu_dereference(p->real_parent);
+}
+
+/**
  * bpf_task_from_vpid - Find a struct task_struct from its vpid by looking it up
  * in the pid namespace of the current task. If a task is returned, it must
  * either be stored in a map, or released with bpf_task_release().
@@ -5455,6 +5472,7 @@ BTF_ID_FLAGS(func, bpf_call_rcu_tasks_trace, KF_IMPLICIT_ARGS)
 BTF_ID_FLAGS(func, bpf_dynptr_from_file)
 BTF_ID_FLAGS(func, bpf_dynptr_file_discard, KF_RELEASE)
 BTF_ID_FLAGS(func, bpf_timer_cancel_async)
+BTF_ID_FLAGS(func, bpf_task_real_parent, KF_RCU | KF_RCU_PROTECTED | KF_RET_NULL)
 BTF_KFUNCS_END(common_btf_ids)
 
 static const struct btf_kfunc_id_set common_kfunc_set = {
