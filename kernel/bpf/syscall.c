@@ -5456,7 +5456,7 @@ static int bpf_prog_get_info_by_fd(struct file *file,
 				   union bpf_attr __user *uattr)
 {
 	struct bpf_prog_info __user *uinfo = u64_to_user_ptr(attr->info.info);
-	struct btf *attach_btf = bpf_prog_get_target_btf(prog);
+	struct btf *attach_btf;
 	struct bpf_prog_info info;
 	u32 info_len = attr->info.info_len;
 	struct bpf_prog_kstats stats;
@@ -5662,8 +5662,11 @@ static int bpf_prog_get_info_by_fd(struct file *file,
 	}
 
 	info.attach_btf_id = prog->aux->attach_btf_id;
+	mutex_lock(&prog->aux->dst_mutex);
+	attach_btf = bpf_prog_get_target_btf(prog);
 	if (attach_btf)
 		info.attach_btf_obj_id = btf_obj_id(attach_btf);
+	mutex_unlock(&prog->aux->dst_mutex);
 
 	ulen = info.nr_func_info;
 	info.nr_func_info = prog->aux->func_info_cnt;
