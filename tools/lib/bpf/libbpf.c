@@ -11915,7 +11915,16 @@ static int find_btf_by_prefix_kind(const struct btf *btf, const char *prefix,
 	 */
 	if (ret < 0 || ret >= sizeof(btf_type_name))
 		return -ENAMETOOLONG;
-	return btf__find_by_name_kind(btf, btf_type_name, kind);
+	if (kind != BTF_KIND_FUNC || !btf__base_btf(btf))
+		return btf__find_by_name_kind(btf, btf_type_name, kind);
+	/*
+	 * A function of a module first, then the one of vmlinux, which the
+	 * dedup of BTF merges a module function of the same prototype into
+	 */
+	ret = btf__find_by_name_kind_own(btf, btf_type_name, kind);
+	if (ret > 0)
+		return ret;
+	return btf__find_by_name_kind(btf__base_btf(btf), btf_type_name, kind);
 }
 
 static inline int find_attach_btf_id(struct btf *btf, const char *name,
@@ -13936,12 +13945,14 @@ bool btf_type_is_traceable_func(const struct btf *btf, const struct btf_type *t)
 static int
 collect_btf_func_ids_by_glob(const struct btf *btf, const char *pattern, __u32 **ids)
 {
-	__u32 type_id, nr_types = btf__type_cnt(btf);
+	const struct btf *base_btf = btf__base_btf(btf);
+	__u32 type_id, start_id, nr_types = btf__type_cnt(btf);
 	size_t cap = 0, cnt = 0;
 
 	if (!pattern)
 		return -EINVAL;
 
+	start_id = base_btf ? btf__type_cnt(base_btf) : 1;
 	for (type_id = 1; type_id < nr_types; type_id++) {
 		const struct btf_type *t = btf__type_by_id(btf, type_id);
 		const char *name;
@@ -13956,6 +13967,14 @@ collect_btf_func_ids_by_glob(const struct btf *btf, const char *pattern, __u32 *
 		if (!glob_match(name, pattern))
 			continue;
 		if (!btf_type_is_traceable_func(btf, t))
+			continue;
+		/*
+		 * A FUNC of vmlinux only if the module has no FUNC of its own of
+		 * that name: the dedup merges a module function of the same
+		 * prototype into the vmlinux one
+		 */
+		if (type_id < start_id &&
+		    btf__find_by_name_kind_own(btf, name, BTF_KIND_FUNC) > 0)
 			continue;
 
 		err = libbpf_ensure_mem((void **) ids, &cap, sizeof(**ids), cnt + 1);
