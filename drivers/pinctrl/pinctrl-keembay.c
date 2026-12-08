@@ -1375,9 +1375,11 @@ static void keembay_gpio_irq_enable(struct irq_data *data)
 
 	/* Check which Interrupt source and slot is available */
 	src = keembay_find_free_src(kpc, trig);
-	slot = keembay_find_free_slot(kpc, src);
+	if (src < 0)
+		return;
 
-	if (src < 0 || slot < 0)
+	slot = keembay_find_free_slot(kpc, src);
+	if (slot < 0)
 		return;
 
 	gpiochip_enable_irq(gc, pin);
