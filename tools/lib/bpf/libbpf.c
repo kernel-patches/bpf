@@ -9741,12 +9741,13 @@ static int bpf_object__sanitize_maps(struct bpf_object *obj)
 	return 0;
 }
 
+/* sym_mod is the name of the module of the symbol, NULL for vmlinux */
 typedef int (*kallsyms_cb_t)(unsigned long long sym_addr, char sym_type,
-			     const char *sym_name, void *ctx);
+			     const char *sym_name, const char *sym_mod, void *ctx);
 
 static int libbpf_kallsyms_parse(kallsyms_cb_t cb, void *ctx)
 {
-	char sym_type, sym_name[500];
+	char line[1024], sym_type, sym_name[500], sym_mod[64];
 	unsigned long long sym_addr;
 	int ret, err = 0;
 	FILE *f;
@@ -9758,20 +9759,22 @@ static int libbpf_kallsyms_parse(kallsyms_cb_t cb, void *ctx)
 		return err;
 	}
 
-	while (true) {
-		ret = fscanf(f, "%llx %c %499s%*[^\n]\n",
-			     &sym_addr, &sym_type, sym_name);
-		if (ret == EOF && feof(f))
-			break;
-		if (ret != 3) {
+	while (fgets(line, sizeof(line), f)) {
+		ret = sscanf(line, "%llx %c %499s [%63[^]]]",
+			     &sym_addr, &sym_type, sym_name, sym_mod);
+		if (ret < 3) {
 			pr_warn("failed to read kallsyms entry: %d\n", ret);
 			err = -EINVAL;
 			break;
 		}
 
-		err = cb(sym_addr, sym_type, sym_name, ctx);
+		err = cb(sym_addr, sym_type, sym_name, ret == 4 ? sym_mod : NULL, ctx);
 		if (err)
 			break;
+	}
+	if (!err && ferror(f)) {
+		pr_warn("failed to read /proc/kallsyms\n");
+		err = -EIO;
 	}
 
 	fclose(f);
@@ -9779,7 +9782,7 @@ static int libbpf_kallsyms_parse(kallsyms_cb_t cb, void *ctx)
 }
 
 static int kallsyms_cb(unsigned long long sym_addr, char sym_type,
-		       const char *sym_name, void *ctx)
+		       const char *sym_name, const char *sym_mod, void *ctx)
 {
 	struct bpf_object *obj = ctx;
 	const struct btf_type *t;
@@ -13424,7 +13427,7 @@ static int avail_func_cmp(const void *a, const void *b)
 }
 
 static int avail_kallsyms_cb(unsigned long long sym_addr, char sym_type,
-			     const char *sym_name, void *ctx)
+			     const char *sym_name, const char *sym_mod, void *ctx)
 {
 	struct avail_kallsyms_data *data = ctx;
 	struct kprobe_multi_resolve *res = data->res;
@@ -13942,12 +13945,63 @@ bool btf_type_is_traceable_func(const struct btf *btf, const struct btf_type *t)
 	return true;
 }
 
+/* The names of the functions of a module, sorted, loaded on the first use */
+struct module_syms {
+	const char *mod_name;
+	char **names;
+	size_t cnt;
+	size_t cap;
+	bool loaded;
+};
+
+static void free_module_syms(struct module_syms *syms)
+{
+	size_t i;
+
+	for (i = 0; i < syms->cnt; i++)
+		free(syms->names[i]);
+	free(syms->names);
+}
+
+static int module_syms_cb(unsigned long long sym_addr, char sym_type,
+			  const char *sym_name, const char *sym_mod, void *ctx)
+{
+	struct module_syms *syms = ctx;
+
+	if (!sym_mod || strcmp(sym_mod, syms->mod_name) || !strchr("tTwW", sym_type))
+		return 0;
+	if (libbpf_ensure_mem((void **)&syms->names, &syms->cap, sizeof(*syms->names),
+			      syms->cnt + 1))
+		return -ENOMEM;
+	syms->names[syms->cnt] = strdup(sym_name);
+	if (!syms->names[syms->cnt])
+		return -ENOMEM;
+	syms->cnt++;
+	return 0;
+}
+
+static int load_module_syms(struct module_syms *syms)
+{
+	int err;
+
+	err = libbpf_kallsyms_parse(module_syms_cb, syms);
+	if (err)
+		return err;
+	if (syms->cnt)
+		qsort(syms->names, syms->cnt, sizeof(*syms->names), avail_func_cmp);
+	syms->loaded = true;
+	return 0;
+}
+
 static int
-collect_btf_func_ids_by_glob(const struct btf *btf, const char *pattern, __u32 **ids)
+collect_btf_func_ids_by_glob(const struct btf *btf, const char *mod_name, const char *pattern,
+			     __u32 **ids)
 {
 	const struct btf *base_btf = btf__base_btf(btf);
 	__u32 type_id, start_id, nr_types = btf__type_cnt(btf);
+	struct module_syms mod_syms = { .mod_name = mod_name };
 	size_t cap = 0, cnt = 0;
+	int err;
 
 	if (!pattern)
 		return -EINVAL;
@@ -13956,7 +14010,6 @@ collect_btf_func_ids_by_glob(const struct btf *btf, const char *pattern, __u32 *
 	for (type_id = 1; type_id < nr_types; type_id++) {
 		const struct btf_type *t = btf__type_by_id(btf, type_id);
 		const char *name;
-		int err;
 
 		if (btf_kind(t) != BTF_KIND_FUNC)
 			continue;
@@ -13973,27 +14026,42 @@ collect_btf_func_ids_by_glob(const struct btf *btf, const char *pattern, __u32 *
 		 * that name: the dedup merges a module function of the same
 		 * prototype into the vmlinux one
 		 */
-		if (type_id < start_id &&
-		    btf__find_by_name_kind_own(btf, name, BTF_KIND_FUNC) > 0)
-			continue;
+		if (type_id < start_id) {
+			if (btf__find_by_name_kind_own(btf, name, BTF_KIND_FUNC) > 0)
+				continue;
+			/* And only if the module has a symbol of that name */
+			if (!mod_syms.loaded) {
+				err = load_module_syms(&mod_syms);
+				if (err)
+					goto err_out;
+			}
+			if (!mod_syms.cnt ||
+			    !bsearch(&name, mod_syms.names, mod_syms.cnt,
+				     sizeof(*mod_syms.names), avail_func_cmp))
+				continue;
+		}
 
 		err = libbpf_ensure_mem((void **) ids, &cap, sizeof(**ids), cnt + 1);
-		if (err) {
-			free(*ids);
-			return -ENOMEM;
-		}
+		if (err)
+			goto err_out;
 		(*ids)[cnt++] = type_id;
 	}
+	free_module_syms(&mod_syms);
 
 	return cnt;
+
+err_out:
+	free(*ids);
+	free_module_syms(&mod_syms);
+	return err;
 }
 
 static int collect_func_ids_by_glob(const struct bpf_program *prog, const char *pattern, __u32 **ids)
 {
 	struct bpf_object *obj = prog->obj;
 	const struct module_btf *mod;
+	const char *sep, *mod_name = NULL;
 	struct btf *btf = NULL;
-	const char *sep;
 	int err;
 
 	err = bpf_object__load_vmlinux_btf(obj, true);
@@ -14009,6 +14077,7 @@ static int collect_func_ids_by_glob(const struct bpf_program *prog, const char *
 			goto cleanup;
 		}
 		btf = mod->btf;
+		mod_name = mod->name;
 		pattern = sep + 1;
 	} else {
 		/* Program is loaded for kernel module. */
@@ -14019,7 +14088,7 @@ static int collect_func_ids_by_glob(const struct bpf_program *prog, const char *
 		btf = obj->btf_vmlinux;
 	}
 
-	err = collect_btf_func_ids_by_glob(btf, pattern, ids);
+	err = collect_btf_func_ids_by_glob(btf, mod_name, pattern, ids);
 
 cleanup:
 	bpf_object_cleanup_btf(obj, false);
