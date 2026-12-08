@@ -326,6 +326,7 @@ struct rzg3s_pcie_port {
  * @intx_irqs: INTx interrupts
  * @max_link_speed: maximum supported link speed
  * @controller_id: PCIe controller identifier, used for System Controller access
+ * @suspended: true if the controller was suspended
  * @num_lanes: The number of lanes
  */
 struct rzg3s_pcie_host {
@@ -343,6 +344,7 @@ struct rzg3s_pcie_host {
 	int intx_irqs[PCI_NUM_INTX];
 	int max_link_speed;
 	enum rzg3s_pcie_controller_id controller_id;
+	bool suspended;
 	u8 num_lanes;
 };
 
@@ -1948,6 +1950,9 @@ static int rzg3s_pcie_suspend_noirq(struct device *dev)
 	struct rzg3s_sysc *sysc = host->sysc;
 	int ret;
 
+	if (host->suspended)
+		return 0;
+
 	ret = pm_runtime_put_sync(dev);
 	if (ret)
 		return ret;
@@ -1967,6 +1972,8 @@ static int rzg3s_pcie_suspend_noirq(struct device *dev)
 	ret = rzg3s_sysc_config_func(sysc, RZG3S_SYSC_FUNC_ID_RST_RSM_B, 0);
 	if (ret)
 		goto power_resets_restore;
+
+	host->suspended = true;
 
 	return 0;
 
@@ -2021,6 +2028,8 @@ static int rzg3s_pcie_resume_noirq(struct device *dev)
 				    rzg3s_pcie_msi_hw_teardown);
 	if (ret)
 		goto rpm_put;
+
+	host->suspended = false;
 
 	return 0;
 
