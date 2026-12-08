@@ -102,32 +102,45 @@ static struct bpf_tcp_ops __bpf_tcp_ops = {
 	.dequeue_rcvq = dequeue_rcvq_stub,
 };
 
+static int bpf_tcp_ops_append_off(const u8 *hdr, u32 off, u32 end)
+{
+	if (off > end)
+		return -EFAULT;
+
+	while (off < end && hdr[off] != TCPOPT_NOP) {
+		u8 olen;
+
+		if (hdr[off] == TCPOPT_EOL)
+			return -ENOSPC;
+		if (end - off < 2)
+			return -EFAULT;
+		olen = hdr[off + 1];
+		if (olen < 2 || olen > end - off)
+			return -EFAULT;
+		off += olen;
+	}
+
+	return off;
+}
+
 BPF_CALL_4(bpf_tcp_ops_store_hdr_opt, void *, ctx, const void *, from,
 	   u32, len, u64, flags)
 {
-	u64 *args = ctx;
-	struct sk_buff *skb = (void *)(unsigned long)args[1];
 	struct bpf_sock_ops_kern sock_ops = {};
-	u32 opt_off = args[5];
-	u8 *op, *opend;
+	struct sk_buff *skb;
+	u64 *args = ctx;
+	u32 hdr_len;
+	int off;
 
-	/*
-	 * bpf_tcp_ops does not keep track of the end of the written TCP header
-	 * options, so search for it every time the helper is called. The free
-	 * space is NOP-filled, so a TCPOPT_NOP ends the search rather than being
-	 * skipped as in a normal option walk in sockops.
-	 */
-	op = skb->data + opt_off;
-	opend = skb->data + tcp_hdrlen(skb);
-	while (op < opend && *op != TCPOPT_NOP) {
-		if (*op == TCPOPT_EOL || op + 1 >= opend || op[1] < 2)
-			break;
-		op += op[1];
-	}
+	skb = (void *)(unsigned long)args[1];
+	hdr_len = tcp_hdrlen(skb);
+	off = bpf_tcp_ops_append_off(skb->data, args[5], hdr_len);
+	if (off < 0)
+		return off;
 
 	sock_ops.skb = skb;
-	sock_ops.skb_data_end = op;
-	sock_ops.remaining_opt_len = opend - op;
+	sock_ops.skb_data_end = skb->data + off;
+	sock_ops.remaining_opt_len = hdr_len - off;
 
 	return __bpf_sock_ops_store_hdr_opt(&sock_ops, from, len, flags);
 }
