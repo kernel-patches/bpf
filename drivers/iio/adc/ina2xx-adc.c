@@ -806,8 +806,17 @@ static int ina2xx_capture_thread(void *data)
 	 * Poll a bit faster than the chip internal Fs, in case
 	 * we wish to sync with the conversion ready flag.
 	 */
-	if (!chip->allow_async_readout)
-		sampling_us -= 200;
+	if (!chip->allow_async_readout) {
+		if (sampling_us > 200) {
+			sampling_us -= 200;
+		} else {
+			/*
+			 * Poll from half the period when <= 200 us to stay
+			 * ahead of conversion ready with a positive sleep.
+			 */
+			sampling_us /= 2;
+		}
+	}
 
 	ktime_get_ts64(&next);
 
