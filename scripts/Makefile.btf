@@ -24,7 +24,7 @@ pahole-flags-y						+= --lang_exclude=rust
 
 btf-extra := $(CONFIG_DEBUG_INFO_BTF_EXTRA)
 ifneq ($(btf-extra),)
-btf-extra-feat := inline
+btf-extra-feat := inline,global_var
 pahole-flags-$(call test-ge, $(pahole-ver), 132) += --btf_features=$(btf-extra-feat)
 endif
 

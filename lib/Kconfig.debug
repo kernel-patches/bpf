@@ -439,7 +439,7 @@ config DEBUG_INFO_BTF_EXTRA
 	  contain split BTF relative to the kernel or module BTF and are made
 	  available in /sys/kernel/btf with a ".extra" suffix.  The information
 	  describes inline locations and how to retrieve their associated
-	  parameters.
+	  parameters.  It also has the types of global variables.
 
 config MODULE_ALLOW_BTF_MISMATCH
 	bool "Allow loading modules with non-matching BTF type info"
