@@ -675,33 +675,33 @@
 /*
  * .BTF
  */
-#ifdef CONFIG_DEBUG_INFO_BTF_INLINE
-#define BTF_INLINE							\
+#ifdef CONFIG_DEBUG_INFO_BTF_EXTRA
+#define BTF_EXTRA							\
 	. = ALIGN(PAGE_SIZE);						\
-	.BTF.inline : AT(ADDR(.BTF.inline) - LOAD_OFFSET) {		\
-		BOUNDED_SECTION_BY(.BTF.inline, _BTF_inline)		\
+	.BTF.extra : AT(ADDR(.BTF.extra) - LOAD_OFFSET) {		\
+		BOUNDED_SECTION_BY(.BTF.extra, _BTF_extra)		\
 	}
 #else
-#define BTF_INLINE
+#define BTF_EXTRA
 #endif
 
-#ifdef CONFIG_DEBUG_INFO_BTF_INLINE_MODULE
+#ifdef CONFIG_DEBUG_INFO_BTF_EXTRA_MODULE
 /* __MODULE_NAME_LEN + SHA-256 digest + u32 BTF size */
 #ifdef CONFIG_64BIT
 #define BTF_LINK_SIZE	(64 - 8 + 32 + 4)
 #else
 #define BTF_LINK_SIZE	(64 - 4 + 32 + 4)
 #endif
-#define BTF_INLINE_LINK						\
+#define BTF_EXTRA_LINK						\
 	. = ALIGN(PAGE_SIZE);					\
-	.BTF.inline.link : AT(ADDR(.BTF.inline.link) - LOAD_OFFSET) { \
-		__start_BTF_inline_link = .;				\
+	.BTF.extra.link : AT(ADDR(.BTF.extra.link) - LOAD_OFFSET) { \
+		__start_BTF_extra_link = .;				\
 		BYTE(0)						\
 		. += BTF_LINK_SIZE - 1;					\
-		__stop_BTF_inline_link = .;				\
+		__stop_BTF_extra_link = .;				\
 	}
 #else
-#define BTF_INLINE_LINK
+#define BTF_EXTRA_LINK
 #endif
 
 #ifdef CONFIG_DEBUG_INFO_BTF
@@ -710,8 +710,8 @@
 	.BTF : AT(ADDR(.BTF) - LOAD_OFFSET) {				\
 		BOUNDED_SECTION_BY(.BTF, _BTF)				\
 	}								\
-	BTF_INLINE							\
-	BTF_INLINE_LINK						\
+	BTF_EXTRA							\
+	BTF_EXTRA_LINK							\
 	. = ALIGN(PAGE_SIZE);						\
 	.BTF_ids : AT(ADDR(.BTF_ids) - LOAD_OFFSET) {			\
 		*(.BTF_ids)						\

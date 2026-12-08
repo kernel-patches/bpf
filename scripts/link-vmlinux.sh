@@ -295,9 +295,9 @@ vmlinux_link "${VMLINUX}"
 
 if is_enabled CONFIG_DEBUG_INFO_BTF; then
 	info BTFIDS ${VMLINUX}
-	if [ "${BTF_INLINE}" = "m" ]; then
+	if [ "${BTF_EXTRA}" = "m" ]; then
 		${RESOLVE_BTFIDS} --patch_btfids ${btfids_vmlinux} \
-			--btf_link .BTF.inline:btf_vmlinux_inline:vmlinux.BTF.inline \
+			--btf_link .BTF.extra:btf_vmlinux_extra:vmlinux.BTF.extra \
 			${VMLINUX}
 	else
 		${RESOLVE_BTFIDS} --patch_btfids ${btfids_vmlinux} ${VMLINUX}

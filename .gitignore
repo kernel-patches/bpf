@@ -73,7 +73,7 @@ modules.order
 /vmlinux.symvers
 /vmlinux.thinlto-index
 /vmlinux.unstripped
-/vmlinux.BTF.inline
+/vmlinux.BTF.extra
 /vmlinux-gdb.py
 /vmlinuz
 /System.map

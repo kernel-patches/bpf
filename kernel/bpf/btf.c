@@ -7059,14 +7059,14 @@ errout:
 	return ERR_PTR(err);
 }
 
-static int btf_rebase_inline(struct btf *inline_btf,
+static int btf_rebase_extra(struct btf *extra_btf,
 			     const struct btf *module_btf,
 			     const u32 *module_id_map,
 			     const u32 *module_str_map,
 			     u32 old_module_type_cnt)
 {
-	u32 old_start_id = inline_btf->start_id;
-	u32 old_start_str_off = inline_btf->start_str_off;
+	u32 old_start_id = extra_btf->start_id;
+	u32 old_start_str_off = extra_btf->start_str_off;
 	u32 old_module_start_str_off = old_start_str_off - module_btf->hdr.str_len;
 	u32 new_start_id = btf_nr_types(module_btf);
 	u32 new_start_str_off = module_btf->start_str_off + module_btf->hdr.str_len;
@@ -7075,14 +7075,14 @@ static int btf_rebase_inline(struct btf *inline_btf,
 	u32 i;
 
 	/*
-	 * The inline BTF was parsed relative to the original module BTF. Its
+	 * The extra BTF was parsed relative to the original module BTF. Its
 	 * base IDs must therefore use the map generated when that BTF was
-	 * relocated, while IDs for inline-local types only move by the change
+	 * relocated, while IDs for extra-local types only move by the change
 	 * in the module BTF's starting ID.
 	 */
-	for (i = 0; i < inline_btf->nr_types; i++) {
+	for (i = 0; i < extra_btf->nr_types; i++) {
 		struct btf_field_iter it;
-		struct btf_type *t = inline_btf->types[i];
+		struct btf_type *t = extra_btf->types[i];
 		u32 *id, *str_off;
 		int err;
 
@@ -7121,26 +7121,26 @@ static int btf_rebase_inline(struct btf *inline_btf,
 		}
 	}
 
-	btf_set_base_btf(inline_btf, module_btf);
-	btf_check_sorted(inline_btf);
+	btf_set_base_btf(extra_btf, module_btf);
+	btf_check_sorted(extra_btf);
 	return 0;
 }
 
 static struct btf *btf_parse_module(const char *module_name, const void *data,
 				    unsigned int data_size, void *base_data,
 				    unsigned int base_data_size,
-				    const void *inline_data,
-				    unsigned int inline_data_size,
-				    void **relocated_inline_data)
+				    const void *extra_data,
+				    unsigned int extra_data_size,
+				    void **relocated_extra_data)
 {
-	struct btf *btf = NULL, *inline_btf = NULL, *vmlinux_btf, *base_btf = NULL;
+	struct btf *btf = NULL, *extra_btf = NULL, *vmlinux_btf, *base_btf = NULL;
 	struct btf_verifier_env *env = NULL;
 	struct bpf_verifier_log *log;
 	u32 *module_str_map = NULL;
 	u32 old_module_type_cnt;
 	int err = 0;
 
-	*relocated_inline_data = NULL;
+	*relocated_extra_data = NULL;
 	vmlinux_btf = bpf_get_btf_vmlinux();
 	if (IS_ERR(vmlinux_btf))
 		return vmlinux_btf;
@@ -7172,13 +7172,13 @@ static struct btf *btf_parse_module(const char *module_name, const void *data,
 	}
 	old_module_type_cnt = btf_nr_types(btf);
 
-	if (inline_data_size) {
-		inline_btf = btf_parse_split(env, module_name, inline_data,
-					     inline_data_size, btf);
-		if (IS_ERR(inline_btf)) {
-			pr_warn("failed to validate module [%s] inline BTF: %ld\n",
-				module_name, PTR_ERR(inline_btf));
-			inline_btf = NULL;
+	if (extra_data_size) {
+		extra_btf = btf_parse_split(env, module_name, extra_data,
+					     extra_data_size, btf);
+		if (IS_ERR(extra_btf)) {
+			pr_warn("failed to validate module [%s] extra BTF: %ld\n",
+				module_name, PTR_ERR(extra_btf));
+			extra_btf = NULL;
 		}
 	}
 
@@ -7191,17 +7191,17 @@ static struct btf *btf_parse_module(const char *module_name, const void *data,
 		base_btf = vmlinux_btf;
 	}
 
-	if (inline_btf) {
-		err = btf_rebase_inline(inline_btf, btf, btf->base_id_map,
+	if (extra_btf) {
+		err = btf_rebase_extra(extra_btf, btf, btf->base_id_map,
 					module_str_map, old_module_type_cnt);
 		if (err) {
-			pr_warn("failed to relocate module [%s] inline BTF: %d\n",
+			pr_warn("failed to relocate module [%s] extra BTF: %d\n",
 				module_name, err);
-			btf_free(inline_btf);
+			btf_free(extra_btf);
 		} else {
-			*relocated_inline_data = inline_btf->data;
-			inline_btf->data = NULL;
-			btf_free(inline_btf);
+			*relocated_extra_data = extra_btf->data;
+			extra_btf->data = NULL;
+			btf_free(extra_btf);
 		}
 	}
 
@@ -7220,8 +7220,8 @@ static struct btf *btf_parse_module(const char *module_name, const void *data,
 errout:
 	kvfree(module_str_map);
 	btf_verifier_env_free(env);
-	if (inline_btf)
-		btf_free(inline_btf);
+	if (extra_btf)
+		btf_free(extra_btf);
 	if (!IS_ERR(base_btf) && base_btf != vmlinux_btf)
 		btf_free(base_btf);
 	if (btf)
@@ -9408,8 +9408,8 @@ struct btf_module {
 	struct module *module;
 	struct btf *btf;
 	struct bin_attribute *sysfs_attr;
-	struct bin_attribute *sysfs_inline_attr;
-	void *btf_inline_data;
+	struct bin_attribute *sysfs_extra_attr;
+	void *btf_extra_data;
 	int flags;
 };
 
@@ -9418,12 +9418,12 @@ static DEFINE_MUTEX(btf_module_mutex);
 
 static void purge_cand_cache(struct btf *btf);
 
-#if IS_MODULE(CONFIG_DEBUG_INFO_BTF_INLINE)
-extern char __start_BTF_inline_link[];
-extern char __stop_BTF_inline_link[];
+#if IS_MODULE(CONFIG_DEBUG_INFO_BTF_EXTRA)
+extern char __start_BTF_extra_link[];
+extern char __stop_BTF_extra_link[];
 
-static struct bin_attribute *vmlinux_inline_attr;
-static const struct btf_link *vmlinux_inline_link;
+static struct bin_attribute *vmlinux_extra_attr;
+static const struct btf_link *vmlinux_extra_link;
 
 static const struct btf_link *btf_parse_link(void *start, unsigned int size)
 {
@@ -9459,45 +9459,45 @@ static bool btf_verify_link(const struct btf_link *link, const struct module *mo
 	return true;
 }
 
-static void btf_vmlinux_inline_lazy_init(void)
+static void btf_vmlinux_extra_lazy_init(void)
 {
-	vmlinux_inline_link = btf_parse_link(__start_BTF_inline_link,
-					     __stop_BTF_inline_link -
-					     __start_BTF_inline_link);
-	if (!vmlinux_inline_link) {
-		pr_warn("invalid vmlinux inline BTF link\n");
+	vmlinux_extra_link = btf_parse_link(__start_BTF_extra_link,
+					    __stop_BTF_extra_link -
+					    __start_BTF_extra_link);
+	if (!vmlinux_extra_link) {
+		pr_warn("invalid vmlinux extra BTF link\n");
 		return;
 	}
-	vmlinux_inline_attr = sysfs_btf_add("vmlinux.inline", NULL,
-					    vmlinux_inline_link->btf_size, true,
-					    vmlinux_inline_link->module_name);
-	if (IS_ERR(vmlinux_inline_attr)) {
-		pr_warn("failed to register vmlinux inline BTF in sysfs: %ld\n",
-			PTR_ERR(vmlinux_inline_attr));
-		vmlinux_inline_attr = NULL;
+	vmlinux_extra_attr = sysfs_btf_add("vmlinux.extra", NULL,
+					   vmlinux_extra_link->btf_size, true,
+					   vmlinux_extra_link->module_name);
+	if (IS_ERR(vmlinux_extra_attr)) {
+		pr_warn("failed to register vmlinux extra BTF in sysfs: %ld\n",
+			PTR_ERR(vmlinux_extra_attr));
+		vmlinux_extra_attr = NULL;
 	}
 }
 
-static bool btf_module_is_vmlinux_inline(const struct module *mod)
+static bool btf_module_is_vmlinux_extra(const struct module *mod)
 {
-	return vmlinux_inline_link && !strcmp(mod->name, vmlinux_inline_link->module_name);
+	return vmlinux_extra_link && !strcmp(mod->name, vmlinux_extra_link->module_name);
 }
 
-static int btf_module_handle_vmlinux_inline(const struct module *mod)
+static int btf_module_handle_vmlinux_extra(const struct module *mod)
 {
 	void *data;
 
-	if (!mod->btf_inline_data ||
-	    mod->btf_inline_data_size != vmlinux_inline_link->btf_size)
+	if (!mod->btf_extra_data ||
+	    mod->btf_extra_data_size != vmlinux_extra_link->btf_size)
 		return -EINVAL;
 
-	data = vmalloc_user(mod->btf_inline_data_size);
+	data = vmalloc_user(mod->btf_extra_data_size);
 	if (!data)
 		return -ENOMEM;
-	memcpy(data, mod->btf_inline_data, mod->btf_inline_data_size);
+	memcpy(data, mod->btf_extra_data, mod->btf_extra_data_size);
 
-	if (!btf_verify_link(vmlinux_inline_link, mod, data, mod->btf_inline_data_size) ||
-	    !sysfs_btf_update(vmlinux_inline_attr, data)) {
+	if (!btf_verify_link(vmlinux_extra_link, mod, data, mod->btf_extra_data_size) ||
+	    !sysfs_btf_update(vmlinux_extra_attr, data)) {
 		kvfree(data);
 		return -EINVAL;
 	}
@@ -9506,21 +9506,21 @@ static int btf_module_handle_vmlinux_inline(const struct module *mod)
 
 #else
 
-static bool btf_module_is_vmlinux_inline(const struct module *mod)
+static bool btf_module_is_vmlinux_extra(const struct module *mod)
 {
 	return false;
 }
 
-static int btf_module_handle_vmlinux_inline(const struct module *mod)
+static int btf_module_handle_vmlinux_extra(const struct module *mod)
 {
 	return 0;
 }
 
-static void btf_vmlinux_inline_lazy_init(void)
+static void btf_vmlinux_extra_lazy_init(void)
 {
 }
 
-#endif /* IS_MODULE(CONFIG_DEBUG_INFO_BTF_INLINE) */
+#endif /* IS_MODULE(CONFIG_DEBUG_INFO_BTF_EXTRA) */
 
 static int btf_module_notify(struct notifier_block *nb, unsigned long op,
 			     void *module)
@@ -9529,8 +9529,8 @@ static int btf_module_notify(struct notifier_block *nb, unsigned long op,
 	struct module *mod = module;
 	struct bin_attribute *attr;
 	struct btf *btf;
-	void *inline_data = NULL, *relocated_inline_data = NULL;
-	unsigned int inline_data_size = 0;
+	void *extra_data = NULL, *relocated_extra_data = NULL;
+	unsigned int extra_data_size = 0;
 	int err = 0;
 
 	if (op != MODULE_STATE_COMING && op != MODULE_STATE_LIVE &&
@@ -9539,15 +9539,15 @@ static int btf_module_notify(struct notifier_block *nb, unsigned long op,
 
 	switch (op) {
 	case MODULE_STATE_COMING:
-		if (btf_module_is_vmlinux_inline(mod)) {
-			err = btf_module_handle_vmlinux_inline(mod);
+		if (btf_module_is_vmlinux_extra(mod)) {
+			err = btf_module_handle_vmlinux_extra(mod);
 			break;
 		}
 
-#if IS_ENABLED(CONFIG_DEBUG_INFO_BTF_INLINE)
-		if (mod->btf_inline_data_size) {
-			inline_data = mod->btf_inline_data;
-			inline_data_size = mod->btf_inline_data_size;
+#if IS_ENABLED(CONFIG_DEBUG_INFO_BTF_EXTRA)
+		if (mod->btf_extra_data_size) {
+			extra_data = mod->btf_extra_data;
+			extra_data_size = mod->btf_extra_data_size;
 		}
 #endif
 		if (!mod->btf_data_size)
@@ -9559,8 +9559,8 @@ static int btf_module_notify(struct notifier_block *nb, unsigned long op,
 		}
 		btf = btf_parse_module(mod->name, mod->btf_data, mod->btf_data_size,
 				       mod->btf_base_data, mod->btf_base_data_size,
-				       inline_data, inline_data_size,
-				       &relocated_inline_data);
+				       extra_data, extra_data_size,
+				       &relocated_extra_data);
 		if (IS_ERR(btf)) {
 			kfree(btf_mod);
 			if (!IS_ENABLED(CONFIG_MODULE_ALLOW_BTF_MISMATCH)) {
@@ -9575,7 +9575,7 @@ static int btf_module_notify(struct notifier_block *nb, unsigned long op,
 		err = btf_alloc_id(btf);
 		if (err) {
 			btf_free(btf);
-			kvfree(relocated_inline_data);
+			kvfree(relocated_extra_data);
 			kfree(btf_mod);
 			goto out;
 		}
@@ -9584,7 +9584,7 @@ static int btf_module_notify(struct notifier_block *nb, unsigned long op,
 		mutex_lock(&btf_module_mutex);
 		btf_mod->module = module;
 		btf_mod->btf = btf;
-		btf_mod->btf_inline_data = relocated_inline_data;
+		btf_mod->btf_extra_data = relocated_extra_data;
 		list_add(&btf_mod->list, &btf_modules);
 		mutex_unlock(&btf_module_mutex);
 
@@ -9595,19 +9595,19 @@ static int btf_module_notify(struct notifier_block *nb, unsigned long op,
 		}
 		btf_mod->sysfs_attr = attr;
 
-		if (relocated_inline_data) {
-			char name[MODULE_NAME_LEN + sizeof(".inline")];
+		if (relocated_extra_data) {
+			char name[MODULE_NAME_LEN + sizeof(".extra")];
 
-			snprintf(name, sizeof(name), "%s.inline", mod->name);
-			attr = sysfs_btf_add(name, relocated_inline_data,
-					     inline_data_size, false, NULL);
+			snprintf(name, sizeof(name), "%s.extra", mod->name);
+			attr = sysfs_btf_add(name, relocated_extra_data,
+					     extra_data_size, false, NULL);
 			if (IS_ERR(attr)) {
-				kvfree(relocated_inline_data);
-				btf_mod->btf_inline_data = NULL;
+				kvfree(relocated_extra_data);
+				btf_mod->btf_extra_data = NULL;
 				err = 0;
 				break;
 			}
-			btf_mod->sysfs_inline_attr = attr;
+			btf_mod->sysfs_extra_attr = attr;
 		}
 		break;
 	case MODULE_STATE_LIVE:
@@ -9641,9 +9641,9 @@ static int btf_module_notify(struct notifier_block *nb, unsigned long op,
 			list_del(&btf_mod->list);
 			if (btf_mod->sysfs_attr)
 				sysfs_btf_remove(btf_mod->sysfs_attr);
-			if (btf_mod->sysfs_inline_attr)
-				sysfs_btf_remove(btf_mod->sysfs_inline_attr);
-			kvfree(btf_mod->btf_inline_data);
+			if (btf_mod->sysfs_extra_attr)
+				sysfs_btf_remove(btf_mod->sysfs_extra_attr);
+			kvfree(btf_mod->btf_extra_data);
 			purge_cand_cache(btf_mod->btf);
 			btf_put(btf_mod->btf);
 			kfree(btf_mod);
@@ -9662,7 +9662,7 @@ static struct notifier_block btf_module_nb = {
 
 static int __init btf_module_init(void)
 {
-	btf_vmlinux_inline_lazy_init();
+	btf_vmlinux_extra_lazy_init();
 	register_module_notifier(&btf_module_nb);
 	return 0;
 }
