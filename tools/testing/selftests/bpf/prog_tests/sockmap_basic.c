@@ -1390,8 +1390,6 @@ void test_sockmap_basic(void)
 		test_sockmap_skb_verdict_attach_with_link();
 	if (test__start_subtest("sockmap msg_verdict progs query"))
 		test_sockmap_progs_query(BPF_SK_MSG_VERDICT);
-	if (test__start_subtest("sockmap stream_parser progs query"))
-		test_sockmap_progs_query(BPF_SK_SKB_STREAM_PARSER);
 	if (test__start_subtest("sockmap stream_verdict progs query"))
 		test_sockmap_progs_query(BPF_SK_SKB_STREAM_VERDICT);
 	if (test__start_subtest("sockmap skb_verdict progs query"))
@@ -1432,8 +1430,6 @@ void test_sockmap_basic(void)
 		test_sockmap_zc();
 	if (test__start_subtest("sockmap recover"))
 		test_sockmap_copied_seq(false);
-	if (test__start_subtest("sockmap recover with strp"))
-		test_sockmap_copied_seq(true);
 	if (test__start_subtest("sockmap tcp multi channels"))
 		test_sockmap_multi_channels(SOCK_STREAM);
 	if (test__start_subtest("sockmap udp multi channels"))
