@@ -734,6 +734,32 @@ static inline void __module_get(struct module *module)
 
 #endif /* CONFIG_MODULE_UNLOAD */
 
+/**
+ * strong_try_module_get() - take a reference to a module that has loaded
+ * @mod: the module, or NULL for built-in code
+ *
+ * Unlike try_module_get(), this fails while @mod is still loading, because a
+ * failed load frees the module despite references.
+ *
+ * The caller must keep @mod from being freed during the call.
+ *
+ * Return: 0 on success, -EBUSY if @mod is in MODULE_STATE_COMING, -ENOENT
+ *         otherwise.
+ */
+static __always_inline int strong_try_module_get(struct module *mod)
+{
+	if (mod && mod->state == MODULE_STATE_COMING)
+		return -EBUSY;
+	/* try_module_get() accepts MODULE_STATE_UNFORMED */
+	if (mod && mod->state != MODULE_STATE_LIVE)
+		return -ENOENT;
+	/* With __always_inline, the module_get trace event shows our caller */
+	if (try_module_get(mod))
+		return 0;
+	else
+		return -ENOENT;
+}
+
 /* This is a #define so the string doesn't get put in every .o file */
 #define module_name(mod)			\
 ({						\
@@ -838,6 +864,11 @@ static inline void __module_get(struct module *module)
 static inline bool try_module_get(struct module *module)
 {
 	return true;
+}
+
+static inline int strong_try_module_get(struct module *mod)
+{
+	return 0;
 }
 
 static inline void module_put(struct module *module)
