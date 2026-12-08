@@ -197,7 +197,7 @@ __seqprop_##lockname##_assert(const seqcount_##lockname##_t *s)		\
  * __seqprop() for seqcount_t
  */
 
-static inline seqcount_t *__seqprop_ptr(seqcount_t *s)
+static __always_inline seqcount_t *__seqprop_ptr(seqcount_t *s)
 {
 	return s;
 }
@@ -212,12 +212,12 @@ static inline unsigned __seqprop_sequence(const seqcount_t *s)
 	return smp_load_acquire(&s->sequence);
 }
 
-static inline bool __seqprop_preemptible(const seqcount_t *s)
+static __always_inline bool __seqprop_preemptible(const seqcount_t *s)
 {
 	return false;
 }
 
-static inline void __seqprop_assert(const seqcount_t *s)
+static __always_inline void __seqprop_assert(const seqcount_t *s)
 {
 	lockdep_assert_preemption_disabled();
 }
@@ -426,7 +426,7 @@ do {									\
 	do_raw_write_seqcount_begin(seqprop_ptr(s));			\
 } while (0)
 
-static inline void do_raw_write_seqcount_begin(seqcount_t *s)
+static __always_inline void do_raw_write_seqcount_begin(seqcount_t *s)
 {
 	kcsan_nestable_atomic_begin();
 	s->sequence++;
@@ -447,7 +447,7 @@ do {									\
 		preempt_enable();					\
 } while (0)
 
-static inline void do_raw_write_seqcount_end(seqcount_t *s)
+static __always_inline void do_raw_write_seqcount_end(seqcount_t *s)
 {
 	smp_wmb();
 	s->sequence++;
@@ -473,7 +473,7 @@ do {									\
 	do_write_seqcount_begin_nested(seqprop_ptr(s), subclass);	\
 } while (0)
 
-static inline void do_write_seqcount_begin_nested(seqcount_t *s, int subclass)
+static __always_inline void do_write_seqcount_begin_nested(seqcount_t *s, int subclass)
 {
 	seqcount_acquire(&s->dep_map, subclass, 0, _RET_IP_);
 	do_raw_write_seqcount_begin(s);
@@ -499,7 +499,7 @@ do {									\
 	do_write_seqcount_begin(seqprop_ptr(s));			\
 } while (0)
 
-static inline void do_write_seqcount_begin(seqcount_t *s)
+static __always_inline void do_write_seqcount_begin(seqcount_t *s)
 {
 	do_write_seqcount_begin_nested(s, 0);
 }
@@ -519,7 +519,7 @@ do {									\
 		preempt_enable();					\
 } while (0)
 
-static inline void do_write_seqcount_end(seqcount_t *s)
+static __always_inline void do_write_seqcount_end(seqcount_t *s)
 {
 	seqcount_release(&s->dep_map, _RET_IP_);
 	do_raw_write_seqcount_end(s);
