@@ -20,6 +20,7 @@
 #include <linux/hardirq.h>
 #include <linux/kvm_types.h>
 #include <linux/pkeys.h>
+#include <linux/simd_regs.h>
 #include <linux/vmalloc.h>
 
 #include "context.h"
@@ -491,6 +492,79 @@ int fpu_copy_uabi_to_guest_fpstate(struct fpu_guest *gfpu, const void *buf,
 }
 EXPORT_SYMBOL_FOR_KVM(fpu_copy_uabi_to_guest_fpstate);
 #endif /* CONFIG_KVM */
+
+#ifdef CONFIG_HAVE_USER_SIMD_REG_ACCESS
+/*
+ * fpregs_lock() disables bottom halves, or preemption on RT. Check the
+ * corresponding nesting count before taking it. An unrelated critical
+ * section can set the same count. In that case we drop a sample.
+ */
+static bool fpregs_lock_active(void)
+{
+	if (IS_ENABLED(CONFIG_PREEMPT_RT))
+		return preempt_count() & PREEMPT_MASK;
+	return softirq_count();
+}
+
+/*
+ * Read 8 or 16 bytes of one of the current task's user XMM registers.
+ *
+ * Save live user registers to fpstate as fpu_sync_fpstate() does, without
+ * changing TIF_NEED_FPU_LOAD or forcing a restore on return to user space.
+ *
+ * A kprobe can run in the middle of an FPU state change. For example, on
+ * guest exit fpu_swap_kvm_fpstate() switches the fpstate pointer back to
+ * the task before restoring its registers. Reject nested fpregs_lock()
+ * sections before taking a snapshot. Under the lock, kernel_fpu_allowed
+ * and is_guest tell us whether the kernel or a guest owns the registers.
+ */
+int arch_read_user_simd_reg(u32 regno, void *dst, u32 len)
+{
+	struct fpstate *fps;
+	struct fpu *fpu;
+	void *xmm;
+	int ret = len;
+
+	if (regno >= 16 || (len != 8 && len != 16))
+		return -EINVAL;
+
+	if (current->flags & (PF_KTHREAD | PF_USER_WORKER))
+		return -EAGAIN;
+
+	if (fpregs_lock_active())
+		return -EAGAIN;
+
+	fpu = x86_task_fpu(current);
+
+	fpregs_lock();
+
+	fps = fpu->fpstate;
+	if (!this_cpu_read(kernel_fpu_allowed) || fps->is_guest) {
+		ret = -EAGAIN;
+		goto out_unlock;
+	}
+
+	if (!test_thread_flag(TIF_NEED_FPU_LOAD))
+		save_fpregs_to_fpstate(fpu);
+
+	if (use_xsave()) {
+		/* An absent init-state SSE component represents all zeroes. */
+		xmm = get_xsave_addr(&fps->regs.xsave, XFEATURE_SSE);
+		if (!xmm) {
+			memset(dst, 0, len);
+			goto out_unlock;
+		}
+	} else {
+		xmm = &fps->regs.fxsave.xmm_space[0];
+	}
+
+	memcpy(dst, xmm + regno * 16, len);
+
+out_unlock:
+	fpregs_unlock();
+	return ret;
+}
+#endif /* CONFIG_HAVE_USER_SIMD_REG_ACCESS */
 
 void kernel_fpu_begin_mask(unsigned int kfpu_mask)
 {
