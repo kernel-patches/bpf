@@ -43,7 +43,6 @@ enum SOCKMAP_ARG_FLAG {
 	ARG_FW_TX_PASS,
 	ARG_FW_TX_VERDICT_INGRESS,
 	ARG_FW_TX_VERDICT_EGRESS,
-	ARG_CTL_RX_STRP,
 	ARG_CONSUMER_DELAY_TIME,
 	ARG_PRODUCER_DURATION,
 };
@@ -109,7 +108,6 @@ static struct socmap_ctx {
 	int		file_size;
 	int		delay_consumer;
 	int		prod_run_time;
-	int		strp_size;
 } ctx = {
 	.prod_send	= 0,
 	.user_read	= 0,
@@ -118,7 +116,6 @@ static struct socmap_ctx {
 	.fds		= {0},
 	.delay_consumer = 0,
 	.prod_run_time	= 0,
-	.strp_size	= 0,
 };
 
 static void bench_sockmap_prog_destroy(void)
@@ -246,21 +243,13 @@ err:
 
 static int setup_rx_sockmap(void)
 {
-	int verdict, pass, parser, map;
+	int verdict, pass, map;
 	int zero = 0, one = 1;
 	int err;
 
-	parser = bpf_program__fd(ctx.skel->progs.prog_skb_parser);
 	verdict = bpf_program__fd(ctx.skel->progs.prog_skb_verdict);
 	pass = bpf_program__fd(ctx.skel->progs.prog_skb_pass);
 	map = bpf_map__fd(ctx.skel->maps.sock_map_rx);
-
-	if (ctx.strp_size != 0) {
-		ctx.skel->bss->pkt_size = ctx.strp_size;
-		err = bpf_prog_attach(parser, map, BPF_SK_SKB_STREAM_PARSER, 0);
-		if (err)
-			return err;
-	}
 
 	if (RXMODE_BPF_VERDICT())
 		err = bpf_prog_attach(verdict, map, BPF_SK_SKB_STREAM_VERDICT, 0);
@@ -536,8 +525,6 @@ static const struct argp_option opts[] = {
 		"simple reserve-proxy mode, no bfp enabled"},
 	{ "rx-pass", ARG_FW_RX_PASS, NULL, 0,
 		"run bpf prog but no redir applied"},
-	{ "rx-strp", ARG_CTL_RX_STRP, "Byte", 0,
-		"enable strparser and set the encapsulation size"},
 	{ "rx-verdict-egress", ARG_FW_RX_VERDICT_EGRESS, NULL, 0,
 		"forward data with bpf(stream verdict)"},
 	{ "rx-verdict-ingress", ARG_FW_RX_VERDICT_INGRESS, NULL, 0,
@@ -568,9 +555,6 @@ static error_t parse_arg(int key, char *arg, struct argp_state *state)
 		break;
 	case ARG_PRODUCER_DURATION:
 		ctx.prod_run_time = strtol(arg, NULL, 10);
-		break;
-	case ARG_CTL_RX_STRP:
-		ctx.strp_size = strtol(arg, NULL, 10);
 		break;
 	default:
 		return ARGP_ERR_UNKNOWN;
