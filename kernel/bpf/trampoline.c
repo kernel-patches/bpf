@@ -1350,7 +1350,7 @@ static u64 notrace __bpf_prog_enter_recur(struct bpf_prog *prog, struct bpf_tram
 	return bpf_prog_start_time();
 }
 
-static void notrace __update_prog_stats(struct bpf_prog *prog, u64 start)
+static void notrace __update_prog_stats(struct bpf_prog *prog, u64 start, u64 end)
 {
 	struct bpf_prog_stats *stats;
 	unsigned long flags;
@@ -1363,7 +1363,7 @@ static void notrace __update_prog_stats(struct bpf_prog *prog, u64 start)
 	if (start <= NO_START_TIME)
 		return;
 
-	duration = sched_clock() - start;
+	duration = end - start;
 	stats = this_cpu_ptr(prog->stats);
 	flags = u64_stats_update_begin_irqsave(&stats->syncp);
 	u64_stats_inc(&stats->cnt);
@@ -1375,7 +1375,7 @@ static __always_inline void notrace update_prog_stats(struct bpf_prog *prog,
 						      u64 start)
 {
 	if (static_branch_unlikely(&bpf_stats_enabled_key))
-		__update_prog_stats(prog, start);
+		__update_prog_stats(prog, start, sched_clock());
 }
 
 static void notrace __bpf_prog_exit_recur(struct bpf_prog *prog, u64 start,
@@ -1478,6 +1478,38 @@ static void notrace __bpf_prog_exit(struct bpf_prog *prog, u64 start,
 	update_prog_stats(prog, start);
 	rcu_read_unlock_migrate();
 }
+
+void bpf_struct_ops_update_stats(const void *func, u64 start)
+{
+	u64 end = sched_clock();
+	struct bpf_prog *prog;
+
+	guard(rcu)();
+	/* With FineIBT the first byte also belongs to aux->ksym_prefix */
+	prog = bpf_prog_ksym_find((unsigned long)func + 1);
+	if (prog)
+		__update_prog_stats(READ_ONCE(prog->aux->entry) ?: prog->aux->main_prog_aux->prog,
+				    start, end);
+}
+EXPORT_SYMBOL_GPL(bpf_struct_ops_update_stats);
+
+/* The same without a trampoline, see bpf_struct_ops_enter() */
+u64 bpf_struct_ops_enter_sleepable(struct bpf_run_ctx *run_ctx)
+{
+	rcu_read_lock_trace();
+	migrate_disable();
+	might_fault();
+	return bpf_struct_ops_enter(run_ctx);
+}
+EXPORT_SYMBOL_GPL(bpf_struct_ops_enter_sleepable);
+
+void bpf_struct_ops_exit_sleepable(const void *func, u64 start, struct bpf_run_ctx *run_ctx)
+{
+	bpf_struct_ops_exit(func, start, run_ctx);
+	migrate_enable();
+	rcu_read_unlock_trace();
+}
+EXPORT_SYMBOL_GPL(bpf_struct_ops_exit_sleepable);
 
 void notrace __bpf_tramp_enter(struct bpf_tramp_image *tr)
 {

@@ -1086,6 +1086,12 @@ static long __bpf_struct_ops_map_update_elem(struct bpf_map *map, void *key,
 		else
 			bpf_prog_assoc_struct_ops(prog, &st_map->map);
 
+		if (st_ops->direct_call) {
+			*(void **)(kdata + moff) = prog->bpf_func;
+			*(unsigned long *)(udata + moff) = prog->aux->id;
+			continue;
+		}
+
 		ksym = kzalloc_obj(*ksym, GFP_USER);
 		if (!ksym) {
 			err = -ENOMEM;
