@@ -943,6 +943,23 @@ static const struct latch_tree_ops bpf_tree_ops = {
 	.comp	= bpf_tree_comp,
 };
 
+static int bpf_tree_comp_start(void *key, struct latch_tree_node *n)
+{
+	unsigned long addr = (unsigned long)key;
+	unsigned long start = bpf_get_ksym_start(n);
+
+	if (addr < start)
+		return -1;
+	if (addr > start)
+		return 1;
+	return 0;
+}
+
+static const struct latch_tree_ops bpf_tree_start_ops = {
+	.less	= bpf_tree_less,
+	.comp	= bpf_tree_comp_start,
+};
+
 static DEFINE_SPINLOCK(bpf_lock);
 static LIST_HEAD(bpf_kallsyms);
 static struct latch_tree_root bpf_tree __cacheline_aligned;
@@ -1107,28 +1124,44 @@ out:
 	return e;
 }
 
-int bpf_get_kallsym(unsigned int symnum, unsigned long *value, char *type,
-		    char *sym)
+int bpf_get_kallsym(struct bpf_kallsym_cursor *cursor, loff_t pos,
+		    bool first, unsigned long *value, char *type, char *sym)
 {
+	struct latch_tree_node *node;
+	unsigned long addr = 0;
 	struct bpf_ksym *ksym;
-	unsigned int it = 0;
 	int ret = -ERANGE;
 
 	if (!bpf_jit_kallsyms_enabled())
 		return ret;
 
-	rcu_read_lock();
-	list_for_each_entry_rcu(ksym, &bpf_kallsyms, lnode) {
-		if (it++ != symnum)
-			continue;
+	/* Start at zero for the first position, otherwise resume the walk. */
+	if (first)
+		goto lookup_ready;
 
-		strscpy(sym, ksym->name, KSYM_NAME_LEN);
-
-		*value = ksym->start;
-		*type  = BPF_SYM_ELF_TYPE;
-
-		ret = 0;
+	addr = cursor->addr;
+	switch (pos - cursor->pos) {
+	case 0: /* Retry the saved address. */
 		break;
+	case 1: /* Select a start address strictly after the saved one. */
+		/* Wraparound impossible, BPF JIT symbols always < ULONG_MAX. */
+		addr++;
+		break;
+	default:
+		return -ERANGE;
+	}
+
+lookup_ready:
+	rcu_read_lock();
+	node = latch_tree_find_ge((void *)addr, &bpf_tree, &bpf_tree_start_ops);
+	if (node) {
+		ksym = container_of(node, struct bpf_ksym, tnode);
+		strscpy(sym, ksym->name, KSYM_NAME_LEN);
+		cursor->pos = pos;
+		cursor->addr = ksym->start;
+		*value = cursor->addr;
+		*type  = BPF_SYM_ELF_TYPE;
+		ret = 0;
 	}
 	rcu_read_unlock();
 
