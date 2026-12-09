@@ -3740,22 +3740,12 @@ static bool obj_needs_vmlinux_btf(const struct bpf_object *obj)
 {
 	struct bpf_program *prog;
 	struct bpf_map *map;
-	int i;
 
 	/* CO-RE relocations need kernel BTF, only when btf_custom_path
 	 * is not specified
 	 */
 	if (obj->btf_ext && obj->btf_ext->core_relo_info.len && !obj->btf_custom_path)
 		return true;
-
-	/* Support for typed ksyms needs kernel BTF */
-	for (i = 0; i < obj->nr_extern; i++) {
-		const struct extern_desc *ext;
-
-		ext = &obj->externs[i];
-		if (ext->type == EXT_KSYM && ext->ksym.type_id)
-			return true;
-	}
 
 	bpf_object__for_each_program(prog, obj) {
 		if (prog->load_strategy == BPF_PROG_LOAD_STRATEGY_DISABLED)
@@ -10093,8 +10083,14 @@ static int bpf_object__resolve_externs(struct bpf_object *obj,
 			return -EINVAL;
 	}
 	if (need_vmlinux_btf) {
-		err = bpf_object__resolve_ksyms_btf_id(obj);
-		if (err)
+		/*
+		 * No kernel BTF: typed ksyms stay unresolved, the loop below
+		 * rejects strong ones.
+		 */
+		err = bpf_object__load_vmlinux_btf(obj, true);
+		if (err && err != -ESRCH)
+			return err;
+		if (!err && bpf_object__resolve_ksyms_btf_id(obj))
 			return -EINVAL;
 	}
 	for (i = 0; i < obj->nr_extern; i++) {
