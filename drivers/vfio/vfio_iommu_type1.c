@@ -1919,7 +1919,7 @@ unwind:
 		while (pos < dma->size) {
 			dma_addr_t iova = dma->iova + pos;
 			phys_addr_t phys, p;
-			size_t size;
+			size_t size, unmapped;
 			dma_addr_t i;
 
 			phys = iommu_iova_to_phys(domain->domain, iova);
@@ -1938,9 +1938,13 @@ unwind:
 				i += PAGE_SIZE;
 			}
 
-			iommu_unmap(domain->domain, iova, size);
+			unmapped = iommu_unmap(domain->domain, iova, size);
+			if (WARN_ON_ONCE(!unmapped))
+				break;
+
 			vfio_unpin_pages_remote(dma, iova, phys >> PAGE_SHIFT,
-						size >> PAGE_SHIFT, true);
+						unmapped >> PAGE_SHIFT, true);
+			pos += unmapped;
 		}
 	}
 
