@@ -2371,6 +2371,10 @@ struct btf_member;
  *                          struct_ops map always waits for both.
  * @direct_call: Set to true if the members are called without trampolines. The
  *		 programs are C functions with the arguments of the members.
+ *		 Each call of a member is between bpf_struct_ops_enter() and
+ *		 bpf_struct_ops_exit(), or between the functions for sleepable
+ *		 programs. The latter are not enough for programs that are not
+ *		 sleepable, so @check_member has to refuse these.
  */
 struct bpf_struct_ops {
 	const struct bpf_verifier_ops *verifier_ops;
