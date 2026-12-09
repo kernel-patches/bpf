@@ -4982,7 +4982,7 @@ void hugetlb_split(struct vm_area_struct *vma, struct vm_area_struct *new,
 	 * The reservation owner can unmap folios after vm_area_dup().
 	 * Copy the source VMA's flag while holding the file rmap lock.
 	 */
-	if (!(vma->vm_flags & VM_MAYSHARE) &&
+	if (!vma_test(vma, VMA_MAYSHARE_BIT) &&
 	    is_vma_resv_set(vma, HPAGE_RESV_UNMAPPED))
 		set_vma_resv_flags(new, HPAGE_RESV_UNMAPPED);
 
@@ -5369,7 +5369,7 @@ unsigned long move_hugetlb_page_tables(struct vm_area_struct *vma,
 	hugetlb_vma_lock_write(vma);
 	i_mmap_lock_write(mapping);
 	/* Copy the source VMA's flag even if its PTEs are empty. */
-	if (!(vma->vm_flags & VM_MAYSHARE) &&
+	if (!vma_test(vma, VMA_MAYSHARE_BIT) &&
 	    is_vma_resv_set(vma, HPAGE_RESV_UNMAPPED))
 		set_vma_resv_flags(new_vma, HPAGE_RESV_UNMAPPED);
 	if (anon_vma)
