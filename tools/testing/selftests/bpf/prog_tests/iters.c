@@ -21,6 +21,9 @@
 #include "iters_css_task.skel.h"
 #include "iters_css.skel.h"
 #include "iters_task_failure.skel.h"
+#include "iters_bpf_prog.skel.h"
+#include "iters_bpf_prog_failure.skel.h"
+#include "cap_helpers.h"
 
 static void subtest_num_iters(void)
 {
@@ -295,6 +298,82 @@ cleanup:
 	iters_css__destroy(skel);
 }
 
+static void run_walk_progs(struct iters_bpf_prog *skel)
+{
+	LIBBPF_OPTS(bpf_test_run_opts, opts);
+	int err;
+
+	skel->bss->new_ret = 1;
+	skel->bss->nr_progs = 0;
+	skel->bss->found_self = 0;
+	err = bpf_prog_test_run_opts(bpf_program__fd(skel->progs.walk_progs), &opts);
+	ASSERT_OK(err, "test_run");
+}
+
+static void subtest_bpf_prog_iters(void)
+{
+	LIBBPF_OPTS(bpf_test_run_opts, opts);
+	struct bpf_prog_info info = {};
+	__u32 info_len = sizeof(info);
+	struct iters_bpf_prog *skel;
+	__u64 old_caps, res = ~0ULL;
+	int err, fd;
+
+	skel = iters_bpf_prog__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_and_load"))
+		return;
+
+	err = bpf_prog_get_info_by_fd(bpf_program__fd(skel->progs.walk_progs),
+				      &info, &info_len);
+	if (!ASSERT_OK(err, "prog_get_info"))
+		goto cleanup;
+	skel->bss->self_id = info.id;
+
+	run_walk_progs(skel);
+	ASSERT_EQ(skel->bss->new_ret, 0, "new_ret");
+	ASSERT_GE(skel->bss->nr_progs, 2, "nr_progs");
+	ASSERT_EQ(skel->bss->found_self, 1, "found_self");
+	ASSERT_EQ(skel->bss->found_type, BPF_PROG_TYPE_SYSCALL, "found_type");
+
+	err = bpf_prog_test_run_opts(bpf_program__fd(skel->progs.open_while_held), &opts);
+	ASSERT_OK(err, "test_run_open");
+	fd = skel->data->self_fd;
+	if (ASSERT_OK_FD(fd, "self_fd")) {
+		struct bpf_prog_info fd_info = {};
+
+		info_len = sizeof(fd_info);
+		ASSERT_OK(bpf_prog_get_info_by_fd(fd, &fd_info, &info_len), "fd_get_info");
+		ASSERT_EQ(fd_info.id, info.id, "fd_prog_id");
+		close(fd);
+	}
+
+	/* Without CAP_SYS_ADMIN the walk is empty, as with BPF_PROG_GET_NEXT_ID. */
+	if (!ASSERT_OK(cap_disable_effective(1ULL << CAP_SYS_ADMIN, &old_caps),
+		       "cap_disable_effective"))
+		goto cleanup;
+	run_walk_progs(skel);
+	ASSERT_EQ(skel->bss->new_ret, -EPERM, "unpriv_new_ret");
+	ASSERT_EQ(skel->bss->nr_progs, 0, "unpriv_nr_progs");
+	ASSERT_OK(cap_enable_effective(old_caps, NULL), "cap_enable_effective");
+
+	/* In a bpf_wq callback, new() refuses, though the kworker is capable. */
+	err = bpf_prog_test_run_opts(bpf_program__fd(skel->progs.start_wq_walk), &opts);
+	if (!ASSERT_OK(err, "test_run_wq") || !ASSERT_OK(opts.retval, "start_wq_walk"))
+		goto cleanup;
+	for (int i = 0; i < 1000; i++) {
+		res = __atomic_load_n(&skel->data->async_result, __ATOMIC_RELAXED);
+		if (res != ~0ULL)
+			break;
+		usleep(1000);
+	}
+	if (!ASSERT_NEQ(res, ~0ULL, "async_done"))
+		goto cleanup;
+	ASSERT_EQ((int)(__u32)res, -EPERM, "async_new_ret");
+	ASSERT_EQ(res >> 32, 0, "async_nr_progs");
+cleanup:
+	iters_bpf_prog__destroy(skel);
+}
+
 void test_iters(void)
 {
 	RUN_TESTS(iters_state_safety);
@@ -319,5 +398,8 @@ void test_iters(void)
 		subtest_css_task_iters();
 	if (test__start_subtest("css"))
 		subtest_css_iters();
+	if (test__start_subtest("bpf_prog"))
+		subtest_bpf_prog_iters();
 	RUN_TESTS(iters_task_failure);
+	RUN_TESTS(iters_bpf_prog_failure);
 }
