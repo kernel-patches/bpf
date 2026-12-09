@@ -4,6 +4,7 @@
  *
  * Copyright (C) 2022 Loongson Technology Corporation Limited
  */
+#include <linux/extable.h>
 #include <linux/memory.h>
 #include <asm/asm-offsets.h>
 #include "bpf_jit.h"
@@ -266,6 +267,11 @@ bool bpf_jit_supports_kfunc_call(void)
 }
 
 bool bpf_jit_supports_far_kfunc_call(void)
+{
+	return true;
+}
+
+bool bpf_jit_supports_unwind(void)
 {
 	return true;
 }
@@ -681,6 +687,85 @@ static int add_exception_handler(const struct bpf_insn *insn,
 	ctx->num_exentries++;
 
 	return 0;
+}
+
+/*
+ * There is no branch for unwind_goto, only an extable entry
+ *   { .insn = ret_addr - 1, .fixup = pad - ret_addr }
+ * where ret_addr is the return address of the call in front of it, and
+ * unwind_exit returns to ret_addr + fixup.
+ * ret_addr - 1, because what follows the call can have an entry of its own.
+ * No instruction starts there, so a fault cannot hit the entry.
+ * The call of a subprog is in front of unwind_goto, and nothing follows its
+ * jirl: r0 is a5 in the subprog too, and its epilogue leaves a5 as it is.
+ */
+static int add_unwind_exentry(struct jit_ctx *ctx, int pad)
+{
+	int ret_addr = ctx->idx;
+	struct exception_table_entry *ex;
+	off_t ins_offset;
+
+	if (!ctx->image || !ctx->ro_image)
+		return 0;
+
+	if (!ctx->prog->aux->extable ||
+	    WARN_ON_ONCE(ctx->num_exentries >= ctx->prog->aux->num_exentries))
+		return -EINVAL;
+
+	ex = &ctx->prog->aux->extable[ctx->num_exentries];
+	ins_offset = (long)&ctx->ro_image[ret_addr] - 1 - (long)&ex->insn;
+	if (WARN_ON_ONCE(ins_offset >= 0 || ins_offset < INT_MIN))
+		return -ERANGE;
+
+	/* Switch ex to rw buffer for writing */
+	ex = (void *)ctx->image + ((void *)ex - (void *)ctx->ro_image);
+	ex->insn = ins_offset;
+	ex->fixup = (ctx->offset[pad] - ret_addr) * LOONGARCH_INSN_SIZE;
+	ex->type = EX_TYPE_BPF;
+
+	ctx->num_exentries++;
+
+	return 0;
+}
+
+static u64 bpf_unwind_target(u64 ret_addr)
+{
+	const struct exception_table_entry *e = search_bpf_extables(ret_addr - 1);
+
+	/*
+	 * The verifier made sure that unwind_goto follows a call in a prog. When
+	 * the kernel called an async callback, it's exit.
+	 */
+	return e ? ret_addr + e->fixup : ret_addr;
+}
+
+/*
+ * unwind_exit: return to the pad. The return address is in the ra slot of
+ * the frame at fp - 8. Replace it with what bpf_unwind_target() returns, and
+ * the epilogue returns to the pad. r0 and r2 are returned, so a5 and a1 are
+ * saved around the call.
+ */
+static int emit_unwind_exit(struct jit_ctx *ctx, bool is_last)
+{
+	const u8 r0 = regmap[BPF_REG_0];
+	const u8 r2 = regmap[BPF_REG_2];
+
+	emit_insn(ctx, addid, LOONGARCH_GPR_SP, LOONGARCH_GPR_SP, -16);
+	emit_insn(ctx, std, r0, LOONGARCH_GPR_SP, 0);
+	emit_insn(ctx, std, r2, LOONGARCH_GPR_SP, 8);
+	emit_insn(ctx, ldd, LOONGARCH_GPR_A0, LOONGARCH_GPR_FP, -8);
+	move_addr(ctx, LOONGARCH_GPR_T1, (u64)bpf_unwind_target);
+	emit_insn(ctx, jirl, LOONGARCH_GPR_RA, LOONGARCH_GPR_T1, 0);
+	emit_insn(ctx, std, LOONGARCH_GPR_A0, LOONGARCH_GPR_FP, -8);
+	emit_insn(ctx, ldd, r0, LOONGARCH_GPR_SP, 0);
+	emit_insn(ctx, ldd, r2, LOONGARCH_GPR_SP, 8);
+	emit_insn(ctx, addid, LOONGARCH_GPR_SP, LOONGARCH_GPR_SP, 16);
+
+	/* The epilogue follows the last insn */
+	if (is_last)
+		return 0;
+
+	return emit_uncond_jmp(ctx, epilogue_offset(ctx));
 }
 
 static int build_insn(const struct bpf_insn *insn, struct jit_ctx *ctx, bool extra_pass)
@@ -1257,8 +1342,21 @@ static int build_insn(const struct bpf_insn *insn, struct jit_ctx *ctx, bool ext
 			return -EINVAL;
 		break;
 
+	/* unwind_goto, the verifier expanded may_goto */
+	case BPF_JMP | BPF_JCOND:
+		ret = add_unwind_exentry(ctx, i + 1 + off);
+		if (ret)
+			return ret;
+		break;
+
 	/* function return */
 	case BPF_JMP | BPF_EXIT:
+		if (bpf_is_unwind_exit(insn) && bpf_prog_can_unwind(ctx->prog)) {
+			if (emit_unwind_exit(ctx, i == ctx->prog->len - 1) < 0)
+				goto toofar;
+			break;
+		}
+
 		if (i == ctx->prog->len - 1)
 			break;
 
