@@ -673,7 +673,7 @@ struct p_twopc_request {
 				__be64 exposed_size;
 			};
 		};
-	};
+	} __packed;
 } __packed;
 
 #define TWOPC_HAS_FLAGS     0x80000000 /* For packet dissectors */
