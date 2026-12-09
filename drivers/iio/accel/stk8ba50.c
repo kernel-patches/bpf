@@ -407,7 +407,7 @@ static int stk8ba50_probe(struct i2c_client *client)
 	struct iio_dev *indio_dev;
 	struct stk8ba50_data *data;
 
-	indio_dev = devm_iio_device_alloc(&client->dev, sizeof(*data));
+	indio_dev = devm_iio_device_alloc(dev, sizeof(*data));
 	if (!indio_dev)
 		return -ENOMEM;
 
@@ -433,7 +433,7 @@ static int stk8ba50_probe(struct i2c_client *client)
 	ret = i2c_smbus_write_byte_data(client,
 			STK8BA50_REG_SWRST, STK8BA50_RESET_CMD);
 	if (ret < 0) {
-		dev_err(&client->dev, "failed to reset sensor\n");
+		dev_err(dev, "failed to reset sensor\n");
 		goto err_power_off;
 	}
 
@@ -447,25 +447,25 @@ static int stk8ba50_probe(struct i2c_client *client)
 	ret = i2c_smbus_write_byte_data(client,
 			STK8BA50_REG_INTEN2, STK8BA50_DREADY_INT_MASK);
 	if (ret < 0) {
-		dev_err(&client->dev, "failed to set up interrupts\n");
+		dev_err(dev, "failed to set up interrupts\n");
 		goto err_power_off;
 	}
 	ret = i2c_smbus_write_byte_data(client,
 			STK8BA50_REG_INTMAP2, STK8BA50_DREADY_INT_MAP);
 	if (ret < 0) {
-		dev_err(&client->dev, "failed to set up interrupts\n");
+		dev_err(dev, "failed to set up interrupts\n");
 		goto err_power_off;
 	}
 
 	if (client->irq > 0) {
-		ret = devm_request_irq(&client->dev, client->irq,
+		ret = devm_request_irq(dev, client->irq,
 				       stk8ba50_data_rdy_trig_poll,
 				       IRQF_TRIGGER_RISING | IRQF_NO_THREAD,
 				       "stk8ba50_event", indio_dev);
 		if (ret)
 			goto err_power_off;
 
-		data->dready_trig = devm_iio_trigger_alloc(&client->dev,
+		data->dready_trig = devm_iio_trigger_alloc(dev,
 							   "%s-dev%d",
 							   indio_dev->name,
 							   iio_device_id(indio_dev));
@@ -478,7 +478,7 @@ static int stk8ba50_probe(struct i2c_client *client)
 		iio_trigger_set_drvdata(data->dready_trig, indio_dev);
 		ret = iio_trigger_register(data->dready_trig);
 		if (ret) {
-			dev_err(&client->dev, "iio trigger register failed\n");
+			dev_err(dev, "iio trigger register failed\n");
 			goto err_power_off;
 		}
 	}
@@ -488,13 +488,13 @@ static int stk8ba50_probe(struct i2c_client *client)
 					 stk8ba50_trigger_handler,
 					 &stk8ba50_buffer_setup_ops);
 	if (ret < 0) {
-		dev_err(&client->dev, "iio triggered buffer setup failed\n");
+		dev_err(dev, "iio triggered buffer setup failed\n");
 		goto err_trigger_unregister;
 	}
 
 	ret = iio_device_register(indio_dev);
 	if (ret < 0) {
-		dev_err(&client->dev, "device_register failed\n");
+		dev_err(dev, "device_register failed\n");
 		goto err_buffer_cleanup;
 	}
 
