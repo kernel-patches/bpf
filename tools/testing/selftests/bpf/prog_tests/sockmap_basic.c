@@ -1325,6 +1325,132 @@ end:
 	test_sockmap_pass_prog__destroy(skel);
 }
 
+static void test_sockmap_udp_empty_datagram(void)
+{
+	int map, err, sent, recvd, zero = 0, srv = -1, cli = -1;
+	struct test_sockmap_pass_prog *skel = NULL;
+	char buf[8] = "01234567", rcv[8];
+
+	skel = test_sockmap_pass_prog__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_and_load"))
+		return;
+
+	err = create_pair(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, &srv, &cli);
+	if (!ASSERT_OK(err, "create_pair()"))
+		goto end;
+
+	map = bpf_map__fd(skel->maps.sock_map_rx);
+
+	err = bpf_prog_attach(bpf_program__fd(skel->progs.prog_skb_verdict),
+			      map, BPF_SK_SKB_STREAM_VERDICT, 0);
+	if (!ASSERT_OK(err, "bpf_prog_attach verdict"))
+		goto end;
+
+	err = bpf_map_update_elem(map, &zero, &srv, BPF_ANY);
+	if (!ASSERT_OK(err, "bpf_map_update_elem(srv)"))
+		goto end;
+
+	sent = xsend(cli, buf, sizeof(buf), 0);
+	if (!ASSERT_EQ(sent, sizeof(buf), "xsend(baseline)"))
+		goto end;
+
+	recvd = recv_timeout(srv, rcv, sizeof(rcv), 0, IO_TIMEOUT_SEC);
+	if (!ASSERT_EQ(recvd, sizeof(buf), "recv(baseline)") ||
+	    !ASSERT_OK(memcmp(buf, rcv, recvd), "baseline data mismatch"))
+		goto end;
+
+	sent = xsend(cli, buf, 0, 0);
+	if (!ASSERT_EQ(sent, 0, "xsend(empty)"))
+		goto end;
+
+	recvd = recv_timeout(srv, rcv, sizeof(rcv), MSG_PEEK, IO_TIMEOUT_SEC);
+	if (!ASSERT_EQ(recvd, 0, "recv(empty datagram, MSG_PEEK)"))
+		goto end;
+
+	recvd = recv_timeout(srv, rcv, sizeof(rcv), 0, IO_TIMEOUT_SEC);
+	if (!ASSERT_EQ(recvd, 0, "recv(empty datagram)"))
+		goto end;
+
+	sent = xsend(cli, buf, sizeof(buf), 0);
+	if (!ASSERT_EQ(sent, sizeof(buf), "xsend(data)"))
+		goto end;
+
+	recvd = recv_timeout(srv, rcv, sizeof(rcv), 0, IO_TIMEOUT_SEC);
+	if (!ASSERT_EQ(recvd, sizeof(buf), "recv(data after empty datagram)") ||
+	    !ASSERT_OK(memcmp(buf, rcv, recvd), "data mismatch"))
+		goto end;
+end:
+	if (srv >= 0)
+		close(srv);
+	if (cli >= 0)
+		close(cli);
+	test_sockmap_pass_prog__destroy(skel);
+}
+
+static void test_sockmap_udp_empty_datagram_redir(void)
+{
+	int map, err, sent, recvd, zero = 0, one = 1;
+	int c0 = -1, c1 = -1, p0 = -1, p1 = -1;
+	struct test_sockmap_pass_prog *skel = NULL;
+	char buf[8] = "01234567", rcv[8];
+
+	skel = test_sockmap_pass_prog__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_and_load"))
+		return;
+
+	err = create_socket_pairs(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK,
+				  &c0, &c1, &p0, &p1);
+	if (!ASSERT_OK(err, "create_socket_pairs()"))
+		goto end;
+
+	map = bpf_map__fd(skel->maps.sock_map_rx);
+
+	err = bpf_prog_attach(bpf_program__fd(skel->progs.prog_skb_verdict_egress),
+			      map, BPF_SK_SKB_STREAM_VERDICT, 0);
+	if (!ASSERT_OK(err, "bpf_prog_attach verdict"))
+		goto end;
+
+	err = bpf_map_update_elem(map, &zero, &p0, BPF_ANY);
+	if (!ASSERT_OK(err, "bpf_map_update_elem(p0)"))
+		goto end;
+
+	err = bpf_map_update_elem(map, &one, &p1, BPF_ANY);
+	if (!ASSERT_OK(err, "bpf_map_update_elem(p1)"))
+		goto end;
+
+	sent = xsend(c0, buf, sizeof(buf), 0);
+	if (!ASSERT_EQ(sent, sizeof(buf), "xsend(baseline)"))
+		goto end;
+
+	recvd = recv_timeout(c1, rcv, sizeof(rcv), 0, IO_TIMEOUT_SEC);
+	if (!ASSERT_EQ(recvd, sizeof(buf), "recv(baseline via redirect)") ||
+	    !ASSERT_OK(memcmp(buf, rcv, recvd), "baseline data mismatch"))
+		goto end;
+
+	sent = xsend(c0, buf, 0, 0);
+	if (!ASSERT_EQ(sent, 0, "xsend(empty)"))
+		goto end;
+
+	sent = xsend(c0, buf, sizeof(buf), 0);
+	if (!ASSERT_EQ(sent, sizeof(buf), "xsend(data)"))
+		goto end;
+
+	recvd = recv_timeout(c1, rcv, sizeof(rcv), 0, IO_TIMEOUT_SEC);
+	if (!ASSERT_EQ(recvd, sizeof(buf), "recv on the redirect target") ||
+	    !ASSERT_OK(memcmp(buf, rcv, recvd), "data mismatch"))
+		goto end;
+end:
+	if (c0 >= 0)
+		close(c0);
+	if (c1 >= 0)
+		close(c1);
+	if (p0 >= 0)
+		close(p0);
+	if (p1 >= 0)
+		close(p1);
+	test_sockmap_pass_prog__destroy(skel);
+}
+
 /* A socket in a sockmap without a verdict program keeps its ingress data
  * in sk_receive_queue: FIONREAD must account for it.
  */
@@ -1438,4 +1564,8 @@ void test_sockmap_basic(void)
 		test_sockmap_multi_channels(SOCK_STREAM);
 	if (test__start_subtest("sockmap udp multi channels"))
 		test_sockmap_multi_channels(SOCK_DGRAM);
+	if (test__start_subtest("sockmap udp empty datagram"))
+		test_sockmap_udp_empty_datagram();
+	if (test__start_subtest("sockmap udp empty datagram redir"))
+		test_sockmap_udp_empty_datagram_redir();
 }
