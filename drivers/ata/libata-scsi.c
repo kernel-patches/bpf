@@ -3267,8 +3267,7 @@ static unsigned int atapi_xlat(struct ata_queued_cmd *qc)
 	int using_pio = !nodata && (dev->flags & ATA_DFLAG_PIO);
 	unsigned int nbytes;
 
-	memset(qc->cdb, 0, dev->cdb_len);
-	memcpy(qc->cdb, scmd->cmnd, scmd->cmd_len);
+	memcpy_and_pad(qc->cdb, dev->cdb_len, scmd->cmnd, scmd->cmd_len, 0);
 
 	qc->complete_fn = atapi_qc_complete;
 
