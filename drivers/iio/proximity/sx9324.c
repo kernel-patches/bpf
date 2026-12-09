@@ -241,10 +241,7 @@ static const struct iio_chan_spec sx9324_channels[] = {
  * Each entry contains the integer part (val) and the fractional part, in micro
  * seconds. It conforms to the IIO output IIO_VAL_INT_PLUS_MICRO.
  */
-static const struct {
-	int val;
-	int val2;
-} sx9324_samp_freq_table[] = {
+static const int sx9324_samp_freq_table[][2] = {
 	{ 1000, 0 },  /* 00000: Min (no idle time) */
 	{ 500, 0 },  /* 00001: 2 ms */
 	{ 250, 0 },  /* 00010: 4 ms */
@@ -424,8 +421,8 @@ static int sx9324_read_samp_freq(struct sx_common_data *data,
 		return ret;
 
 	regval = FIELD_GET(SX9324_REG_GNRL_CTRL0_SCANPERIOD_MASK, regval);
-	*val = sx9324_samp_freq_table[regval].val;
-	*val2 = sx9324_samp_freq_table[regval].val2;
+	*val = sx9324_samp_freq_table[regval][0];
+	*val2 = sx9324_samp_freq_table[regval][1];
 
 	return IIO_VAL_INT_PLUS_MICRO;
 }
@@ -478,7 +475,7 @@ static int sx9324_read_avail(struct iio_dev *indio_dev,
 	case IIO_CHAN_INFO_SAMP_FREQ:
 		*type = IIO_VAL_INT_PLUS_MICRO;
 		*length = ARRAY_SIZE(sx9324_samp_freq_table) * 2;
-		*vals = (int *)sx9324_samp_freq_table;
+		*vals = (const int *)sx9324_samp_freq_table;
 		return IIO_AVAIL_LIST;
 	default:
 		return -EINVAL;
@@ -491,8 +488,8 @@ static int sx9324_set_samp_freq(struct sx_common_data *data,
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(sx9324_samp_freq_table); i++)
-		if (val == sx9324_samp_freq_table[i].val &&
-		    val2 == sx9324_samp_freq_table[i].val2)
+		if (val == sx9324_samp_freq_table[i][0] &&
+		    val2 == sx9324_samp_freq_table[i][1])
 			break;
 
 	if (i == ARRAY_SIZE(sx9324_samp_freq_table))
