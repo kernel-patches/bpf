@@ -21,6 +21,7 @@
 #include <linux/platform_device.h>
 #include <linux/property.h>
 #include <linux/reset.h>
+#include <linux/units.h>
 
 #define REG_SM0CFG2_REG		0x28
 #define REG_SM0CTL0_REG		0x40
@@ -379,7 +380,7 @@ static int mtk_i2c_probe(struct platform_device *pdev)
 	if (ret < 0)
 		return ret;
 
-	dev_info(&pdev->dev, "clock %u kHz\n", i2c->bus_freq / 1000);
+	dev_info(&pdev->dev, "clock %lu kHz\n", i2c->bus_freq / HZ_PER_KHZ);
 
 	return 0;
 }

@@ -27,6 +27,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/string_choices.h>
+#include <linux/units.h>
 
 #include "i2c-at91.h"
 
@@ -93,7 +94,7 @@ static void at91_calc_twi_clock(struct at91_twi_dev *dev)
 		 * hold.
 		 */
 		hold = DIV_ROUND_UP(t->sda_hold_ns
-				    * (clk_get_rate(dev->clk) / 1000), 1000000);
+				    * (clk_get_rate(dev->clk) / HZ_PER_KHZ), 1000000);
 		hold -= 3;
 		if (hold < 0)
 			hold = 0;
@@ -111,7 +112,7 @@ static void at91_calc_twi_clock(struct at91_twi_dev *dev)
 		 * peripheral clocks
 		 */
 		filter_width = DIV_ROUND_UP(t->digital_filter_width_ns
-				* (clk_get_rate(dev->clk) / 1000), 1000000);
+					    * (clk_get_rate(dev->clk) / HZ_PER_KHZ), 1000000);
 		if (filter_width > AT91_TWI_FILTR_THRES_MAX) {
 			dev_warn(dev->dev,
 				"Filter threshold set to its maximum value (%d instead of %d)\n",
