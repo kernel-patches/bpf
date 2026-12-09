@@ -11,7 +11,7 @@
 
 #include <asm-generic/errno.h>
 
-#ifndef __BPF_FEATURE_ADDR_SPACE_CAST
+#if !defined(__BPF_FEATURE_ADDR_SPACE_CAST) && !defined(__BPF_FEATURE_ARENA)
 #error "Arena allocators require bpf_addr_space_cast feature"
 #endif
 

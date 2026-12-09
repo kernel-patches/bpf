@@ -131,6 +131,8 @@ struct bpf_testmod_arena_pair {
 #if defined(__BPF__) && !defined(__arena)
 #if defined(__BPF_FEATURE_ADDR_SPACE_CAST) && !defined(BPF_ARENA_FORCE_ASM)
 #define __arena __attribute__((address_space(1))) __attribute__((btf_type_tag("arena")))
+#elif defined(__BPF_FEATURE_ARENA) && !defined(BPF_ARENA_FORCE_ASM)
+#define __arena __arena __attribute__((btf_type_tag("arena")))
 #else
 #define __arena __attribute__((btf_type_tag("arena")))
 #endif

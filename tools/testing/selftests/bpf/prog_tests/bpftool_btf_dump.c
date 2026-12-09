@@ -385,7 +385,7 @@ static void test_legacy_arena(const char *btf_path)
 	if (!dump)
 		return;
 
-	ASSERT_HAS_SUBSTR(dump, "int __attribute__((address_space(1))) *arena(void)",
+	ASSERT_HAS_SUBSTR(dump, "int __bpf_arena *arena(void)",
 			  "arena_kfunc");
 	free(dump);
 }
@@ -406,9 +406,9 @@ static void test_legacy_arena_split(const char *base_path)
 	if (!dump)
 		goto out;
 
-	ASSERT_HAS_SUBSTR(dump, "int __attribute__((address_space(1))) *arena(void)",
+	ASSERT_HAS_SUBSTR(dump, "int __bpf_arena *arena(void)",
 			  "base_arena_kfunc");
-	ASSERT_HAS_SUBSTR(dump, "int __attribute__((address_space(1))) *arena_mod(void)",
+	ASSERT_HAS_SUBSTR(dump, "int __bpf_arena *arena_mod(void)",
 			  "split_arena_kfunc");
 	free(dump);
 out:
