@@ -112,6 +112,12 @@ struct bpf_testmod_ops2 {
 	int (*test_1)(void);
 };
 
+/* Called without trampolines */
+struct bpf_testmod_direct_ops {
+	bool (*args)(struct task_struct *task, u8 a, s8 b, u16 c, int x, s16 d, u64 e, u8 f, s8 g);
+	int (*sleep)(void);
+};
+
 /* 16 bytes, so it takes two argument slots when passed by value */
 struct bpf_testmod_arena_pair {
 	u64 a;
