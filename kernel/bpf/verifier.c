@@ -5411,6 +5411,27 @@ static int __check_ctx_access(struct bpf_verifier_env *env, int insn_idx, int of
 	return -EACCES;
 }
 
+/* @reg gets the value that @info describes. A pointer has no offset. */
+static void mark_ctx_reg(struct bpf_verifier_env *env, struct bpf_reg_state *reg,
+			 const struct bpf_insn_access_aux *info)
+{
+	if (info->reg_type == SCALAR_VALUE) {
+		bpf_mark_reg_unknown(reg);
+		return;
+	}
+	__mark_reg_known_zero(reg);
+	if (base_type(info->reg_type) == PTR_TO_BTF_ID) {
+		reg->btf = info->btf;
+		reg->btf_id = info->btf_id;
+		reg->id = ctx_arg_ref_id(env->cur_state, info->ref_arg);
+	} else if (base_type(info->reg_type) == PTR_TO_MEM) {
+		reg->mem_size = info->mem_size;
+	}
+	if (type_may_be_null(info->reg_type) && !reg->id)
+		reg->id = bpf_new_id(env);
+	reg->type = info->reg_type;
+}
+
 static int check_ctx_access(struct bpf_verifier_env *env, int insn_idx, struct bpf_reg_state *reg, argno_t argno,
 			    int off, int access_size, enum bpf_access_type t,
 			    struct bpf_insn_access_aux *info)
@@ -7899,35 +7920,14 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, struct b
 
 		err = check_ctx_access(env, insn_idx, reg, argno, off, size, t, &info);
 		if (!err && t == BPF_READ && value_regno >= 0) {
-			/* ctx access returns either a scalar, or a
-			 * PTR_TO_PACKET[_META,_END]. In the latter
-			 * case, we know the offset is zero.
-			 */
-			if (info.reg_type == SCALAR_VALUE) {
-				if (info.is_retval && get_func_retval_range(env->prog, &range)) {
-					mark_reg_unknown(env, regs, value_regno);
-					err = __mark_reg_s32_range(env, regs, value_regno,
-								   range.minval, range.maxval);
-					if (err)
-						return err;
-				} else {
-					mark_reg_unknown(env, regs, value_regno);
-				}
-			} else {
-				mark_reg_known_zero(env, regs,
-						    value_regno);
-				if (base_type(info.reg_type) == PTR_TO_BTF_ID) {
-					regs[value_regno].btf = info.btf;
-					regs[value_regno].btf_id = info.btf_id;
-					regs[value_regno].id =
-						ctx_arg_ref_id(env->cur_state, info.ref_arg);
-				} else if (base_type(info.reg_type) == PTR_TO_MEM) {
-					regs[value_regno].mem_size = info.mem_size;
-				}
-				if (type_may_be_null(info.reg_type) && !regs[value_regno].id)
-					regs[value_regno].id = bpf_new_id(env);
+			mark_ctx_reg(env, &regs[value_regno], &info);
+			if (info.reg_type == SCALAR_VALUE && info.is_retval &&
+			    get_func_retval_range(env->prog, &range)) {
+				err = __mark_reg_s32_range(env, regs, value_regno,
+							   range.minval, range.maxval);
+				if (err)
+					return err;
 			}
-			regs[value_regno].type = info.reg_type;
 		}
 
 	} else if (reg->type == PTR_TO_STACK) {
