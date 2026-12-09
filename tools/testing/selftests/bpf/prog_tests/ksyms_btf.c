@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Copyright (c) 2020 Google */
 
+#define _GNU_SOURCE
+#include <sched.h>
+#include <sys/mount.h>
+#include <sys/wait.h>
 #include <test_progs.h>
 #include <bpf/libbpf.h>
 #include <bpf/btf.h>
@@ -8,6 +12,7 @@
 #include "test_ksyms_btf_null_check.skel.h"
 #include "test_ksyms_weak.skel.h"
 #include "test_ksyms_weak.lskel.h"
+#include "test_ksyms_weak_no_btf.skel.h"
 #include "test_ksyms_btf_write_check.skel.h"
 #include "test_ksyms_strong_typeless.lskel.h"
 
@@ -139,6 +144,65 @@ cleanup:
 	test_ksyms_weak_lskel__destroy(skel);
 }
 
+/*
+ * Runs in a child, which hides /sys/kernel/btf in a mount namespace of its
+ * own: libbpf then finds no kernel BTF, as on a kernel built without it.
+ */
+static int weak_syms_no_vmlinux_btf(void)
+{
+	LIBBPF_OPTS(bpf_test_run_opts, topts);
+	struct test_ksyms_weak_no_btf *skel;
+	struct btf *btf;
+	int prog_fd, ret = 1;
+
+	if (unshare(CLONE_NEWNS) ||
+	    mount("", "/", "", MS_REC | MS_PRIVATE, NULL))
+		return 1;
+	if (mount("none", "/sys/kernel/btf", "tmpfs", 0, NULL) &&
+	    errno != ENOENT)
+		return 1;
+
+	/* libbpf also reads kernel BTF from a vmlinux image, if it finds one */
+	btf = btf__load_vmlinux_btf();
+	if (!libbpf_get_error(btf)) {
+		btf__free(btf);
+		return 2;
+	}
+
+	skel = test_ksyms_weak_no_btf__open_and_load();
+	if (!skel)
+		return 1;
+
+	prog_fd = bpf_program__fd(skel->progs.handler);
+	if (!bpf_prog_test_run_opts(prog_fd, &topts))
+		ret = skel->data->out__typed_var || skel->data->out__kfunc;
+	test_ksyms_weak_no_btf__destroy(skel);
+	return ret;
+}
+
+static void test_weak_syms_no_vmlinux_btf(void)
+{
+	int status;
+	pid_t pid;
+
+	pid = fork();
+	if (!ASSERT_GE(pid, 0, "fork"))
+		return;
+	if (pid == 0)
+		_exit(weak_syms_no_vmlinux_btf());
+
+	if (!ASSERT_EQ(waitpid(pid, &status, 0), pid, "waitpid") ||
+	    !ASSERT_TRUE(WIFEXITED(status), "exited"))
+		return;
+	if (WEXITSTATUS(status) == 2) {
+		printf("%s:SKIP:kernel BTF found outside /sys/kernel/btf\n",
+		       __func__);
+		test__skip();
+		return;
+	}
+	ASSERT_EQ(WEXITSTATUS(status), 0, "weak ksyms without vmlinux BTF");
+}
+
 static void test_strong_typeless_lskel(void)
 {
 	struct test_ksyms_strong_typeless_lskel *skel;
@@ -198,6 +262,9 @@ void test_ksyms_btf(void)
 
 	if (test__start_subtest("weak_ksyms_lskel"))
 		test_weak_syms_lskel();
+
+	if (test__start_subtest("weak_ksyms_no_vmlinux_btf"))
+		test_weak_syms_no_vmlinux_btf();
 
 	if (test__start_subtest("strong_typeless_lskel"))
 		test_strong_typeless_lskel();
