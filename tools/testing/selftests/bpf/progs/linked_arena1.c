@@ -12,11 +12,11 @@ struct {
 
 /*
  * Dereferencing an arena global needs the compiler to emit an
- * addr_space_cast, which only clang does. Keep the variables so the arena
- * is still populated and the skeleton still has its arena member, but skip
- * the test elsewhere.
+ * addr_space_cast. Without one, keep the variables so the arena is still
+ * populated and the skeleton still has its arena member, but skip the test
+ * elsewhere.
  */
-#ifdef __BPF_FEATURE_ADDR_SPACE_CAST
+#if defined(__BPF_FEATURE_ADDR_SPACE_CAST) || defined(__BPF_FEATURE_ARENA)
 bool skip_tests __attribute((__section__(".data"))) = false;
 #else
 bool skip_tests = true;
@@ -28,7 +28,7 @@ extern long __arena_global b_val; /* defined in linked_arena2.c */
 SEC("syscall")
 int sum1(void *ctx)
 {
-#ifdef __BPF_FEATURE_ADDR_SPACE_CAST
+#if defined(__BPF_FEATURE_ADDR_SPACE_CAST) || defined(__BPF_FEATURE_ARENA)
 	return a_val + b_val;
 #else
 	/*

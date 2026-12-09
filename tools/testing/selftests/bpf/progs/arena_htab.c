@@ -25,7 +25,8 @@ char arr2[1000];
 SEC("syscall")
 int arena_htab_llvm(void *ctx)
 {
-#if defined(__BPF_FEATURE_ADDR_SPACE_CAST) || defined(BPF_ARENA_FORCE_ASM)
+#if defined(__BPF_FEATURE_ADDR_SPACE_CAST) || defined(__BPF_FEATURE_ARENA) || \
+	defined(BPF_ARENA_FORCE_ASM)
 	struct htab __arena *htab;
 	char __arena *arr = arr1;
 	__u64 i;

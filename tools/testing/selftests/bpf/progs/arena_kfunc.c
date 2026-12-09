@@ -247,7 +247,7 @@ int arena_arg_bad_reg(void *ctx)
 	return 0;
 }
 
-#if defined(__BPF_FEATURE_ADDR_SPACE_CAST) && \
+#if (defined(__BPF_FEATURE_ADDR_SPACE_CAST) || defined(__BPF_FEATURE_ARENA)) && \
 	defined(__BPF_FEATURE_STACK_ARGUMENT)
 SEC("syscall")
 __arch_x86_64

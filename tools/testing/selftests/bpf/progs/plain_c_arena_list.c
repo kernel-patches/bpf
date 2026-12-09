@@ -114,7 +114,7 @@ int cnt;
 bool skip = false;
 const volatile bool nonsleepable = false;
 
-#ifdef __BPF_FEATURE_ADDR_SPACE_CAST
+#if defined(__BPF_FEATURE_ADDR_SPACE_CAST) || defined(__BPF_FEATURE_ARENA)
 long __arena arena_sum;
 int __arena test_val = 1;
 struct arena_list_head __arena global_head;
@@ -130,7 +130,7 @@ SEC("syscall")
 __success
 int arena_list_add(void *ctx)
 {
-#ifdef __BPF_FEATURE_ADDR_SPACE_CAST
+#if defined(__BPF_FEATURE_ADDR_SPACE_CAST) || defined(__BPF_FEATURE_ARENA)
 	__u64 i;
 
 	list_head = &global_head;
@@ -153,7 +153,7 @@ SEC("syscall")
 __success
 int arena_list_del(void *ctx)
 {
-#ifdef __BPF_FEATURE_ADDR_SPACE_CAST
+#if defined(__BPF_FEATURE_ADDR_SPACE_CAST) || defined(__BPF_FEATURE_ARENA)
 	struct elem __arena *n;
 	int sum = 0;
 

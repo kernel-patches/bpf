@@ -21,14 +21,15 @@ struct {
 #endif
 } arena SEC(".maps");
 
-#if defined(ENABLE_ATOMICS_TESTS) && defined(__BPF_FEATURE_ADDR_SPACE_CAST)
+#if defined(ENABLE_ATOMICS_TESTS) &&				\
+	(defined(__BPF_FEATURE_ADDR_SPACE_CAST) || defined(__BPF_FEATURE_ARENA))
 bool skip_all_tests __attribute((__section__(".data"))) = false;
 #else
 bool skip_all_tests = true;
 #endif
 
-#if defined(ENABLE_ATOMICS_TESTS) &&		  \
-	defined(__BPF_FEATURE_ADDR_SPACE_CAST) && \
+#if defined(ENABLE_ATOMICS_TESTS) && \
+	(defined(__BPF_FEATURE_ADDR_SPACE_CAST) || defined(__BPF_FEATURE_ARENA)) && \
 	(defined(__TARGET_ARCH_arm64) || \
 	 defined(__TARGET_ARCH_x86) || \
 	 (defined(__TARGET_ARCH_riscv) && __riscv_xlen == 64) || \
@@ -225,7 +226,8 @@ int fetch_r0(const void *ctx)
 {
 	if (pid != (bpf_get_current_pid_tgid() >> 32))
 		return 0;
-#if defined(ENABLE_ATOMICS_TESTS) && defined(__BPF_FEATURE_ADDR_SPACE_CAST)
+#if defined(ENABLE_ATOMICS_TESTS) &&				\
+	(defined(__BPF_FEATURE_ADDR_SPACE_CAST) || defined(__BPF_FEATURE_ARENA))
 	asm volatile (
 	"r1 = %[fetch_src_r0_value] ll;"
 	"r1 = addr_space_cast(r1, 0, 1);"
@@ -279,9 +281,10 @@ __u64 __arena_global uaf_reread;
 /*
  * __BPF_FEATURE_ADDR_SPACE_CAST is required by the asm below, which spells
  * addr_space_cast textually. That and the mnemonic both arrived in LLVM 19.
+ * GCC defines __BPF_FEATURE_ARENA only if its assembler has the mnemonic.
  */
 #if defined(ENABLE_ATOMICS_TESTS) && !defined(__TARGET_ARCH_arm64) && \
-	defined(__BPF_FEATURE_ADDR_SPACE_CAST)
+	(defined(__BPF_FEATURE_ADDR_SPACE_CAST) || defined(__BPF_FEATURE_ARENA))
 /*
  * An access to the arena that faults ends the prog where its subprog can unwind. Where it cannot
  * the access is skipped, and the registers of an atomic insn are what they have to be: that is what
@@ -452,7 +455,7 @@ int uaf(const void *ctx)
 	if (pid != (bpf_get_current_pid_tgid() >> 32))
 		return 0;
 #if defined(ENABLE_ATOMICS_TESTS) && !defined(__TARGET_ARCH_arm64) && \
-	defined(__BPF_FEATURE_ADDR_SPACE_CAST)
+	(defined(__BPF_FEATURE_ADDR_SPACE_CAST) || defined(__BPF_FEATURE_ARENA))
 	struct bpf_rb_node *node;
 	struct uaf_node *n;
 	void __arena *page;
@@ -518,8 +521,8 @@ __u64 __arena_global load_acquire64_result;
 SEC("raw_tp/sys_enter")
 int load_acquire(const void *ctx)
 {
-#if defined(ENABLE_ATOMICS_TESTS) &&		  \
-	defined(__BPF_FEATURE_ADDR_SPACE_CAST) && \
+#if defined(ENABLE_ATOMICS_TESTS) && \
+	(defined(__BPF_FEATURE_ADDR_SPACE_CAST) || defined(__BPF_FEATURE_ARENA)) && \
 	(defined(__TARGET_ARCH_arm64) || \
 	 defined(__TARGET_ARCH_x86) || \
 	 (defined(__TARGET_ARCH_riscv) && __riscv_xlen == 64) || \
@@ -572,8 +575,8 @@ __u64 __arena_global store_release64_result;
 SEC("raw_tp/sys_enter")
 int store_release(const void *ctx)
 {
-#if defined(ENABLE_ATOMICS_TESTS) &&		  \
-	defined(__BPF_FEATURE_ADDR_SPACE_CAST) && \
+#if defined(ENABLE_ATOMICS_TESTS) && \
+	(defined(__BPF_FEATURE_ADDR_SPACE_CAST) || defined(__BPF_FEATURE_ARENA)) && \
 	(defined(__TARGET_ARCH_arm64) || \
 	 defined(__TARGET_ARCH_x86) || \
 	 (defined(__TARGET_ARCH_riscv) && __riscv_xlen == 64) || \

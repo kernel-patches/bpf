@@ -14,7 +14,7 @@ struct {
 
 bool skip;
 
-#if defined(__BPF_FEATURE_ADDR_SPACE_CAST)
+#if defined(__BPF_FEATURE_ADDR_SPACE_CAST) || defined(__BPF_FEATURE_ARENA)
 
 struct elem {
 	struct elem __arena *next;

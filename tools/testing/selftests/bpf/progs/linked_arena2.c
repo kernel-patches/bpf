@@ -10,7 +10,7 @@ extern long __arena_global a_val; /* defined in linked_arena1.c */
 SEC("syscall")
 int bump2(void *ctx)
 {
-#ifdef __BPF_FEATURE_ADDR_SPACE_CAST
+#if defined(__BPF_FEATURE_ADDR_SPACE_CAST) || defined(__BPF_FEATURE_ARENA)
 	a_val += 10;
 	b_val += 20;
 	return a_val + b_val;

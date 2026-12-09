@@ -53,7 +53,8 @@ static __always_inline void wait_for_release(void)
 SEC("syscall")
 int alloc_old(void *ctx)
 {
-#if defined(__BPF_FEATURE_ADDR_SPACE_CAST) || defined(BPF_ARENA_FORCE_ASM)
+#if defined(__BPF_FEATURE_ADDR_SPACE_CAST) || defined(__BPF_FEATURE_ARENA) || \
+	defined(BPF_ARENA_FORCE_ASM)
 	__u64 __arena *p;
 	char __arena *base = arena_base(&arena);
 
@@ -74,7 +75,8 @@ int alloc_old(void *ctx)
 SEC("syscall")
 int free_page(void *ctx)
 {
-#if defined(__BPF_FEATURE_ADDR_SPACE_CAST) || defined(BPF_ARENA_FORCE_ASM)
+#if defined(__BPF_FEATURE_ADDR_SPACE_CAST) || defined(__BPF_FEATURE_ARENA) || \
+	defined(BPF_ARENA_FORCE_ASM)
 	__u64 __arena *p;
 	__u64 marker;
 
@@ -99,7 +101,8 @@ int free_page(void *ctx)
 SEC("syscall")
 int try_realloc(void *ctx)
 {
-#if defined(__BPF_FEATURE_ADDR_SPACE_CAST) || defined(BPF_ARENA_FORCE_ASM)
+#if defined(__BPF_FEATURE_ADDR_SPACE_CAST) || defined(__BPF_FEATURE_ARENA) || \
+	defined(BPF_ARENA_FORCE_ASM)
 	__u64 __arena *p;
 
 	realloc_ptr = bpf_arena_alloc_pages(&arena, ptr, 1, NUMA_NO_NODE, 0);
@@ -116,7 +119,8 @@ int try_realloc(void *ctx)
 SEC("tp_btf/sys_enter")
 int BPF_PROG(deferred_free_prog, struct pt_regs *regs, long id)
 {
-#if defined(__BPF_FEATURE_ADDR_SPACE_CAST) || defined(BPF_ARENA_FORCE_ASM)
+#if defined(__BPF_FEATURE_ADDR_SPACE_CAST) || defined(__BPF_FEATURE_ARENA) || \
+	defined(BPF_ARENA_FORCE_ASM)
 	if (!deferred_free || bpf_get_current_pid_tgid() != trigger_pid_tgid ||
 	    id != trigger_syscall)
 		return 0;

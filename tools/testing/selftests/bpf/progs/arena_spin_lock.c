@@ -20,7 +20,8 @@ struct {
 
 int cs_count;
 
-#if defined(ENABLE_ATOMICS_TESTS) && defined(__BPF_FEATURE_ADDR_SPACE_CAST)
+#if defined(ENABLE_ATOMICS_TESTS) &&				\
+	(defined(__BPF_FEATURE_ADDR_SPACE_CAST) || defined(__BPF_FEATURE_ARENA))
 arena_spinlock_t __arena lock;
 int test_skip = 1;
 
@@ -42,7 +43,8 @@ int prog(void *ctx)
 {
 	int ret = -2;
 
-#if defined(ENABLE_ATOMICS_TESTS) && defined(__BPF_FEATURE_ADDR_SPACE_CAST)
+#if defined(ENABLE_ATOMICS_TESTS) &&				\
+	(defined(__BPF_FEATURE_ADDR_SPACE_CAST) || defined(__BPF_FEATURE_ARENA))
 	unsigned long flags;
 
 	if ((ret = arena_spin_lock_irqsave(&lock, flags))) {
