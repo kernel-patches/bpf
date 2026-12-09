@@ -162,14 +162,20 @@ static int cros_ec_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
 	struct cros_ec_rpmsg *ec_rpmsg = ec_dev->priv;
 	struct cros_ec_rpmsg_response *resp;
 
-	if (!len) {
+	if (len <= 0) {
 		dev_warn(ec_dev->dev, "rpmsg received empty response");
 		return -EINVAL;
 	}
 
 	resp = data;
-	len -= offsetof(struct cros_ec_rpmsg_response, data);
 	if (resp->type == HOST_COMMAND_MARK) {
+		if (len < offsetof(struct cros_ec_rpmsg_response, data)) {
+			dev_warn(ec_dev->dev,
+				 "rpmsg received short response: %d", len);
+			return -EINVAL;
+		}
+
+		len -= offsetof(struct cros_ec_rpmsg_response, data);
 		if (len > ec_dev->din_size) {
 			dev_warn(ec_dev->dev,
 				 "received length %d > din_size %d, truncating",
