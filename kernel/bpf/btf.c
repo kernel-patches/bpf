@@ -7372,6 +7372,7 @@ static const struct bpf_raw_tp_null_args raw_tp_null_args[] = {
 	{ "device_pm_callback_start", 0x10 },
 	/* qdisc */
 	{ "qdisc_dequeue", 0x1000 },
+	{ "qdisc_enqueue", 0x400 },
 	/* rxrpc */
 	{ "rxrpc_recvdata", 0x1 },
 	{ "rxrpc_resend", 0x10 },
