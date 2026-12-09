@@ -1393,8 +1393,6 @@ static int arizona_jack_disable_jack_detect(struct arizona_priv *info)
 {
 	struct arizona *arizona = info->arizona;
 	int jack_irq_rise, jack_irq_fall;
-	bool change;
-	int ret;
 
 	if (!info->jack)
 		return 0;
@@ -1438,15 +1436,7 @@ static int arizona_jack_disable_jack_detect(struct arizona_priv *info)
 		info->hpdet_active = false;
 	}
 
-	ret = regmap_update_bits_check(arizona->regmap, ARIZONA_MIC_DETECT_1,
-				       ARIZONA_MICD_ENA, 0,
-				       &change);
-	if (ret < 0) {
-		dev_err(arizona->dev, "Failed to disable micd on remove: %d\n", ret);
-	} else if (change) {
-		regulator_disable(info->micvdd);
-		pm_runtime_put(arizona->dev);
-	}
+	arizona_stop_mic(info);
 
 	regmap_update_bits(arizona->regmap,
 			   ARIZONA_MICD_CLAMP_CONTROL,
