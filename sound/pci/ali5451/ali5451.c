@@ -44,11 +44,6 @@ MODULE_PARM_DESC(pcm_channels, "PCM Channels");
 module_param(spdif, bool, 0444);
 MODULE_PARM_DESC(spdif, "Support SPDIF I/O");
 
-/* just for backward compatibility */
-static bool enable;
-module_param(enable, bool, 0444);
-
-
 /*
  *  Constants definition
  */

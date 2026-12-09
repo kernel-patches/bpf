@@ -109,10 +109,10 @@ It takes the following options which have global effects.
 prealloc_buffer_size_kbytes
     Specify prealloc buffer size in kbytes (default: 512).
 
-Common parameters for top sound card modules
---------------------------------------------
+Common parameters for top-level sound card modules
+--------------------------------------------------
 
-Each of top level sound card module takes the following options.
+Some of the top-level sound card modules take the following options.
 
 index
     index (slot #) of sound card;

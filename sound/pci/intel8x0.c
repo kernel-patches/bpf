@@ -57,12 +57,6 @@ MODULE_PARM_DESC(spdif_aclink, "S/PDIF over AC-link.");
 module_param(inside_vm, bint, 0444);
 MODULE_PARM_DESC(inside_vm, "KVM/Parallels optimization.");
 
-/* just for backward compatibility */
-static bool enable;
-module_param(enable, bool, 0444);
-static int joystick;
-module_param(joystick, int, 0444);
-
 /*
  *  Direct registers
  */
