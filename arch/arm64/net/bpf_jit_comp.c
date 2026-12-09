@@ -1053,7 +1053,7 @@ static void leave_short_frame(struct jit_ctx *ctx)
 		emit(A64_AUTIASP, ctx);
 }
 
-static int build_prologue(struct jit_ctx *ctx, bool ebpf_from_cbpf)
+static int build_prologue(struct jit_ctx *ctx, bool ebpf_from_cbpf, void *cfi_stub)
 {
 	const struct bpf_prog *prog = ctx->prog;
 	const bool is_main_prog = !bpf_is_subprog(prog);
@@ -1096,6 +1096,8 @@ static int build_prologue(struct jit_ctx *ctx, bool ebpf_from_cbpf)
 	/* The kernel has no pointer to it */
 	if (prog->aux->direct_calls_only)
 		emit_kcfi(0, ctx);
+	else if (cfi_stub)
+		emit_kcfi(cfi_get_func_hash(cfi_stub), ctx);
 	else
 		emit_kcfi(is_main_prog ? cfi_bpf_hash : cfi_bpf_subprog_hash, ctx);
 	const int idx0 = ctx->idx;
@@ -3236,7 +3238,7 @@ struct bpf_prog *bpf_int_jit_compile(struct bpf_verifier_env *env, struct bpf_pr
 	 * BPF line info needs ctx->offset[i] to be the offset of
 	 * instruction[i] in jited image, so build prologue first.
 	 */
-	if (build_prologue(&ctx, was_classic))
+	if (build_prologue(&ctx, was_classic, bpf_prog_cfi_stub(env, prog)))
 		goto out_off;
 
 	if (build_body(env, &ctx, extra_pass))
@@ -3283,7 +3285,7 @@ skip_init_ctx:
 	ctx.landing_idx = 0;
 	ctx.write = true;
 
-	build_prologue(&ctx, was_classic);
+	build_prologue(&ctx, was_classic, bpf_prog_cfi_stub(env, prog));
 
 	/* Record exentry_idx and body_idx before first build_body */
 	exentry_idx = ctx.exentry_idx;
