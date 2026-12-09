@@ -2043,6 +2043,17 @@ u16 bpf_out_stack_arg_cnt(const struct bpf_verifier_env *env, const struct bpf_p
 	sub = &env->subprog_info[prog->aux->func_idx];
 	return sub->stack_arg_cnt - bpf_in_stack_arg_cnt(sub);
 }
+
+/* The function that has the type of main prog @prog. NULL if all progs have that type. */
+void *bpf_prog_cfi_stub(struct bpf_verifier_env *env, const struct bpf_prog *prog)
+{
+	const struct bpf_prog_aux *aux;
+
+	if (!env || bpf_is_subprog(prog) || !bpf_prog_has_args(env->prog))
+		return NULL;
+	aux = bpf_subprog_main_prog(env, prog->aux->func_idx)->aux;
+	return *(void **)(aux->st_ops->cfi_stubs + aux->attach_st_ops_member_off);
+}
 #endif /* CONFIG_BPF_JIT */
 
 /* Base function for offset calculation. Needs to go into .text section,
