@@ -188,7 +188,7 @@ __naked void constant_argument(void)
 	     "if r0 == 0 goto +3; r1 = r0; r2 = 0; call %[bpf_ringbuf_discard];");
 }
 
-#ifdef __BPF_FEATURE_ADDR_SPACE_CAST
+#if defined(__BPF_FEATURE_ADDR_SPACE_CAST) || defined(__BPF_FEATURE_ARENA)
 /* Nothing checks where a pointer to arena points to */
 OK("an address in arena is not followed")
 NOT_WALKED
@@ -198,7 +198,7 @@ __naked void arena_address(void)
 	"r1 = %[arena] ll;"
 	"r6 = 1;"
 	"r7 = 0;"
-"1:	r1 = addr_space_cast(r6, 0x0, 0x1);"
+"1:	r1 = addr_space_cast(r6, 0, 1);"
 	"r0 = *(u64 *)(r1 + 0);"
 	"r6 *= 3;"
 	"r7 += 1;"
