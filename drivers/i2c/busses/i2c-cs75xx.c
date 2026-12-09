@@ -253,6 +253,14 @@ static int cs75xx_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs,
 	u32 val;
 	int i, ret;
 
+	/* Validate every message before starting a combined transfer. */
+	for (i = 0; i < num; i++) {
+		if (msgs[i].flags & ~(I2C_M_RD | I2C_M_DMA_SAFE))
+			return -EOPNOTSUPP;
+		if (msgs[i].addr > 0x7f)
+			return -EINVAL;
+	}
+
 	/* Another master may hold the bus for a whole transfer */
 	if (readl_poll_timeout(i2c->base + CS75XX_I2C_ACK, val,
 			       !(val & CS75XX_I2C_ACK_BUSY), 100,
