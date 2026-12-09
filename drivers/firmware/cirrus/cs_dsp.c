@@ -1284,45 +1284,44 @@ static int cs_dsp_coeff_parse_coeff(struct cs_dsp *dsp,
 				    unsigned int pos,
 				    struct cs_dsp_coeff_parsed_coeff *blk)
 {
-	const struct wmfw_adsp_coeff_data *raw;
+	const struct wmfw_adsp_coeff_data_hdr *hdr;
+	const struct wmfw_adsp_v1_coeff_data_strings *v1_str;
+	const struct wmfw_adsp_coeff_data_ftr *footer;
 	unsigned int data_len = le32_to_cpu(region->len);
 	unsigned int blk_len, blk_end_pos;
 	const u8 *tmp;
 
-	raw = (const struct wmfw_adsp_coeff_data *)&region->data[pos];
-	if (sizeof(raw->hdr) > (data_len - pos))
+	hdr = (const struct wmfw_adsp_coeff_data_hdr *)&region->data[pos];
+	if (sizeof(*hdr) > (data_len - pos))
 		return -EOVERFLOW;
 
-	blk_len = le32_to_cpu(raw->hdr.size);
+	blk_len = le32_to_cpu(hdr->size);
 	if (blk_len > S32_MAX)
 		return -EOVERFLOW;
 
-	if (blk_len > (data_len - pos - sizeof(raw->hdr)))
+	if (blk_len > (data_len - pos - sizeof(*hdr)))
 		return -EOVERFLOW;
 
-	blk_end_pos = pos + sizeof(raw->hdr) + blk_len;
+	blk_end_pos = pos + sizeof(*hdr) + blk_len;
 
-	blk->offset = le16_to_cpu(raw->hdr.offset);
-	blk->mem_type = le16_to_cpu(raw->hdr.type);
+	blk->offset = le16_to_cpu(hdr->offset);
+	blk->mem_type = le16_to_cpu(hdr->type);
 
-	static_assert(sizeof(blk->ctl_type) >= sizeof(raw->ctl_type));
-	static_assert(sizeof(blk->flags) >= sizeof(raw->flags));
+	pos += sizeof(*hdr);
+	tmp = &region->data[pos];
 
 	switch (dsp->wmfw_ver) {
 	case 0:
 	case 1:
-		if (sizeof(*raw) > (data_len - pos))
+		v1_str = (const struct wmfw_adsp_v1_coeff_data_strings *)tmp;
+		if (sizeof(*v1_str) > (data_len - pos))
 			return -EOVERFLOW;
 
-		blk->name = raw->name;
-		blk->name_len = (u16)strnlen(raw->name, ARRAY_SIZE(raw->name));
-		blk->ctl_type = le16_to_cpu(raw->ctl_type);
-		blk->flags = le16_to_cpu(raw->flags);
-		blk->len = le32_to_cpu(raw->len);
+		blk->name = v1_str->name;
+		blk->name_len = (u16)strnlen(v1_str->name, ARRAY_SIZE(v1_str->name));
+		pos += sizeof(*v1_str);
 		break;
 	default:
-		pos += sizeof(raw->hdr);
-		tmp = &region->data[pos];
 		blk->name_len = cs_dsp_coeff_parse_string(sizeof(u8), &tmp, data_len - pos,
 							  &blk->name);
 		if (!tmp)
@@ -1339,17 +1338,19 @@ static int cs_dsp_coeff_parse_coeff(struct cs_dsp *dsp,
 			return -EOVERFLOW;
 
 		pos = tmp - region->data;
-		if (sizeof(raw->ctl_type) + sizeof(raw->flags) + sizeof(raw->len) >
-		    (data_len - pos))
-			return -EOVERFLOW;
-
-		blk->ctl_type = cs_dsp_coeff_parse_int(sizeof(raw->ctl_type), &tmp);
-		pos += sizeof(raw->ctl_type);
-		blk->flags = cs_dsp_coeff_parse_int(sizeof(raw->flags), &tmp);
-		pos += sizeof(raw->flags);
-		blk->len = cs_dsp_coeff_parse_int(sizeof(raw->len), &tmp);
 		break;
 	}
+
+	footer = (const struct wmfw_adsp_coeff_data_ftr *)&region->data[pos];
+	if (sizeof(*footer) > (data_len - pos))
+		return -EOVERFLOW;
+
+	static_assert(sizeof(blk->ctl_type) >= sizeof(footer->ctl_type));
+	static_assert(sizeof(blk->flags) >= sizeof(footer->flags));
+
+	blk->ctl_type = le16_to_cpu(footer->ctl_type);
+	blk->flags = le16_to_cpu(footer->flags);
+	blk->len = le32_to_cpu(footer->len);
 
 	cs_dsp_dbg(dsp, "\tCoefficient type: %#x\n", blk->mem_type);
 	cs_dsp_dbg(dsp, "\tCoefficient offset: %#x\n", blk->offset);
