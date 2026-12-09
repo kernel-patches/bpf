@@ -168,7 +168,7 @@ static struct vfio_dma *vfio_find_dma(struct vfio_iommu *iommu,
 {
 	struct rb_node *node = iommu->dma_list.rb_node;
 
-	WARN_ON(!size);
+	WARN_ON_ONCE(!size);
 
 	while (node) {
 		struct vfio_dma *dma = rb_entry(node, struct vfio_dma, node);
@@ -192,7 +192,7 @@ static struct rb_node *vfio_find_dma_first_node(struct vfio_iommu *iommu,
 	struct rb_node *node = iommu->dma_list.rb_node;
 	struct vfio_dma *dma_res = NULL;
 
-	WARN_ON(end < start);
+	WARN_ON_ONCE(end < start);
 
 	while (node) {
 		struct vfio_dma *dma = rb_entry(node, struct vfio_dma, node);
@@ -217,7 +217,7 @@ static void vfio_link_dma(struct vfio_iommu *iommu, struct vfio_dma *new)
 	struct rb_node **link = &iommu->dma_list.rb_node, *parent = NULL;
 	struct vfio_dma *dma;
 
-	WARN_ON(new->size != 0);
+	WARN_ON_ONCE(new->size != 0);
 
 	while (*link) {
 		parent = *link;
@@ -1030,14 +1030,15 @@ static void vfio_iommu_type1_unpin_pages(void *iommu_data,
 	int i;
 
 	/* Supported for v2 version only */
-	if (WARN_ON(!iommu->v2))
+	if (WARN_ON_ONCE(!iommu->v2))
 		return;
 
-	if (WARN_ON(npage <= 0))
+	if (WARN_ON_ONCE(npage <= 0))
 		return;
 
-	if (WARN_ON(check_mul_overflow(npage, PAGE_SIZE, &iova_size) ||
-		    check_add_overflow(user_iova, iova_size - 1, &iova_end)))
+	if (WARN_ON_ONCE(check_mul_overflow(npage, PAGE_SIZE, &iova_size) ||
+			 check_add_overflow(user_iova, iova_size - 1,
+					    &iova_end)))
 		return;
 
 	mutex_lock(&iommu->lock);
@@ -1056,7 +1057,7 @@ static void vfio_iommu_type1_unpin_pages(void *iommu_data,
 
 	mutex_unlock(&iommu->lock);
 
-	WARN_ON(i != npage);
+	WARN_ON_ONCE(i != npage);
 }
 
 static long vfio_sync_unpin(struct vfio_dma *dma, struct vfio_domain *domain,
@@ -1187,7 +1188,7 @@ static long vfio_unmap_unpin(struct vfio_iommu *iommu, struct vfio_dma *dma,
 		dma_addr_t iova = dma->iova + pos;
 
 		phys = iommu_iova_to_phys(domain->domain, iova);
-		if (WARN_ON(!phys)) {
+		if (WARN_ON_ONCE(!phys)) {
 			pos += PAGE_SIZE;
 			continue;
 		}
@@ -1214,7 +1215,7 @@ static long vfio_unmap_unpin(struct vfio_iommu *iommu, struct vfio_dma *dma,
 		if (!unmapped) {
 			unmapped = unmap_unpin_slow(domain, dma, iova, len,
 						    phys, &unlocked);
-			if (WARN_ON(!unmapped))
+			if (WARN_ON_ONCE(!unmapped))
 				break;
 		}
 
@@ -1237,7 +1238,7 @@ static long vfio_unmap_unpin(struct vfio_iommu *iommu, struct vfio_dma *dma,
 
 static void vfio_remove_dma(struct vfio_iommu *iommu, struct vfio_dma *dma)
 {
-	WARN_ON(!RB_EMPTY_ROOT(&dma->pfn_list));
+	WARN_ON_ONCE(!RB_EMPTY_ROOT(&dma->pfn_list));
 	vfio_unmap_unpin(iommu, dma, true);
 	vfio_unlink_dma(iommu, dma);
 	put_task_struct(dma->task);
@@ -1447,7 +1448,7 @@ static int vfio_dma_do_unmap(struct vfio_iommu *iommu,
 		goto unlock;
 	}
 
-	WARN_ON((pgsize - 1) & PAGE_MASK);
+	WARN_ON_ONCE((pgsize - 1) & PAGE_MASK);
 again:
 	/*
 	 * vfio-iommu-type1 (v1) - User mappings were coalesced together to
@@ -1603,7 +1604,7 @@ static int vfio_pin_map_dma(struct vfio_iommu *iommu, struct vfio_dma *dma,
 					      size >> PAGE_SHIFT, &pfn, limit,
 					      &batch);
 		if (npage <= 0) {
-			WARN_ON(!npage);
+			WARN_ON_ONCE(!npage);
 			ret = (int)npage;
 			break;
 		}
@@ -1721,7 +1722,7 @@ static int vfio_dma_do_map(struct vfio_iommu *iommu,
 
 	pgsize = (size_t)1 << __ffs(iommu->pgsize_bitmap);
 
-	WARN_ON((pgsize - 1) & PAGE_MASK);
+	WARN_ON_ONCE((pgsize - 1) & PAGE_MASK);
 
 	if ((size | iova | vaddr) & (pgsize - 1)) {
 		ret = -EINVAL;
@@ -1840,14 +1841,14 @@ static int vfio_iommu_replay(struct vfio_iommu *iommu,
 				phys_addr_t p;
 				dma_addr_t i;
 
-				if (WARN_ON(!d)) { /* mapped w/o a domain?! */
+				if (WARN_ON_ONCE(!d)) { /* mapped w/o a domain?! */
 					ret = -EINVAL;
 					goto unwind;
 				}
 
 				phys = iommu_iova_to_phys(d->domain, iova);
 
-				if (WARN_ON(!phys)) {
+				if (WARN_ON_ONCE(!phys)) {
 					pos += PAGE_SIZE;
 					continue;
 				}
@@ -1872,7 +1873,7 @@ static int vfio_iommu_replay(struct vfio_iommu *iommu,
 							      &pfn, limit,
 							      &batch);
 				if (npage <= 0) {
-					WARN_ON(!npage);
+					WARN_ON_ONCE(!npage);
 					ret = (int)npage;
 					goto unwind;
 				}
@@ -2565,7 +2566,7 @@ static void vfio_iommu_type1_detach_group(void *iommu_data,
 
 		if (list_empty(&iommu->emulated_iommu_groups) &&
 		    list_empty(&iommu->domain_list)) {
-			WARN_ON(!list_empty(&iommu->device_list));
+			WARN_ON_ONCE(!list_empty(&iommu->device_list));
 			vfio_iommu_unmap_unpin_all(iommu);
 		}
 		goto detach_group_done;
@@ -2597,8 +2598,7 @@ static void vfio_iommu_type1_detach_group(void *iommu_data,
 		if (list_empty(&domain->group_list)) {
 			if (list_is_singular(&iommu->domain_list)) {
 				if (list_empty(&iommu->emulated_iommu_groups)) {
-					WARN_ON(!list_empty(
-						&iommu->device_list));
+					WARN_ON_ONCE(!list_empty(&iommu->device_list));
 					vfio_iommu_unmap_unpin_all(iommu);
 				} else {
 					vfio_iommu_unmap_unpin_reaccount(iommu);
