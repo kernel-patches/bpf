@@ -3107,7 +3107,13 @@ int snd_soc_of_get_dlc(struct device_node *of_node,
 	if (ret)
 		return ret;
 
-	return snd_soc_get_dlc(args, dlc);
+	ret = snd_soc_get_dlc(args, dlc);
+	if (ret) {
+		of_node_put(args->np);
+		args->np = NULL;
+	}
+
+	return ret;
 }
 EXPORT_SYMBOL_GPL(snd_soc_of_get_dlc);
 
