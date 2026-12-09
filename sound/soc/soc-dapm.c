@@ -3170,38 +3170,40 @@ static int snd_soc_dapm_add_route(struct snd_soc_dapm_context *dapm,
 	 */
 	for_each_card_widgets(dapm->card, w) {
 		if (!wsink && !(strcmp(w->name, sink))) {
-			wtsink = w;
 			if (w->dapm == dapm) {
 				wsink = w;
 				if (wsource)
 					break;
+			} else {
+				wtsink = w;
+				sink_ref++;
 			}
-			sink_ref++;
-			if (sink_ref > 1)
-				dev_warn(dev,
-					"ASoC: sink widget %s overwritten\n",
-					w->name);
 			continue;
 		}
 		if (!wsource && !(strcmp(w->name, source))) {
-			wtsource = w;
 			if (w->dapm == dapm) {
 				wsource = w;
 				if (wsink)
 					break;
+			} else {
+				wtsource = w;
+				source_ref++;
 			}
-			source_ref++;
-			if (source_ref > 1)
-				dev_warn(dev,
-					"ASoC: source widget %s overwritten\n",
-					w->name);
 		}
 	}
 	/* use widget from another DAPM context if not found from this */
-	if (!wsink)
+	if (!wsink) {
+		if (sink_ref > 1)
+			dev_warn(dev, "ASoC: sink widget %s overwritten\n",
+				 wtsink->name);
 		wsink = wtsink;
-	if (!wsource)
+	}
+	if (!wsource) {
+		if (source_ref > 1)
+			dev_warn(dev, "ASoC: source widget %s overwritten\n",
+				 wtsource->name);
 		wsource = wtsource;
+	}
 
 	ret = -ENODEV;
 	if (!wsource)
