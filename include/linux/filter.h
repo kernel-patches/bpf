@@ -918,6 +918,37 @@ struct sk_filter {
 
 DECLARE_STATIC_KEY_FALSE(bpf_stats_enabled_key);
 
+void bpf_struct_ops_update_stats(const void *func, u64 start);
+u64 bpf_struct_ops_enter_sleepable(struct bpf_run_ctx *run_ctx);
+void bpf_struct_ops_exit_sleepable(const void *func, u64 start, struct bpf_run_ctx *run_ctx);
+
+/*
+ * What the kernel does around a call of a program when bpf_struct_ops::direct_call is set:
+ *
+ *	start = bpf_struct_ops_enter(&run_ctx);
+ *	ret = ops->member(args);
+ *	bpf_struct_ops_exit(ops->member, start, &run_ctx);
+ *
+ * The caller is in an RCU read-side critical section, or has BH or interrupts disabled, and
+ * can't migrate. Nothing but the call belongs in between: setsockopt() doesn't lock the
+ * socket there.
+ */
+static __always_inline u64 bpf_struct_ops_enter(struct bpf_run_ctx *run_ctx)
+{
+	RCU_LOCKDEP_WARN(!bpf_rcu_lock_held(), "BPF program is called without RCU protection");
+	cant_migrate();
+	bpf_set_run_ctx(run_ctx);
+	return static_branch_unlikely(&bpf_stats_enabled_key) ? sched_clock() : 0;
+}
+
+static __always_inline void bpf_struct_ops_exit(const void *func, u64 start,
+						struct bpf_run_ctx *run_ctx)
+{
+	bpf_reset_run_ctx(run_ctx->saved_run_ctx);
+	if (static_branch_unlikely(&bpf_stats_enabled_key))
+		bpf_struct_ops_update_stats(func, start);
+}
+
 extern struct mutex nf_conn_btf_access_lock;
 extern int (*nfct_btf_struct_access)(struct bpf_verifier_log *log,
 				     const struct bpf_reg_state *reg,
