@@ -1533,6 +1533,7 @@ struct bpf_jit_arg_move {
 	u8 src;
 };
 
+bool bpf_jit_has_native_args(const struct btf_func_model *fm);
 u32 bpf_jit_plan_arg_moves(const struct bpf_jit_arg_abi *abi,
 			   const struct btf_func_model *fm,
 			   struct bpf_jit_arg_move *moves);

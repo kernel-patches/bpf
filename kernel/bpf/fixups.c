@@ -1472,22 +1472,22 @@ static struct bpf_insn *emit_arena_stack_percpu(struct bpf_verifier_env *env,
  * done:
  *
  * r0 and r6-r9 are not initialized when a function starts. Neither are r2-r5 in
- * the main program. A callback has arguments there.
+ * the main program that gets ctx. Other functions have arguments there.
  */
 static int insert_arena_stack_get(struct bpf_verifier_env *env, int s)
 {
 	int local = bpf_jit_supports_local_atomics() ? BPF_ATOMIC_LOCAL : 0;
 	struct bpf_subprog_info *sub = &env->subprog_info[s];
-	bool cb = !sub->main;
-	struct bpf_prog *prog = cb ? env->prog : bpf_subprog_main_prog(env, s);
+	struct bpf_prog *prog = sub->main ? bpf_subprog_main_prog(env, s) : env->prog;
+	bool args = !sub->main || bpf_prog_has_args(prog);
 	struct bpf_insn ld_aux[2] = { BPF_LD_IMM64(BPF_REG_1, (long)prog->aux) };
-	int ptr = cb ? BPF_REG_6 : BPF_REG_2, cnt = cb ? BPF_REG_7 : BPF_REG_3;
-	int size = cb ? BPF_REG_8 : BPF_REG_4;
+	int ptr = args ? BPF_REG_6 : BPF_REG_2, cnt = args ? BPF_REG_7 : BPF_REG_3;
+	int size = args ? BPF_REG_8 : BPF_REG_4;
 	struct bpf_insn *buf = env->insn_buf, *patch;
 	int jfree, jdone, jslow, slow, free, done, i;
 
 	/* the arguments wait in the frame, nothing is there yet */
-	if (cb)
+	if (args)
 		sub->stack_depth = max(sub->stack_depth, MAX_BPF_FUNC_REG_ARGS * BPF_REG_SIZE);
 
 	patch = emit_arena_stack_percpu(env, buf, ptr);
@@ -1496,18 +1496,18 @@ static int insert_arena_stack_get(struct bpf_verifier_env *env, int s)
 				 CPU_STACK_OFF(busy));
 	jfree = patch++ - buf;
 	slow = patch - buf;
-	if (!cb)
+	if (!args)
 		*patch++ = BPF_MOV64_REG(BPF_REG_6, BPF_REG_1);
-	for (i = BPF_REG_1; cb && i <= BPF_REG_5; i++)
+	for (i = BPF_REG_1; args && i <= BPF_REG_5; i++)
 		*patch++ = BPF_STX_MEM(BPF_DW, BPF_REG_FP, i, -i * BPF_REG_SIZE);
 	*patch++ = ld_aux[0];
 	*patch++ = ld_aux[1];
 	*patch++ = BPF_MOV64_REG(BPF_REG_2, cnt);
 	*patch++ = BPF_EMIT_KERNEL_CALL(bpf_arena_stack_get);
 	*patch++ = BPF_MOV32_REG(BPF_REG_ARENA_SP, BPF_REG_0);
-	if (!cb)
+	if (!args)
 		*patch++ = BPF_MOV64_REG(BPF_REG_1, BPF_REG_6);
-	for (i = BPF_REG_1; cb && i <= BPF_REG_5; i++)
+	for (i = BPF_REG_1; args && i <= BPF_REG_5; i++)
 		*patch++ = BPF_LDX_MEM(BPF_DW, i, BPF_REG_FP, -i * BPF_REG_SIZE);
 	jdone = patch++ - buf;
 	*patch++ = BPF_MOV64_IMM(BPF_REG_0, 0);
@@ -1774,6 +1774,37 @@ static int arena_member_fixup(struct bpf_verifier_env *env, int idx, struct bpf_
 	return cnt;
 }
 
+/*
+ * What @reg gets in argument slot @slot of main @prog comes from C code, which can leave
+ * garbage above a narrow integer and passes the kernel address of arena memory.
+ */
+static int fix_main_arg(const struct bpf_prog *prog, u32 slot, u8 reg, struct bpf_insn *buf)
+{
+	const struct btf_func_model *m = bpf_prog_args(prog);
+	u32 arg, size;
+	u8 flags;
+	int cnt = 0;
+
+	for (arg = 0; arg < m->nr_args && slot >= btf_func_model_arg_slots(m, arg); arg++)
+		slot -= btf_func_model_arg_slots(m, arg);
+	if (arg == m->nr_args)
+		return 0;
+	size = m->arg_size[arg];
+	flags = m->arg_flags[arg];
+
+	if (flags & BTF_FMODEL_ARENA_ARG) {
+		if (flags & BTF_FMODEL_NULLABLE_ARG)
+			buf[cnt++] = BPF_JMP_IMM(BPF_JEQ, reg, 0, 1);
+		buf[cnt++] = BPF_ALU32_IMM(BPF_SUB, reg,
+					   (s32)bpf_arena_get_kern_vm_start(prog->aux->arena));
+	} else if (size < sizeof(u32)) {
+		buf[cnt++] = flags & BTF_FMODEL_SIGNED_ARG ?
+			     BPF_MOVSX64_REG(reg, reg, size * 8) :
+			     BPF_ALU32_IMM(BPF_AND, reg, BIT(size * 8) - 1);
+	}
+	return cnt;
+}
+
 static int insert_prologue(struct bpf_verifier_env *env, int s)
 {
 	struct bpf_subprog_info *sub = &env->subprog_info[s];
@@ -1781,7 +1812,7 @@ static int insert_prologue(struct bpf_verifier_env *env, int s)
 	const struct bpf_verifier_ops *ops = env->ops;
 	struct bpf_insn *epilogue_buf = env->epilogue_buf;
 	struct bpf_insn *insn_buf = env->insn_buf;
-	int cnt, ret, epilogue_cnt;
+	int i, cnt, ret, epilogue_cnt;
 
 	prog->insnsi[0] = env->prog->insnsi[sub->start];
 
@@ -1832,6 +1863,17 @@ static int insert_prologue(struct bpf_verifier_env *env, int s)
 				return ret;
 		}
 	}
+
+	if (bpf_prog_has_args(prog)) {
+		for (i = cnt = 0; i < MAX_BPF_FUNC_REG_ARGS; i++)
+			cnt += fix_main_arg(prog, i, BPF_REG_1 + i, &insn_buf[cnt]);
+		if (cnt) {
+			ret = bpf_patch_list_insert(env, sub->start, insn_buf, cnt);
+			if (ret)
+				return ret;
+			sub->prologue_len += cnt;
+		}
+	}
 	return 0;
 }
 
@@ -1846,6 +1888,7 @@ int bpf_convert_ctx_accesses(struct bpf_verifier_env *env)
 	struct bpf_insn *insn;
 	u32 target_size, size_default, off;
 	enum bpf_access_type type;
+	struct bpf_prog *main = NULL;
 	bool is_narrower_load;
 	int epilogue_idx = 0;
 
@@ -1878,6 +1921,14 @@ int bpf_convert_ctx_accesses(struct bpf_verifier_env *env)
 				epilogue_cnt = ops->gen_epilogue(epilogue_buf,
 						bpf_subprog_main_prog(env, s),
 						-subprogs[s].stack_depth);
+			main = subprogs[s].main && bpf_prog_has_args(env->prog) ?
+			       bpf_subprog_main_prog(env, s) : NULL;
+			/* of a bool the compiler sets only the lowest bit */
+			if (main && bpf_prog_args(main)->ret_flags & BTF_FMODEL_BOOL_RET) {
+				epilogue_buf[0] = BPF_ALU32_IMM(BPF_AND, BPF_REG_0, 1);
+				epilogue_buf[1] = BPF_EXIT_INSN();
+				epilogue_cnt = 2;
+			}
 			s++;
 		}
 
@@ -1963,6 +2014,18 @@ int bpf_convert_ctx_accesses(struct bpf_verifier_env *env)
 			}
 			goto patch_insn_buf;
 		} else {
+			continue;
+		}
+
+		if (main && is_stack_arg_ldx(insn)) {
+			insn_buf[0] = *insn;
+			cnt = fix_main_arg(main, MAX_BPF_FUNC_REG_ARGS + insn->off / BPF_REG_SIZE - 1,
+					   insn->dst_reg, &insn_buf[1]);
+			if (cnt) {
+				insn = bpf_patch_list_add(env, i, insn_buf, cnt + 1);
+				if (IS_ERR(insn))
+					return PTR_ERR(insn);
+			}
 			continue;
 		}
 
