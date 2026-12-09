@@ -1914,6 +1914,13 @@ static void fsl_easrc_dump_firmware(struct fsl_asrc *easrc)
 }
 #endif
 
+static void fsl_easrc_release_firmware(void *data)
+{
+	struct fsl_easrc_priv *easrc_priv = data;
+
+	release_firmware(easrc_priv->fw);
+}
+
 static int fsl_easrc_get_firmware(struct fsl_asrc *easrc)
 {
 	struct fsl_easrc_priv *easrc_priv;
@@ -1926,6 +1933,9 @@ static int fsl_easrc_get_firmware(struct fsl_asrc *easrc)
 		return -EINVAL;
 
 	easrc_priv = easrc->private;
+	if (easrc_priv->fw)
+		return 0;
+
 	fw_p = &easrc_priv->fw;
 
 	ret = request_firmware(fw_p, easrc_priv->fw_name, &easrc->pdev->dev);
@@ -2299,6 +2309,12 @@ static int fsl_easrc_probe(struct platform_device *pdev)
 		dev_err(dev, "failed to get firmware name\n");
 		return ret;
 	}
+
+	/* Release firmware after the components have been unregistered. */
+	ret = devm_add_action_or_reset(dev, fsl_easrc_release_firmware,
+				       easrc_priv);
+	if (ret)
+		return ret;
 
 	platform_set_drvdata(pdev, easrc);
 	pm_runtime_enable(dev);
