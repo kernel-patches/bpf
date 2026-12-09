@@ -1417,8 +1417,12 @@ static enum prs_errcode prstate_housekeeping_conflict(int new_prs, int parent_pr
 			goto out;
 	}
 
+	/*
+	 * HK_TYPE_DOMAIN is only updated at the end of a cpuset operation,
+	 * use HK_TYPE_DOMAIN_BOOT with the current isolated_cpus instead.
+	 */
 	cpumask_and(full_hk_cpus, housekeeping_cpumask(HK_TYPE_KERNEL_NOISE),
-		    housekeeping_cpumask(HK_TYPE_DOMAIN));
+		    housekeeping_cpumask(HK_TYPE_DOMAIN_BOOT));
 	cpumask_andnot(full_hk_cpus, full_hk_cpus, isolated_cpus);
 	cpumask_and(full_hk_cpus, full_hk_cpus, cpu_active_mask);
 	if (!cpumask_weight_andnot(full_hk_cpus, new_cpus))
