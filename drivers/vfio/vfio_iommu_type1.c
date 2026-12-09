@@ -1175,7 +1175,8 @@ static long vfio_unmap_unpin(struct vfio_iommu *iommu, struct vfio_dma *dma,
 				      struct vfio_domain, next);
 
 	list_for_each_entry_continue(d, &iommu->domain_list, next) {
-		iommu_unmap(d->domain, dma->iova, dma->size);
+		WARN_ON_ONCE(iommu_unmap(d->domain, dma->iova, dma->size) !=
+			     dma->size);
 		cond_resched();
 	}
 
@@ -1574,7 +1575,9 @@ static int vfio_iommu_map(struct vfio_iommu *iommu, dma_addr_t iova,
 
 unwind:
 	list_for_each_entry_continue_reverse(d, &iommu->domain_list, next) {
-		iommu_unmap(d->domain, iova, npage << PAGE_SHIFT);
+		size_t size = npage << PAGE_SHIFT;
+
+		WARN_ON_ONCE(iommu_unmap(d->domain, iova, size) != size);
 		cond_resched();
 	}
 
