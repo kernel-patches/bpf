@@ -1679,6 +1679,17 @@ bpf_run_sk_reuseport(struct sock_reuseport *reuse, struct sock *sk,
 }
 #endif
 
+struct bpf_kallsym_cursor {
+	loff_t pos;
+	unsigned long addr;
+};
+
+static inline void bpf_kallsym_cursor_reset(struct bpf_kallsym_cursor *cursor)
+{
+	cursor->pos = -1;
+	cursor->addr = 0;
+}
+
 #ifdef CONFIG_BPF_JIT
 extern int bpf_jit_enable;
 extern int bpf_jit_harden;
@@ -1815,8 +1826,8 @@ static inline bool bpf_jit_kallsyms_enabled(void)
 int bpf_address_lookup(unsigned long addr, unsigned long *size,
 		       unsigned long *off, char *sym);
 bool is_bpf_text_address(unsigned long addr);
-int bpf_get_kallsym(unsigned int symnum, unsigned long *value, char *type,
-		    char *sym);
+int bpf_get_kallsym(struct bpf_kallsym_cursor *cursor, loff_t pos,
+		    bool first, unsigned long *value, char *type, char *sym);
 struct bpf_prog *bpf_prog_ksym_find(unsigned long addr);
 
 void bpf_prog_kallsyms_add(struct bpf_prog *fp);
@@ -1868,8 +1879,9 @@ static inline bool is_bpf_text_address(unsigned long addr)
 	return false;
 }
 
-static inline int bpf_get_kallsym(unsigned int symnum, unsigned long *value,
-				  char *type, char *sym)
+static inline int
+bpf_get_kallsym(struct bpf_kallsym_cursor *cursor, loff_t pos,
+		bool first, unsigned long *value, char *type, char *sym)
 {
 	return -ERANGE;
 }
