@@ -307,6 +307,9 @@ static inline void user_regset_copyin_ignore(unsigned int *pos,
 	}
 }
 
+extern const struct user_regset *
+find_regset(const struct user_regset_view *view, unsigned int type);
+
 extern int regset_get(struct task_struct *target,
 		      const struct user_regset *regset,
 		      unsigned int size, void *data);

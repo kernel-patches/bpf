@@ -14894,6 +14894,7 @@ enum special_kfunc_type {
 	KF_bpf_arena_free_pages,
 	KF_bpf_session_is_return,
 	KF_bpf_stream_print_stack,
+	KF_bpf_get_user_fpregs,
 };
 
 BTF_ID_LIST(special_kfunc_list)
@@ -14996,6 +14997,11 @@ BTF_ID(func, bpf_session_is_return)
 BTF_ID_UNUSED
 #endif
 BTF_ID(func, bpf_stream_print_stack)
+#ifdef CONFIG_BPF_EVENTS
+BTF_ID(func, bpf_get_user_fpregs)
+#else
+BTF_ID_UNUSED
+#endif
 
 /* The kfunc can call bpf_may_goto_clear_cnt() */
 bool bpf_kfunc_may_dump_stack(const struct bpf_insn *insn)
@@ -15262,7 +15268,8 @@ get_kfunc_arg_type(struct bpf_verifier_env *env, struct bpf_call_arg_meta *meta,
 	 */
 	if (is_kfunc_call(meta, special_kfunc_list[KF_bpf_cast_to_kern_ctx]) ||
 	    is_kfunc_call(meta, special_kfunc_list[KF_bpf_session_is_return]) ||
-	    is_kfunc_call(meta, special_kfunc_list[KF_bpf_session_cookie]))
+	    is_kfunc_call(meta, special_kfunc_list[KF_bpf_session_cookie]) ||
+	    (is_kfunc_call(meta, special_kfunc_list[KF_bpf_get_user_fpregs]) && arg == 0))
 		arg_type = ARG_PTR_TO_CTX;
 	else if (btf_is_prog_ctx_type(&env->log, meta->btf, t, resolve_prog_type(env->prog), arg))
 		arg_type = ARG_PTR_TO_CTX;

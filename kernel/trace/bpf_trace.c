@@ -24,6 +24,7 @@
 #include <linux/key.h>
 #include <linux/namei.h>
 #include <linux/file.h>
+#include <linux/regset.h>
 
 #include <net/bpf_sk_storage.h>
 
@@ -3459,6 +3460,75 @@ __bpf_kfunc __u64 *bpf_session_cookie(void *ctx)
 	return session_ctx->data;
 }
 
+/* Read part of current's NT_PRFPREG regset, as PTRACE_GETREGSET would. */
+static int read_user_fpregs(void *dst, u32 size, u32 offset)
+{
+	const struct user_regset *regset;
+	elf_fpregset_t fp;
+	u32 end = offset + size;
+	int ret;
+
+	if (!IS_ENABLED(CONFIG_HAVE_ARCH_TRACEHOOK))
+		return -EOPNOTSUPP;
+
+	regset = find_regset(task_user_regset_view(current), NT_PRFPREG);
+	if (!regset)
+		return -EOPNOTSUPP;
+	if (end < offset || end > sizeof(fp) || end > regset->n * regset->size)
+		return -EINVAL;
+
+	ret = regset_get(current, regset, end, &fp);
+	if (ret < 0)
+		return ret;
+	/* Don't copy out stack bytes the getter didn't write. */
+	if ((u32)ret < end)
+		return -EINVAL;
+	memcpy(dst, (void *)&fp + offset, size);
+	return 0;
+}
+
+/**
+ * bpf_get_user_fpregs - Read the current task's user floating-point registers
+ * @ctx: the program's context
+ * @dst__uninit: destination buffer; its previous contents are not read
+ * @dst__sz: number of bytes to read
+ * @offset: byte offset into the register set
+ *
+ * Copy part of the current task's floating-point register set, in the
+ * layout PTRACE_GETREGSET returns for NT_PRFPREG. A uprobe can use this
+ * to read floating-point arguments and return values.
+ *
+ * Only works in a uprobe, where @ctx is the current task's user register
+ * frame, and with interrupts enabled. On error, @dst__uninit is zeroed.
+ *
+ * Return: 0 on success, -EINVAL if the range is outside the register set,
+ * -EOPNOTSUPP for a kernel probe or if the architecture has no FP register
+ * set, -EAGAIN with interrupts disabled, or another negative error from the
+ * architecture's register set getter.
+ */
+__bpf_kfunc int bpf_get_user_fpregs(void *ctx, void *dst__uninit, u32 dst__sz,
+				    u32 offset)
+{
+	struct pt_regs *regs = ctx;
+	int ret;
+
+	/*
+	 * A uprobe gets the registers saved when current entered the kernel
+	 * from user space; kernel probes get other register frames. FP regset
+	 * getters may use local_bh_disable(), which needs IRQs on. Check the
+	 * context first: kernel probes often run with IRQs off.
+	 */
+	if (regs != task_pt_regs(current))
+		ret = -EOPNOTSUPP;
+	else if (irqs_disabled())
+		ret = -EAGAIN;
+	else
+		ret = read_user_fpregs(dst__uninit, dst__sz, offset);
+	if (ret)
+		memset(dst__uninit, 0, dst__sz);
+	return ret;
+}
+
 __bpf_kfunc_end_defs();
 
 BTF_KFUNCS_START(session_kfunc_set_ids)
@@ -3483,12 +3553,22 @@ static const struct btf_kfunc_id_set bpf_session_kfunc_set = {
 	.filter = bpf_session_filter,
 };
 
+BTF_KFUNCS_START(user_fpregs_kfunc_set_ids)
+BTF_ID_FLAGS(func, bpf_get_user_fpregs, KF_PERFMON)
+BTF_KFUNCS_END(user_fpregs_kfunc_set_ids)
+
+static const struct btf_kfunc_id_set bpf_user_fpregs_kfunc_set = {
+	.owner = THIS_MODULE,
+	.set = &user_fpregs_kfunc_set_ids,
+};
+
 static int __init bpf_trace_kfuncs_init(void)
 {
 	int err = 0;
 
 	err = err ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_KPROBE, &bpf_session_kfunc_set);
 	err = err ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_TRACING, &bpf_session_kfunc_set);
+	err = err ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_KPROBE, &bpf_user_fpregs_kfunc_set);
 
 	return err;
 }
