@@ -405,6 +405,16 @@ static inline bool bpf_is_pad_goto(const struct bpf_insn *insn)
 	return bpf_is_unwind_goto(insn) || bpf_is_cancel_goto(insn);
 }
 
+/* The pad of @cancel_goto releases nothing, so the callee can leave to the pad of our caller */
+static inline bool bpf_pad_is_empty(const struct bpf_insn *cancel_goto)
+{
+	const struct bpf_insn *insn = cancel_goto + 1 + cancel_goto->imm;
+
+	while (insn->code == (BPF_ALU64 | BPF_MOV | BPF_K))
+		insn++;
+	return bpf_is_cancel_exit(insn);
+}
+
 /* The caller of the main prog cannot tell unwind_exit or cancel_exit from exit */
 static inline bool bpf_prog_can_unwind(const struct bpf_prog *prog)
 {
@@ -1329,14 +1339,25 @@ static inline unsigned int bpf_prog_size(unsigned int proglen)
 bool bpf_prog_has_arena_insns(const struct bpf_prog *prog);
 
 /*
- * Whether a JIT has to set up the arena base for @prog. A program bound to
+ * Whether @prog has insns that need the arena base. A program bound to
  * an arena need not touch it, libbpf binds the arena of an object to every
  * program in it. The flag caches bpf_prog_has_arena_insns() for the function
- * about to be JITed, see bpf_prog_jit_compile() and jit_subprogs().
+ * about to be JITed, see bpf_prog_jit_compile() and jit_subprogs(). The flag
+ * of aux->main_prog_aux is for all functions of the program.
  */
 static inline bool bpf_prog_uses_arena_insns(const struct bpf_prog *prog)
 {
 	return prog->aux->uses_arena_insns;
+}
+
+/*
+ * For JITs that keep the base in a callee saved register. The functions that the kernel
+ * or callx call load it for all that they call. Another prog, a trampoline or a helper
+ * that runs in between preserves it.
+ */
+static inline bool bpf_prog_sets_arena_base(const struct bpf_prog *prog)
+{
+	return prog->aux->main_prog_aux->uses_arena_insns && !prog->aux->direct_calls_only;
 }
 
 static inline bool bpf_prog_was_classic(const struct bpf_prog *prog)

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include <sys/utsname.h>
 #include <test_progs.h>
 
 #include "arena_kfunc.skel.h"
@@ -76,6 +77,7 @@
 #include "verifier_iterating_callbacks.skel.h"
 #include "verifier_jeq_infer_not_null.skel.h"
 #include "verifier_jit_convergence.skel.h"
+#include "verifier_jit_subprog.skel.h"
 #include "verifier_jumps_ahead.skel.h"
 #include "verifier_kfunc_packet_access.skel.h"
 #include "verifier_kfunc_uninit.skel.h"
@@ -293,6 +295,38 @@ void test_verifier_int_ptr(void)              { RUN(verifier_int_ptr); }
 void test_verifier_iterating_callbacks(void)  { RUN(verifier_iterating_callbacks); }
 void test_verifier_jeq_infer_not_null(void)   { RUN(verifier_jeq_infer_not_null); }
 void test_verifier_jit_convergence(void)      { RUN(verifier_jit_convergence); }
+/* Blinding changes the jited insns that the tests compare, and other tests set the sysctl */
+static void run_not_blinded(const char *skel_name, skel_elf_bytes_fn elf_bytes_factory)
+{
+	const char *harden = "/proc/sys/net/core/bpf_jit_harden";
+	char old[16] = {};
+
+	if (!is_jit_enabled()) {
+		test__skip();
+		return;
+	}
+	if (sysctl_set_or_fail(harden, old, "0"))
+		return;
+	run_tests_aux(skel_name, elf_bytes_factory, NULL);
+	sysctl_set_or_fail(harden, NULL, old);
+}
+
+void serial_test_verifier_jit_inline(void)
+{
+	struct utsname uts;
+
+	/* no per-cpu variables */
+	if (!uname(&uts) && !strstr(uts.version, "SMP"))
+		test__skip();
+	else
+		run_not_blinded("verifier_jit_inline", verifier_jit_inline__elf_bytes);
+}
+
+void serial_test_verifier_jit_subprog(void)
+{
+	run_not_blinded("verifier_jit_subprog", verifier_jit_subprog__elf_bytes);
+}
+
 void test_verifier_jumps_ahead(void)          { RUN(verifier_jumps_ahead); }
 void test_verifier_kfunc_packet_access(void)  { RUN_TESTS(verifier_kfunc_packet_access); }
 void test_verifier_kfunc_uninit(void)         { RUN_TESTS(verifier_kfunc_uninit); }
@@ -401,7 +435,6 @@ void test_verifier_lsm(void)                  { RUN(verifier_lsm); }
 void test_verifier_lsm_init_xattr(void)       { RUN(verifier_lsm_init_xattr); }
 void test_irq(void)			      { RUN(irq); }
 void test_verifier_mtu(void)		      { RUN(verifier_mtu); }
-void test_verifier_jit_inline(void)               { RUN(verifier_jit_inline); }
 void test_verifier_ctx_ptr_param(void)       { RUN(verifier_ctx_ptr_param); }
 void test_verifier_zext(void)                 { RUN_TESTS(verifier_zext); }
 

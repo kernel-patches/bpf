@@ -95,8 +95,10 @@ struct jit_ctx {
 	__le32 *ro_image;
 	u32 stack_size;
 	u16 stack_arg_size;
+	u32 fp_off; /* BPF_FP - A64_SP */
 	u64 user_vm_start;
 	u64 arena_vm_start;
+	bool short_frame; /* see build_short_prologue() */
 	bool fp_used;
 	bool priv_sp_used;
 	bool write;
@@ -505,7 +507,7 @@ static void emit_ldst(const u8 code, const u8 rt, const u8 rn, const s32 off,
 			off_adj += ctx->stack_size;
 		} else {
 			rn_adj = A64_SP;
-			off_adj += ctx->stack_size + ctx->stack_arg_size;
+			off_adj += ctx->fp_off;
 		}
 	}
 
@@ -515,6 +517,10 @@ static void emit_ldst(const u8 code, const u8 rt, const u8 rn, const s32 off,
 	} else if (is_lsu_offset(off_adj)) {
 		type = a64_ldst_type(code, A64_LDST_UNSCALED);
 		emit(aarch64_insn_gen_load_store_unscaled(rt, rn_adj, off_adj, size, type), ctx);
+	} else if (rn_adj == A64_SP && ctx->short_frame) {
+		type = a64_ldst_type(code, A64_LDST_IMM);
+		emit(A64_ADD_I(1, tmp, A64_SP, off_adj), ctx);
+		emit(aarch64_insn_gen_load_store_imm(rt, tmp, 0, size, type), ctx);
 	} else {
 		type = a64_ldst_type(code, A64_LDST_REG);
 		emit_a64_mov_i(1, tmp, off, ctx);
@@ -804,6 +810,32 @@ static void prepare_bpf_tail_call_cnt(struct jit_ctx *ctx)
 		emit(A64_PUSH(ptr, ptr, A64_SP), ctx);
 }
 
+static bool insn_is_mov_fp(const struct bpf_insn *insn)
+{
+	return insn->code == (BPF_ALU64 | BPF_MOV | BPF_X) && insn->src_reg == BPF_REG_FP &&
+	       !insn->off && !insn->imm;
+}
+
+/* In a short frame A64_SP does for accesses to the stack and for copies of the pointer */
+static bool insn_needs_fp(const struct jit_ctx *ctx, const struct bpf_insn *insn)
+{
+	if (insn->dst_reg != BPF_REG_FP && insn->src_reg != BPF_REG_FP)
+		return false;
+	if (!ctx->short_frame)
+		return true;
+
+	switch (BPF_CLASS(insn->code)) {
+	case BPF_LDX:
+		return BPF_MODE(insn->code) != BPF_MEM && BPF_MODE(insn->code) != BPF_MEMSX;
+	case BPF_ST:
+		return BPF_MODE(insn->code) != BPF_MEM;
+	case BPF_STX:
+		return insn->src_reg == BPF_REG_FP ||
+		       (BPF_MODE(insn->code) != BPF_MEM && BPF_MODE(insn->code) != BPF_ATOMIC);
+	}
+	return !insn_is_mov_fp(insn);
+}
+
 static void find_used_callee_regs(struct jit_ctx *ctx)
 {
 	int i;
@@ -824,7 +856,7 @@ static void find_used_callee_regs(struct jit_ctx *ctx)
 		if (insn->dst_reg == BPF_REG_9 || insn->src_reg == BPF_REG_9)
 			reg_used |= 8;
 
-		if (insn->dst_reg == BPF_REG_FP || insn->src_reg == BPF_REG_FP) {
+		if (insn_needs_fp(ctx, insn)) {
 			ctx->fp_used = true;
 			reg_used |= 16;
 		}
@@ -857,7 +889,7 @@ static void find_used_callee_regs(struct jit_ctx *ctx)
 	if (reg_used & 32)
 		ctx->used_callee_reg[i++] = bpf2a64[MAY_GOTO_STATE];
 
-	if (ctx->arena_vm_start)
+	if (bpf_prog_sets_arena_base(prog))
 		ctx->used_callee_reg[i++] = bpf2a64[ARENA_VM_START];
 
 	/* subprogs get it from the caller and leave it as it was, unless the kernel calls them */
@@ -927,6 +959,100 @@ static void emit_percpu_ptr(const u8 dst_reg, void __percpu *ptr,
 /* Tail call offset to jump into */
 #define PROLOGUE_OFFSET (BTI_INSNS + 2 + PAC_INSNS + 4)
 
+/* The most that the first pair of a short frame can take from A64_SP and give back */
+#define SHORT_FRAME_STEP	496
+#define SHORT_FRAME_REGS	(6 * 16)
+
+static void plan_short_frame(struct jit_ctx *ctx)
+{
+	const struct bpf_prog *prog = ctx->prog;
+	const struct bpf_insn *insn;
+	int i;
+
+	ctx->short_frame = prog->aux->direct_calls_only && !prog->aux->tail_call_reachable &&
+			   !ctx->priv_sp_used && !ctx->stack_arg_size &&
+			   round_up(prog->aux->stack_depth, 16) + SHORT_FRAME_REGS < SZ_4K;
+
+	for (i = 0, insn = prog->insnsi; i < prog->len; i++, insn++) {
+		/* The arguments of the caller are above the frame record */
+		if (insn->src_reg == BPF_REG_PARAMS)
+			ctx->short_frame = false;
+	}
+}
+
+/* The registers of a short frame, from A64_SP up. Returns how many pairs */
+static int short_frame_regs(const struct jit_ctx *ctx, u8 *regs)
+{
+	int i, n = 0;
+
+	regs[n++] = A64_FP;
+	regs[n++] = A64_LR;
+	for (i = 0; i < ctx->nr_used_callee_reg; i++)
+		regs[n++] = ctx->used_callee_reg[i];
+	if (n % 2)
+		regs[n++] = A64_ZR;
+	return n / 2;
+}
+
+/*
+ * For a subprog that only calls of its program enter, and that has nothing to
+ * do with tail calls and with arguments on the stack:
+ *
+ *                         high
+ * original A64_SP =>     +-----+ <= (BPF_FP)
+ *                        | ... | BPF prog stack
+ *                        +-----+
+ *                        | ... | callee saved registers
+ *                        +-----+
+ *                        |FP/LR|
+ * A64_SP, A64_FP =>      +-----+
+ *                          low
+ */
+static void build_short_prologue(struct jit_ctx *ctx)
+{
+	u8 regs[SHORT_FRAME_REGS / 8];
+	int i, pairs, step;
+
+	find_used_callee_regs(ctx);
+	pairs = short_frame_regs(ctx, regs);
+	ctx->fp_off = ctx->stack_size + pairs * 16;
+
+	if (IS_ENABLED(CONFIG_ARM64_PTR_AUTH_KERNEL))
+		emit(A64_PACIASP, ctx);
+
+	step = ctx->fp_off;
+	if (step > SHORT_FRAME_STEP) {
+		emit(A64_SUB_I(1, A64_SP, A64_SP, ctx->stack_size), ctx);
+		step -= ctx->stack_size;
+	}
+	emit(A64_LS_PAIR(regs[0], regs[1], A64_SP, -step, STORE, PRE_INDEX), ctx);
+	emit(A64_MOV(1, A64_FP, A64_SP), ctx);
+	for (i = 1; i < pairs; i++)
+		emit(A64_STP(regs[2 * i], regs[2 * i + 1], A64_SP, i * 16), ctx);
+
+	if (ctx->fp_used)
+		emit(A64_ADD_I(1, bpf2a64[BPF_REG_FP], A64_SP, ctx->fp_off), ctx);
+}
+
+/* All is as it was at the entry, but for the registers that the caller saves */
+static void leave_short_frame(struct jit_ctx *ctx)
+{
+	u8 regs[SHORT_FRAME_REGS / 8];
+	int i, pairs, step;
+
+	pairs = short_frame_regs(ctx, regs);
+	step = ctx->fp_off > SHORT_FRAME_STEP ? pairs * 16 : ctx->fp_off;
+
+	for (i = pairs - 1; i > 0; i--)
+		emit(A64_LDP(regs[2 * i], regs[2 * i + 1], A64_SP, i * 16), ctx);
+	emit(A64_LS_PAIR(regs[0], regs[1], A64_SP, step, LOAD, POST_INDEX), ctx);
+	if (ctx->fp_off > step)
+		emit(A64_ADD_I(1, A64_SP, A64_SP, ctx->fp_off - step), ctx);
+
+	if (IS_ENABLED(CONFIG_ARM64_PTR_AUTH_KERNEL))
+		emit(A64_AUTIASP, ctx);
+}
+
 static int build_prologue(struct jit_ctx *ctx, bool ebpf_from_cbpf)
 {
 	const struct bpf_prog *prog = ctx->prog;
@@ -967,7 +1093,11 @@ static int build_prologue(struct jit_ctx *ctx, bool ebpf_from_cbpf)
 	 * (above the saved FP/LR pair pushed in the callee prologue).
 	 */
 
-	emit_kcfi(is_main_prog ? cfi_bpf_hash : cfi_bpf_subprog_hash, ctx);
+	/* The kernel has no pointer to it */
+	if (prog->aux->direct_calls_only)
+		emit_kcfi(0, ctx);
+	else
+		emit_kcfi(is_main_prog ? cfi_bpf_hash : cfi_bpf_subprog_hash, ctx);
 	const int idx0 = ctx->idx;
 
 	/* bpf function may be invoked by 3 instruction types:
@@ -980,6 +1110,15 @@ static int build_prologue(struct jit_ctx *ctx, bool ebpf_from_cbpf)
 
 	emit(A64_MOV(1, A64_R(9), A64_LR), ctx);
 	emit(A64_NOP, ctx);
+
+	/* Stack must be multiples of 16B */
+	ctx->stack_size = round_up(prog->aux->stack_depth, 16);
+
+	if (ctx->short_frame) {
+		build_short_prologue(ctx);
+		return 0;
+	}
+	ctx->fp_off = ctx->stack_size + ctx->stack_arg_size;
 
 	/* Sign lr */
 	if (IS_ENABLED(CONFIG_ARM64_PTR_AUTH_KERNEL))
@@ -1003,9 +1142,6 @@ static int build_prologue(struct jit_ctx *ctx, bool ebpf_from_cbpf)
 	}
 	push_callee_regs(ctx);
 
-	/* Stack must be multiples of 16B */
-	ctx->stack_size = round_up(prog->aux->stack_depth, 16);
-
 	if (ctx->fp_used) {
 		if (ctx->priv_sp_used) {
 			/* Set up private stack pointer */
@@ -1025,8 +1161,8 @@ static int build_prologue(struct jit_ctx *ctx, bool ebpf_from_cbpf)
 	if (ctx->stack_arg_size)
 		emit(A64_SUB_I(1, A64_SP, A64_SP, ctx->stack_arg_size), ctx);
 
-	if (ctx->arena_vm_start)
-		emit_a64_mov_i64(arena_vm_base, ctx->arena_vm_start, ctx);
+	if (bpf_prog_sets_arena_base(prog))
+		emit_a64_mov_i64(arena_vm_base, bpf_arena_get_kern_vm_start(prog->aux->arena), ctx);
 
 	return 0;
 }
@@ -1118,6 +1254,19 @@ static int emit_bpf_tail_call(struct jit_ctx *ctx)
 	return 0;
 }
 
+/* The register that has the address reg + off for an access without an offset */
+static u8 emit_atomic_addr(u8 reg, s32 off, const u8 tmp, struct jit_ctx *ctx)
+{
+	if (reg == bpf2a64[BPF_REG_FP] && !ctx->fp_used) {
+		emit(A64_ADD_I(1, tmp, A64_SP, ctx->fp_off + off), ctx);
+		return tmp;
+	}
+	if (!off)
+		return reg;
+	emit_a64_add_i(1, tmp, reg, tmp, off, ctx);
+	return tmp;
+}
+
 static int emit_atomic_ld_st(const struct bpf_insn *insn, struct jit_ctx *ctx)
 {
 	const s32 imm = insn->imm;
@@ -1156,9 +1305,8 @@ static int emit_atomic_ld_st(const struct bpf_insn *insn, struct jit_ctx *ctx)
 		}
 		emit(A64_ADD_UXTW(tmp2, base, reg), ctx);
 		reg = tmp2;
-	} else if (off) {
-		emit_a64_add_i(1, tmp, reg, tmp, off, ctx);
-		reg = tmp;
+	} else {
+		reg = emit_atomic_addr(reg, off, tmp, ctx);
 	}
 
 	switch (imm) {
@@ -1230,9 +1378,8 @@ static int emit_lse_atomic(const struct bpf_insn *insn, struct jit_ctx *ctx)
 		}
 		emit(A64_ADD_UXTW(tmp3, base, reg), ctx);
 		reg = tmp3;
-	} else if (off) {
-		emit_a64_add_i(1, tmp, reg, tmp, off, ctx);
-		reg = tmp;
+	} else {
+		reg = emit_atomic_addr(reg, off, tmp, ctx);
 	}
 
 	switch (insn->imm) {
@@ -1302,10 +1449,7 @@ static int emit_ll_sc_atomic(const struct bpf_insn *insn, struct jit_ctx *ctx)
 		return -EINVAL;
 	}
 
-	if (off) {
-		emit_a64_add_i(1, tmp, reg, tmp, off, ctx);
-		reg = tmp;
-	}
+	reg = emit_atomic_addr(reg, off, tmp, ctx);
 	/* The load of the old value must not clobber the address */
 	if (load_reg >= 0 && bpf2a64[load_reg] == reg) {
 		emit(A64_MOV(1, tmp, reg), ctx);
@@ -1479,6 +1623,12 @@ static void build_epilogue(struct jit_ctx *ctx, bool was_classic, bool unwind)
 	const u8 r0 = bpf2a64[BPF_REG_0];
 	const u8 ptr = bpf2a64[TCCNT_PTR];
 
+	if (ctx->short_frame) {
+		emit(A64_MOV(1, A64_R(0), r0), ctx);
+		leave_short_frame(ctx);
+		goto ret;
+	}
+
 	if (ctx->stack_arg_size)
 		emit(A64_ADD_I(1, A64_SP, A64_SP, ctx->stack_arg_size), ctx);
 
@@ -1502,7 +1652,7 @@ static void build_epilogue(struct jit_ctx *ctx, bool was_classic, bool unwind)
 	/* Authenticate lr */
 	if (IS_ENABLED(CONFIG_ARM64_PTR_AUTH_KERNEL))
 		emit(A64_AUTIASP, ctx);
-
+ret:
 	/* tmp is the offset of the pad, see emit_unwind_exit() */
 	if (unwind)
 		emit(A64_ADD(1, A64_LR, A64_LR, tmp), ctx);
@@ -2219,6 +2369,9 @@ static int build_insn(const struct bpf_verifier_env *env, const struct bpf_insn 
 			else
 				emit(A64_MRS_TPIDR_EL1(tmp), ctx);
 			emit(A64_ADD(1, dst, dst, tmp), ctx);
+			break;
+		} else if (insn_is_mov_fp(insn) && !ctx->fp_used) {
+			emit(A64_ADD_I(1, dst, A64_SP, ctx->fp_off), ctx);
 			break;
 		}
 		switch (insn->off) {
@@ -3075,6 +3228,8 @@ struct bpf_prog *bpf_int_jit_compile(struct bpf_verifier_env *env, struct bpf_pr
 
 	if (priv_stack_ptr)
 		ctx.priv_sp_used = true;
+
+	plan_short_frame(&ctx);
 
 	/* Pass 1: Estimate the maximum image size.
 	 *
