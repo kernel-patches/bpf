@@ -850,6 +850,84 @@ typeof(name(0)) name(struct pt_regs *ctx)				    \
 }									    \
 static __always_inline typeof(name(0)) ____##name(struct pt_regs *ctx, ##args)
 
+extern _Bool bpf_session_is_return(void *ctx) __weak __ksym;
+extern __u64 *bpf_session_cookie(void *ctx) __weak __ksym;
+
+/*
+ * BPF_SESSION_AUTO_PROG declares a session program for kernel function @hook: it
+ * runs on entry to the function and again on return from it, so it covers
+ * both the entry and the exit side of the function in one body.
+ *
+ * Two programs are generated: name___fsession, a SEC("fsession/hook")
+ * trampoline program, and name___ksession, a SEC("kprobe.session/hook")
+ * program for kernels without fsession support. Both carry the same
+ * "session:name" BTF decl tag, which is unique because the program names are,
+ * and by which libbpf pairs them. libbpf keeps the fsession one if the kernel
+ * supports it, otherwise the kprobe.session one, and disables the other.
+ * Disabling one of them, e.g., with bpf_program__set_autoload(), chooses the
+ * other one instead. Otherwise both programs must keep the same load strategy,
+ * and disabling both of them is an error.
+ *
+ * BPF_SESSION_MANUAL_PROG is the same, but both programs have the MANUAL load
+ * strategy, as with SEC("!..."): bpf_object__load() doesn't load them, and the
+ * one that libbpf keeps is loaded with bpf_program__load() and attached with
+ * bpf_program__attach() by the user, who finds it as the program of the pair
+ * whose load strategy isn't BPF_PROG_LOAD_STRATEGY_DISABLED.
+ *
+ * The body receives @is_return, which is false on entry and true on return,
+ * and @ret, the return value of @hook, valid only on return. They are
+ * followed by the original context, as 'ctx' argument, and the arguments of
+ * @hook, valid only on entry: kprobe.session programs see clobbered argument
+ * registers on return. Use bpf_session_cookie(ctx) to pass state from entry to
+ * return. The body must also be valid for both program types, e.g., read
+ * kernel memory through BPF_CORE_READ() instead of dereferencing pointer
+ * arguments, which are typed pointers only in the fsession program.
+ *
+ * The body may return only 0 or 1. On entry, 1 skips the call on return for
+ * the kprobe.session program, while the fsession program ignores it.
+ */
+#define ___bpf_session_tag(name) __attribute__((btf_decl_tag("session:" #name)))
+
+#define ___BPF_SESSION_PROG(sec_pfx, hook, name, args...)		    \
+name##___fsession(unsigned long long *ctx);				    \
+static __always_inline typeof(name##___fsession(0))			    \
+____##name(_Bool is_return, long ret, void *ctx, ##args);		    \
+									    \
+SEC(sec_pfx "fsession/" hook) ___bpf_session_tag(name)			    \
+typeof(name##___fsession(0)) name##___fsession(unsigned long long *ctx)    \
+{									    \
+	_Bool is_return = bpf_session_is_return(ctx);			    \
+	__u64 ret = 0;							    \
+									    \
+	if (is_return)							    \
+		bpf_get_func_ret(ctx, &ret);				    \
+	_Pragma("GCC diagnostic push")					    \
+	_Pragma("GCC diagnostic ignored \"-Wint-conversion\"")		    \
+	return ____##name(is_return, ret, ___bpf_ctx_cast(args));	    \
+	_Pragma("GCC diagnostic pop")					    \
+}									    \
+									    \
+SEC(sec_pfx "kprobe.session/" hook) ___bpf_session_tag(name)		    \
+typeof(name##___fsession(0)) name##___ksession(struct pt_regs *ctx)	    \
+{									    \
+	_Bool is_return = bpf_session_is_return(ctx);			    \
+	long ret = is_return ? PT_REGS_RC(ctx) : 0;			    \
+									    \
+	_Pragma("GCC diagnostic push")					    \
+	_Pragma("GCC diagnostic ignored \"-Wint-conversion\"")		    \
+	return ____##name(is_return, ret, ___bpf_kprobe_args(args));	    \
+	_Pragma("GCC diagnostic pop")					    \
+}									    \
+									    \
+static __always_inline typeof(name##___fsession(0))			    \
+____##name(_Bool is_return, long ret, void *ctx, ##args)
+
+#define BPF_SESSION_AUTO_PROG(hook, name, args...)			    \
+	___BPF_SESSION_PROG("", hook, name, ##args)
+
+#define BPF_SESSION_MANUAL_PROG(hook, name, args...)			    \
+	___BPF_SESSION_PROG("!", hook, name, ##args)
+
 /* If kernel has CONFIG_ARCH_HAS_SYSCALL_WRAPPER, read pt_regs directly */
 #define ___bpf_syscall_args0()           ctx
 #define ___bpf_syscall_args1(x)          ___bpf_syscall_args0(), (unsigned long long)PT_REGS_PARM1_SYSCALL(regs)

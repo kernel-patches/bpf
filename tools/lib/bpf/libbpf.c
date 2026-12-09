@@ -1259,6 +1259,147 @@ static int bpf_object_adjust_struct_ops_autoload(struct bpf_object *obj)
 	return 0;
 }
 
+#define SESSION_PROG_TAG "session:"
+
+/*
+ * Find the two programs that carry the 'tag' BTF decl tag, which
+ * BPF_SESSION_AUTO_PROG() and BPF_SESSION_MANUAL_PROG() put on both their
+ * fsession and their kprobe.session program. The tag value comes from the
+ * names of the programs, so no other program carries it, unless it was added
+ * by hand: anything other than one fsession and one kprobe.session program of
+ * the same attach target is an error.
+ */
+static int find_session_prog_pair(struct bpf_object *obj, const char *tag,
+				  struct bpf_program **fsession, struct bpf_program **ksession)
+{
+	const char *fhook, *khook, *name;
+	struct bpf_program *prog;
+	const struct btf_type *t;
+	int i, n;
+
+	*fsession = *ksession = NULL;
+	n = btf__type_cnt(obj->btf);
+	for (i = 1; i < n; i++) {
+		t = btf__type_by_id(obj->btf, i);
+		if (!btf_is_decl_tag(t) || btf_decl_tag(t)->component_idx != -1 ||
+		    strcmp(btf__str_by_offset(obj->btf, t->name_off), tag) != 0)
+			continue;
+
+		t = btf__type_by_id(obj->btf, t->type);
+		name = btf__str_by_offset(obj->btf, t->name_off);
+		prog = btf_is_func(t) ? bpf_object__find_program_by_name(obj, name) : NULL;
+		if (prog && prog->expected_attach_type == BPF_TRACE_FSESSION && !*fsession) {
+			*fsession = prog;
+		} else if (prog && prog->expected_attach_type == BPF_TRACE_KPROBE_SESSION &&
+			   !*ksession) {
+			*ksession = prog;
+		} else {
+			pr_warn("'%s': '%s' decl tag must be on one fsession and one kprobe.session program\n",
+				name, tag);
+			return -EINVAL;
+		}
+	}
+
+	if (!*fsession || !*ksession) {
+		pr_warn("prog '%s': no %s program with the same '%s' decl tag\n",
+			(*fsession ?: *ksession)->name, *fsession ? "kprobe.session" : "fsession", tag);
+		return -EINVAL;
+	}
+
+	fhook = strchr((*fsession)->sec_name, '/');
+	khook = strchr((*ksession)->sec_name, '/');
+	if (!fhook || !khook || strcmp(fhook, khook) != 0) {
+		pr_warn("prog '%s': '%s' with the same '%s' decl tag has a different attach target\n",
+			(*fsession)->name, (*ksession)->name, tag);
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+/*
+ * BPF_SESSION_AUTO_PROG() emits two programs from one body, 'X___fsession' in
+ * SEC("fsession/F") and 'X___ksession' in SEC("kprobe.session/F"), and tags
+ * both with the "session:X" BTF decl tag, which is what pairs them. Disable the
+ * kprobe.session one if the kernel supports fsession, otherwise the fsession
+ * one; the other keeps its load strategy, which is AUTO, or MANUAL with
+ * BPF_SESSION_MANUAL_PROG(). A pair with one program disabled by the user is
+ * the user's choice of the other one and is left alone. Otherwise both programs
+ * must have the same load strategy, and a pair with both disabled is an error.
+ * The light skeleton is generated without probing the kernel it will run on, so
+ * it can't make this choice and is rejected.
+ */
+static int bpf_object_adjust_session_progs_autoload(struct bpf_object *obj)
+{
+	struct bpf_program *fsession, *ksession;
+	bool use_fsession, fdisabled, kdisabled;
+	const struct btf_type *t;
+	const char *tag;
+	int i, n, err;
+
+	if (!obj->btf)
+		return 0;
+
+	n = btf__type_cnt(obj->btf);
+	for (i = 1; i < n; i++) {
+		t = btf__type_by_id(obj->btf, i);
+		if (!btf_is_decl_tag(t) || btf_decl_tag(t)->component_idx != -1)
+			continue;
+		tag = btf__str_by_offset(obj->btf, t->name_off);
+		if (!str_has_pfx(tag, SESSION_PROG_TAG))
+			continue;
+
+		err = find_session_prog_pair(obj, tag, &fsession, &ksession);
+		if (err)
+			return err;
+
+		/* each pair has two tags, handle it once, at the tag of its fsession program */
+		t = btf__type_by_id(obj->btf, t->type);
+		if (strcmp(btf__str_by_offset(obj->btf, t->name_off), fsession->name) != 0)
+			continue;
+
+		fdisabled = fsession->load_strategy == BPF_PROG_LOAD_STRATEGY_DISABLED;
+		kdisabled = ksession->load_strategy == BPF_PROG_LOAD_STRATEGY_DISABLED;
+		if (fdisabled && kdisabled) {
+			pr_warn("prog '%s': '%s' of the same session pair is disabled too\n",
+				fsession->name, ksession->name);
+			return -EINVAL;
+		}
+		/* the user chose one program of the pair */
+		if (fdisabled || kdisabled)
+			continue;
+		if (fsession->load_strategy != ksession->load_strategy) {
+			pr_warn("prog '%s': '%s' of the same session pair has a different load strategy\n",
+				fsession->name, ksession->name);
+			return -EINVAL;
+		}
+
+		if (obj->gen_loader) {
+			pr_warn("prog '%s': BPF_SESSION_AUTO_PROG() is not supported by the light skeleton\n",
+				fsession->name);
+			return -EOPNOTSUPP;
+		}
+
+		use_fsession = kernel_supports(obj, FEAT_FSESSION);
+		if (!use_fsession && !kernel_supports(obj, FEAT_KPROBE_SESSION)) {
+			pr_warn("prog '%s': kernel supports neither fsession nor kprobe.session\n",
+				fsession->name);
+			return -EOPNOTSUPP;
+		}
+
+		if (use_fsession)
+			ksession->load_strategy = BPF_PROG_LOAD_STRATEGY_DISABLED;
+		else
+			fsession->load_strategy = BPF_PROG_LOAD_STRATEGY_DISABLED;
+		pr_debug("prog '%s': using %s, '%s' is disabled\n",
+			 use_fsession ? fsession->name : ksession->name,
+			 use_fsession ? "fsession" : "kprobe.session",
+			 use_fsession ? ksession->name : fsession->name);
+	}
+
+	return 0;
+}
+
 /* Init the map's fields that depend on kern_btf */
 static int bpf_map__init_kern_struct_ops(struct bpf_map *map)
 {
@@ -10294,6 +10435,7 @@ static int bpf_object_prepare(struct bpf_object *obj, const char *target_btf_pat
 	err = err ? : bpf_object__sanitize_maps(obj);
 	err = err ? : bpf_object__init_kern_struct_ops_maps(obj);
 	err = err ? : bpf_object_adjust_struct_ops_autoload(obj);
+	err = err ? : bpf_object_adjust_session_progs_autoload(obj);
 	err = err ? : bpf_object__relocate(obj, obj->btf_custom_path ? : target_btf_path);
 	err = err ? : bpf_object__sanitize_and_load_btf(obj);
 	err = err ? : bpf_object__create_maps(obj);
@@ -13215,6 +13357,87 @@ int probe_kern_syscall_wrapper(int token_fd)
 		(void)remove_kprobe_event_legacy(probe_name, false);
 		return 1;
 	}
+}
+
+/*
+ * The session probes attach to the bpf() syscall, which exists wherever
+ * libbpf runs, picking its symbol the same way as
+ * bpf_program__attach_ksyscall().
+ */
+static void session_probe_target(char *buf, size_t buf_sz)
+{
+	if (feat_supported(NULL, FEAT_SYSCALL_WRAPPER))
+		snprintf(buf, buf_sz, "__%s_sys_bpf", arch_specific_syscall_pfx() ? : "");
+	else
+		snprintf(buf, buf_sz, "__se_sys_bpf");
+}
+
+int probe_kern_fsession(int token_fd)
+{
+	struct bpf_insn insns[] = {
+		BPF_MOV64_IMM(BPF_REG_0, 0),
+		BPF_EXIT_INSN(),
+	};
+	LIBBPF_OPTS(bpf_prog_load_opts, opts,
+		.expected_attach_type = BPF_TRACE_FSESSION,
+		.token_fd = token_fd,
+		.prog_flags = token_fd ? BPF_F_TOKEN_FD : 0,
+	);
+	char syscall_name[64];
+	int prog_fd, link_fd, btf_id;
+
+	session_probe_target(syscall_name, sizeof(syscall_name));
+	btf_id = libbpf_find_vmlinux_btf_id(syscall_name, BPF_TRACE_FSESSION);
+	if (btf_id <= 0)
+		return 0;
+	opts.attach_btf_id = btf_id;
+
+	/* fails with -EOPNOTSUPP if the JIT lacks fsession support */
+	prog_fd = bpf_prog_load(BPF_PROG_TYPE_TRACING, NULL, "GPL", insns, ARRAY_SIZE(insns),
+				&opts);
+	if (prog_fd < 0)
+		return 0;
+
+	/* the attach exercises the trampoline, which may be unavailable */
+	link_fd = bpf_link_create(prog_fd, 0, BPF_TRACE_FSESSION, NULL);
+	if (link_fd >= 0)
+		close(link_fd);
+	close(prog_fd);
+
+	return link_fd >= 0;
+}
+
+int probe_kern_kprobe_session(int token_fd)
+{
+	struct bpf_insn insns[] = {
+		BPF_MOV64_IMM(BPF_REG_0, 0),
+		BPF_EXIT_INSN(),
+	};
+	LIBBPF_OPTS(bpf_prog_load_opts, load_opts,
+		.expected_attach_type = BPF_TRACE_KPROBE_SESSION,
+		.token_fd = token_fd,
+		.prog_flags = token_fd ? BPF_F_TOKEN_FD : 0,
+	);
+	LIBBPF_OPTS(bpf_link_create_opts, link_opts);
+	char syscall_name[64];
+	const char *syms[] = { syscall_name };
+	int prog_fd, link_fd;
+
+	session_probe_target(syscall_name, sizeof(syscall_name));
+	prog_fd = bpf_prog_load(BPF_PROG_TYPE_KPROBE, NULL, "GPL", insns, ARRAY_SIZE(insns),
+				&load_opts);
+	if (prog_fd < 0)
+		return 0;
+
+	/* the attach fails without fprobe (CONFIG_FPROBE) support */
+	link_opts.kprobe_multi.syms = syms;
+	link_opts.kprobe_multi.cnt = ARRAY_SIZE(syms);
+	link_fd = bpf_link_create(prog_fd, -1, BPF_TRACE_KPROBE_SESSION, &link_opts);
+	if (link_fd >= 0)
+		close(link_fd);
+	close(prog_fd);
+
+	return link_fd >= 0;
 }
 
 struct bpf_link *

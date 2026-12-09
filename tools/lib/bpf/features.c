@@ -824,6 +824,12 @@ static struct kern_feature_desc {
 	[FEAT_EXCL_MAP_FD_ARRAY_CNT] = {
 		"exclusive map bound through fd_array_cnt", probe_kern_excl_map_fd_array_cnt,
 	},
+	[FEAT_FSESSION] = {
+		"fsession programs", probe_kern_fsession,
+	},
+	[FEAT_KPROBE_SESSION] = {
+		"kprobe.session programs", probe_kern_kprobe_session,
+	},
 };
 
 bool feat_supported(struct kern_feature_cache *cache, enum kern_feature_id feat_id)

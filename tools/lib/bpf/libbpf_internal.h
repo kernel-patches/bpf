@@ -408,6 +408,10 @@ enum kern_feature_id {
 	FEAT_FD_ARRAY_CNT,
 	/* Kernel checks an exclusive map bound through fd_array_cnt against the final digest */
 	FEAT_EXCL_MAP_FD_ARRAY_CNT,
+	/* Kernel can load and attach fsession programs (BPF_TRACE_FSESSION) */
+	FEAT_FSESSION,
+	/* Kernel can load and attach kprobe.session programs (BPF_TRACE_KPROBE_SESSION) */
+	FEAT_KPROBE_SESSION,
 	__FEAT_CNT,
 };
 
@@ -427,6 +431,8 @@ bool kernel_supports(const struct bpf_object *obj, enum kern_feature_id feat_id)
 void bpf_object_set_feat_cache(struct bpf_object *obj, struct kern_feature_cache *cache);
 
 int probe_kern_syscall_wrapper(int token_fd);
+int probe_kern_fsession(int token_fd);
+int probe_kern_kprobe_session(int token_fd);
 int probe_memcg_account(int token_fd);
 int bump_rlimit_memlock(void);
 
