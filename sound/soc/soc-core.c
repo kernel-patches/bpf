@@ -2051,7 +2051,13 @@ int snd_soc_of_get_dlc(struct device_node *of_node,
 	if (ret)
 		return ret;
 
-	return snd_soc_get_dlc(args, dlc);
+	ret = snd_soc_get_dlc(args, dlc);
+	if (ret) {
+		of_node_put(args->np);
+		args->np = NULL;
+	}
+
+	return ret;
 }
 EXPORT_SYMBOL_GPL(snd_soc_of_get_dlc);
 
@@ -2074,8 +2080,10 @@ int snd_soc_of_get_dai_name(struct device_node *of_node,
 	struct snd_soc_dai_link_component dlc;
 	int ret = snd_soc_of_get_dlc(of_node, NULL, &dlc, index);
 
-	if (ret == 0)
+	if (ret == 0) {
 		*dai_name = dlc.dai_name;
+		of_node_put(dlc.of_node);
+	}
 
 	return ret;
 }
