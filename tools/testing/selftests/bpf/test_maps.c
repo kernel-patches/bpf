@@ -905,13 +905,6 @@ static void test_sockmap(unsigned int tasks, void *data)
 		goto out_sockmap;
 	}
 
-	err = bpf_prog_attach(parse_prog, map_fd_rx,
-		      BPF_SK_SKB_STREAM_PARSER, 0);
-	if (err) {
-		printf("Failed stream parser bpf prog attach\n");
-		goto out_sockmap;
-	}
-
 	err = bpf_prog_attach(verdict_prog, map_fd_rx,
 			      BPF_SK_SKB_STREAM_VERDICT, 0);
 	if (err) {
@@ -1046,12 +1039,6 @@ static void test_sockmap(unsigned int tasks, void *data)
 	}
 
 	/* Test having multiple maps open and set with programs on same fds */
-	err = bpf_prog_attach(parse_prog, fd,
-			      BPF_SK_SKB_STREAM_PARSER, 0);
-	if (err) {
-		printf("Failed fd bpf parse prog attach\n");
-		goto out_sockmap;
-	}
 	err = bpf_prog_attach(verdict_prog, fd,
 			      BPF_SK_SKB_STREAM_VERDICT, 0);
 	if (err) {
@@ -1109,12 +1096,6 @@ static void test_sockmap(unsigned int tasks, void *data)
 	err = bpf_prog_detach2(parse_prog, map_fd_rx, __MAX_BPF_ATTACH_TYPE);
 	if (!err) {
 		printf("Detached an invalid prog type.\n");
-		goto out_sockmap;
-	}
-
-	err = bpf_prog_detach2(parse_prog, map_fd_rx, BPF_SK_SKB_STREAM_PARSER);
-	if (err) {
-		printf("Failed parser prog detach\n");
 		goto out_sockmap;
 	}
 

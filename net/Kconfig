@@ -362,6 +362,7 @@ config BPF_STREAM_PARSER
 	depends on INET
 	depends on BPF_SYSCALL
 	depends on CGROUP_BPF
+	depends on BROKEN
 	select STREAM_PARSER
 	select NET_SOCK_MSG
 	help
