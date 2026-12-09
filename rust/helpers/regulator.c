@@ -42,17 +42,4 @@ __rust_helper int rust_helper_regulator_is_enabled(struct regulator *regulator)
 	return regulator_is_enabled(regulator);
 }
 
-__rust_helper int rust_helper_devm_regulator_get_enable(struct device *dev,
-							const char *id)
-{
-	return devm_regulator_get_enable(dev, id);
-}
-
-__rust_helper int
-rust_helper_devm_regulator_get_enable_optional(struct device *dev,
-					       const char *id)
-{
-	return devm_regulator_get_enable_optional(dev, id);
-}
-
 #endif
