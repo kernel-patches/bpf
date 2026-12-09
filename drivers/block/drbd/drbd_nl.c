@@ -5015,7 +5015,7 @@ static int adm_new_connection(struct drbd_adm_ctx *adm_ctx)
 	unsigned int peer_devices = 0;
 	struct drbd_device *device;
 	struct drbd_peer_device *peer_device;
-	struct drbd_net_conf *new_net_conf = NULL;
+	struct drbd_net_conf *new_net_conf = NULL, *net_conf;
 	struct crypto crypto = { NULL, };
 	struct drbd_connection *connection;
 	enum drbd_ret_code retcode = NO_ERROR;
@@ -5069,10 +5069,6 @@ static int adm_new_connection(struct drbd_adm_ctx *adm_ctx)
 	if (retcode != NO_ERROR)
 		goto unlock_fail_free_connection;
 
-	retcode = alloc_crypto(connection, &crypto, new_net_conf, adm_ctx);
-	if (retcode != NO_ERROR)
-		goto unlock_fail_free_connection;
-
 	((char *)new_net_conf->shared_secret)[SHARED_SECRET_MAX-1] = 0;
 
 	/*
@@ -5092,16 +5088,30 @@ static int adm_new_connection(struct drbd_adm_ctx *adm_ctx)
 	rcu_assign_pointer(transport->net_conf, new_net_conf);
 	connection->fencing_policy = new_net_conf->fencing_policy;
 
+	/*
+	 * Transferred ownership: on failure from here on,
+	 * drbd_destroy_connection() frees the net_conf.
+	 */
+	net_conf = new_net_conf;
+	new_net_conf = NULL;
+
+	/*
+	 * Only now: drbd_alloc_digest() logs on the connection, and the
+	 * connection's log prefix needs its net_conf.
+	 */
+	retcode = alloc_crypto(connection, &crypto, net_conf, adm_ctx);
+	if (retcode != NO_ERROR)
+		goto unlock_fail_free_connection;
+
 	connection->cram_hmac_tfm = crypto.cram_hmac_tfm;
 	connection->integrity_tfm = crypto.integrity_tfm;
 	connection->csums_tfm = crypto.csums_tfm;
 	connection->verify_tfm = crypto.verify_tfm;
 
 	/*
-	 * Transferred ownership: on failure from here on, drbd_unregister_connection()
-	 * frees the crypto and drbd_destroy_connection() the net_conf.
+	 * Transferred ownership: on failure from here on,
+	 * drbd_unregister_connection() frees the crypto.
 	 */
-	new_net_conf = NULL;
 	memset(&crypto, 0, sizeof(crypto));
 
 	idr_for_each_entry(&adm_ctx->resource->devices, device, i) {
