@@ -1077,6 +1077,11 @@ static int arizona_extcon_device_get_pdata(struct device *dev,
 	return 0;
 }
 
+static void arizona_jack_put_gpio(void *data)
+{
+	gpiod_put(data);
+}
+
 int arizona_jack_codec_dev_probe(struct arizona_priv *info, struct device *dev)
 {
 	struct arizona *arizona = info->arizona;
@@ -1149,10 +1154,13 @@ int arizona_jack_codec_dev_probe(struct arizona_priv *info, struct device *dev)
 	else
 		mode = GPIOD_OUT_LOW;
 
-	/* We can't use devm here because we need to do the get
-	 * against the MFD device, as that is where the of_node
-	 * will reside, but if we devm against that the GPIO
-	 * will not be freed if the extcon driver is unloaded.
+	/*
+	 * The GPIO has to be looked up on the MFD device, as that is where
+	 * the of_node resides, so devm_gpiod_get_optional() can't be used.
+	 * Put it through devres of the codec device instead. The codec
+	 * registers its component with devm after this, so on unbind the
+	 * component is unregistered, and jack detection is stopped, before
+	 * the GPIO is put.
 	 */
 	info->micd_pol_gpio = gpiod_get_optional(arizona->dev, "wlf,micd-pol", mode);
 	if (IS_ERR(info->micd_pol_gpio)) {
@@ -1161,16 +1169,10 @@ int arizona_jack_codec_dev_probe(struct arizona_priv *info, struct device *dev)
 		return ret;
 	}
 
-	return 0;
+	return devm_add_action_or_reset(dev, arizona_jack_put_gpio,
+					info->micd_pol_gpio);
 }
 EXPORT_SYMBOL_GPL(arizona_jack_codec_dev_probe);
-
-int arizona_jack_codec_dev_remove(struct arizona_priv *info)
-{
-	gpiod_put(info->micd_pol_gpio);
-	return 0;
-}
-EXPORT_SYMBOL_GPL(arizona_jack_codec_dev_remove);
 
 static int arizona_jack_enable_jack_detect(struct arizona_priv *info,
 					   struct snd_soc_jack *jack)
