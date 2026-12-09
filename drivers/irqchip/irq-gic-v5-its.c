@@ -582,6 +582,7 @@ static int gicv5_its_device_unregister(struct gicv5_its_chip_data *its,
 static int gicv5_its_alloc_devtab_linear(struct gicv5_its_chip_data *its,
 					u8 device_id_bits)
 {
+	u8 device_id_cap;
 	__le64 *devtab;
 	size_t sz;
 	u64 baser;
@@ -594,10 +595,8 @@ static int gicv5_its_alloc_devtab_linear(struct gicv5_its_chip_data *its,
 	 * kmalloc limits so that the system can chug along with a linear
 	 * device table.
 	 */
-	sz = BIT_ULL(device_id_bits) * sizeof(*devtab);
-	if (sz > KMALLOC_MAX_SIZE) {
-		u8 device_id_cap = ilog2(KMALLOC_MAX_SIZE/sizeof(*devtab));
-
+	device_id_cap = ilog2(KMALLOC_MAX_SIZE / sizeof(*devtab));
+	if (device_id_bits > device_id_cap) {
 		pr_warn("Limiting device ID bits from %u to %u\n",
 			device_id_bits, device_id_cap);
 		device_id_bits = device_id_cap;
@@ -607,6 +606,7 @@ static int gicv5_its_alloc_devtab_linear(struct gicv5_its_chip_data *its,
 	if (!devtab)
 		return -ENOMEM;
 
+	sz = BIT_ULL(device_id_bits) * sizeof(*devtab);
 	gicv5_its_dcache_clean(its, devtab, sz);
 
 	cfgr = FIELD_PREP(GICV5_ITS_DT_CFGR_STRUCTURE,
