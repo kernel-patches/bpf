@@ -555,11 +555,13 @@ static void emit_short_prologue(u8 **pprog, u32 stack_depth)
  * while jumping to another program
  */
 static void emit_prologue(u8 **pprog, u8 *ip, u32 stack_depth, bool ebpf_from_cbpf,
-			  bool tail_call_reachable, bool is_subprog)
+			  bool tail_call_reachable, bool is_subprog, void *cfi_stub, int arity)
 {
 	u8 *prog = *pprog;
 
-	if (is_subprog) {
+	if (cfi_stub) {
+		emit_cfi(&prog, ip, cfi_get_func_hash(cfi_stub), arity);
+	} else if (is_subprog) {
 		emit_cfi(&prog, ip, cfi_bpf_subprog_hash, 5);
 	} else {
 		emit_cfi(&prog, ip, cfi_bpf_hash, 1);
@@ -2238,6 +2240,14 @@ static const struct bpf_jit_arg_abi x86_arg_abi = {
 	.even_stack_align	= true,
 };
 
+/* The index in __bhi_args[]. The last one is for arguments on the stack. */
+static int x86_arity(const struct btf_func_model *fm)
+{
+	u8 pos_of_slot[MAX_BPF_FUNC_ARG_SLOTS];
+
+	return min(bpf_jit_place_args(&x86_arg_abi, fm, pos_of_slot), 7);
+}
+
 static const u8 x86_arg_reg[] = {
 	BPF_REG_1, BPF_REG_2, BPF_REG_3, BPF_REG_4, BPF_REG_5, X86_REG_R9,
 };
@@ -2895,8 +2905,9 @@ static int do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int *
 	bool sets_arena_base = bpf_prog_sets_arena_base(bpf_prog);
 	u64 arena_vm_start, user_vm_start = 0;
 	void __percpu *priv_stack_ptr;
-	int i, excnt = 0;
+	int i, excnt = 0, arity = 0;
 	int ilen, moved, proglen = 0;
+	void *cfi_stub;
 	u8 *ip, *prog = temp;
 	u32 stack_depth;
 	/* R11 has the state of may_goto, so R10 is the temporary where one is enough */
@@ -2978,12 +2989,15 @@ static int do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int *
 
 	detect_reg_usage(insn, insn_cnt, callee_regs_used);
 
+	cfi_stub = bpf_prog_cfi_stub(env, bpf_prog);
+	if (cfi_stub)
+		arity = x86_arity(bpf_prog_args(bpf_subprog_main_prog(env, bpf_prog->aux->func_idx)));
 	if (bpf_prog->aux->direct_calls_only && !tail_call_reachable)
 		emit_short_prologue(&prog, stack_depth);
 	else
 		emit_prologue(&prog, image, stack_depth,
 			      bpf_prog_was_classic(bpf_prog), tail_call_reachable,
-			      bpf_is_subprog(bpf_prog));
+			      bpf_is_subprog(bpf_prog), cfi_stub, arity);
 
 	bpf_prog->aux->ksym.fp_start = prog - temp - cfi_get_offset();
 	bpf_prog->aux->ksym.fp_end = U32_MAX;
