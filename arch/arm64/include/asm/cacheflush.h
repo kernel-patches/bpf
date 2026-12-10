@@ -82,21 +82,12 @@ extern void dcache_clean_pou(unsigned long start, unsigned long end);
 extern long caches_clean_inval_user_pou(unsigned long start, unsigned long end);
 extern void sync_icache_aliases(unsigned long start, unsigned long end);
 
-static inline void flush_icache_range(unsigned long start, unsigned long end)
+/*
+ * Synchronize instruction fetch on remote CPUs after updating instructions.
+ * The caller is responsible for synchronizing the local CPU.
+ */
+static inline void sync_remote_cpus(void)
 {
-	/*
-	 * Disable migration so the CPU sending the IPIs is the one that
-	 * executes the local ISB. Migration between writing instructions and
-	 * calling flush_icache_range() is safe: D-cache coherency ensures
-	 * the dirty line is cleaned to the PoU, and the I-cache invalidation
-	 * makes the new instructions visible to all CPUs, so it does not
-	 * matter if the CPU that performs the maintenance differs from the
-	 * CPU that wrote the text.
-	 */
-	migrate_disable();
-
-	caches_clean_inval_pou(start, end);
-
 	/*
 	 * IPI all online CPUs so that they undergo a context synchronization
 	 * event and are forced to refetch the new instructions.
@@ -113,6 +104,24 @@ static inline void flush_icache_range(unsigned long start, unsigned long end)
 	 */
 	if (!in_dbg_master())
 		kick_all_cpus_sync();
+}
+
+static inline void flush_icache_range(unsigned long start, unsigned long end)
+{
+	/*
+	 * Disable migration so the CPU sending the IPIs is the one that
+	 * executes the local ISB. Migration between writing instructions and
+	 * calling flush_icache_range() is safe: D-cache coherency ensures
+	 * the dirty line is cleaned to the PoU, and the I-cache invalidation
+	 * makes the new instructions visible to all CPUs, so it does not
+	 * matter if the CPU that performs the maintenance differs from the
+	 * CPU that wrote the text.
+	 */
+	migrate_disable();
+
+	caches_clean_inval_pou(start, end);
+
+	sync_remote_cpus();
 
 	migrate_enable();
 }
