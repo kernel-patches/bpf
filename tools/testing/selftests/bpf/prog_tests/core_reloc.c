@@ -559,6 +559,8 @@ static const struct core_reloc_test_case test_cases[] = {
 			.comm = "test_progs",
 			.comm_len = sizeof("test_progs"),
 			.local_task_struct_matches = true,
+			.signed_char_task_struct_matches = false,
+			.unsigned_char_task_struct_matches = false,
 		},
 		.output_len = sizeof(struct core_reloc_kernel_output),
 		.raw_tp_name = "sys_enter",
