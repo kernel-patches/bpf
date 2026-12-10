@@ -27,7 +27,7 @@
 #define SEAMLDR_NR_PA_ENTRIES_HEAD_PAGE	495
 #define SEAMLDR_NR_PA_ENTRIES_TAIL_PAGE	511
 
-#define SEAMLDR_MAX_NR_SIG_PAGES	1
+#define SEAMLDR_MAX_NR_SIG_PAGES	4
 
 #define SEAMLDR_ALLOC_TAIL_PAGES	15
 
@@ -50,7 +50,7 @@ struct seamldr_params {
 	u32	version;
 	u32	scenario;
 	u64	sigstruct_pages_pa_list[SEAMLDR_MAX_NR_SIG_PAGES];
-	u8	reserved[104];
+	u8	reserved[80];
 	u64	module_nr_pages;
 	u64	module_pages_pa_list[SEAMLDR_NR_PA_ENTRIES_HEAD_PAGE];
 	u64	next_pa; /* Points to the first tail page. */
@@ -240,6 +240,12 @@ static void populate_seamldr_params(struct seamldr_alloc *sl_alloc,
 	struct seamldr_params *head = &sl_alloc->root;
 
 	head->version		= 0;
+	/*
+	 * Use version 1 only for multi-page sigstructs, to stay
+	 * compatible with old P-SEAMLDRs that lack version 1 support.
+	 */
+	if (sig_nr_pages > 1)
+		head->version	= 1;
 	head->scenario		= SEAMLDR_SCENARIO_UPDATE;
 	head->module_nr_pages	= mod_nr_pages;
 
