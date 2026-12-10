@@ -18,7 +18,12 @@
 #endif
 
 #ifndef __bpf_arena
+#if defined(__BPF_FEATURE_ADDR_SPACE_CAST) || \
+    !defined(__BPF_FEATURE_ARENA) || defined(__STRICT_ANSI__)
 #define __bpf_arena __attribute__((address_space(1))) __attribute__((btf_type_tag("arena")))
+#else
+#define __bpf_arena __arena __attribute__((btf_type_tag("arena")))
+#endif
 #endif
 
 #ifndef __ksym
