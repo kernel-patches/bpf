@@ -22,39 +22,32 @@
 int nvmet_auth_set_key(struct nvmet_host *host, const char *secret,
 		       bool set_ctrl)
 {
-	unsigned char key_hash;
-	char *dhchap_secret;
+	unsigned char key_hash = 0;
+	char *dhchap_secret = NULL;
 
-	if (!strlen(secret)) {
-		if (set_ctrl) {
-			kfree(host->dhchap_ctrl_secret);
-			host->dhchap_ctrl_secret = NULL;
-			host->dhchap_ctrl_key_hash = 0;
-		} else {
-			kfree(host->dhchap_secret);
-			host->dhchap_secret = NULL;
-			host->dhchap_key_hash = 0;
+	if (*secret) {
+		if (sscanf(secret, "DHHC-1:%hhd:%*s", &key_hash) != 1)
+			return -EINVAL;
+		if (key_hash > 3) {
+			pr_warn("Invalid DH-HMAC-CHAP hash id %d\n",
+				key_hash);
+			return -EINVAL;
 		}
-		return 0;
+
+		dhchap_secret = kstrdup(secret, GFP_KERNEL);
+		if (!dhchap_secret)
+			return -ENOMEM;
+		dhchap_secret = strim(dhchap_secret);
 	}
-	if (sscanf(secret, "DHHC-1:%hhd:%*s", &key_hash) != 1)
-		return -EINVAL;
-	if (key_hash > 3) {
-		pr_warn("Invalid DH-HMAC-CHAP hash id %d\n",
-			 key_hash);
-		return -EINVAL;
-	}
-	dhchap_secret = kstrdup(secret, GFP_KERNEL);
-	if (!dhchap_secret)
-		return -ENOMEM;
+
 	down_write(&nvmet_config_sem);
 	if (set_ctrl) {
 		kfree(host->dhchap_ctrl_secret);
-		host->dhchap_ctrl_secret = strim(dhchap_secret);
+		host->dhchap_ctrl_secret = dhchap_secret;
 		host->dhchap_ctrl_key_hash = key_hash;
 	} else {
 		kfree(host->dhchap_secret);
-		host->dhchap_secret = strim(dhchap_secret);
+		host->dhchap_secret = dhchap_secret;
 		host->dhchap_key_hash = key_hash;
 	}
 	up_write(&nvmet_config_sem);
