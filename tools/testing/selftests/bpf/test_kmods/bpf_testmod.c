@@ -2253,6 +2253,78 @@ struct bpf_struct_ops bpf_testmod_ops3 = {
 	.owner = THIS_MODULE,
 };
 
+static bool direct_ops__args(struct task_struct *task__nullable, u8 a, s8 b, u16 c, int x,
+			     s16 d, u64 e, u8 f, s8 g)
+{
+	return false;
+}
+
+static int direct_ops__sleep(void)
+{
+	return 0;
+}
+
+static struct bpf_testmod_direct_ops __bpf_testmod_direct_ops = {
+	.args = direct_ops__args,
+	.sleep = direct_ops__sleep,
+};
+
+static int direct_ops_check_member(const struct btf_type *t, const struct btf_member *member,
+				   const struct bpf_prog *prog)
+{
+	bool sleep = member->offset == offsetof(struct bpf_testmod_direct_ops, sleep) * 8;
+
+	return prog->sleepable == sleep ? 0 : -EINVAL;
+}
+
+/* C code can leave garbage above narrow arguments. CFI wants the exact type. */
+#ifdef CONFIG_CFI
+typedef typeof_member(struct bpf_testmod_direct_ops, args) direct_args_t;
+#else
+typedef bool (*direct_args_t)(void *, u64, u64, u64, int, u64, u64, u64, u64);
+#endif
+
+static int direct_ops_reg(void *kdata, struct bpf_link *link)
+{
+	struct bpf_testmod_direct_ops *ops = kdata;
+	direct_args_t args = (void *)ops->args;
+	u64 start, junk = 0xabababababab0000;
+	struct bpf_run_ctx ctx;
+	int x, err = 0;
+	bool odd;
+
+	if (!ops->args || !ops->sleep)
+		return -EINVAL;
+	OPTIMIZER_HIDE_VAR(junk);
+	for (x = 2; x <= 3; x++) {
+		rcu_read_lock_dont_migrate();
+		start = bpf_struct_ops_enter(&ctx);
+		odd = args(current, junk | 0xcd81, junk | 0xcd82, junk | 0x8003, x,
+			   junk | 0x8004, 5, junk | 0xcd86, junk | 0xcd87);
+		bpf_struct_ops_exit(args, start, &ctx);
+		rcu_read_unlock_migrate();
+		if (odd != (x == 3) || has_current_bpf_ctx())
+			err = -EINVAL;
+	}
+	start = bpf_struct_ops_enter_sleepable(&ctx);
+	ops->sleep();
+	bpf_struct_ops_exit_sleepable(ops->sleep, start, &ctx);
+	return err;
+}
+
+static struct bpf_struct_ops bpf_testmod_direct_ops = {
+	.verifier_ops = &bpf_testmod_verifier_ops,
+	.init = bpf_testmod_ops_init,
+	.init_member = bpf_testmod_ops_init_member,
+	.check_member = direct_ops_check_member,
+	.reg = direct_ops_reg,
+	.unreg = bpf_dummy_unreg,
+	.direct_call = true,
+	.cfi_stubs = &__bpf_testmod_direct_ops,
+	.name = "bpf_testmod_direct_ops",
+	.owner = THIS_MODULE,
+};
+
 static int bpf_test_mod_st_ops__test_prologue(struct st_ops_args *args)
 {
 	return 0;
@@ -2647,6 +2719,7 @@ static int bpf_testmod_init(void)
 	ret = ret ?: register_bpf_struct_ops(&bpf_bpf_testmod_ops, bpf_testmod_ops);
 	ret = ret ?: register_bpf_struct_ops(&bpf_testmod_ops2, bpf_testmod_ops2);
 	ret = ret ?: register_bpf_struct_ops(&bpf_testmod_ops3, bpf_testmod_ops3);
+	ret = ret ?: register_bpf_struct_ops(&bpf_testmod_direct_ops, bpf_testmod_direct_ops);
 	ret = ret ?: register_bpf_struct_ops(&testmod_st_ops, bpf_testmod_st_ops);
 	ret = ret ?: register_bpf_struct_ops(&testmod_multi_st_ops, bpf_testmod_multi_st_ops);
 	ret = ret ?: register_btf_id_dtor_kfuncs(bpf_testmod_dtors,

@@ -5411,6 +5411,27 @@ static int __check_ctx_access(struct bpf_verifier_env *env, int insn_idx, int of
 	return -EACCES;
 }
 
+/* @reg gets the value that @info describes. A pointer has no offset. */
+static void mark_ctx_reg(struct bpf_verifier_env *env, struct bpf_reg_state *reg,
+			 const struct bpf_insn_access_aux *info)
+{
+	if (info->reg_type == SCALAR_VALUE) {
+		bpf_mark_reg_unknown(reg);
+		return;
+	}
+	__mark_reg_known_zero(reg);
+	if (base_type(info->reg_type) == PTR_TO_BTF_ID) {
+		reg->btf = info->btf;
+		reg->btf_id = info->btf_id;
+		reg->id = ctx_arg_ref_id(env->cur_state, info->ref_arg);
+	} else if (base_type(info->reg_type) == PTR_TO_MEM) {
+		reg->mem_size = info->mem_size;
+	}
+	if (type_may_be_null(info->reg_type) && !reg->id)
+		reg->id = bpf_new_id(env);
+	reg->type = info->reg_type;
+}
+
 static int check_ctx_access(struct bpf_verifier_env *env, int insn_idx, struct bpf_reg_state *reg, argno_t argno,
 			    int off, int access_size, enum bpf_access_type t,
 			    struct bpf_insn_access_aux *info)
@@ -5778,7 +5799,9 @@ static enum priv_stack_mode bpf_enable_priv_stack(struct bpf_prog *prog)
 	case BPF_PROG_TYPE_PERF_EVENT:
 		return PRIV_STACK_ADAPTIVE;
 	case BPF_PROG_TYPE_STRUCT_OPS:
-		if (prog->aux->priv_stack_requested && !prog->sleepable)
+		/* it takes a trampoline to detect recursion */
+		if (prog->aux->priv_stack_requested && !prog->sleepable &&
+		    !bpf_prog_has_args(prog))
 			return PRIV_STACK_ADAPTIVE;
 		fallthrough;
 	default:
@@ -7899,35 +7922,14 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, struct b
 
 		err = check_ctx_access(env, insn_idx, reg, argno, off, size, t, &info);
 		if (!err && t == BPF_READ && value_regno >= 0) {
-			/* ctx access returns either a scalar, or a
-			 * PTR_TO_PACKET[_META,_END]. In the latter
-			 * case, we know the offset is zero.
-			 */
-			if (info.reg_type == SCALAR_VALUE) {
-				if (info.is_retval && get_func_retval_range(env->prog, &range)) {
-					mark_reg_unknown(env, regs, value_regno);
-					err = __mark_reg_s32_range(env, regs, value_regno,
-								   range.minval, range.maxval);
-					if (err)
-						return err;
-				} else {
-					mark_reg_unknown(env, regs, value_regno);
-				}
-			} else {
-				mark_reg_known_zero(env, regs,
-						    value_regno);
-				if (base_type(info.reg_type) == PTR_TO_BTF_ID) {
-					regs[value_regno].btf = info.btf;
-					regs[value_regno].btf_id = info.btf_id;
-					regs[value_regno].id =
-						ctx_arg_ref_id(env->cur_state, info.ref_arg);
-				} else if (base_type(info.reg_type) == PTR_TO_MEM) {
-					regs[value_regno].mem_size = info.mem_size;
-				}
-				if (type_may_be_null(info.reg_type) && !regs[value_regno].id)
-					regs[value_regno].id = bpf_new_id(env);
+			mark_ctx_reg(env, &regs[value_regno], &info);
+			if (info.reg_type == SCALAR_VALUE && info.is_retval &&
+			    get_func_retval_range(env->prog, &range)) {
+				err = __mark_reg_s32_range(env, regs, value_regno,
+							   range.minval, range.maxval);
+				if (err)
+					return err;
 			}
-			regs[value_regno].type = info.reg_type;
 		}
 
 	} else if (reg->type == PTR_TO_STACK) {
@@ -16339,21 +16341,21 @@ static bool try_btf_prepare_func_args(struct bpf_verifier_env *env, int subprog)
 	return !err;
 }
 
-/* Prepare argument metadata for liveness; the main program is handled separately. */
+/* Prepare argument metadata for liveness; R1-R5 of the main program are handled separately. */
 static void prepare_subprog_args(struct bpf_verifier_env *env)
 {
 	struct bpf_subprog_info *sub;
 	struct bpf_insn *insn;
 	int i, j, cnt;
 
-	for (i = 1; i < env->subprog_cnt; i++) {
+	for (i = 0; i < env->subprog_cnt; i++) {
 		sub = &env->subprog_info[i];
-		if (sub->main)
+		if (sub->main && !bpf_prog_has_args(env->prog))
 			continue;
-		if (!try_btf_prepare_func_args(env, i) && bpf_subprog_is_global(env, i))
+		if (!sub->main && !try_btf_prepare_func_args(env, i) && bpf_subprog_is_global(env, i))
 			/* Keep all argument registers live if the prototype is unavailable. */
 			sub->arg_slot_cnt = MAX_BPF_FUNC_REG_ARGS;
-		if (bpf_subprog_is_global(env, i))
+		if (!sub->main && bpf_subprog_is_global(env, i))
 			continue;
 		cnt = 0;
 		for (j = sub->start; j < (sub + 1)->start; j++) {
@@ -24559,6 +24561,45 @@ static u64 func_failing_path_budget(struct bpf_verifier_env *env)
 	return env->failing_path_budget / 2;
 }
 
+/*
+ * The arguments of a main prog that is called without a trampoline. Their types are
+ * those of loads from the ctx that a trampoline would make of them.
+ */
+static int init_main_args(struct bpf_verifier_env *env, struct bpf_func_state *state)
+{
+	const struct btf_func_model *m = bpf_prog_args(env->prog);
+	u32 arg, n, size, slot = 0;
+	struct bpf_reg_state *reg;
+	int err;
+
+	n = bpf_in_stack_arg_cnt(subprog_info(env, state->subprogno));
+	err = grow_stack_arg_slots(env, state, n);
+	if (err)
+		return err;
+	for (arg = 0; arg < m->nr_args; arg++) {
+		size = m->arg_size[arg];
+		for (n = btf_func_model_arg_slots(m, arg); n; n--, slot++) {
+			struct bpf_insn_access_aux info = { .reg_type = SCALAR_VALUE };
+
+			if (slot >= MAX_BPF_FUNC_REG_ARGS + state->out_stack_arg_cnt ||
+			    !env->ops->is_valid_access(slot * BPF_REG_SIZE, BPF_REG_SIZE, BPF_READ,
+						       env->prog, &info))
+				continue;
+			reg = get_func_arg_reg(state, state->regs, slot);
+			mark_ctx_reg(env, reg, &info);
+			/* See fix_main_arg() */
+			if (size >= sizeof(u32))
+				continue;
+			if (m->arg_flags[arg] & BTF_FMODEL_SIGNED_ARG)
+				reg_set_srange64(reg, -BIT(size * 8 - 1), BIT(size * 8 - 1) - 1);
+			else
+				reg_set_urange64(reg, 0, BIT(size * 8) - 1);
+			reg_bounds_sync(reg);
+		}
+	}
+	return 0;
+}
+
 static int do_check_common(struct bpf_verifier_env *env, int subprog,
 			   enum bpf_func_context context)
 {
@@ -24689,6 +24730,8 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog,
 		 */
 		if (subprog && (env->log.level & BPF_LOG_LEVEL))
 			verbose(env, "Validating entry %s() func#%d...\n", sub->name, subprog);
+		if (aux->func_info_aux && bpf_prog_has_args(env->prog))
+			aux->func_info_aux[subprog].unreliable = true;
 		if (aux->func_info_aux && !aux->func_info_aux[subprog].unreliable) {
 			ret = btf_prepare_func_args(env, subprog);
 			if (ret || sub->arg_slot_cnt != 1 ||
@@ -24698,9 +24741,11 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog,
 			}
 		}
 
-		/* 1st arg to a function */
-		regs[BPF_REG_1].type = PTR_TO_CTX;
-		mark_reg_known_zero(env, regs, BPF_REG_1);
+		if (!bpf_prog_has_args(env->prog)) {
+			/* 1st arg to a function */
+			regs[BPF_REG_1].type = PTR_TO_CTX;
+			mark_reg_known_zero(env, regs, BPF_REG_1);
+		}
 	}
 
 	/* Acquire references for struct_ops program arguments tagged with "__ref" */
@@ -24717,6 +24762,12 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog,
 				bpf_pad_no_slots(env, BPF_PAD_GROUP_REFS);
 			}
 		}
+	}
+
+	if (sub->main && bpf_prog_has_args(env->prog)) {
+		ret = init_main_args(env, state->frame[0]);
+		if (ret)
+			goto out;
 	}
 
 	state->insn_idx = sub->start;
@@ -25812,6 +25863,21 @@ static int check_struct_ops_btf_id(struct bpf_verifier_env *env)
 	if (prog->aux->priv_stack_requested && !bpf_jit_supports_private_stack()) {
 		verbose(env, "Private stack not supported by jit\n");
 		return -EACCES;
+	}
+
+	if (st_ops->direct_call) {
+		if (!bpf_jit_has_native_args(&st_ops->func_models[member_idx])) {
+			verbose(env, "JIT cannot pass arguments of member %s of struct %s\n",
+				mname, st_ops->name);
+			return -EOPNOTSUPP;
+		}
+		/* bpf_arena_stack_get() is called before the program loads them */
+		if (env->uses_arena_sp && btf_proto_slots(btf, func_proto) > MAX_BPF_FUNC_REG_ARGS) {
+			verbose(env, "program with more than %d arguments cannot use R%d\n",
+				MAX_BPF_FUNC_REG_ARGS, BPF_REG_ARENA_SP);
+			return -EOPNOTSUPP;
+		}
+		prog->jit_required = 1;
 	}
 
 	arg_info = &st_ops_desc->arg_info[member_idx];
