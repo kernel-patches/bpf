@@ -10,6 +10,7 @@
 
 #include <linux/kgdb.h>
 #include <linux/mm.h>
+#include <linux/sched.h>
 
 /*
  * This flag is used to indicate that the page pointed to by a pte is clean
@@ -83,6 +84,17 @@ extern void sync_icache_aliases(unsigned long start, unsigned long end);
 
 static inline void flush_icache_range(unsigned long start, unsigned long end)
 {
+	/*
+	 * Disable migration so the CPU sending the IPIs is the one that
+	 * executes the local ISB. Migration between writing instructions and
+	 * calling flush_icache_range() is safe: D-cache coherency ensures
+	 * the dirty line is cleaned to the PoU, and the I-cache invalidation
+	 * makes the new instructions visible to all CPUs, so it does not
+	 * matter if the CPU that performs the maintenance differs from the
+	 * CPU that wrote the text.
+	 */
+	migrate_disable();
+
 	caches_clean_inval_pou(start, end);
 
 	/*
@@ -97,12 +109,12 @@ static inline void flush_icache_range(unsigned long start, unsigned long end)
 	 * just means that KGDB will elide the maintenance altogether! As it
 	 * turns out, KGDB uses IPIs to round-up the secondary CPUs during
 	 * the patching operation, so we don't need extra IPIs here anyway.
-	 * In which case, add a KGDB-specific bodge and return early.
+	 * In which case, skip the extra IPIs.
 	 */
-	if (in_dbg_master())
-		return;
+	if (!in_dbg_master())
+		kick_all_cpus_sync();
 
-	kick_all_cpus_sync();
+	migrate_enable();
 }
 #define flush_icache_range flush_icache_range
 
