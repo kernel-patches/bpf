@@ -820,6 +820,74 @@ static int btf_validate_type(const struct btf *btf, const struct btf_type *t, __
  * kernel's validation and validates only properties of BTF that libbpf relies
  * on to be correct (e.g., valid type IDs, valid string offsets, etc)
  */
+/* type that t refers to through a pointer, modifier, typedef, array or tag */
+static bool btf_ref_next(const struct btf_type *t, __u32 *next)
+{
+	switch (btf_kind(t)) {
+	case BTF_KIND_PTR:
+	case BTF_KIND_TYPEDEF:
+	case BTF_KIND_VOLATILE:
+	case BTF_KIND_CONST:
+	case BTF_KIND_RESTRICT:
+	case BTF_KIND_TYPE_TAG:
+	case BTF_KIND_DECL_TAG:
+		*next = t->type;
+		return true;
+	case BTF_KIND_ARRAY:
+		*next = btf_array(t)->type;
+		return true;
+	default:
+		return false;
+	}
+}
+
+/*
+ * A chain of such references has to end in another kind (or void). If it
+ * comes back to itself, e.g. a PTR that points to itself, code that
+ * follows the chain recursively (btf_dump, bpftool) never stops.
+ */
+static int btf_check_ref_loops(const struct btf *btf)
+{
+	__u32 i, id, next, start = btf->start_id, n = btf__type_cnt(btf);
+	__u8 *state; /* 0: not seen, 1: on the chain being walked, 2: done */
+	bool loop;
+	int err = 0;
+
+	if (n == start)
+		return 0;
+	state = calloc(n - start, 1);
+	if (!state)
+		return -ENOMEM;
+
+	for (i = start; i < n; i++) {
+		loop = false;
+		for (id = i; id >= start; id = next) {
+			if (state[id - start] == 2)
+				break;
+			if (state[id - start] == 1) {
+				loop = true;
+				break;
+			}
+			state[id - start] = 1;
+			if (!btf_ref_next(btf_type_by_id(btf, id), &next))
+				break;
+		}
+		if (loop) {
+			pr_warn("btf: type [%u]: reference loop\n", id);
+			err = -EINVAL;
+			break;
+		}
+		for (id = i; id >= start && state[id - start] == 1; id = next) {
+			state[id - start] = 2;
+			if (!btf_ref_next(btf_type_by_id(btf, id), &next))
+				break;
+		}
+	}
+
+	free(state);
+	return err;
+}
+
 static int btf_sanity_check(const struct btf *btf)
 {
 	const struct btf_type *t;
@@ -832,7 +900,7 @@ static int btf_sanity_check(const struct btf *btf)
 		if (err)
 			return err;
 	}
-	return 0;
+	return btf_check_ref_loops(btf);
 }
 
 __u32 btf__type_cnt(const struct btf *btf)
