@@ -63,6 +63,16 @@ struct seamldr_alloc {
 } __packed;
 
 /*
+ * How many pages can a single 'struct seamldr_alloc' reference?
+ * This limits the largest loadable TDX module. It is a hard limit
+ * inherent in the P-SEAMLDR ABI.
+ */
+static int seamldr_module_pages_limit(void)
+{
+	return SEAMLDR_MAX_NR_MODULE_PAGES;
+}
+
+/*
  * Serialize P-SEAMLDR calls since the hardware only allows a single CPU to
  * interact with P-SEAMLDR simultaneously. Use raw version as the calls can
  * be made with interrupts disabled, where plain spinlocks are prohibited in
@@ -197,7 +207,7 @@ static int init_seamldr_params(struct seamldr_alloc *sl_alloc,
 		return -EINVAL;
 
 	if (header->sigstruct_nr_pages > SEAMLDR_MAX_NR_SIG_PAGES ||
-	    header->module_nr_pages    > SEAMLDR_MAX_NR_MODULE_PAGES)
+	    header->module_nr_pages    > seamldr_module_pages_limit())
 		return -EINVAL;
 
 	if (memcmp(header->signature, "TDX-BLOB", sizeof(header->signature)))
