@@ -25,8 +25,8 @@ struct {
 	__uint(max_entries, MAX_CPU);
 } my_map SEC(".maps");
 
-SEC("kprobe/trace_preempt_off")
-int bpf_prog1(struct pt_regs *ctx)
+SEC("tracepoint/preemptirq/preempt_disable")
+int bpf_prog1(void *ctx)
 {
 	int cpu = bpf_get_smp_processor_id();
 	u64 *ts = bpf_map_lookup_elem(&my_map, &cpu);
@@ -68,8 +68,8 @@ struct {
 	__uint(max_entries, MAX_CPU * MAX_ENTRIES);
 } my_lat SEC(".maps");
 
-SEC("kprobe/trace_preempt_on")
-int bpf_prog2(struct pt_regs *ctx)
+SEC("tracepoint/preemptirq/preempt_enable")
+int bpf_prog2(void *ctx)
 {
 	u64 *ts, cur_ts, delta;
 	int key, cpu;
