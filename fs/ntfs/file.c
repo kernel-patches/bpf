@@ -20,6 +20,7 @@
 #include <linux/filelock.h>
 #include <linux/list.h>
 #include <linux/overflow.h>
+#include <linux/rmap.h>
 #include <linux/security.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
@@ -433,6 +434,42 @@ int ntfs_file_fsync(struct file *filp, loff_t start, loff_t end,
 				"Failed to f%ssync inode 0x%llx.  Error %u.",
 				datasync ? "data" : "", ni->mft_no, -ret);
 	return ret;
+}
+
+/*
+ * Prepare the folio that holds the end of file @vi had before its size is
+ * raised to @to: write-protect it in every shared mapping and zero it from
+ * the old end of file up to @to.  Bytes stored there through a mapping are
+ * not file data and must not become file data when the size goes up; those
+ * past @to stay past the end of file.  The caller holds the
+ * invalidate lock exclusively until the new size is set, and for a write
+ * the initialized size too, so a store after this call goes through
+ * ->page_mkwrite() and waits.
+ */
+static void ntfs_pagecache_zero_eof(struct inode *vi, loff_t to)
+{
+	loff_t size = i_size_read(vi);
+	struct folio *folio;
+	size_t offset, end;
+
+	lockdep_assert_held_write(&vi->i_mapping->invalidate_lock);
+
+	folio = filemap_lock_folio(vi->i_mapping, size >> PAGE_SHIFT);
+	if (IS_ERR(folio))
+		return;
+
+	offset = offset_in_folio(folio, size);
+	if (offset) {
+		/* See folio_clear_dirty_for_io() for the folio_mark_dirty(). */
+		if (folio_mkclean(folio))
+			folio_mark_dirty(folio);
+		folio_wait_stable(folio);
+		end = min_t(loff_t, to - folio_pos(folio), folio_size(folio));
+		if (end > offset)
+			folio_zero_segment(folio, offset, end);
+	}
+	folio_unlock(folio);
+	folio_put(folio);
 }
 
 static void ntfs_pagecache_extend(struct inode *vi, loff_t from, loff_t to)
@@ -1130,14 +1167,25 @@ ssize_t ntfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	    old_alloc_size > round_up(old_data_size, vol->cluster_size))
 		old_alloc_size = ntfs_allocated_end_on_disk(ni);
 
+	/*
+	 * Zero what lies past the old end of file and set both sizes under
+	 * the invalidate lock, which ->page_mkwrite() also takes, so that a
+	 * store through a shared mapping sees either the old sizes or the new
+	 * ones with the gap already zeroed.  Drop the lock before the copy,
+	 * whose source may be a mapping of this file.
+	 */
 	if (end > old_data_size) {
+		filemap_invalidate_lock(vi->i_mapping);
+		ntfs_pagecache_zero_eof(vi, end);
 		ret = ntfs_expand_for_write(ni, end);
+		if (!ret && NInoNonResident(ni) && !NInoCompressed(ni) &&
+		    end > old_init_size)
+			ret = __ntfs_extend_initialized_size(vi, pos, end);
+		filemap_invalidate_unlock(vi->i_mapping);
 		if (ret < 0)
 			goto out;
-	}
-
-	if (NInoNonResident(ni) && !NInoCompressed(ni) &&
-	    end > old_init_size) {
+	} else if (NInoNonResident(ni) && !NInoCompressed(ni) &&
+		   end > old_init_size) {
 		ret = ntfs_extend_initialized_size(vi, pos, end);
 		if (ret < 0)
 			goto out;
