@@ -1537,6 +1537,9 @@ static long ntfs_ioctl_stream(struct file *filp, unsigned long arg,
 		filemap_invalidate_lock(stream_vi->i_mapping);
 		err = inode_newsize_ok(stream_vi, pos + data_size);
 		if (!err) {
+			if (pos + data_size > i_size_read(stream_vi))
+				ntfs_pagecache_zero_eof(stream_vi,
+							pos + data_size);
 			ret = ntfs_inode_attr_pwrite(stream_vi, pos, data_size,
 					req->buffer + req->name_len, false);
 			if (ret < 0)

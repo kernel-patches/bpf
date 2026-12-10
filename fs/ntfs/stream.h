@@ -67,6 +67,7 @@ int ntfs_file_release(struct inode *inode, struct file *file);
 int ntfs_file_fsync(struct file *file, loff_t start, loff_t end,
 		int datasync);
 int ntfs_setattr_size(struct inode *inode, struct iattr *attr);
+void ntfs_pagecache_zero_eof(struct inode *vi, loff_t to);
 loff_t ntfs_file_llseek(struct file *file, loff_t offset, int whence);
 ssize_t ntfs_file_read_iter(struct kiocb *iocb, struct iov_iter *to);
 ssize_t ntfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from);

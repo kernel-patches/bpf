@@ -446,7 +446,7 @@ int ntfs_file_fsync(struct file *filp, loff_t start, loff_t end,
  * the initialized size too, so a store after this call goes through
  * ->page_mkwrite() and waits.
  */
-static void ntfs_pagecache_zero_eof(struct inode *vi, loff_t to)
+void ntfs_pagecache_zero_eof(struct inode *vi, loff_t to)
 {
 	loff_t size = i_size_read(vi);
 	struct folio *folio;
@@ -470,22 +470,6 @@ static void ntfs_pagecache_zero_eof(struct inode *vi, loff_t to)
 	}
 	folio_unlock(folio);
 	folio_put(folio);
-}
-
-static void ntfs_pagecache_extend(struct inode *vi, loff_t from, loff_t to)
-{
-	pagecache_isize_extended(vi, from, to);
-
-	/*
-	 * NTFS initialized_size is byte-granular, so a partial old-EOF page
-	 * must stay write-protected until page_mkwrite() updates it. The
-	 * generic helper skips this when the block size is at least a page,
-	 * the extension ends before the rounded block boundary, or that
-	 * boundary is page-aligned.
-	 */
-	if (from < to && from & (PAGE_SIZE - 1))
-		unmap_mapping_range(vi->i_mapping, round_down(from, PAGE_SIZE),
-				    PAGE_SIZE, 0);
 }
 
 int ntfs_setattr_size(struct inode *vi, struct iattr *attr)
@@ -535,8 +519,8 @@ int ntfs_setattr_size(struct inode *vi, struct iattr *attr)
 
 	if (attr->ia_size > old_size) {
 		truncate_pagecache(vi, old_size);
+		ntfs_pagecache_zero_eof(vi, attr->ia_size);
 		i_size_write(vi, attr->ia_size);
-		ntfs_pagecache_extend(vi, old_size, attr->ia_size);
 	} else {
 		truncate_setsize(vi, attr->ia_size);
 	}
@@ -1504,6 +1488,8 @@ static int ntfs_allocate_range(struct ntfs_inode *ni, int mode, loff_t offset,
 		goto out;
 	}
 
+	if (!(mode & FALLOC_FL_KEEP_SIZE) && new_size > old_size)
+		ntfs_pagecache_zero_eof(vi, new_size);
 	err = ntfs_attr_fallocate(ni, offset, len,
 			mode & FALLOC_FL_KEEP_SIZE ? true : false);
 
@@ -1772,10 +1758,8 @@ long ntfs_fallocate(struct file *file, int mode, loff_t offset, loff_t len)
 out:
 	if (!err && mode == 0 && NInoNonResident(ni)) {
 		new_size = i_size_read(vi);
-		if (new_size > old_size) {
+		if (new_size > old_size)
 			truncate_pagecache(vi, old_size);
-			ntfs_pagecache_extend(vi, old_size, new_size);
-		}
 	}
 
 	filemap_invalidate_unlock(vi->i_mapping);
