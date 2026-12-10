@@ -931,6 +931,10 @@ static void btf_dump_emit_bit_padding(const struct btf_dump *d,
 	if (cur_off >= next_off)
 		return; /* no gap */
 
+	/* invalid BTF, e.g. an INT of size 0, gives no usable alignment */
+	if (next_align <= 0)
+		next_align = 1;
+
 	/* For filling out padding we want to take advantage of
 	 * natural alignment rules to minimize unnecessary explicit
 	 * padding. First, we find the largest type (among long, int,
