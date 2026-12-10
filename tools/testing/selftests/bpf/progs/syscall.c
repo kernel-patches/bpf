@@ -206,3 +206,19 @@ out:
 		bpf_sys_close(outer_fd);
 	return ret;
 }
+
+struct prog_fd_args {
+	__u32 prog_id;
+	int prog_fd;
+};
+
+SEC("syscall")
+int prog_get_fd_by_id(struct prog_fd_args *ctx)
+{
+	union bpf_attr attr = {};
+
+	attr.prog_id = ctx->prog_id;
+	ctx->prog_fd = bpf_sys_bpf(BPF_PROG_GET_FD_BY_ID, &attr,
+				   offsetofend(union bpf_attr, open_flags));
+	return 0;
+}
