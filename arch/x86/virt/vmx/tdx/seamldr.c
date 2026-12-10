@@ -54,6 +54,15 @@ struct seamldr_params {
 static_assert(sizeof(struct seamldr_params) == 4096);
 
 /*
+ * Linux-defined container for SEAMLDR ABI structures. One of these
+ * structures holds all of the metadata for the P-SEAMLDR to load a
+ * TDX Module. Simplifies allocation during module loading.
+ */
+struct seamldr_alloc {
+	struct seamldr_params	root;
+} __packed;
+
+/*
  * Serialize P-SEAMLDR calls since the hardware only allows a single CPU to
  * interact with P-SEAMLDR simultaneously. Use raw version as the calls can
  * be made with interrupts disabled, where plain spinlocks are prohibited in
@@ -143,23 +152,26 @@ static void populate_pa_list(u64 *pa_list, const u8 *vmalloc_addr, u32 vmalloc_l
 	}
 }
 
-static void populate_seamldr_params(struct seamldr_params *params,
+static void populate_seamldr_params(struct seamldr_alloc *sl_alloc,
 				    const u8 *sig, u32 sig_nr_pages,
 				    const u8 *mod, u32 mod_nr_pages)
 {
-	params->version		= 0;
-	params->scenario	= SEAMLDR_SCENARIO_UPDATE;
-	params->module_nr_pages	= mod_nr_pages;
+	struct seamldr_params *head = &sl_alloc->root;
 
-	populate_pa_list(params->sigstruct_pages_pa_list, sig, sig_nr_pages);
-	populate_pa_list(params->module_pages_pa_list,	  mod, mod_nr_pages);
+	head->version		= 0;
+	head->scenario		= SEAMLDR_SCENARIO_UPDATE;
+	head->module_nr_pages	= mod_nr_pages;
+
+	populate_pa_list(head->sigstruct_pages_pa_list, sig, sig_nr_pages);
+	populate_pa_list(head->module_pages_pa_list,	mod, mod_nr_pages);
 }
 
 /*
  * @image points to a vmalloc()'d 'struct tdx_image'. Transform
- * it into @params which is the P-SEAMLDR ABI format.
+ * it into @sl_alloc which contains the ->root of the P-SEAMLDR ABI
+ * format.
  */
-static int init_seamldr_params(struct seamldr_params *params,
+static int init_seamldr_params(struct seamldr_alloc *sl_alloc,
 			       const struct tdx_image *image,
 			       u32 image_len)
 {
@@ -194,8 +206,9 @@ static int init_seamldr_params(struct seamldr_params *params,
 	if (memchr_inv(header->reserved, 0, sizeof(header->reserved)))
 		return -EINVAL;
 
-	populate_seamldr_params(params, sigstruct_start, header->sigstruct_nr_pages,
-					module_start,    header->module_nr_pages);
+	populate_seamldr_params(sl_alloc,
+				sigstruct_start, header->sigstruct_nr_pages,
+				module_start,    header->module_nr_pages);
 	return 0;
 }
 
@@ -316,7 +329,7 @@ static int do_seamldr_install_module(void *seamldr_params)
  */
 int seamldr_install_module(const u8 *data, u32 data_len)
 {
-	struct seamldr_params *params;
+	struct seamldr_alloc *sl_alloc;
 	const struct tdx_image *image;
 	int ret;
 
@@ -329,24 +342,25 @@ int seamldr_install_module(const u8 *data, u32 data_len)
 
 	image = (const struct tdx_image *)data;
 
-	params = kzalloc_obj(*params);
-	if (!params)
+	sl_alloc = kzalloc_obj(*sl_alloc);
+	if (!sl_alloc)
 		return -ENOMEM;
 
-	/* Populate 'params' from 'image'. */
-	ret = init_seamldr_params(params, image, data_len);
+	/* Populate the fresh allocation from 'image': */
+	ret = init_seamldr_params(sl_alloc, image, data_len);
 	if (ret)
 		goto out;
 
 	/* Ensure a stable set of online CPUs for the update process. */
 	cpus_read_lock();
 	init_state(&update_ctrl);
-	ret = stop_machine_cpuslocked(do_seamldr_install_module, params,
+	ret = stop_machine_cpuslocked(do_seamldr_install_module,
+				      &sl_alloc->root,
 				      cpu_online_mask);
 	cpus_read_unlock();
 
 out:
-	kfree(params);
+	kfree(sl_alloc);
 	return ret;
 }
 EXPORT_SYMBOL_FOR_MODULES(seamldr_install_module, "tdx-host");
