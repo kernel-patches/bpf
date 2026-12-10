@@ -651,6 +651,8 @@ static int sk_psock_handle_skb(struct sk_psock *psock, struct sk_buff *skb,
 			       u32 off, u32 len, bool ingress)
 {
 	if (!ingress) {
+		if (!len)
+			return 0;
 		if (!sock_writeable(psock->sk))
 			return -EAGAIN;
 		return skb_send_sock(psock->sk, skb, off, len);
@@ -732,6 +734,8 @@ static void sk_psock_backlog(struct work_struct *work)
 						schedule_delayed_work(&psock->work, 1);
 					goto end;
 				}
+				if (!ret && !len)
+					break;
 				/* Hard errors break pipe and stop xmit. */
 				sk_psock_report_error(psock, ret ? -ret : EPIPE);
 				sk_psock_clear_state(psock, SK_PSOCK_TX_ENABLED);
