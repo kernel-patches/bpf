@@ -190,12 +190,12 @@ noinstr void *aarch64_insn_copy_nosync(void *dst, void *src, size_t len)
  *
  * Useful for JITs to fill regions of RX memory with illegal instructions.
  */
-noinstr void *aarch64_insn_set(void *dst, u32 insn, size_t len)
+noinstr void *aarch64_insn_set_nosync(void *dst, u32 insn, size_t len)
 {
 	if ((uintptr_t)dst & 0x3)
 		return NULL;
 
-	return __text_poke(text_poke_memset, dst, &insn, len, true);
+	return __text_poke(text_poke_memset, dst, &insn, len, false);
 }
 
 int __kprobes aarch64_insn_patch_text_nosync(void *addr, u32 insn)
