@@ -200,7 +200,8 @@ BPF_CALL_3(bpf_ima_inode_hash, struct inode *, inode, void *, dst, u32, size)
 
 static bool bpf_ima_inode_hash_allowed(const struct bpf_prog *prog)
 {
-	return bpf_lsm_is_sleepable_hook(prog->aux->attach_btf_id);
+	return bpf_lsm_is_sleepable_hook(prog->aux->attach_btf_id) &&
+	       !bpf_lsm_is_read_only_hook(prog);
 }
 
 BTF_ID_LIST_SINGLE(bpf_ima_inode_hash_btf_ids, struct, inode)
@@ -307,6 +308,11 @@ bpf_lsm_func_proto(enum bpf_func_id func_id, const struct bpf_prog *prog)
 			return &bpf_unlocked_sk_getsockopt_proto;
 		return NULL;
 #endif
+	case BPF_FUNC_get_stack:
+	case BPF_FUNC_get_task_stack:
+		if (prog->sleepable && bpf_lsm_is_read_only_hook(prog))
+			return NULL;
+		fallthrough;
 	default:
 		return tracing_prog_func_proto(func_id, prog);
 	}
@@ -340,18 +346,24 @@ BTF_ID(func, bpf_lsm_file_open)
 BTF_ID(func, bpf_lsm_file_post_open)
 BTF_ID(func, bpf_lsm_file_receive)
 
+BTF_ID(func, bpf_lsm_inode_copy_up)
 BTF_ID(func, bpf_lsm_inode_create)
+BTF_ID(func, bpf_lsm_inode_file_setattr)
 BTF_ID(func, bpf_lsm_inode_free_security)
 BTF_ID(func, bpf_lsm_inode_getattr)
 BTF_ID(func, bpf_lsm_inode_getxattr)
+BTF_ID(func, bpf_lsm_inode_link)
+BTF_ID(func, bpf_lsm_inode_mkdir)
 BTF_ID(func, bpf_lsm_inode_mknod)
 BTF_ID(func, bpf_lsm_inode_need_killpriv)
 BTF_ID(func, bpf_lsm_inode_post_setxattr)
 BTF_ID(func, bpf_lsm_inode_post_removexattr)
 BTF_ID(func, bpf_lsm_inode_readlink)
+BTF_ID(func, bpf_lsm_inode_remove_acl)
 BTF_ID(func, bpf_lsm_inode_removexattr)
 BTF_ID(func, bpf_lsm_inode_rename)
 BTF_ID(func, bpf_lsm_inode_rmdir)
+BTF_ID(func, bpf_lsm_inode_set_acl)
 BTF_ID(func, bpf_lsm_inode_setattr)
 BTF_ID(func, bpf_lsm_inode_setxattr)
 BTF_ID(func, bpf_lsm_inode_symlink)
@@ -434,6 +446,28 @@ BTF_SET_END(untrusted_lsm_hooks)
 bool bpf_lsm_is_sleepable_hook(u32 btf_id)
 {
 	return btf_id_set_contains(&sleepable_lsm_hooks, btf_id);
+}
+
+/*
+ * Sleepable hooks on which programs may only read filesystem metadata.
+ * Their callers hold locks which the xattr setters, the IMA hash
+ * helpers and bpf_real_data_inode() may take. Some filesystems take the
+ * inode lock to read a file, so sleepable programs can't use file
+ * dynptrs and the stack helpers there either.
+ */
+BTF_SET_START(read_only_lsm_hooks)
+BTF_ID(func, bpf_lsm_inode_copy_up)
+BTF_ID(func, bpf_lsm_inode_file_setattr)
+BTF_ID(func, bpf_lsm_inode_link)
+BTF_ID(func, bpf_lsm_inode_mkdir)
+BTF_ID(func, bpf_lsm_inode_remove_acl)
+BTF_ID(func, bpf_lsm_inode_set_acl)
+BTF_SET_END(read_only_lsm_hooks)
+
+bool bpf_lsm_is_read_only_hook(const struct bpf_prog *prog)
+{
+	return prog->type == BPF_PROG_TYPE_LSM &&
+	       btf_id_set_contains(&read_only_lsm_hooks, prog->aux->attach_btf_id);
 }
 
 bool bpf_lsm_is_trusted(const struct bpf_prog *prog)
