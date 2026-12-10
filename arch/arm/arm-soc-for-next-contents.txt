@@ -71,6 +71,10 @@ arm/fixes
 		git://git.kernel.org/pub/scm/linux/kernel/git/tegra/linux tags/tegra-for-7.4-soc-fixes
 	<no branch> (8ba5d858f3477d70ac5da09b7b887e79f5fa6cea)
 		git://git.kernel.org/pub/scm/linux/kernel/git/tegra/linux tags/tegra-for-7.4-arm64-dt-fixes
+	<no branch> (566085204d669ed4bd0d8d230b10f94f963e2481)
+		https://git.kernel.org/pub/scm/linux/kernel/git/ti/linux tags/ti-k3-dt-fixes-for-v7.4
+	patch
+		Revert "arm64: enable HAVE_SHARED_GPIOS for all ARM64 platforms"
 
 soc/newsoc
 	newsoc/ambarella
