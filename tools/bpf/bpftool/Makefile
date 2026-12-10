@@ -69,7 +69,10 @@ CFLAGS += -O2
 CFLAGS += -W
 CFLAGS += -Wall
 CFLAGS += -Wextra
+# clang < 19 does not know -Wformat-signedness and warns on every file
+ifeq ($(shell $(CC) -Werror -Wformat-signedness -x c -c /dev/null -o /dev/null 2>/dev/null && echo y),y)
 CFLAGS += -Wformat-signedness
+endif
 CFLAGS += -Wno-unused-parameter
 CFLAGS += -Wno-missing-field-initializers
 CFLAGS += $(filter-out -Wswitch-enum -Wnested-externs,$(EXTRA_WARNINGS))
