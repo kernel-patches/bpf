@@ -76,13 +76,18 @@ static_assert(sizeof(struct seamldr_tail_page)	== PAGE_SIZE);
 static_assert(PAGE_ALIGNED(sizeof(struct seamldr_alloc)));
 
 /*
- * How many pages can a single 'struct seamldr_alloc' reference?
- * This limits the largest loadable TDX module. It is a hard limit
- * inherent in the P-SEAMLDR ABI.
+ * How many pages can a single 'struct seamldr_alloc' hold? This
+ * software limit constrains the maximum loadable TDX module. It can
+ * be raised by bumping SEAMLDR_ALLOC_TAIL_PAGES.
  */
 static int seamldr_module_pages_limit(void)
 {
-	return SEAMLDR_NR_PA_ENTRIES_HEAD_PAGE;
+	int root_capacity	 = SEAMLDR_NR_PA_ENTRIES_HEAD_PAGE;
+	int single_tail_capacity = SEAMLDR_NR_PA_ENTRIES_TAIL_PAGE;
+	int nr_tails		 = SEAMLDR_ALLOC_TAIL_PAGES;
+	int total_tail_capacity  = single_tail_capacity * nr_tails;
+
+	return root_capacity + total_tail_capacity;
 }
 
 /*
