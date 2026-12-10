@@ -2469,22 +2469,43 @@ static void shmem_replace_folio(struct folio **foliop, struct folio *new)
 	folio_put_refs(old, nr_pages + 1);
 }
 
-static void shmem_set_folio_swapin_error(struct inode *inode, pgoff_t index,
-					 struct folio *folio, swp_entry_t swap)
+static int shmem_set_folio_swapin_error(struct inode *inode, pgoff_t index,
+		struct folio *folio, swp_entry_t swap, gfp_t gfp)
 {
 	struct address_space *mapping = inode->i_mapping;
-	swp_entry_t swapin_error;
-	void *old;
-	int nr_pages;
+	XA_STATE_ORDER(xas, &mapping->i_pages, index, folio_order(folio));
+	swp_entry_t swapin_error = make_poisoned_swp_entry();
+	const unsigned long nr_pages = folio_nr_pages(folio);
+	swp_entry_t iter;
+	void *entry;
 
-	swapin_error = make_poisoned_swp_entry();
-	old = xa_cmpxchg_irq(&mapping->i_pages, index,
-			     swp_to_radix_entry(swap),
-			     swp_to_radix_entry(swapin_error), 0);
-	if (old != swp_to_radix_entry(swap))
-		return;
+	gfp &= GFP_RECLAIM_MASK;
+	do {
+		iter = swap;
+		xas_lock_irq(&xas);
+		xas_for_each_conflict(&xas, entry) {
+			if (entry != swp_to_radix_entry(iter)) {
+				xas_set_err(&xas, -EEXIST);
+				goto unlock;
+			}
 
-	nr_pages = folio_nr_pages(folio);
+			iter.val += 1UL << xas_get_order(&xas);
+		}
+
+		/* Require complete coverage by the expected swap entries. */
+		if (iter.val - nr_pages != swap.val) {
+			xas_set_err(&xas, -EEXIST);
+			goto unlock;
+		}
+
+		xas_store(&xas, swp_to_radix_entry(swapin_error));
+unlock:
+		xas_unlock_irq(&xas);
+	} while (xas_nomem(&xas, gfp));
+
+	if (xas_error(&xas))
+		return xas_error(&xas);
+
 	folio_wait_writeback(folio);
 	folio_put_swap(folio, NULL);
 	swap_cache_del_folio(folio);
@@ -2493,6 +2514,8 @@ static void shmem_set_folio_swapin_error(struct inode *inode, pgoff_t index,
 	 * for the freed swap pages.
 	 */
 	shmem_recalc_inode(inode, 0, -nr_pages);
+
+	return 0;
 }
 
 static int shmem_split_large_entry(struct inode *inode, pgoff_t index,
@@ -2739,8 +2762,19 @@ static int shmem_swapin_folio(struct inode *inode, pgoff_t index,
 failed:
 	if (shmem_confirm_swap(mapping, index, swap) < 0)
 		error = -EEXIST;
-	if (error == -EIO)
-		shmem_set_folio_swapin_error(inode, index, folio, swap);
+	if (error == -EIO) {
+		int ret;
+
+		/*
+		 * Propagate -EEXIST to evict the mismatched folio and retry, in case
+		 * a !uptodate large folio remains stuck in the swap cache, causing
+		 * later accesses to the surviving pages to keep failing with -EIO
+		 * and an endless swapoff retry loop.
+		 */
+		ret = shmem_set_folio_swapin_error(inode, index, folio, swap, gfp);
+		if (ret)
+			error = ret;
+	}
 	/*
 	 * A large folio that does not fit the mapping, e.g. because its swap
 	 * entries were freed and reused, would be found again on every retry.
