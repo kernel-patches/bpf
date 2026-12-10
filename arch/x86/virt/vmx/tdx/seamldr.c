@@ -53,7 +53,7 @@ struct seamldr_params {
 	u8	reserved[104];
 	u64	module_nr_pages;
 	u64	module_pages_pa_list[SEAMLDR_NR_PA_ENTRIES_HEAD_PAGE];
-	u64	unused;
+	u64	next_pa; /* Points to the first tail page. */
 } __packed;
 
 struct seamldr_tail_page {
@@ -180,6 +180,59 @@ static void populate_pa_list(u64 *pa_list, const u8 *vmalloc_addr, u32 vmalloc_l
 	}
 }
 
+/*
+ * Write the physical addresses of all module pages to @head. Use tail
+ * pages if space in @head fills up.
+ * @head: root of P-SEAMLDR ABI, points to all module pages.
+ *	  Links to tail pages if space is required.
+ * @sl_alloc: Used to find the tail page storage.
+ * @mod: Pointer to module image in vmalloc()'d memory.
+ * @mod_nr_pages: Length of the image in pages.
+ *
+ * Caller should guarantee that @sl_alloc has enough space to hold all
+ * module pages. If this runs out of space it will silently truncate
+ * the list rooted in @head.
+ */
+static void populate_module_pa_list(struct seamldr_params *head,
+				    struct seamldr_alloc *sl_alloc,
+				    const u8 *mod, u32 mod_nr_pages)
+{
+	u32 nr_processed, nr;
+	u64 *next_pa;
+	int i;
+
+	/* Fill in the head page list: */
+	nr = min(mod_nr_pages, ARRAY_SIZE(head->module_pages_pa_list));
+	populate_pa_list(head->module_pages_pa_list, mod, nr);
+	nr_processed = nr;
+
+	/*
+	 * Point at the previous page's 'next_pa' field.
+	 * This is filled in later on if a tail page is used.
+	 */
+	next_pa = &head->next_pa;
+
+	/* Fill in tail pages until all module pages are processed: */
+	for (i = 0; i < ARRAY_SIZE(sl_alloc->tail_pages); i++) {
+		struct seamldr_tail_page *cur = &sl_alloc->tail_pages[i];
+		const u8 *pos = mod + nr_processed * PAGE_SIZE;
+
+		nr = min(mod_nr_pages - nr_processed,
+			 ARRAY_SIZE(cur->module_pages_pa_list));
+
+		/* All module pages have been processed. */
+		if (nr == 0)
+			break;
+
+		/* Point the previous page's 'next_pa' to this one. */
+		*next_pa = __pa(cur);
+		next_pa  = &cur->next_pa;
+
+		populate_pa_list(cur->module_pages_pa_list, pos, nr);
+		nr_processed += nr;
+	}
+}
+
 static void populate_seamldr_params(struct seamldr_alloc *sl_alloc,
 				    const u8 *sig, u32 sig_nr_pages,
 				    const u8 *mod, u32 mod_nr_pages)
@@ -191,7 +244,8 @@ static void populate_seamldr_params(struct seamldr_alloc *sl_alloc,
 	head->module_nr_pages	= mod_nr_pages;
 
 	populate_pa_list(head->sigstruct_pages_pa_list, sig, sig_nr_pages);
-	populate_pa_list(head->module_pages_pa_list,	mod, mod_nr_pages);
+	populate_module_pa_list(head, sl_alloc,
+				mod, mod_nr_pages);
 }
 
 /*
