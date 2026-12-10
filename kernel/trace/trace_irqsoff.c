@@ -396,7 +396,7 @@ start_critical_timing(unsigned long ip, unsigned long parent_ip)
 	struct trace_array_cpu *data;
 	long disabled;
 
-	if (!tracer_enabled || !tracing_is_enabled())
+	if (!READ_ONCE(tracer_enabled) || !tracing_is_enabled())
 		return;
 
 	cpu = raw_smp_processor_id();
@@ -440,7 +440,7 @@ stop_critical_timing(unsigned long ip, unsigned long parent_ip)
 	else
 		return;
 
-	if (!tracer_enabled || !tracing_is_enabled())
+	if (!READ_ONCE(tracer_enabled) || !tracing_is_enabled())
 		return;
 
 	data = per_cpu_ptr(tr->array_buffer.data, cpu);
@@ -558,16 +558,16 @@ static int start_irqsoff_tracer(struct trace_array *tr, int graph)
 	ret = register_irqsoff_function(tr, graph, 0);
 
 	if (!ret && tracing_is_enabled())
-		tracer_enabled = 1;
+		WRITE_ONCE(tracer_enabled, trace_type);
 	else
-		tracer_enabled = 0;
+		WRITE_ONCE(tracer_enabled, 0);
 
 	return ret;
 }
 
 static void stop_irqsoff_tracer(struct trace_array *tr, int graph)
 {
-	tracer_enabled = 0;
+	WRITE_ONCE(tracer_enabled, 0);
 
 	unregister_irqsoff_function(tr, graph);
 }
@@ -621,12 +621,12 @@ static void __irqsoff_tracer_reset(struct trace_array *tr)
 
 static void irqsoff_tracer_start(struct trace_array *tr)
 {
-	tracer_enabled = 1;
+	WRITE_ONCE(tracer_enabled, trace_type);
 }
 
 static void irqsoff_tracer_stop(struct trace_array *tr)
 {
-	tracer_enabled = 0;
+	WRITE_ONCE(tracer_enabled, 0);
 }
 
 #ifdef CONFIG_IRQSOFF_TRACER
@@ -646,6 +646,18 @@ void tracer_hardirqs_off(unsigned long a0, unsigned long a1)
 		start_critical_timing(a0, a1);
 }
 NOKPROBE_SYMBOL(tracer_hardirqs_off);
+
+bool tracer_hardirqs_on_active(void)
+{
+	return this_cpu_read(tracing_cpu);
+}
+NOKPROBE_SYMBOL(tracer_hardirqs_on_active);
+
+bool tracer_hardirqs_off_active(void)
+{
+	return READ_ONCE(tracer_enabled) & TRACER_IRQS_OFF;
+}
+NOKPROBE_SYMBOL(tracer_hardirqs_off_active);
 
 static int irqsoff_tracer_init(struct trace_array *tr)
 {
