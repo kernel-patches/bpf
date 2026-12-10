@@ -705,6 +705,16 @@ void tracer_preempt_off(unsigned long a0, unsigned long a1)
 		start_critical_timing(a0, a1);
 }
 
+bool tracer_preempt_on_active(void)
+{
+	return this_cpu_read(tracing_cpu);
+}
+
+bool tracer_preempt_off_active(void)
+{
+	return READ_ONCE(tracer_enabled) & TRACER_PREEMPT_OFF;
+}
+
 static int preemptoff_tracer_init(struct trace_array *tr)
 {
 	trace_type = TRACER_PREEMPT_OFF;

@@ -136,6 +136,21 @@ NOKPROBE_SYMBOL(trace_hardirqs_off);
 
 #ifdef CONFIG_TRACE_PREEMPT_TOGGLE
 
+/*
+ * Whether trace_preempt_on/off() has a consumer, so callers can skip computing
+ * its arguments (get_lock_parent_ip() may walk the stack). The "on" side also
+ * covers a preemptoff section this CPU started, which must still be closed.
+ */
+bool trace_preempt_on_active(void)
+{
+	return tp_enabled(preempt_enable) || tracer_preempt_on_active();
+}
+
+bool trace_preempt_off_active(void)
+{
+	return tp_enabled(preempt_disable) || tracer_preempt_off_active();
+}
+
 void trace_preempt_on(unsigned long a0, unsigned long a1)
 {
 	trace(preempt_enable, TP_ARGS(a0, a1));
