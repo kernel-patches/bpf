@@ -84,6 +84,19 @@ static int udp_bpf_recvmsg(struct sock *sk, struct msghdr *msg, size_t len,
 	lock_sock(sk);
 msg_bytes_ready:
 	copied = sk_msg_recvmsg(sk, psock, msg, len, flags);
+	if (copied == -EFAULT) {
+		struct sk_msg *msg_rx = sk_psock_peek_msg(psock);
+
+		if (msg_rx && !msg_rx->sg.size) {
+			if (!(flags & MSG_PEEK)) {
+				msg_rx = sk_psock_dequeue_msg(psock);
+				kfree_sk_msg(msg_rx);
+			}
+			release_sock(sk);
+			ret = 0;
+			goto out;
+		}
+	}
 	if (!copied) {
 		long timeo;
 		int data;
