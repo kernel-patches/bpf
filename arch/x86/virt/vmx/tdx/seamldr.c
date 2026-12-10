@@ -61,8 +61,6 @@ struct seamldr_tail_page {
 	u64	next_pa; /* Points to the next tail page. */
 } __packed;
 
-static_assert(sizeof(struct seamldr_params) == 4096);
-
 /*
  * Linux-defined container for SEAMLDR ABI structures. One of these
  * structures holds all of the metadata for the P-SEAMLDR to load a
@@ -72,6 +70,10 @@ struct seamldr_alloc {
 	struct seamldr_params	 root;
 	struct seamldr_tail_page tail_pages[SEAMLDR_ALLOC_TAIL_PAGES];
 } __packed;
+
+static_assert(sizeof(struct seamldr_params)	== PAGE_SIZE);
+static_assert(sizeof(struct seamldr_tail_page)	== PAGE_SIZE);
+static_assert(PAGE_ALIGNED(sizeof(struct seamldr_alloc)));
 
 /*
  * How many pages can a single 'struct seamldr_alloc' reference?
