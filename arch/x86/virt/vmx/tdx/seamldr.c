@@ -24,7 +24,7 @@
 #define P_SEAMLDR_INFO			0x8000000000000000
 #define P_SEAMLDR_INSTALL		0x8000000000000001
 
-#define SEAMLDR_MAX_NR_MODULE_PAGES	496
+#define SEAMLDR_MAX_NR_MODULE_PAGES	495
 #define SEAMLDR_MAX_NR_SIG_PAGES	1
 
 /*
@@ -49,6 +49,7 @@ struct seamldr_params {
 	u8	reserved[104];
 	u64	module_nr_pages;
 	u64	module_pages_pa_list[SEAMLDR_MAX_NR_MODULE_PAGES];
+	u64	unused;
 } __packed;
 
 static_assert(sizeof(struct seamldr_params) == 4096);
