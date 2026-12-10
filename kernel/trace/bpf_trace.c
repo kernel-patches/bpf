@@ -24,6 +24,7 @@
 #include <linux/key.h>
 #include <linux/namei.h>
 #include <linux/file.h>
+#include <linux/regset.h>
 
 #include <net/bpf_sk_storage.h>
 
@@ -3459,6 +3460,41 @@ __bpf_kfunc __u64 *bpf_session_cookie(void *ctx)
 	return session_ctx->data;
 }
 
+/**
+ * bpf_get_user_fpregs - Read the current task's user floating-point registers
+ * @dst__uninit: destination buffer; its previous contents are not read
+ * @dst__sz: size of @dst__uninit in bytes
+ *
+ * Copy up to @dst__sz bytes of the current task's floating-point register
+ * set, in the layout PTRACE_GETREGSET returns for NT_PRFPREG. A sleepable
+ * uprobe can use this to read floating-point arguments and return values.
+ * Bytes past the end of the register set, or all of @dst__uninit on error,
+ * are zeroed.
+ *
+ * Return: the number of bytes copied, -EPERM in a bpf_wq or bpf_task_work
+ * callback, -EOPNOTSUPP if the architecture has no FP register set, or
+ * another negative error from the architecture's register set getter.
+ */
+__bpf_kfunc int bpf_get_user_fpregs(void *dst__uninit, u32 dst__sz)
+{
+	const struct user_regset *regset;
+
+	memset(dst__uninit, 0, dst__sz);
+
+	/* bpf_wq and bpf_task_work callbacks don't run in a uprobe */
+	if (bpf_in_async_cb())
+		return -EPERM;
+
+	if (!IS_ENABLED(CONFIG_HAVE_ARCH_TRACEHOOK))
+		return -EOPNOTSUPP;
+
+	regset = find_regset(task_user_regset_view(current), NT_PRFPREG);
+	if (!regset)
+		return -EOPNOTSUPP;
+
+	return regset_get(current, regset, dst__sz, dst__uninit);
+}
+
 __bpf_kfunc_end_defs();
 
 BTF_KFUNCS_START(session_kfunc_set_ids)
@@ -3483,12 +3519,22 @@ static const struct btf_kfunc_id_set bpf_session_kfunc_set = {
 	.filter = bpf_session_filter,
 };
 
+BTF_KFUNCS_START(user_fpregs_kfunc_set_ids)
+BTF_ID_FLAGS(func, bpf_get_user_fpregs, KF_SLEEPABLE | KF_PERFMON)
+BTF_KFUNCS_END(user_fpregs_kfunc_set_ids)
+
+static const struct btf_kfunc_id_set bpf_user_fpregs_kfunc_set = {
+	.owner = THIS_MODULE,
+	.set = &user_fpregs_kfunc_set_ids,
+};
+
 static int __init bpf_trace_kfuncs_init(void)
 {
 	int err = 0;
 
 	err = err ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_KPROBE, &bpf_session_kfunc_set);
 	err = err ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_TRACING, &bpf_session_kfunc_set);
+	err = err ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_KPROBE, &bpf_user_fpregs_kfunc_set);
 
 	return err;
 }

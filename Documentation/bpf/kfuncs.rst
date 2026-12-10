@@ -995,3 +995,14 @@ mapping performed by these kfuncs.
 
 .. kernel-doc:: kernel/bpf/helpers.c
    :identifiers: bpf_copy_to_user bpf_user_anon_mmap bpf_user_munmap
+
+4.5 User floating-point register kfuncs
+---------------------------------------
+
+``bpf_get_user_fpregs()`` lets a sleepable uprobe read floating-point
+arguments and return values held in registers. It copies the current task's
+floating-point registers, laid out as ``PTRACE_GETREGSET`` returns them for
+``NT_PRFPREG``.
+
+.. kernel-doc:: kernel/trace/bpf_trace.c
+   :identifiers: bpf_get_user_fpregs
