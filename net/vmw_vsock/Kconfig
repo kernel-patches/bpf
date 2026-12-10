@@ -26,6 +26,17 @@ config VSOCKETS_DIAG
 
 	  Enable this module so userspace applications can query open sockets.
 
+config VSOCK_BPF_LOADER
+	bool "Let the host load BPF programs over vsock (EXPERIMENTAL)"
+	depends on VSOCKETS=y && BPF_SYSCALL
+	help
+	  At boot, connect to the host on vsock port 191 and run the bpf()
+	  commands it sends, to let the host trace this kernel: it reads
+	  the ring buffers of the programs it loads straight from memory.
+	  It is off unless the kernel command line has bpf_loader.enable=1.
+	  The host runs code in this kernel, so say N unless you trust
+	  it. The protocol is experimental.
+
 config VSOCKETS_LOOPBACK
 	tristate "Virtual Sockets loopback transport"
 	depends on VSOCKETS

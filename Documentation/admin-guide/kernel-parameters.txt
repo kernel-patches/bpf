@@ -676,6 +676,22 @@ Kernel parameters
 
 			See Documentation/bpf/signing.rst
 
+	bpf_loader.enable=
+			[NET] With CONFIG_VSOCK_BPF_LOADER, set to 1 to let
+			the host load BPF programs into this kernel: at boot,
+			a kernel thread connects to the host over vsock and
+			runs the bpf() commands it sends. The host then runs
+			code in this kernel, so enable it only for a host you
+			trust.
+			Default: 0
+			See include/uapi/linux/vsock_bpf.h
+
+	bpf_loader.port=
+			[NET] The host's vsock port bpf_loader.enable=1
+			connects to, from 1 to 1023, a range only a privileged
+			process can bind with vhost-vsock.
+			Default: 191
+
 	bttv.card=	[HW,V4L] bttv (bt848 + bt878 based grabber cards)
 	bttv.radio=	Most important insmod options are available as
 			kernel args too.
