@@ -24,8 +24,12 @@
 #define P_SEAMLDR_INFO			0x8000000000000000
 #define P_SEAMLDR_INSTALL		0x8000000000000001
 
-#define SEAMLDR_MAX_NR_MODULE_PAGES	495
+#define SEAMLDR_NR_PA_ENTRIES_HEAD_PAGE	495
+#define SEAMLDR_NR_PA_ENTRIES_TAIL_PAGE	511
+
 #define SEAMLDR_MAX_NR_SIG_PAGES	1
+
+#define SEAMLDR_ALLOC_TAIL_PAGES	0
 
 /*
  * The seamldr_params "scenario" field specifies the operation mode:
@@ -48,8 +52,13 @@ struct seamldr_params {
 	u64	sigstruct_pages_pa_list[SEAMLDR_MAX_NR_SIG_PAGES];
 	u8	reserved[104];
 	u64	module_nr_pages;
-	u64	module_pages_pa_list[SEAMLDR_MAX_NR_MODULE_PAGES];
+	u64	module_pages_pa_list[SEAMLDR_NR_PA_ENTRIES_HEAD_PAGE];
 	u64	unused;
+} __packed;
+
+struct seamldr_tail_page {
+	u64	module_pages_pa_list[SEAMLDR_NR_PA_ENTRIES_TAIL_PAGE];
+	u64	next_pa; /* Points to the next tail page. */
 } __packed;
 
 static_assert(sizeof(struct seamldr_params) == 4096);
@@ -60,7 +69,8 @@ static_assert(sizeof(struct seamldr_params) == 4096);
  * TDX Module. Simplifies allocation during module loading.
  */
 struct seamldr_alloc {
-	struct seamldr_params	root;
+	struct seamldr_params	 root;
+	struct seamldr_tail_page tail_pages[SEAMLDR_ALLOC_TAIL_PAGES];
 } __packed;
 
 /*
@@ -70,7 +80,7 @@ struct seamldr_alloc {
  */
 static int seamldr_module_pages_limit(void)
 {
-	return SEAMLDR_MAX_NR_MODULE_PAGES;
+	return SEAMLDR_NR_PA_ENTRIES_HEAD_PAGE;
 }
 
 /*
