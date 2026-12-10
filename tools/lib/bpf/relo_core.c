@@ -1588,8 +1588,13 @@ recur:
 	/* While the name check happens after typedefs are skipped, root-level
 	 * typedefs would still be name-matched as that's the contract with
 	 * callers.
+	 *
+	 * Integer names are not compared: compilers spell the same type
+	 * differently (e.g., "unsigned short" vs "short unsigned int"), and
+	 * integers match by size and signedness, as checked below.
 	 */
-	if (!bpf_core_names_match(local_btf, local_t->name_off, targ_btf, targ_t->name_off))
+	if (!btf_is_int(local_t) &&
+	    !bpf_core_names_match(local_btf, local_t->name_off, targ_btf, targ_t->name_off))
 		return 0;
 
 	local_k = btf_kind(local_t);
