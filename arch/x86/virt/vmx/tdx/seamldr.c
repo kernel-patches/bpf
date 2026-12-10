@@ -29,7 +29,7 @@
 
 #define SEAMLDR_MAX_NR_SIG_PAGES	1
 
-#define SEAMLDR_ALLOC_TAIL_PAGES	0
+#define SEAMLDR_ALLOC_TAIL_PAGES	15
 
 /*
  * The seamldr_params "scenario" field specifies the operation mode:
