@@ -395,18 +395,44 @@ out:
 	return ret;
 }
 
-int bpf_mprog_query(const union bpf_attr *attr, union bpf_attr __user *uattr,
-		    struct bpf_mprog_entry *entry)
+int bpf_mprog_query_member(const union bpf_attr *attr, u32 index,
+			   const struct bpf_prog *prog,
+			   const struct bpf_link *link, u32 prog_flags)
 {
 	u32 __user *uprog_flags, *ulink_flags;
 	u32 __user *uprog_id, *ulink_id;
+	u32 id = prog->aux->id;
+	const u32 flags = 0;
+
+	uprog_id = u64_to_user_ptr(attr->query.prog_ids);
+	uprog_flags = u64_to_user_ptr(attr->query.prog_attach_flags);
+	ulink_id = u64_to_user_ptr(attr->query.link_ids);
+	ulink_flags = u64_to_user_ptr(attr->query.link_attach_flags);
+	if (copy_to_user(uprog_id + index, &id, sizeof(id)))
+		return -EFAULT;
+	if (uprog_flags &&
+	    copy_to_user(uprog_flags + index, &prog_flags, sizeof(prog_flags)))
+		return -EFAULT;
+	id = link ? link->id : 0;
+	if (ulink_id && copy_to_user(ulink_id + index, &id, sizeof(id)))
+		return -EFAULT;
+	if (ulink_flags &&
+	    copy_to_user(ulink_flags + index, &flags, sizeof(flags)))
+		return -EFAULT;
+	return 0;
+}
+
+int bpf_mprog_query(const union bpf_attr *attr, union bpf_attr __user *uattr,
+		    struct bpf_mprog_entry *entry)
+{
 	struct bpf_mprog_fp *fp;
 	struct bpf_mprog_cp *cp;
 	struct bpf_prog *prog;
 	const u32 flags = 0;
-	u32 id, count = 0;
 	u64 revision = 1;
 	int i, ret = 0;
+	u32 count = 0;
+	int err;
 
 	if (attr->query.query_flags || attr->query.attach_flags)
 		return -EINVAL;
@@ -420,11 +446,8 @@ int bpf_mprog_query(const union bpf_attr *attr, union bpf_attr __user *uattr,
 		return -EFAULT;
 	if (copy_to_user(&uattr->query.count, &count, sizeof(count)))
 		return -EFAULT;
-	uprog_id = u64_to_user_ptr(attr->query.prog_ids);
-	uprog_flags = u64_to_user_ptr(attr->query.prog_attach_flags);
-	ulink_id = u64_to_user_ptr(attr->query.link_ids);
-	ulink_flags = u64_to_user_ptr(attr->query.link_attach_flags);
-	if (attr->query.count == 0 || !uprog_id || !count)
+	if (!attr->query.count || !count ||
+	    !u64_to_user_ptr(attr->query.prog_ids))
 		return 0;
 	if (attr->query.count < count) {
 		count = attr->query.count;
@@ -435,19 +458,9 @@ int bpf_mprog_query(const union bpf_attr *attr, union bpf_attr __user *uattr,
 		prog = READ_ONCE(fp->prog);
 		if (!prog)
 			break;
-		id = prog->aux->id;
-		if (copy_to_user(uprog_id + i, &id, sizeof(id)))
-			return -EFAULT;
-		if (uprog_flags &&
-		    copy_to_user(uprog_flags + i, &flags, sizeof(flags)))
-			return -EFAULT;
-		id = cp->link ? cp->link->id : 0;
-		if (ulink_id &&
-		    copy_to_user(ulink_id + i, &id, sizeof(id)))
-			return -EFAULT;
-		if (ulink_flags &&
-		    copy_to_user(ulink_flags + i, &flags, sizeof(flags)))
-			return -EFAULT;
+		err = bpf_mprog_query_member(attr, i, prog, cp->link, 0);
+		if (err)
+			return err;
 		if (i + 1 == count)
 			break;
 	}

@@ -351,6 +351,9 @@ int bpf_mprog_detach(struct bpf_mprog_entry *entry,
 		     struct bpf_prog *prog, struct bpf_link *link,
 		     u32 flags, u32 id_or_fd, u64 revision);
 
+int bpf_mprog_query_member(const union bpf_attr *attr, u32 index,
+			   const struct bpf_prog *prog,
+			   const struct bpf_link *link, u32 prog_flags);
 int bpf_mprog_query(const union bpf_attr *attr, union bpf_attr __user *uattr,
 		    struct bpf_mprog_entry *entry);
 
