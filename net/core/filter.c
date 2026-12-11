@@ -4773,6 +4773,18 @@ err:
 	return err;
 }
 
+void xdp_clear_redirect(void)
+{
+	struct bpf_redirect_info *ri = bpf_net_ctx_get_ri();
+
+	WRITE_ONCE(ri->map, NULL);
+	ri->tgt_value = NULL;
+	ri->tgt_index = 0;
+	ri->map_type = BPF_MAP_TYPE_UNSPEC;
+	ri->map_id = 0;
+	ri->flags = 0;
+}
+
 int xdp_do_redirect(struct net_device *dev, struct xdp_buff *xdp,
 		    const struct bpf_prog *xdp_prog)
 {

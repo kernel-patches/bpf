@@ -1661,6 +1661,7 @@ int xdp_do_redirect_frame(struct net_device *dev,
 			  struct xdp_frame *xdpf,
 			  const struct bpf_prog *prog);
 void xdp_do_flush(void);
+void xdp_clear_redirect(void);
 
 void bpf_warn_invalid_xdp_action(const struct net_device *dev,
 				 const struct bpf_prog *prog, u32 act);
