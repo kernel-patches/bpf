@@ -25063,7 +25063,8 @@ static int settle_late_unwinds(struct bpf_verifier_env *env, const struct bpf_sn
 		/* The walk did not finish: keep what the states of the pass found. */
 		if (err || !env->calls.marks[s])
 			continue;
-		late |= bpf_subprog_is_global(env, s) &&
+		/* A main program is marked as well, and has no caller that expects anything. */
+		late |= !sub->main && bpf_subprog_is_global(env, s) &&
 			((unwinds && !initial->subprogs[s].did_unwind) ||
 			 (cancels && !initial->subprogs[s].did_cancel));
 		sub->did_unwind = unwinds;
