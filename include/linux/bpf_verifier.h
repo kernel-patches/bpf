@@ -532,13 +532,14 @@ enum bpf_stuck_by {
 };
 
 /*
- * The limits of a landing pad. BPF_PAD_MAX_INSNS: a release is two insns per argument, a test and
- * the call. The 8 are two insns that save the value, three that tell the struct_ops, two that
+ * The limits of a landing pad. BPF_PAD_MAX_ENTS: a release has one bit for each other release, see
+ * 'before' of struct bpf_pad_ent. BPF_PAD_MAX_INSNS: a release is two insns per argument, a test
+ * and the call. The 8 are two insns that save the value, three that tell the struct_ops, two that
  * load the value, and 'r2 = 0'. emit_pad() adds the insn that leaves the frame, or the call of
  * the exception callback.
  */
 #define BPF_PAD_MAX_SECTIONS	8
-#define BPF_PAD_MAX_ENTS	8
+#define BPF_PAD_MAX_ENTS	64
 #define BPF_PAD_MAX_ARGS	2
 #define BPF_PAD_MAX_INSNS	(BPF_PAD_MAX_ENTS * (2 * BPF_PAD_MAX_ARGS + 2) + \
 				 BPF_PAD_NR_SECTIONS * BPF_PAD_MAX_SECTIONS + 8)
@@ -578,10 +579,11 @@ struct bpf_pad_ent {
 	u32 origin;		/* the lowest 'origin' of the references that it stands for */
 	int ref;		/* its index in refs[] of the state that is being recorded, or -1 */
 	struct bpf_insn release; /* the call that releases it */
+	u64 before;		/* bits of the releases that it stands before, see put_before() */
 	u32 obj_type;		/* the BTF id of the type, if it is an object of the program */
 	u8 class;		/* enum bpf_pad_class */
-	bool rcu;		/* an iterator that RCU protects: it is destroyed first */
-	bool always;		/* all states hold it */
+	bool rcu:1;		/* an iterator that RCU protects: it is destroyed first */
+	bool always:1;		/* all states hold it */
 	/* per argument of the call: the locations that all states share. The pad uses the first. */
 	u8 nr_cands[BPF_PAD_MAX_ARGS];
 	struct bpf_pad_place cand[BPF_PAD_MAX_ARGS][BPF_PAD_MAX_CANDS];
@@ -619,10 +621,9 @@ struct bpf_pad_plan {
 	u8 no_place;
 	u8 no_irq_place;		/* the same for irq flags in the stack of a caller */
 	u8 nr_ents;
+	u8 max_ents;			/* the room in 'ents', see add_ent() */
 	bool ordered;			/* see order_ents() */
 	struct bpf_pad_ent *ents;	/* oldest first. The pad releases the last one first. */
-	/* before[i]: bits of the entries that entry i must stand before, see put_before() */
-	u8 before[BPF_PAD_MAX_ENTS];
 	struct bpf_pad_nulls nulls;	/* in all states so far */
 	/* the subprogs that came back to the call in the way of 'kind', in ascending order */
 	u32 *callee;
