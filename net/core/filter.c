@@ -1370,6 +1370,9 @@ static struct bpf_prog *bpf_prepare_filter(struct bpf_prog *fp,
 	if (!fp->jited)
 		fp = bpf_migrate_filter(fp);
 
+	if (!IS_ERR(fp))
+		fp->unpriv_cbpf = !ns_capable_noaudit(&init_user_ns, CAP_SYS_ADMIN);
+
 	return fp;
 }
 

@@ -2108,7 +2108,8 @@ struct bpf_prog {
 				call_session_cookie:1, /* Do we call bpf_session_cookie() */
 				tstamp_type_access:1, /* Accessed __sk_buff->tstamp_type */
 				sleepable:1,	/* BPF program is sleepable */
-				percpu_state:1; /* Runs must not overlap on a CPU */
+				percpu_state:1,	/* Runs must not overlap on a CPU */
+				unpriv_cbpf:1;	/* Classic BPF loaded by an unprivileged user */
 	enum bpf_prog_type	type;		/* Type of BPF program */
 	enum bpf_attach_type	expected_attach_type; /* For some prog types */
 	u32			len;		/* Number of filter blocks */
