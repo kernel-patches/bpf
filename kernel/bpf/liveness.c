@@ -3007,11 +3007,19 @@ int bpf_compute_live_registers(struct bpf_verifier_env *env)
 		 */
 		insn_aux[i].zext_dst = def32 >= 0 && (mask_hi(out) & BIT(def32));
 	}
-	/* unwind_frame() compares states at this exit of the subprog, which may be dead code */
-	for (i = 0; i < env->subprog_cnt; i++)
-		if (env->subprog_info[i].exit_idx != U32_MAX)
-			insn_aux[env->subprog_info[i].exit_idx].live_regs_before |=
-				BIT(BPF_REG_0) | (bpf_ret_reg_pair(env, i) ? BIT(BPF_REG_2) : 0);
+	/*
+	 * unwind_frame() compares states at this exit of the subprog, which may be dead code. At a
+	 * call of bpf_throw() that stands for the exit R2 stays dead, see compute_insn_live_regs().
+	 */
+	for (i = 0; i < env->subprog_cnt; i++) {
+		u32 exit_idx = env->subprog_info[i].exit_idx;
+
+		if (exit_idx == U32_MAX)
+			continue;
+		insn_aux[exit_idx].live_regs_before |= BIT(BPF_REG_0);
+		if (bpf_ret_reg_pair(env, i) && insns[exit_idx].code == (BPF_JMP | BPF_EXIT))
+			insn_aux[exit_idx].live_regs_before |= BIT(BPF_REG_2);
+	}
 
 	/*
 	 * Forward pass: resolve stack access through FP-derived pointers.
