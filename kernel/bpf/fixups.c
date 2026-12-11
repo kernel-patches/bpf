@@ -292,6 +292,8 @@ static void patch_list_adj_aux(struct bpf_prog *prog, struct bpf_insn_patch *p,
 			last->non_stack_access = false;
 			slot[i].fault_unwinds = last->fault_unwinds;
 			last->fault_unwinds = false;
+			slot[i].maybe_misaligned = last->maybe_misaligned;
+			last->maybe_misaligned = false;
 		} else if (bpf_is_mem_insn(&patch[i])) {
 			slot[i].non_stack_access = true;
 		}

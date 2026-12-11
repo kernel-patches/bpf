@@ -87,6 +87,7 @@ struct jit_ctx {
 	int epilogue_offset;
 	int *offset;
 	int exentry_idx;
+	int ldxr_idx;		/* of the last LL/SC loop */
 	int *landing_ex;	/* the extable entry of each landing, see build_landings() */
 	int landing_idx;
 	int nr_used_callee_reg;
@@ -1461,6 +1462,7 @@ static int emit_ll_sc_atomic(const struct bpf_insn *insn, struct jit_ctx *ctx)
 	if (imm == BPF_ADD || imm == BPF_AND ||
 	    imm == BPF_OR || imm == BPF_XOR) {
 		/* lock *(u32/u64 *)(dst_reg + off) <op>= src_reg */
+		ctx->ldxr_idx = ctx->idx;
 		emit(A64_LDXR(isdw, tmp2, reg), ctx);
 		if (imm == BPF_ADD)
 			emit(A64_ADD(isdw, tmp2, tmp2, src), ctx);
@@ -1482,6 +1484,7 @@ static int emit_ll_sc_atomic(const struct bpf_insn *insn, struct jit_ctx *ctx)
 		const u8 ax = bpf2a64[BPF_REG_AX];
 
 		emit(A64_MOV(isdw, ax, src), ctx);
+		ctx->ldxr_idx = ctx->idx;
 		emit(A64_LDXR(isdw, src, reg), ctx);
 		if (imm == (BPF_ADD | BPF_FETCH))
 			emit(A64_ADD(isdw, tmp2, src, ax), ctx);
@@ -1499,6 +1502,7 @@ static int emit_ll_sc_atomic(const struct bpf_insn *insn, struct jit_ctx *ctx)
 	} else if (imm == BPF_XCHG) {
 		/* src_reg = atomic_xchg(dst_reg + off, src_reg); */
 		emit(A64_MOV(isdw, tmp2, src), ctx);
+		ctx->ldxr_idx = ctx->idx;
 		emit(A64_LDXR(isdw, src, reg), ctx);
 		emit(A64_STLXR(isdw, tmp2, reg, tmp3), ctx);
 		jmp_offset = -2;
@@ -1510,6 +1514,7 @@ static int emit_ll_sc_atomic(const struct bpf_insn *insn, struct jit_ctx *ctx)
 		const u8 r0 = bpf2a64[BPF_REG_0];
 
 		emit(A64_MOV(isdw, tmp2, r0), ctx);
+		ctx->ldxr_idx = ctx->idx;
 		emit(A64_LDXR(isdw, r0, reg), ctx);
 		emit(A64_EOR(isdw, tmp3, r0, tmp2), ctx);
 		jmp_offset = 4;
@@ -1670,9 +1675,9 @@ ret:
  * Bit layout of `fixup` (32-bit):
  *
  * +-----------+--------+----------+---------+-------------+-----------+-----------+----------+
- * |   31-27   | 26-25  |    24    |    23   |      22     |     21    |   20-16   |   15-0   |
+ * |   31-27   |   25   |    24    |    23   |      22     |     21    |   20-16   |   15-0   |
  * |           |        |          |         |             |           |           |          |
- * | FIXUP_REG | Unused | MAY_GOTO | UNWINDS | ARENA_WRITE | ARENA_ACC | ARENA_REG |  OFFSET  |
+ * | FIXUP_REG | ATOMIC | MAY_GOTO | UNWINDS | ARENA_WRITE | ARENA_ACC | ARENA_REG |  OFFSET  |
  * +-----------+--------+----------+---------+-------------+-----------+-----------+----------+
  *
  * - OFFSET (16 bits): Offset used to compute address for Load/Store instruction.
@@ -1686,6 +1691,8 @@ ret:
  *                    handler goes to prog->aux->fault_pad, the landing pad that all such
  *                    accesses of the function share.
  * - MAY_GOTO (1 bit): The state of may_goto is in its register.
+ * - ATOMIC (1 bit): An atomic outside of arena that can be misaligned. `data` is the number of
+ *                   insns to skip. Bit 26 is unused.
  * - FIXUP_REG (5 bits): Destination register for the load instruction (cleared on fault) or set to
  *                       DONT_CLEAR if the instruction does not read into a register.
  */
@@ -1696,6 +1703,7 @@ ret:
 #define BPF_ARENA_WRITE            BIT(22)
 #define BPF_ARENA_UNWINDS          BIT(23)
 #define BPF_ARENA_MAY_GOTO         BIT(24)
+#define BPF_FIXUP_ATOMIC           BIT(25)
 #define BPF_FIXUP_REG_MASK	GENMASK(31, 27)
 #define DONT_CLEAR 5 /* Unused ARM64 register from BPF's POV */
 
@@ -1714,10 +1722,15 @@ bool ex_handler_bpf(const struct exception_table_entry *ex,
 		addr = regs->regs[arena_reg] + off;
 		pad = bpf_arena_fault(is_write, addr, regs->pc, end,
 				      ex->fixup & BPF_ARENA_UNWINDS);
-		/* The access is skipped. The next may_goto reads the clock. */
-		if (pad == end && ex->fixup & BPF_ARENA_MAY_GOTO)
-			regs->regs[bpf2a64[MAY_GOTO_STATE]] &= BPF_MAY_GOTO_CNT_ONE - 1;
+	} else if (ex->fixup & BPF_FIXUP_ATOMIC) {
+		bpf_prog_report_misaligned(regs->pc);
+		end = regs->pc + ex->data * AARCH64_INSN_SIZE;
+		pad = end;
 	}
+
+	/* The access is skipped. The next may_goto reads the clock. */
+	if (pad == end && ex->fixup & BPF_ARENA_MAY_GOTO)
+		regs->regs[bpf2a64[MAY_GOTO_STATE]] &= BPF_MAY_GOTO_CNT_ONE - 1;
 
 	/*
 	 * Without a landing pad, skip the faulting instruction. A landing pad
@@ -1736,6 +1749,8 @@ static int add_exception_handler(const struct bpf_verifier_env *env,
 				 struct jit_ctx *ctx,
 				 int dst_reg)
 {
+	bool misaligned = bpf_insn_maybe_misaligned(env, ctx->prog, insn - ctx->prog->insnsi);
+	int idx = ctx->idx - 1;
 	off_t ins_offset;
 	s16 off = insn->off;
 	bool is_arena, is_write;
@@ -1751,11 +1766,16 @@ static int add_exception_handler(const struct bpf_verifier_env *env,
 	    BPF_MODE(insn->code) != BPF_PROBE_MEMSX &&
 	    BPF_MODE(insn->code) != BPF_PROBE_MEM32 &&
 	    BPF_MODE(insn->code) != BPF_PROBE_MEM32SX &&
-	    BPF_MODE(insn->code) != BPF_PROBE_ATOMIC)
+	    BPF_MODE(insn->code) != BPF_PROBE_ATOMIC && !misaligned)
 		return 0;
 
+	if (misaligned && !bpf_atomic_is_load_store(insn) && !cpus_have_cap(ARM64_HAS_LSE_ATOMICS))
+		idx = ctx->ldxr_idx;
+
+	/* BPF_PROBE_MEM32SX has the value of BPF_ATOMIC */
 	is_arena = (BPF_MODE(insn->code) == BPF_PROBE_MEM32) ||
-		   (BPF_MODE(insn->code) == BPF_PROBE_MEM32SX) ||
+		   (BPF_MODE(insn->code) == BPF_PROBE_MEM32SX &&
+		    BPF_CLASS(insn->code) == BPF_LDX) ||
 		   (BPF_MODE(insn->code) == BPF_PROBE_ATOMIC);
 
 	if (!ctx->prog->aux->extable ||
@@ -1763,7 +1783,7 @@ static int add_exception_handler(const struct bpf_verifier_env *env,
 		return -EINVAL;
 
 	ex = &ctx->prog->aux->extable[ctx->exentry_idx];
-	pc = (unsigned long)&ctx->ro_image[ctx->idx - 1];
+	pc = (unsigned long)&ctx->ro_image[idx];
 
 	/*
 	 * This is the relative offset of the instruction that may fault from
@@ -1821,6 +1841,12 @@ static int add_exception_handler(const struct bpf_verifier_env *env,
 	}
 
 	ex->type = EX_TYPE_BPF;
+	if (misaligned) {
+		ex->fixup |= BPF_FIXUP_ATOMIC;
+		ex->data = ctx->idx - idx;
+		if (ctx->prog->aux->may_goto_in_reg)
+			ex->fixup |= BPF_ARENA_MAY_GOTO;
+	}
 
 	ctx->exentry_idx++;
 	return 0;
@@ -3014,7 +3040,8 @@ emit_cond_jmp:
 		if (ret)
 			return ret;
 
-		if (BPF_MODE(insn->code) == BPF_PROBE_ATOMIC) {
+		if (BPF_MODE(insn->code) == BPF_PROBE_ATOMIC ||
+		    bpf_insn_maybe_misaligned(env, ctx->prog, i)) {
 			/*
 			 * A load-acquire reads into dst_reg, and a read-modify-write
 			 * carrying BPF_FETCH reads the old value into src_reg, or into
@@ -3230,6 +3257,9 @@ struct bpf_prog *bpf_int_jit_compile(struct bpf_verifier_env *env, struct bpf_pr
 
 	if (priv_stack_ptr)
 		ctx.priv_sp_used = true;
+
+	for (i = 0; i < prog->len; i++)
+		prog->aux->num_exentries += bpf_insn_maybe_misaligned(env, prog, i);
 
 	plan_short_frame(&ctx);
 

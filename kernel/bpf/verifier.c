@@ -8041,6 +8041,10 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, struct b
 	if (!err && bpf_is_mem_insn(&env->prog->insnsi[insn_idx]) && ptr_type != PTR_TO_STACK)
 		mark_non_stack_access(env, insn_idx);
 
+	/* check_ptr_alignment() has seen the offset. The program chooses the base of mem. */
+	if (!err && strict_alignment_once && size > 1 && base_type(ptr_type) == PTR_TO_MEM)
+		env->insn_aux_data[insn_idx].maybe_misaligned = true;
+
 	return err;
 }
 
