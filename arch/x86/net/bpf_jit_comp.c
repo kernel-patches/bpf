@@ -12,6 +12,7 @@
 #include <linux/bpf.h>
 #include <linux/bpf_unwind.h>
 #include <linux/bpf_verifier.h>
+#include <linux/kdebug.h>
 #include <linux/memory.h>
 #include <linux/sort.h>
 #include <linux/extable.h>
@@ -20,6 +21,7 @@
 #include <asm/set_memory.h>
 #include <asm/nospec-branch.h>
 #include <asm/text-patching.h>
+#include <asm/trapnr.h>
 #include <asm/unwind.h>
 #include <asm/cfi.h>
 
@@ -1842,8 +1844,8 @@ static int emit_atomic_ld_st_index(u8 **pprog, u32 atomic_op, u32 size,
  * in @dst_reg and @src_reg.
  *
  * Both the load and the CMPXCHG can fault when accessing the arena, so their
- * addresses are handed back in @fault[0] and @fault[1]. @fault is NULL for the
- * non-arena case, which needs no fixup. At a fault ex_handler_bpf() skips the
+ * addresses are handed back in @fault[0] and @fault[1]. Elsewhere only the
+ * CMPXCHG can, with a split lock. At a fault ex_handler_bpf() skips the
  * rest of the sequence and restores R0 itself, see FIXUP_ARENA_R0_IN_AX.
  */
 static int emit_atomic_fetch_rmw(u8 **pprog, struct bpf_insn *insn, u32 dst_reg,
@@ -1858,8 +1860,7 @@ static int emit_atomic_fetch_rmw(u8 **pprog, struct bpf_insn *insn, u32 dst_reg,
 	/* Load old value */
 	if (index_reg >= 0)
 		emit_arena_align_check(&prog, insn, dst_reg, aux);
-	if (fault)
-		fault[0] = prog;
+	fault[0] = prog;
 	if (index_reg < 0)
 		emit_ldx(&prog, BPF_SIZE(insn->code), BPF_REG_0, dst_reg, insn->off);
 	else
@@ -1876,8 +1877,7 @@ static int emit_atomic_fetch_rmw(u8 **pprog, struct bpf_insn *insn, u32 dst_reg,
 	      add_2reg(0xC0, aux, src_reg));
 
 	/* Attempt to swap in new value */
-	if (fault)
-		fault[1] = prog;
+	fault[1] = prog;
 	if (index_reg < 0)
 		err = emit_atomic_rmw(&prog, BPF_CMPXCHG, dst_reg, aux,
 				      insn->off, BPF_SIZE(insn->code));
@@ -1912,7 +1912,7 @@ static int emit_atomic_fetch_rmw(u8 **pprog, struct bpf_insn *insn, u32 dst_reg,
  * | ARENA_ACC | ARENA_WRITE | R0_IN_AX | UNWINDS | R11_PUSHED | ARENA_REG | DST_REG | INSN_LEN |
  * +-----------+-------------+----------+---------+------------+-----------+---------+----------+
  *
- * Bits 26-24 are unused.
+ * Bit 26 is ATOMIC. Bits 25-24 are unused.
  *
  * - INSN_LEN (8 bits): How far past the faulting insn the BPF insn ends. That is its own length
  *                      for a single-insn access, but the distance to the end of the whole
@@ -1934,6 +1934,8 @@ static int emit_atomic_fetch_rmw(u8 **pprog, struct bpf_insn *insn, u32 dst_reg,
  * - UNWINDS (1 bit): The frame holds nothing at the insn, and no unwind_goto follows it. The
  *                    handler goes to prog->aux->fault_pad, the landing pad that all such
  *                    accesses of the function share.
+ * - ATOMIC (1 bit): A locked insn outside of arena that can be misaligned. ARENA_OFFSET is the
+ *                   stack slot where the CMPXCHG loop has spilled the state of may_goto, or 0.
  * - R11_PUSHED (1 bit): The CMPXCHG loop pushed R11, the state of may_goto. The handler pops it.
  *
  * Bit layout of `data` (32-bit):
@@ -1952,6 +1954,7 @@ static int emit_atomic_fetch_rmw(u8 **pprog, struct bpf_insn *insn, u32 dst_reg,
 #define FIXUP_INSN_LEN_MASK	GENMASK(7, 0)
 #define FIXUP_REG_MASK		GENMASK(15, 8)
 #define FIXUP_ARENA_REG_MASK	GENMASK(23, 16)
+#define FIXUP_ATOMIC		BIT(26)
 #define FIXUP_ARENA_R11_PUSHED	BIT(27)
 #define FIXUP_ARENA_UNWINDS	BIT(28)
 #define FIXUP_ARENA_R0_IN_AX	BIT(29)
@@ -1993,6 +1996,13 @@ bool ex_handler_bpf(const struct exception_table_entry *x, struct pt_regs *regs)
 		}
 		if (pad == end)
 			may_goto_clear_cnt(regs);
+	} else if (x->fixup & FIXUP_ATOMIC) {
+		bpf_prog_report_misaligned(regs->ip);
+		off = FIELD_GET(DATA_ARENA_OFFSET_MASK, x->data);
+		if (off)
+			*(u64 *)(regs->bp + off) &= BPF_MAY_GOTO_CNT_ONE - 1;
+		else
+			may_goto_clear_cnt(regs);
 	}
 
 	/*
@@ -2008,11 +2018,32 @@ bool ex_handler_bpf(const struct exception_table_entry *x, struct pt_regs *regs)
 	return true;
 }
 
+/* A split lock raises #AC, and exc_alignment_check() does not search the exception tables */
+static int bpf_split_lock_notify(struct notifier_block *nb, unsigned long val, void *data)
+{
+	const struct exception_table_entry *x;
+	struct die_args *args = data;
+
+	if (val != DIE_TRAP || args->trapnr != X86_TRAP_AC || user_mode(args->regs))
+		return NOTIFY_DONE;
+	x = search_bpf_extables(args->regs->ip);
+	return x && ex_handler_bpf(x, args->regs) ? NOTIFY_STOP : NOTIFY_DONE;
+}
+NOKPROBE_SYMBOL(bpf_split_lock_notify);
+
+static int __init bpf_split_lock_init(void)
+{
+	static struct notifier_block nb = { .notifier_call = bpf_split_lock_notify };
+
+	return register_die_notifier(&nb);
+}
+arch_initcall(bpf_split_lock_init);
+
 /*
- * Record an arena access that may fault. @fault_ip is the address of the
+ * Record an arena access or an atomic that may fault. @fault_ip is the address of the
  * faulting insn in the RO image, @resume_off how far past it execution has to
  * resume: for a multi-insn lowering that is the end of the whole sequence, not
- * the end of the one insn. @flags are the FIXUP_ARENA_* bits of the entry.
+ * the end of the one insn. @flags are the FIXUP_* bits of the entry.
  */
 static int emit_arena_exentry(struct bpf_prog *bpf_prog, u8 *image, u8 *rw_image,
 			      int *excnt, u8 *fault_ip, u32 resume_off,
@@ -2039,9 +2070,15 @@ static int emit_arena_exentry(struct bpf_prog *bpf_prog, u8 *image, u8 *rw_image
 	ex->fixup = FIELD_PREP(FIXUP_INSN_LEN_MASK, resume_off) |
 		    FIELD_PREP(FIXUP_ARENA_REG_MASK, arena_reg) |
 		    FIELD_PREP(FIXUP_REG_MASK, fixup_reg) |
-		    FIXUP_ARENA_ACCESS | flags;
+		    (flags & FIXUP_ATOMIC ? 0 : FIXUP_ARENA_ACCESS) | flags;
 
 	return 0;
+}
+
+static bool may_split_lock(const struct bpf_verifier_env *env, const struct bpf_prog *prog, int i)
+{
+	return bpf_insn_maybe_misaligned(env, prog, i) &&
+	       !bpf_atomic_is_load_store(&prog->insnsi[i]);
 }
 
 static void detect_reg_usage(struct bpf_insn *insn, int insn_cnt,
@@ -3785,7 +3822,9 @@ populate_extable:
 			u32 real_src_reg = src_reg;
 			u32 real_dst_reg = dst_reg;
 			bool is_atomic_fetch = is_atomic_fetch_op(insn);
-			u8 *old_prog;
+			int load_reg = bpf_atomic_load_reg(insn);
+			u8 *old_prog, *fault[2];
+			u32 flags = FIXUP_ATOMIC;
 
 			if (is_atomic_fetch) {
 				/* Will need RAX as a CMPXCHG operand so save R0 */
@@ -3807,21 +3846,31 @@ populate_extable:
 						return err;
 				}
 			}
-			if (is_atomic_fetch) {
+			fault[1] = prog;
+			if (is_atomic_fetch)
 				err = emit_atomic_fetch_rmw(&prog, insn, real_dst_reg,
-							    real_src_reg, AUX_REG, -1, NULL);
-				if (err)
-					return err;
-				break;
-			}
-
-			if (bpf_atomic_is_load_store(insn))
+							    real_src_reg, AUX_REG, -1, fault);
+			else if (bpf_atomic_is_load_store(insn))
 				err = emit_atomic_ld_st(env, &prog, insn, ip,
 							dst_reg, src_reg,
 							accesses_stack_only);
 			else
 				err = emit_atomic_rmw(&prog, insn->imm, dst_reg, src_reg,
 						      insn->off, BPF_SIZE(insn->code));
+			if (err)
+				return err;
+			if (!may_split_lock(env, bpf_prog, i - 1))
+				break;
+
+			if (is_atomic_fetch) {
+				load_reg = real_src_reg;
+				flags |= FIXUP_ARENA_R0_IN_AX;
+			}
+			err = emit_arena_exentry(bpf_prog, image, rw_image, &excnt,
+						 image + proglen + (fault[1] - temp),
+						 prog - fault[1],
+						 load_reg < 0 ? DONT_CLEAR : reg2pt_regs[load_reg],
+						 0, flags, spill_off);
 			if (err)
 				return err;
 			break;
@@ -5561,6 +5610,8 @@ struct bpf_prog *bpf_int_jit_compile(struct bpf_verifier_env *env, struct bpf_pr
 		    is_atomic_fetch_op(insn))
 			prog->aux->num_exentries++;
 	}
+	for (i = 0; i < prog->len; i++)
+		prog->aux->num_exentries += may_split_lock(env, prog, i);
 
 	addrs = kvmalloc_objs(*addrs, prog->len + 1);
 	ctx.jmp_target = kvzalloc_objs(*ctx.jmp_target, 2 * BITS_TO_LONGS(prog->len + 1));

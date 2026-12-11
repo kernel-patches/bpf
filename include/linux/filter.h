@@ -1595,6 +1595,7 @@ u64 arch_bpf_timed_may_goto(void);
 u64 bpf_may_goto_slowpath(u64 state);
 void bpf_may_goto_clear_cnt(const struct bpf_prog *prog);
 u64 bpf_prog_report_recursion(void);
+void bpf_prog_report_misaligned(unsigned long ip);
 u64 bpf_prog_report_cancelled(struct bpf_prog_aux *aux);
 void bpf_prog_cancelled_to_kernel(unsigned long ip);
 bool bpf_helper_changes_pkt_data(enum bpf_func_id func_id);
