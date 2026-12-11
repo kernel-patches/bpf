@@ -548,15 +548,19 @@ unsigned int blk_recalc_rq_segments(struct request *rq)
 
 	switch (bio_op(rq->bio)) {
 	case REQ_OP_DISCARD:
-	case REQ_OP_SECURE_ERASE:
-		if (queue_max_discard_segments(rq->q) > 1) {
-			struct bio *bio = rq->bio;
+	case REQ_OP_SECURE_ERASE: {
+		bool multi = queue_max_discard_segments(rq->q) > 1;
+		struct bio *bio = rq->bio;
+		sector_t end = bio_end_sector(bio);
 
-			for_each_bio(bio)
+		nr_phys_segs = 1;
+		for (bio = bio->bi_next; bio; bio = bio->bi_next) {
+			if (multi || bio->bi_iter.bi_sector != end)
 				nr_phys_segs++;
-			return nr_phys_segs;
+			end = bio_end_sector(bio);
 		}
-		return 1;
+		return nr_phys_segs;
+	}
 	case REQ_OP_WRITE_ZEROES:
 		return 0;
 	default:
