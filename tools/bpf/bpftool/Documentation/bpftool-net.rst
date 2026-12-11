@@ -50,13 +50,17 @@ bpftool net { show | list } [ dev *NAME* ]
     tools, e.g., iproute2.
 
     The current output will start with all xdp program attachments, followed by
-    all tcx, netkit, then tc class/qdisc bpf program attachments, then
-    flow_dissector and finally netfilter programs. Both xdp programs and
-    tcx/netkit/tc programs are ordered based on ifindex number. If multiple bpf
-    programs attached to the same networking device through **tc**, the order
-    will be first all bpf programs attached to tcx, netkit, then tc classes,
-    then all bpf programs attached to non clsact qdiscs, and finally all bpf
-    programs attached to root and clsact qdisc.
+    xdp multi attachments, all tcx, netkit, then tc class/qdisc bpf program
+    attachments, then flow_dissector and finally netfilter programs. Both xdp
+    programs and tcx/netkit/tc programs are ordered based on ifindex number. If
+    multiple bpf programs attached to the same networking device through **tc**,
+    the order will be first all bpf programs attached to tcx, netkit, then tc
+    classes, then all bpf programs attached to non clsact qdiscs, and finally
+    all bpf programs attached to root and clsact qdisc.
+
+    XDP multi attachments are listed in execution order. A legacy program that
+    runs after the multi links is included, with **BPF_XDP_LEGACY_PROG** (1) in
+    its **prog_flags**.
 
 bpftool net attach *ATTACH_TYPE* *PROG* dev *NAME* [ overwrite | prepend ]
     Attach bpf program *PROG* to network interface *NAME* with type specified

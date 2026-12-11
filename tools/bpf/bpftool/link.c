@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <linux/err.h>
+#include <linux/if_link.h>
 #include <linux/netfilter.h>
 #include <linux/netfilter_arp.h>
 #include <linux/perf_event.h>
@@ -579,6 +580,20 @@ show_perf_event_event_json(struct bpf_link_info *info, json_writer_t *wtr)
 		free((void *)perf_config);
 }
 
+static const char *xdp_mode_name(__u32 mode)
+{
+	switch (mode) {
+	case XDP_FLAGS_SKB_MODE:
+		return "generic";
+	case XDP_FLAGS_DRV_MODE:
+		return "driver";
+	case XDP_FLAGS_HW_MODE:
+		return "offload";
+	default:
+		return NULL;
+	}
+}
+
 static int show_link_close_json(int fd, struct bpf_link_info *info)
 {
 	struct bpf_prog_info prog_info;
@@ -641,9 +656,17 @@ static int show_link_close_json(int fd, struct bpf_link_info *info)
 		jsonw_uint_field(json_wtr, "map_id", info->sockmap.map_id);
 		show_link_attach_type_json(info->sockmap.attach_type, json_wtr);
 		break;
-	case BPF_LINK_TYPE_XDP:
+	case BPF_LINK_TYPE_XDP: {
+		const char *mode = xdp_mode_name(info->xdp.mode);
+
 		show_link_ifindex_json(info->xdp.ifindex, json_wtr);
+		if (info->xdp.attach_type)
+			show_link_attach_type_json(info->xdp.attach_type,
+						   json_wtr);
+		if (mode)
+			jsonw_string_field(json_wtr, "mode", mode);
 		break;
+	}
 	case BPF_LINK_TYPE_STRUCT_OPS:
 		jsonw_uint_field(json_wtr, "map_id",
 				 info->struct_ops.map_id);
@@ -1087,10 +1110,17 @@ static int show_link_close_plain(int fd, struct bpf_link_info *info)
 		printf("map_id %u  ", info->sockmap.map_id);
 		show_link_attach_type_plain(info->sockmap.attach_type);
 		break;
-	case BPF_LINK_TYPE_XDP:
+	case BPF_LINK_TYPE_XDP: {
+		const char *mode = xdp_mode_name(info->xdp.mode);
+
 		printf("\n\t");
 		show_link_ifindex_plain(info->xdp.ifindex);
+		if (info->xdp.attach_type)
+			show_link_attach_type_plain(info->xdp.attach_type);
+		if (mode)
+			printf("mode %s  ", mode);
 		break;
+	}
 	case BPF_LINK_TYPE_KPROBE_MULTI:
 		show_kprobe_multi_plain(info);
 		break;

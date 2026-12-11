@@ -461,8 +461,9 @@ out:
 	return ret;
 }
 
-static void __show_dev_tc_bpf(const struct ip_devname_ifindex *dev,
-			      const enum bpf_attach_type loc)
+static void __show_dev_mprog(const struct ip_devname_ifindex *dev,
+			     const enum bpf_attach_type loc,
+			     __u32 query_flags, const char *kind)
 {
 	__u32 prog_flags[64] = {}, link_flags[64] = {}, i, j;
 	__u32 prog_ids[64] = {}, link_ids[64] = {};
@@ -475,15 +476,19 @@ static void __show_dev_tc_bpf(const struct ip_devname_ifindex *dev,
 	optq.link_ids = link_ids;
 	optq.link_attach_flags = link_flags;
 	optq.count = ARRAY_SIZE(prog_ids);
+	optq.query_flags = query_flags;
 
 	ret = bpf_prog_query_opts(dev->ifindex, loc, &optq);
 	if (ret)
+		return;
+	if (loc == BPF_XDP_INGRESS && optq.count == 1 &&
+	    (prog_flags[0] & BPF_XDP_LEGACY_PROG))
 		return;
 	for (i = 0; i < optq.count; i++) {
 		NET_START_OBJECT;
 		NET_DUMP_STR("devname", "%s", dev->devname);
 		NET_DUMP_UINT("ifindex", "(%u)", (unsigned int)dev->ifindex);
-		NET_DUMP_STR("kind", " %s", attach_loc_strings[loc]);
+		NET_DUMP_STR("kind", " %s", kind);
 		ret = __show_dev_tc_bpf_name(prog_ids[i], prog_name,
 					     sizeof(prog_name));
 		if (!ret)
@@ -512,6 +517,20 @@ static void __show_dev_tc_bpf(const struct ip_devname_ifindex *dev,
 		}
 		NET_END_OBJECT_FINAL;
 	}
+}
+
+static void __show_dev_tc_bpf(const struct ip_devname_ifindex *dev,
+			      const enum bpf_attach_type loc)
+{
+	__show_dev_mprog(dev, loc, 0, attach_loc_strings[loc]);
+}
+
+static void show_dev_xdp_multi(const struct ip_devname_ifindex *dev)
+{
+	__show_dev_mprog(dev, BPF_XDP_INGRESS, XDP_FLAGS_SKB_MODE,
+			 "xdp_ingress/generic");
+	__show_dev_mprog(dev, BPF_XDP_INGRESS, XDP_FLAGS_DRV_MODE,
+			 "xdp_ingress/driver");
 }
 
 static void show_dev_tc_bpf(struct ip_devname_ifindex *dev)
@@ -967,6 +986,11 @@ static int do_show(int argc, char **argv)
 	NET_END_ARRAY("\n");
 
 	if (!ret) {
+		NET_START_ARRAY("xdp_multi", "%s:\n");
+		for (i = 0; i < dev_array.used_len; i++)
+			show_dev_xdp_multi(&dev_array.devices[i]);
+		NET_END_ARRAY("\n");
+
 		NET_START_ARRAY("tc", "%s:\n");
 		for (i = 0; i < dev_array.used_len; i++) {
 			show_dev_tc_bpf(&dev_array.devices[i]);
