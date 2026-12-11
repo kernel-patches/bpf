@@ -343,6 +343,8 @@ static int rm68200_probe(struct mipi_dsi_device *dsi)
 	if (ret)
 		return ret;
 
+	ctx->panel.prepare_prev_first = true;
+
 	ret = devm_drm_panel_add(dev, &ctx->panel);
 	if (ret)
 		return ret;

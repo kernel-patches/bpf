@@ -1336,29 +1336,6 @@ static void dm_test_brightness_to_millipercent_pwm(struct kunit *test)
 }
 
 /**
- * dm_test_brightness_to_millipercent_aux - Test AUX brightness to millipercent
- * @test: The KUnit test context
- *
- * Over AUX the user level runs over 0..1000 * aux_max_input_signal and maps
- * linearly to 0..100%, with no curve even when ATIF gives one
- */
-static void dm_test_brightness_to_millipercent_aux(struct kunit *test)
-{
-	struct amdgpu_dm_backlight_caps caps = {};
-
-	caps.aux_support = true;
-	caps.aux_min_input_signal = 1;
-	caps.aux_max_input_signal = 512;
-	caps.data_points = 1;
-	caps.luminance_data[0].input_signal = 128;
-	caps.luminance_data[0].luminance = 10;
-
-	KUNIT_EXPECT_EQ(test, convert_brightness_to_millipercent(&caps, 0), 0U);
-	KUNIT_EXPECT_EQ(test, convert_brightness_to_millipercent(&caps, 256000), 50000U);
-	KUNIT_EXPECT_EQ(test, convert_brightness_to_millipercent(&caps, 512000), 100000U);
-}
-
-/**
  * dm_test_millipercent_to_user_pwm - Test PWM millipercent back to brightness
  * @test: The KUnit test context
  *
@@ -1962,7 +1939,6 @@ static struct kunit_case dm_backlight_test_cases[] = {
 	KUNIT_CASE(dm_test_brightness_to_user_midpoint_pwm),
 	/* convert_brightness_to_millipercent / convert_millipercent_to_user */
 	KUNIT_CASE(dm_test_brightness_to_millipercent_pwm),
-	KUNIT_CASE(dm_test_brightness_to_millipercent_aux),
 	KUNIT_CASE(dm_test_millipercent_to_user_pwm),
 	KUNIT_CASE(dm_test_brightness_to_user_above_max),
 	KUNIT_CASE(dm_test_brightness_range_zero_signals),

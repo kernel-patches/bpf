@@ -1146,6 +1146,7 @@ err_unregister_drm:
 
 void xe_device_remove(struct xe_device *xe)
 {
+	xe_hwmon_unregister(xe);
 	xe_display_unregister(xe);
 	xe_hwmon_unregister(xe);
 	xe_vsec_remove(xe);
