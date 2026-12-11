@@ -68,7 +68,7 @@ esac
 
 gen_btf_data()
 {
-	inline=${BTF_INLINE:+--inline}
+	extra=${BTF_EXTRA:+--extra}
 	btf1="${ELF_FILE}.BTF.1"
 	${PAHOLE} -J ${PAHOLE_FLAGS}			\
 		${BTF_BASE:+--btf_base ${BTF_BASE}}	\
@@ -86,7 +86,7 @@ gen_btf_data()
 	${RESOLVE_BTFIDS} ${RESOLVE_BTFIDS_FLAGS}	\
 		${BTF_BASE:+--btf_base ${BTF_BASE}}	\
 		${fmodret_deny:+--fmodret_deny ${fmodret_deny}}	\
-		${inline}				\
+		${extra}				\
 		--btf ${btf1} "${ELF_FILE}"
 }
 
@@ -102,18 +102,18 @@ gen_btf_o()
 	${OBJCOPY} --add-section .BTF=${ELF_FILE}.BTF \
 		--set-section-flags .BTF=alloc,readonly ${btf_data}
 	ONLY_SEC="--only-section=.BTF"
-	btf_inline=${ELF_FILE}.BTF.inline
-	if [ "${BTF_INLINE}" = "m" ]; then
-		if [ -f "${btf_inline}" ]; then
-			cp "${btf_inline}" "${objtree}/vmlinux.BTF.inline"
+	btf_extra=${ELF_FILE}.BTF.extra
+	if [ "${BTF_EXTRA}" = "m" ]; then
+		if [ -f "${btf_extra}" ]; then
+			cp "${btf_extra}" "${objtree}/vmlinux.BTF.extra"
 		else
-			rm -f "${objtree}/vmlinux.BTF.inline"
+			rm -f "${objtree}/vmlinux.BTF.extra"
 		fi
 	fi
-	if [ "${BTF_INLINE}" = "y" ] && [ -f "${btf_inline}" ]; then
-		${OBJCOPY} --add-section .BTF.inline=${btf_inline} \
-			--set-section-flags .BTF.inline=alloc,readonly ${btf_data}
-		ONLY_SEC="${ONLY_SEC} --only-section=.BTF.inline"
+	if [ "${BTF_EXTRA}" = "y" ] && [ -f "${btf_extra}" ]; then
+		${OBJCOPY} --add-section .BTF.extra=${btf_extra} \
+			--set-section-flags .BTF.extra=alloc,readonly ${btf_data}
+		ONLY_SEC="${ONLY_SEC} --only-section=.BTF.extra"
 	fi
 	${OBJCOPY} ${ONLY_SEC} --strip-all ${btf_data}
 
@@ -136,14 +136,14 @@ embed_btf_data()
 	if [ -f "${btf_base}" ]; then
 		${OBJCOPY} --add-section .BTF.base=${btf_base} ${ELF_FILE}
 	fi
-	btf_inline=${ELF_FILE}.BTF.inline
+	btf_extra=${ELF_FILE}.BTF.extra
 	case "${ELF_FILE}" in
-	*/btf_vmlinux_inline.ko)
-		btf_inline=${BTF_BASE}.BTF.inline
+	*/btf_vmlinux_extra.ko)
+		btf_extra=${BTF_BASE}.BTF.extra
 		;;
 	esac
-	if [ -n "${BTF_INLINE}" ] && [ -f "${btf_inline}" ]; then
-		${OBJCOPY} --add-section .BTF.inline=${btf_inline} ${ELF_FILE}
+	if [ -n "${BTF_EXTRA}" ] && [ -f "${btf_extra}" ]; then
+		${OBJCOPY} --add-section .BTF.extra=${btf_extra} ${ELF_FILE}
 	fi
 	btf_ids="${ELF_FILE}.BTF_ids"
 	if [ -f "${btf_ids}" ]; then
@@ -155,8 +155,8 @@ cleanup()
 {
 	rm -f "${ELF_FILE}.BTF.1"
 	rm -f "${ELF_FILE}.BTF"
-	rm -f "${ELF_FILE}.BTF.inline"
-	rm -f "${ELF_FILE}.BTF.inline.link"
+	rm -f "${ELF_FILE}.BTF.extra"
+	rm -f "${ELF_FILE}.BTF.extra.link"
 	rm -f "${ELF_FILE}.fmodret_deny"
 	if [ "${BTFGEN_MODE}" = "module" ]; then
 		rm -f "${ELF_FILE}.BTF.base"
