@@ -6785,6 +6785,10 @@ enum xdp_action {
 	XDP_NEXT,
 };
 
+enum {
+	BPF_XDP_LEGACY_PROG = (1U << 0),
+};
+
 /* user accessible metadata for XDP packet hook
  * new fields must be added to the end of this structure
  */

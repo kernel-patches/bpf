@@ -403,3 +403,80 @@ bool xdp_mprog_destroy(struct net_device *dev, enum bpf_xdp_mode mode)
 	xdp_mprog_free(dev, mode, chain);
 	return true;
 }
+
+static int xdp_mprog_query_legacy(const union bpf_attr *attr, u32 index,
+				  struct net_device *dev,
+				  enum bpf_xdp_mode mode)
+{
+	struct bpf_xdp_link *link = dev_xdp_link(dev, mode);
+
+	return bpf_mprog_query_member(attr, index, dev_xdp_prog(dev, mode),
+				      link ? &link->link : NULL,
+				      BPF_XDP_LEGACY_PROG);
+}
+
+int bpf_xdp_prog_query(const union bpf_attr *attr,
+		       union bpf_attr __user *uattr)
+{
+	struct net *net = current->nsproxy->net_ns;
+	u32 i = 0, count = 0, max_count;
+	const struct bpf_mprog_fp *fp;
+	struct bpf_mprog_cp *cp;
+	struct xdp_mprog *chain;
+	struct net_device *dev;
+	struct bpf_tuple tuple;
+	enum bpf_xdp_mode mode;
+	u64 revision = 1;
+	int err = 0;
+
+	if (attr->query.query_flags == XDP_FLAGS_SKB_MODE)
+		mode = XDP_MODE_SKB;
+	else if (attr->query.query_flags == XDP_FLAGS_DRV_MODE)
+		mode = XDP_MODE_DRV;
+	else
+		return -EINVAL;
+	if (attr->query.attach_flags)
+		return -EINVAL;
+
+	rtnl_lock();
+	dev = __dev_get_by_index(net, attr->query.target_ifindex);
+	if (!dev) {
+		err = -ENODEV;
+		goto out;
+	}
+
+	chain = dev_xdp_mprog(dev, mode);
+	if (chain) {
+		revision = bpf_mprog_revision(chain->entry);
+		count = bpf_mprog_total(chain->entry);
+	}
+	if (dev_xdp_prog(dev, mode))
+		count++;
+	if (put_user(0, &uattr->query.attach_flags) ||
+	    put_user(revision, &uattr->query.revision) ||
+	    put_user(count, &uattr->query.count)) {
+		err = -EFAULT;
+		goto out;
+	}
+	max_count = attr->query.count;
+	if (!max_count || !u64_to_user_ptr(attr->query.prog_ids) || !count)
+		goto out;
+
+	if (chain) {
+		bpf_mprog_foreach_tuple(chain->entry, fp, cp, tuple) {
+			if (i == max_count)
+				break;
+			err = bpf_mprog_query_member(attr, i++, tuple.prog,
+						     tuple.link, 0);
+			if (err)
+				goto out;
+		}
+	}
+	if (i < count && i < max_count)
+		err = xdp_mprog_query_legacy(attr, i++, dev, mode);
+	if (!err && i < count)
+		err = -ENOSPC;
+out:
+	rtnl_unlock();
+	return err;
+}
