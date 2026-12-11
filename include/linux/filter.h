@@ -1543,6 +1543,7 @@ bool bpf_jit_supports_large_stack(void);
 bool bpf_jit_supports_timed_may_goto(void);
 bool bpf_jit_supports_may_goto_insn(void);
 bool bpf_jit_supports_fsession(void);
+bool bpf_jit_supports_prog_calls(void);
 
 /*
  * Whether a recursion in @prog can be limited at run time:
