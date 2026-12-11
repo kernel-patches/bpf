@@ -30,6 +30,10 @@ int err, run_success = 0;
 __u64 beyond_eof_offset;
 bool done;
 
+/* on_mmap_readahead: the file to read, what its last read and read-ahead call returned */
+__u64 readahead_ino;
+int readahead_read_err, readahead_err;
+
 static int validate_file_read(struct file *file);
 static int task_work_callback(struct bpf_map *map, void *key, void *value);
 static int sleepable_second_callback(struct bpf_map *map, void *key, void *value);
@@ -184,6 +188,65 @@ int on_open_sleepable_first(void *c)
 	run_success = 1;
 out:
 	bpf_put_file(file);
+	return 0;
+}
+
+/* file_open runs before ->open(), and read-ahead is only for a file that is open */
+SEC("lsm.s/file_open")
+int BPF_PROG(on_open_readahead_too_early, struct file *file)
+{
+	if (bpf_get_current_pid_tgid() >> 32 != pid)
+		return 0;
+
+	if (bpf_file_readahead(file, 0, 1) != -EBADF)
+		err = 14;
+	else
+		run_success = 1;
+	return 0;
+}
+
+/*
+ * Mapping the test's file runs this. A reader made under bpf_rcu_read_lock()
+ * looks in the page cache alone. When it finds no pages, bpf_file_readahead()
+ * has a worker bring them in for the next run.
+ */
+SEC("lsm.s/mmap_file")
+int BPF_PROG(on_mmap_readahead, struct file *file)
+{
+	__u32 user_buf_sz = sizeof(user_buf);
+	struct bpf_dynptr dynptr;
+	int ret, i;
+
+	if (bpf_get_current_pid_tgid() >> 32 != pid || !file ||
+	    file->f_inode->i_ino != readahead_ino)
+		return 0;
+
+	/* an empty part, and one that runs past the largest offset */
+	if (bpf_file_readahead(file, 0, 0) != -EINVAL ||
+	    bpf_file_readahead(file, ~0ULL, 2) != -EINVAL) {
+		err = 10;
+		return 0;
+	}
+
+	bpf_rcu_read_lock();
+	ret = bpf_dynptr_from_file(file, 0, &dynptr);
+	bpf_rcu_read_unlock();
+	if (!ret)
+		ret = bpf_dynptr_read(tmp_buf, user_buf_sz, &dynptr, 0, 0);
+	bpf_dynptr_file_discard(&dynptr);
+	readahead_read_err = ret;
+	if (ret == -EFAULT)
+		readahead_err = bpf_file_readahead(file, 0, user_buf_sz);
+	if (ret)
+		return 0;
+
+	bpf_for(i, 0, user_buf_sz) {
+		if (tmp_buf[i] != user_buf[i]) {
+			err = 11;
+			return 0;
+		}
+	}
+	run_success = 1;
 	return 0;
 }
 
