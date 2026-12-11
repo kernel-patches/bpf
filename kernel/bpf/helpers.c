@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Copyright (c) 2011-2014 PLUMgrid, http://plumgrid.com
  */
+#include <linux/backing-dev.h>
 #include <linux/bpf.h>
 #include <linux/bpf_unwind.h>
 #include <linux/btf.h>
@@ -15,8 +16,10 @@
 #include <linux/uidgid.h>
 #include <linux/filter.h>
 #include <net/xdp.h>
+#include <linux/cred.h>
 #include <linux/ctype.h>
 #include <linux/jiffies.h>
+#include <linux/kthread.h>
 #include <linux/pid_namespace.h>
 #include <linux/poison.h>
 #include <linux/proc_ns.h>
@@ -31,9 +34,14 @@
 #include <linux/task_work.h>
 #include <linux/irq_work.h>
 #include <linux/buildid.h>
+#include <linux/fadvise.h>
+#include <linux/file.h>
 #include <linux/mm.h>
 #include <linux/mman.h>
 #include <linux/limits.h>
+#include <linux/memcontrol.h>
+#include <linux/sched/mm.h>
+#include <linux/sizes.h>
 
 #include "../../lib/kstrtox.h"
 
@@ -5182,6 +5190,172 @@ __bpf_kfunc int bpf_dynptr_file_discard(struct bpf_dynptr *dynptr)
 	return 0;
 }
 
+/*
+ * Read-ahead for bpf_file_readahead(). A worker can wait for a long time, for
+ * a lock of the file system or a FUSE server, so the work items are few and
+ * have a queue of their own. An inode takes one at a time and a superblock 8 of
+ * the 32.
+ */
+#define BPF_FILE_RA_NR		32
+#define BPF_FILE_RA_PER_SB	8
+#define BPF_FILE_RA_MAX_LEN	SZ_64M
+
+struct bpf_file_ra {
+	struct work_struct work;
+	/*
+	 * Whose work item this is, under bpf_file_ra_lock, NULL if it is free.
+	 * The worker's last fput can free them: compare, do not dereference.
+	 */
+	struct inode *inode;
+	struct super_block *sb;
+	/* Written before the work is queued, for the worker. */
+	struct file *file;
+	struct mem_cgroup *memcg;
+	struct cgroup_subsys_state *blkcg_css;
+	loff_t offset;
+	loff_t len;
+};
+
+static struct bpf_file_ra bpf_file_ra_tab[BPF_FILE_RA_NR];
+static DEFINE_SPINLOCK(bpf_file_ra_lock);
+static struct workqueue_struct *bpf_file_ra_wq;
+
+static void bpf_file_ra_work(struct work_struct *work)
+{
+	struct bpf_file_ra *ra = container_of(work, struct bpf_file_ra, work);
+	struct cgroup_subsys_state *blkcg_css = ra->blkcg_css;
+	struct mem_cgroup *memcg = ra->memcg, *old_memcg;
+	loff_t off = round_down(ra->offset, PAGE_SIZE);
+	struct file *file = ra->file;
+	const struct cred *old_cred;
+	loff_t end, step, len;
+
+	/* vfs_fadvise() reads the larger of ra_pages and the device's I/O size at most. */
+	step = (loff_t)max_t(unsigned long, file->f_ra.ra_pages,
+			     inode_to_bdi(file->f_mapping->host)->io_pages) << PAGE_SHIFT;
+	end = min(ra->offset + ra->len, i_size_read(file_inode(file)));
+	if (!step)
+		end = off;
+
+	/*
+	 * A FUSE server is sent the ids of whoever asks, so ask as the file's
+	 * opener. Charge the pages and the I/O to the cgroups of the task that
+	 * the program ran in.
+	 */
+	old_cred = override_creds(file->f_cred);
+	old_memcg = set_active_memcg(memcg);
+	if (blkcg_css)
+		kthread_associate_blkcg(blkcg_css);
+	while (off < end) {
+		len = min(end - off, step);
+		if (vfs_fadvise(file, off, len, POSIX_FADV_WILLNEED))
+			break;
+		off += len;
+		cond_resched();
+	}
+	if (blkcg_css)
+		kthread_associate_blkcg(NULL);
+	set_active_memcg(old_memcg);
+	revert_creds(old_cred);
+
+	/*
+	 * A last reference's ->release() can wait for a server. fput() would
+	 * leave that to the one work item that runs all of the host's delayed
+	 * fputs. Here it stays in the table: this thread holds no lock and
+	 * nothing flushes its queue. What ->release() puts in turn still goes there.
+	 */
+	__fput_sync(file);
+	mem_cgroup_put(memcg);
+	if (blkcg_css)
+		css_put(blkcg_css);
+
+	spin_lock(&bpf_file_ra_lock);
+	ra->inode = NULL;
+	spin_unlock(&bpf_file_ra_lock);
+}
+
+/**
+ * bpf_file_readahead() - Start read-ahead of a part of a file without waiting
+ * @file: a regular file, the one whose mapping holds its pages
+ * @offset: where in the file the part starts
+ * @len: its length in bytes; only the first 64 MiB are read
+ *
+ * Has a worker ask for read-ahead the way posix_fadvise(POSIX_FADV_WILLNEED)
+ * does, and returns without waiting. A later read of a file dynptr that looks
+ * in the page cache alone can then find the pages. The worker holds a
+ * reference to @file until it has asked. The pages and the I/O are charged to
+ * the cgroups of the task that the program runs in, which for a bpf_wq
+ * callback are the root's.
+ *
+ * A vm_file is such a file. A file that was opened by name on a file system
+ * that keeps its pages in another file is not. Of those only an overlayfs file
+ * is refused. An erofs file that shares its pages, or a FUSE passthrough file,
+ * is accepted and its reads go on failing. A read-ahead that fails leaves
+ * pages that a later call does not read again. So a program should not call
+ * this for the same pages without end.
+ *
+ * Return: 0 if the read-ahead is queued, which does not promise the pages,
+ * -EALREADY if one for this inode is not done yet and this one is dropped,
+ * -EBUSY if the work items or the superblock's share of them are in use,
+ * -EBADF if @file is not open for reading, -EINVAL if it is not a regular file
+ * or is an overlayfs file, @len is 0 or @offset + @len overflows, -ENOMEM if
+ * there is no workqueue.
+ */
+__bpf_kfunc int bpf_file_readahead(struct file *file, u64 offset, u64 len)
+{
+	struct inode *inode = file_inode(file);
+	struct bpf_file_ra *ra = NULL;
+	int i, ret = 0, sb_cnt = 0;
+
+	/* An lsm.s/file_open program runs before ->open(), and the worker needs an open file. */
+	if (!(file->f_mode & FMODE_OPENED) || !(file->f_mode & FMODE_READ))
+		return -EBADF;
+	/* overlayfs passes the advice on to a file that the reader of @file does not look in. */
+	if (!S_ISREG(inode->i_mode) || (file->f_path.dentry->d_flags & DCACHE_OP_REAL))
+		return -EINVAL;
+	if (!len || offset > LLONG_MAX || len > LLONG_MAX - offset)
+		return -EINVAL;
+	if (!bpf_file_ra_wq)
+		return -ENOMEM;
+	len = min_t(u64, len, BPF_FILE_RA_MAX_LEN);
+
+	spin_lock(&bpf_file_ra_lock);
+	for (i = 0; i < BPF_FILE_RA_NR; i++) {
+		struct bpf_file_ra *cur = &bpf_file_ra_tab[i];
+
+		if (!cur->inode) {
+			ra = ra ?: cur;
+			continue;
+		}
+		if (cur->inode == inode) {
+			ret = -EALREADY;
+			break;
+		}
+		if (cur->sb == inode->i_sb)
+			sb_cnt++;
+	}
+	if (!ret && (!ra || sb_cnt >= BPF_FILE_RA_PER_SB))
+		ret = -EBUSY;
+	if (!ret) {
+		ra->inode = inode;
+		ra->sb = inode->i_sb;
+	}
+	spin_unlock(&bpf_file_ra_lock);
+	if (ret)
+		return ret;
+
+	/* The worker isn't queued yet, so it can't read these. */
+	ra->file = get_file(file);
+	ra->offset = offset;
+	ra->len = len;
+	ra->memcg = get_mem_cgroup_from_mm(current->mm);
+#ifdef CONFIG_BLK_CGROUP
+	ra->blkcg_css = task_get_css(current, io_cgrp_id);
+#endif
+	queue_work(bpf_file_ra_wq, &ra->work);
+	return 0;
+}
+
 /**
  * bpf_timer_cancel_async - try to deactivate a timer
  * @timer:	bpf_timer to stop
@@ -5471,6 +5645,7 @@ BTF_ID_FLAGS(func, bpf_call_rcu, KF_IMPLICIT_ARGS)
 BTF_ID_FLAGS(func, bpf_call_rcu_tasks_trace, KF_IMPLICIT_ARGS)
 BTF_ID_FLAGS(func, bpf_dynptr_from_file)
 BTF_ID_FLAGS(func, bpf_dynptr_file_discard, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_file_readahead, KF_SLEEPABLE | KF_PERFMON)
 BTF_ID_FLAGS(func, bpf_timer_cancel_async)
 BTF_ID_FLAGS(func, bpf_task_real_parent, KF_RCU | KF_RCU_PROTECTED | KF_RET_NULL)
 BTF_KFUNCS_END(common_btf_ids)
@@ -5479,6 +5654,21 @@ static const struct btf_kfunc_id_set common_kfunc_set = {
 	.owner = THIS_MODULE,
 	.set   = &common_btf_ids,
 };
+
+static int __init bpf_file_ra_init(void)
+{
+	int i;
+
+	for (i = 0; i < BPF_FILE_RA_NR; i++)
+		INIT_WORK(&bpf_file_ra_tab[i].work, bpf_file_ra_work);
+	bpf_file_ra_wq = alloc_workqueue("bpf_file_ra", WQ_UNBOUND, BPF_FILE_RA_NR);
+	if (!bpf_file_ra_wq)
+		return -ENOMEM;
+	/* A worker that waits must not keep a NUMA node's other items from running. */
+	workqueue_set_min_active(bpf_file_ra_wq, BPF_FILE_RA_NR);
+	return 0;
+}
+late_initcall(bpf_file_ra_init);
 
 static int __init kfunc_init(void)
 {
