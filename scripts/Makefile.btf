@@ -22,14 +22,14 @@ endif
 
 pahole-flags-$(CONFIG_PAHOLE_HAS_LANG_EXCLUDE)		+= --lang_exclude=rust
 
-btf-inline := $(CONFIG_DEBUG_INFO_BTF_INLINE)
-ifneq ($(btf-inline),)
-btf-inline-feat := inline
-pahole-flags-$(call test-ge, $(pahole-ver), 132) += --btf_features=$(btf-inline-feat)
+btf-extra := $(CONFIG_DEBUG_INFO_BTF_EXTRA)
+ifneq ($(btf-extra),)
+btf-extra-feat := inline
+pahole-flags-$(call test-ge, $(pahole-ver), 132) += --btf_features=$(btf-extra-feat)
 endif
 
 export PAHOLE_FLAGS := $(pahole-flags-y)
-export BTF_INLINE := $(btf-inline)
+export BTF_EXTRA := $(btf-extra)
 
 resolve-btfids-flags-y :=
 resolve-btfids-flags-$(CONFIG_WERROR) += --fatal_warnings

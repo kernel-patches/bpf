@@ -438,17 +438,17 @@ config DEBUG_INFO_BTF_MODULES
 	help
 	  Generate compact split BTF type information for kernel modules.
 
-config DEBUG_INFO_BTF_INLINE
-	tristate "Provide information about inline sites in BTF"
+config DEBUG_INFO_BTF_EXTRA
+	tristate "Provide additional BTF data in .BTF.extra sections"
 	default n
 	depends on DEBUG_INFO_BTF && PAHOLE_HAS_INLINE && SYSFS
 	select DEBUG_INFO_BTF_MODULES if MODULES
 	help
-	  Generate information about inline sites in .BTF.inline sections.
-	  These sections contain split BTF relative to the kernel or module BTF
-	  and are made available in /sys/kernel/btf with a ".inline" suffix.
-	  The information describes inline locations and how to retrieve their
-	  associated parameters.
+	  Generate additional BTF data in .BTF.extra sections.  These sections
+	  contain split BTF relative to the kernel or module BTF and are made
+	  available in /sys/kernel/btf with a ".extra" suffix.  The information
+	  describes inline locations and how to retrieve their associated
+	  parameters.
 
 config MODULE_ALLOW_BTF_MISMATCH
 	bool "Allow loading modules with non-matching BTF type info"

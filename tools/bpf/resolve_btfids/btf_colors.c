@@ -79,25 +79,25 @@ static void remap(struct btf *btf, const __u32 *id_map, __u32 src_start_id)
 }
 
 /*
- * Split the `src` into `main_out` base and `inline_out`,
+ * Split the `src` into `main_out` base and `extra_out`,
  * according to `colors` array. Relative ordering remains
  * the same as in `src`.
  */
 int btf_split_by_color(struct btf *src, const __u8 *colors,
-		       struct btf **main_out, struct btf **inline_out)
+		       struct btf **main_out, struct btf **extra_out)
 {
 	LIBBPF_OPTS(btf_new_opts, opts,
 		    .base_btf = (struct btf *)btf__base_btf(src),
 		    .add_layout = btf_header(src)->layout_len != 0,
 	);
-	struct btf *main_btf, *inline_btf = NULL;
+	struct btf *main_btf, *extra_btf = NULL;
 	__u32 start_id = opts.base_btf ? btf__type_cnt(opts.base_btf) : 1;
 	__u32 type_cnt = btf__type_cnt(src);
 	__u32 *id_map, i;
 	int err = -ENOMEM;
 
 	*main_out = NULL;
-	*inline_out = NULL;
+	*extra_out = NULL;
 	id_map = malloc((type_cnt - start_id ?: 1) * sizeof(*id_map));
 	if (!id_map)
 		return -ENOMEM;
@@ -115,30 +115,30 @@ int btf_split_by_color(struct btf *src, const __u8 *colors,
 		id_map[i - start_id] = err;
 	}
 	/*
-	 * Copy LOC marked types to `inline_out`.
+	 * Copy LOC marked types to `extra_out`.
 	 * `main_btf` types count is stable at this point.
 	 */
-	inline_btf = btf__new_empty_split(main_btf);
-	if (!inline_btf) {
+	extra_btf = btf__new_empty_split(main_btf);
+	if (!extra_btf) {
 		err = -ENOMEM;
 		goto out;
 	}
 	for (i = start_id; i < type_cnt; i++) {
 		if (colors[i] != BTF_COLOR_LOC)
 			continue;
-		err = btf__add_type(inline_btf, src, btf__type_by_id(src, i));
+		err = btf__add_type(extra_btf, src, btf__type_by_id(src, i));
 		if (err < 0)
 			goto out;
 		id_map[i - start_id] = err;
 	}
 	remap(main_btf, id_map, start_id);
-	remap(inline_btf, id_map, start_id);
+	remap(extra_btf, id_map, start_id);
 	*main_out = main_btf;
-	*inline_out = inline_btf;
+	*extra_out = extra_btf;
 	free(id_map);
 	return 0;
 out:
-	btf__free(inline_btf);
+	btf__free(extra_btf);
 	btf__free(main_btf);
 	free(id_map);
 	return err;
