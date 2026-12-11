@@ -959,6 +959,8 @@ typedef unsigned int (*bpf_dispatcher_fn)(const void *ctx,
 					  unsigned int (*bpf_func)(const void *,
 								   const struct bpf_insn *));
 
+static void bpf_flush_pred_local(const struct bpf_prog *prog);
+
 static __always_inline u32 __bpf_prog_run(const struct bpf_prog *prog,
 					  const void *ctx,
 					  bpf_dispatcher_fn dfunc)
@@ -966,6 +968,7 @@ static __always_inline u32 __bpf_prog_run(const struct bpf_prog *prog,
 	u32 ret;
 
 	cant_migrate();
+	bpf_flush_pred_local(prog);
 	if (static_branch_unlikely(&bpf_stats_enabled_key)) {
 		struct bpf_prog_stats *stats;
 		u64 duration, start = sched_clock();
@@ -1707,7 +1710,22 @@ typedef void (*bpf_jit_fill_hole_t)(void *area, unsigned int size);
  */
 void bpf_arch_pred_flush(void);
 DECLARE_STATIC_CALL(bpf_arch_pred_flush, bpf_arch_pred_flush);
+/*
+ * Flush the indirect branch predictors for the current CPU only. This is used
+ * on nohz_full CPUs before each classic program execution to avoid broadcast
+ * flushes by bpf_arch_pred_flush() that cause latencies on nohz_full workloads.
+ */
+void bpf_arch_pred_flush_local(void);
+DECLARE_STATIC_CALL(bpf_arch_pred_flush_local, bpf_arch_pred_flush_local);
 DECLARE_STATIC_KEY_FALSE(bpf_pred_flush_enabled);
+
+void __bpf_flush_pred_local(void);
+
+static __always_inline void bpf_flush_pred_local(const struct bpf_prog *prog)
+{
+	if (static_branch_unlikely(&bpf_pred_flush_enabled) && prog->unpriv_cbpf)
+		__bpf_flush_pred_local();
+}
 
 void bpf_jit_fill_hole_with_zero(void *area, unsigned int size);
 

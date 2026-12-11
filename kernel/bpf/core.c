@@ -21,6 +21,7 @@
 #include <linux/ctype.h>
 #include <linux/filter.h>
 #include <linux/sched/signal.h>
+#include <linux/sched/isolation.h>
 #include <linux/skbuff.h>
 #include <linux/static_call.h>
 #include <linux/vmalloc.h>
@@ -1229,6 +1230,7 @@ void bpf_jit_fill_hole_with_zero(void *area, unsigned int size)
 }
 
 DEFINE_STATIC_CALL_NULL(bpf_arch_pred_flush, bpf_arch_pred_flush);
+DEFINE_STATIC_CALL_NULL(bpf_arch_pred_flush_local, bpf_arch_pred_flush_local);
 
 /*
  * Enabled once bpf_arch_pred_flush points at a real flush routine. Lets the
@@ -1236,6 +1238,18 @@ DEFINE_STATIC_CALL_NULL(bpf_arch_pred_flush, bpf_arch_pred_flush);
  * static branch instead of repeatedly querying the static call target.
  */
 DEFINE_STATIC_KEY_FALSE(bpf_pred_flush_enabled);
+EXPORT_SYMBOL_GPL(bpf_pred_flush_enabled);
+
+/*
+ * Flush the local CPU's branch predictors before running an unprivileged
+ * classic program on an isolated (nohz_full) CPU.
+ */
+void __bpf_flush_pred_local(void)
+{
+	if (!housekeeping_cpu(raw_smp_processor_id(), HK_TYPE_KERNEL_NOISE))
+		static_call_cond(bpf_arch_pred_flush_local)();
+}
+EXPORT_SYMBOL_GPL(__bpf_flush_pred_local);
 
 #define BPF_PROG_SIZE_TO_NBITS(size)	(round_up(size, BPF_PROG_CHUNK_SIZE) / BPF_PROG_CHUNK_SIZE)
 
