@@ -505,6 +505,7 @@ enum bpf_pad_conflict {
 	BPF_NO_CONFLICT,
 	BPF_CONFLICT_SECTIONS_DIFFER,
 	BPF_CONFLICT_TOO_MUCH,		/* one state holds more than a pad releases */
+	BPF_CONFLICT_TOO_MANY_SECTIONS,	/* one state is in more sections than a pad leaves */
 	BPF_CONFLICT_PLAN_FULL,		/* the states together hold more different things */
 	BPF_CONFLICT_SLOTS_FULL,	/* the function has more hidden slots than a pad releases */
 	BPF_CONFLICT_NO_RELEASE,
@@ -1933,8 +1934,9 @@ struct bpf_verifier_env {
 	bool could_take_refs;
 	/*
 	 * The last pass with an error had a landing pad that has no location for a reference,
-	 * cannot tell whether it is held, or can call nothing that releases what the frame holds,
-	 * see bpf_pads_note_causes(). Only then has try_more() more to try than a hand-over.
+	 * cannot tell whether it is held, can call nothing that releases what the frame holds, or
+	 * has more to release than a pad can, see bpf_pads_note_causes(). Only then has try_more()
+	 * more to try than a hand-over.
 	 */
 	bool ref_conflict;
 	bool handed_back;		/* what was handed over was taken back, see try_more() */
