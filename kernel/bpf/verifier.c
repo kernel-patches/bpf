@@ -5847,7 +5847,6 @@ enum {
 	CG_ARENA_SP	= BIT(5), /* subprogs that get to r12 */
 	CG_CB		= BIT(6),
 	CG_GLOBAL	= BIT(7),
-	CG_IN_EXC_CB	= BIT(8), /* the exception callback and what it gets to */
 };
 
 #define for_each_marked_subprog(cg, s, mark) \
@@ -5888,14 +5887,12 @@ static int build_call_graph(struct bpf_verifier_env *env, struct bpf_call_graph 
 	bpf_call_graph_mark_callees(cg, CG_LIVE);
 	for_each_marked_subprog(cg, s, CG_LIVE)
 		cg->marks[s] |= (si[s].is_cb ? CG_CB | CG_IN_CB : 0) |
-				(si[s].is_exception_cb ? CG_IN_EXC_CB : 0) |
 				(si[s].is_async_cb ? CG_IN_ASYNC_CB : 0) |
 				(bpf_call_graph_recursive(cg, s) ? CG_IN_RECURSION : 0) |
 				(si[s].has_tail_call ? CG_TAIL_CALL : 0) |
 				(si[s].uses_arena_sp ? CG_ARENA_SP : 0) |
 				(bpf_subprog_is_global(env, s) ? CG_GLOBAL : 0);
-	bpf_call_graph_mark_callees(cg, CG_IN_CB | CG_IN_ASYNC_CB | CG_IN_RECURSION |
-					CG_IN_EXC_CB);
+	bpf_call_graph_mark_callees(cg, CG_IN_CB | CG_IN_ASYNC_CB | CG_IN_RECURSION);
 	bpf_call_graph_mark_callers(cg, CG_TAIL_CALL, 0);
 	return 0;
 }
@@ -5929,10 +5926,7 @@ static int find_call_insn(struct bpf_verifier_env *env, int caller, int callee)
 
 /*
  * Only the landing pads of the main program call the exception callback: reject a call of it in the
- * program. A value that is thrown in the callback, or in a function that it reaches, is what the
- * program returns, and check_unwound_value() checks it only in the functions that were marked
- * in_exception_cb before the main pass. So reject a function that the callback reaches only
- * through an address that the main pass found.
+ * program.
  */
 static int check_exception_cb(struct bpf_verifier_env *env, struct bpf_call_graph *cg)
 {
@@ -5945,13 +5939,6 @@ static int check_exception_cb(struct bpf_verifier_env *env, struct bpf_call_grap
 			continue;
 		verbose(env, "insn %d cannot call exception cb directly\n",
 			find_call_insn(env, s, cb));
-		return -EINVAL;
-	}
-	for_each_marked_subprog(cg, s, CG_IN_EXC_CB) {
-		if (env->subprog_info[s].in_exception_cb)
-			continue;
-		verbose(env, "exception cb gets to %s(), whose address is taken elsewhere\n",
-			bpf_subprog_name(env, s));
 		return -EINVAL;
 	}
 	return 0;
@@ -6354,7 +6341,7 @@ static int mark_recursive_subprogs(struct bpf_verifier_env *env)
 	int cnt = env->subprog_cnt, i, j, s, err;
 	struct bpf_call_graph cg;
 	/* CALLED: the program can call the subprog, with a call insn or through its address */
-	enum { CALLED = 1, IN_EXC_CB = 2 };
+	enum { CALLED = 1 };
 
 	/* callx calls node 'cnt', which calls each subprog whose address is taken */
 	err = bpf_call_graph_init(&cg, cnt + 1);
@@ -6406,15 +6393,6 @@ static int mark_recursive_subprogs(struct bpf_verifier_env *env)
 		goto out;
 
 	bpf_call_graph_sort(&cg, 0);
-
-	/* what the exception callback can reach, see check_unwound_value(), check_exception_cb() */
-	j = env->exception_callback_subprog;
-	if (j) {
-		cg.marks[j] |= IN_EXC_CB;
-		bpf_call_graph_mark_callees(&cg, IN_EXC_CB);
-	}
-	for (s = 1; s < cnt; s++)
-		si[s].in_exception_cb = cg.marks[s] & IN_EXC_CB;
 
 	/*
 	 * A function that the program calls can leave with unwind_exit or cancel_exit, if the JIT
@@ -21372,16 +21350,18 @@ static int save_aux_ptr_type(struct bpf_verifier_env *env, enum bpf_reg_type typ
 /*
  * The program starts to unwind with the value in R@regno. In a program with bpf_throw() the landing
  * pads pass it on and the main program returns it, so check it like R0 at the exit of the main
- * program. Two cases are skipped: an async callback, whose return value nobody reads, and a
- * program with an exception callback, which gets the value. The callback is not called a second
- * time, so a value that is thrown in the callback or in a function that it reaches is checked.
+ * program. An async callback is skipped: nobody reads its return value.
+ *
+ * In a program with an exception callback the callback gets the value, so any value will do.
+ * The callback is not called a second time. What it throws itself, with bpf_throw() in its own
+ * frame, is what the program returns, and is checked. A value that comes from below the callback
+ * is dropped, see bpf_site_has_value().
  */
 static int check_unwound_value(struct bpf_verifier_env *env, int regno, const char *reg_name)
 {
 	if (env->cur_state->frame[0]->in_async_callback_fn)
 		return 0;
-	if (env->exception_callback_subprog &&
-	    !env->subprog_info[cur_func(env)->subprogno].in_exception_cb)
+	if (env->exception_callback_subprog && !cur_func(env)->in_exception_callback_fn)
 		return 0;
 	return check_return_code(env, regno, reg_name);
 }

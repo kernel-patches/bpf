@@ -103,6 +103,9 @@
  * cancellation: bpf_cancelled_retval(), which goes by the program type, or the argument of
  * bpf_throw(). In a program with bpf_throw() the pad after a call passes on the R0 that it is
  * entered with, and keeps it over its calls in a hidden word, the value word.
+ * The exception callback is not called a second time. The program returns what the callback throws
+ * itself, and bpf_cancelled_retval() when the callback is cancelled in any other way, see
+ * bpf_site_has_value().
  *
  * A program has its own insns for unwinding, in C++ or Rust: unwind_exit returns to the unwind_goto
  * after the call, where the program has a landing pad of its own. cancel_exit never returns to an

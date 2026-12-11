@@ -1575,7 +1575,6 @@ struct bpf_subprog_info {
 	bool is_cb: 1;
 	bool is_async_cb: 1;
 	bool is_exception_cb: 1;
-	bool in_exception_cb: 1; /* it is the exception callback, or the callback can reach it */
 	/* bpf_loop() or bpf_for_each_map_elem() call it in a loop */
 	bool is_loop_cb: 1;
 	/* another helper or a kfunc calls it */
@@ -2516,10 +2515,18 @@ static inline bool bpf_pad_passes_on(const struct bpf_verifier_env *env, int sub
  * return? Only in a program with bpf_throw(): at the call of bpf_throw(), and after a call whose
  * callee did not return. A pad that continues the program's own unwinding has none, see
  * bpf_pad_passes_on().
+ *
+ * The frame of the exception callback has one only at a call of bpf_throw() of its own: the
+ * callback chose that value, and the program returns it. No second callback takes a value, so in
+ * every other case the pads of this frame drop it. When a function that the callback calls throws
+ * or leaves with unwind_exit, or when the kernel cancels the callback, the program returns
+ * bpf_cancelled_retval().
  */
 static inline bool bpf_site_has_value(const struct bpf_verifier_env *env, int subprog,
 				      enum bpf_site_kind kind)
 {
+	if (env->subprog_info[subprog].is_exception_cb)
+		return kind == BPF_SITE_THROW;
 	if (bpf_pad_rethrows(env, subprog, kind))
 		return false;
 	return env->has_throw && (bpf_site_is_call(kind) || kind == BPF_SITE_THROW);

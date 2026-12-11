@@ -953,6 +953,9 @@ such as ``TC_ACT_SHOT`` for tc or ``-EPERM`` for an LSM hook that returns an
 errno. It is 0 in the listings here. After ``bpf_throw()`` it is the argument
 of ``bpf_throw()``. If the program has an exception callback, the pad of the
 main function calls it with the value and returns what the callback returns.
+The callback can be cancelled too. The program then returns the argument of a
+``bpf_throw()`` that the callback calls in its own frame, and the value for
+the program type in every other case.
 
 The pad of a function that the program called ends in ``cancel_exit``. That
 insn returns to the ``cancel_goto`` after the call, which jumps to the landing
