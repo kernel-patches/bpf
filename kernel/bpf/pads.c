@@ -1469,7 +1469,7 @@ struct bpf_pad_plan *bpf_pad_visit(struct bpf_verifier_env *env,
 		nr = frame_sections(st, class);
 		out = sleeps ? caller_sections(st, class) : 0;
 		if (abs(nr) + 2 * out > BPF_PAD_MAX_SECTIONS)
-			plan->conflict = BPF_CONFLICT_TOO_MUCH;
+			plan->conflict = BPF_CONFLICT_TOO_MANY_SECTIONS;
 		else if (plan->visited && plan->sections[class] != nr)
 			plan->sections_differ |= BIT(class);
 		/* no hidden slot tells how many sections of its callers a frame is in */
@@ -2751,13 +2751,16 @@ static u8 plan_needs_slots(struct bpf_verifier_env *env, const struct bpf_pad_pl
 /*
  * Is the pad of @plan impossible because of a reference, BPF_PAD_GROUP_REFS: no location holds the
  * pointer, or nothing tells whether it is held? 'no_place' is always about a pointer. Otherwise the
- * reason is that of the first release at which settle_plan() stopped.
+ * reason is that of the first release at which settle_plan() stopped. A frame that holds more than
+ * a pad releases counts too: it holds one reference less if its call hands a pointer over.
  */
 static bool conflict_of_ref(struct bpf_verifier_env *env, const struct bpf_pad_plan *plan)
 {
 	int i;
 
 	switch (plan->conflict) {
+	case BPF_CONFLICT_TOO_MUCH:
+		return true;
 	case BPF_CONFLICT_NO_PLACE:
 		return plan->no_place;
 	case BPF_CONFLICT_CALLER_SAVED:
@@ -3302,6 +3305,7 @@ static void print_plan(struct bpf_verifier_env *env, int i, const struct bpf_pad
 	static const char * const why[] = {
 		[BPF_CONFLICT_SECTIONS_DIFFER]	= "the number of sections differs",
 		[BPF_CONFLICT_TOO_MUCH]		= "too much is held",
+		[BPF_CONFLICT_TOO_MANY_SECTIONS] = "too much is held",
 		[BPF_CONFLICT_PLAN_FULL]	=
 			"the paths to the site hold more different things than a pad releases",
 		[BPF_CONFLICT_SLOTS_FULL]	=
