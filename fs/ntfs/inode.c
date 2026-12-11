@@ -730,6 +730,28 @@ static bool ntfs_non_resident_sizes_inconsistent(struct inode *vi,
 }
 
 /*
+ * A sparse attribute that is not compressed may have a compression unit of 0,
+ * the per-volume sparse unit, or the standard compression unit, which Windows
+ * stores in sparse attributes even when the data is not compressed.  Reject
+ * anything else before a compression block size is derived from it.
+ */
+static bool ntfs_sparse_compression_unit_invalid(struct inode *vi,
+						 const struct attr_record *a)
+{
+	struct ntfs_volume *vol = NTFS_I(vi)->vol;
+	u8 cu = a->data.non_resident.compression_unit;
+
+	if (!cu || cu == vol->sparse_compression_unit ||
+	    cu == STANDARD_COMPRESSION_UNIT)
+		return false;
+
+	ntfs_error(vi->i_sb,
+		   "Found non-standard compression unit (%u instead of 0, %d, or %d).  Cannot handle this.",
+		   cu, vol->sparse_compression_unit, STANDARD_COMPRESSION_UNIT);
+	return true;
+}
+
+/*
  * ntfs_read_locked_inode - read an inode from its device
  * @vi:		inode to read
  *
@@ -1245,25 +1267,11 @@ view_index_meta:
 					goto unm_err_out;
 				}
 
-				/*
-				 * Windows stores the standard compression unit in
-				 * sparse attributes even when the data is not compressed.
-				 */
 				if (NInoSparse(ni) &&
-				    a->data.non_resident.compression_unit &&
-				    a->data.non_resident.compression_unit !=
-				     vol->sparse_compression_unit &&
-				    a->data.non_resident.compression_unit !=
-				     STANDARD_COMPRESSION_UNIT) {
-					ntfs_error(vi->i_sb,
-						   "Found non-standard compression unit (%u instead of 0, %d, or %d).  Cannot handle this.",
-						   a->data.non_resident.compression_unit,
-						   vol->sparse_compression_unit,
-						   STANDARD_COMPRESSION_UNIT);
+				    ntfs_sparse_compression_unit_invalid(vi, a)) {
 					err = -EOPNOTSUPP;
 					goto unm_err_out;
 				}
-
 
 				if (a->data.non_resident.compression_unit) {
 					ni->itype.compressed.block_size = 1U <<
@@ -1557,6 +1565,11 @@ static int ntfs_read_locked_attr_inode(struct inode *base_vi, struct inode *vi)
 				err = -EOPNOTSUPP;
 				goto unm_err_out;
 			}
+			if (NInoSparse(ni) &&
+			    ntfs_sparse_compression_unit_invalid(vi, a)) {
+				err = -EOPNOTSUPP;
+				goto unm_err_out;
+			}
 			if (a->data.non_resident.compression_unit) {
 				ni->itype.compressed.block_size = 1U <<
 						(a->data.non_resident.compression_unit +
@@ -1612,12 +1625,13 @@ unm_err_out:
 		ntfs_attr_put_search_ctx(ctx);
 	unmap_mft_record(base_ni);
 err_out:
-	if (err != -ENOENT && err != -EINTR && err != -ERESTARTSYS)
+	if (err != -ENOENT && err != -EOPNOTSUPP && err != -EINTR &&
+	    err != -ERESTARTSYS)
 		ntfs_error(vol->sb,
 			"Failed with error code %i while reading attribute inode (mft_no 0x%llx, type 0x%x, name_len %i).  Marking corrupt inode and base inode 0x%llx as bad.  Run chkdsk.",
 			err, ni->mft_no, ni->type, ni->name_len,
 			base_ni->mft_no);
-	if (err != -ENOENT && err != -ENOMEM &&
+	if (err != -ENOENT && err != -EOPNOTSUPP && err != -ENOMEM &&
 	    err != -EINTR && err != -ERESTARTSYS)
 		NVolSetErrors(vol);
 	return err;
