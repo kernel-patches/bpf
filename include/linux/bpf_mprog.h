@@ -160,6 +160,12 @@ struct bpf_tuple {
 	struct bpf_link *link;
 };
 
+struct bpf_mprog_jit_opts {
+	void (*on_next)(void);
+	u32 next;
+	u32 end;
+};
+
 static inline struct bpf_mprog_entry *
 bpf_mprog_peer(const struct bpf_mprog_entry *entry)
 {
@@ -347,6 +353,23 @@ int bpf_mprog_detach(struct bpf_mprog_entry *entry,
 
 int bpf_mprog_query(const union bpf_attr *attr, union bpf_attr __user *uattr,
 		    struct bpf_mprog_entry *entry);
+
+#ifdef CONFIG_BPF_JIT
+struct bpf_prog *bpf_mprog_compile(struct bpf_prog *const *progs, u32 count,
+				   const struct bpf_mprog_jit_opts *opts);
+void bpf_mprog_image_free(struct bpf_prog *image);
+#else
+static inline struct bpf_prog *
+bpf_mprog_compile(struct bpf_prog *const *progs, u32 count,
+		  const struct bpf_mprog_jit_opts *opts)
+{
+	return NULL;
+}
+
+static inline void bpf_mprog_image_free(struct bpf_prog *image)
+{
+}
+#endif
 
 static inline bool bpf_mprog_supported(enum bpf_prog_type type)
 {

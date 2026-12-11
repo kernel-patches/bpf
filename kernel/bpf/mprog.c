@@ -3,6 +3,9 @@
 
 #include <linux/bpf.h>
 #include <linux/bpf_mprog.h>
+#include <linux/filter.h>
+#include <linux/overflow.h>
+#include <linux/perf_event.h>
 
 static int bpf_mprog_link(struct bpf_tuple *tuple,
 			  u32 id_or_fd, u32 flags,
@@ -450,3 +453,86 @@ int bpf_mprog_query(const union bpf_attr *attr, union bpf_attr __user *uattr,
 	}
 	return ret;
 }
+
+#ifdef CONFIG_BPF_JIT
+static bool bpf_mprog_resolved_call(const void *func)
+{
+	long offset = BPF_CALL_IMM(func);
+
+	return offset && !overflows_type(offset, s32);
+}
+
+struct bpf_prog *bpf_mprog_compile(struct bpf_prog *const *progs, u32 count,
+				   const struct bpf_mprog_jit_opts *opts)
+{
+	u32 i, len, per_prog = opts->on_next ? 4 : 3;
+	struct bpf_prog *image;
+	struct bpf_insn *insn;
+	int err;
+
+	if (!bpf_jit_supports_prog_calls() || !ebpf_jit_enabled() || !count ||
+	    count > BPF_MPROG_MAX)
+		return NULL;
+	if (opts->on_next && !bpf_mprog_resolved_call(opts->on_next))
+		return NULL;
+	for (i = 0; i < count; i++) {
+		if (!progs[i]->jited ||
+		    !bpf_mprog_resolved_call(progs[i]->bpf_func))
+			return NULL;
+	}
+
+	len = count * per_prog + 3;
+	image = bpf_prog_alloc_no_stats(bpf_prog_size(len), 0);
+	if (!image)
+		return NULL;
+
+	atomic64_set(&image->aux->refcnt, 1);
+	image->type = progs[0]->type;
+	image->jit_required = true;
+	insn = image->insnsi;
+	*insn++ = BPF_MOV64_REG(BPF_REG_6, BPF_REG_1);
+	for (i = 0; i < count; i++) {
+		*insn++ = BPF_MOV64_REG(BPF_REG_1, BPF_REG_6);
+		*insn++ = BPF_EMIT_CALL(progs[i]->bpf_func);
+		*insn = BPF_JMP32_IMM(BPF_JNE, BPF_REG_0, opts->next,
+				      len - 2 - (insn - image->insnsi));
+		insn++;
+		if (opts->on_next)
+			*insn++ = BPF_EMIT_CALL(opts->on_next);
+	}
+	*insn++ = BPF_MOV32_IMM(BPF_REG_0, opts->end);
+	*insn++ = BPF_EXIT_INSN();
+	image->len = len;
+
+	image = bpf_prog_select_runtime(image, &err);
+	if (err) {
+		bpf_prog_free(image);
+		return NULL;
+	}
+
+	strscpy(image->aux->ksym.name, "bpf_mprog");
+	bpf_image_ksym_init(image->bpf_func, image->jited_len,
+			    &image->aux->ksym);
+	bpf_ksym_add(&image->aux->ksym);
+	perf_event_ksymbol(PERF_RECORD_KSYMBOL_TYPE_BPF,
+			   (unsigned long)image->bpf_func, image->jited_len,
+			   false, image->aux->ksym.name);
+	return image;
+}
+
+static void bpf_mprog_image_free_rcu(struct rcu_head *rcu)
+{
+	struct bpf_prog_aux *aux = container_of(rcu, struct bpf_prog_aux, rcu);
+
+	bpf_prog_free(aux->prog);
+}
+
+void bpf_mprog_image_free(struct bpf_prog *image)
+{
+	bpf_ksym_del(&image->aux->ksym);
+	perf_event_ksymbol(PERF_RECORD_KSYMBOL_TYPE_BPF,
+			   (unsigned long)image->bpf_func, image->jited_len,
+			   true, image->aux->ksym.name);
+	call_rcu(&image->aux->rcu, bpf_mprog_image_free_rcu);
+}
+#endif
