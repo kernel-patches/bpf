@@ -2046,9 +2046,11 @@ unlock:
 		/*
 		 * It could be that the bpf_prog is not sleepable (and will be freed
 		 * via normal RCU), but is called from a point that supports sleepable
-		 * programs and uses tasks-trace-RCU.
+		 * programs and uses tasks-trace-RCU. Kprobes run programs under
+		 * normal RCU only, which the put below already waits for.
 		 */
-		synchronize_rcu_tasks_trace();
+		if (!(event->tp_event->flags & TRACE_EVENT_FL_KPROBE))
+			synchronize_rcu_tasks_trace();
 
 		bpf_prog_put(prog);
 	}
