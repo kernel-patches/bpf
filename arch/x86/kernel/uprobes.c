@@ -1484,13 +1484,41 @@ static const struct uprobe_xol_ops push_xol_ops = {
 	.emulate  = push_emulate_op,
 };
 
+/*
+ * ENDBR64 (f3 0f 1e fa) and ENDBR32 (f3 0f 1e fb) have an effect only when
+ * indirect branch tracking is enabled for the task, which the kernel does not
+ * support for user space; until then they execute as NOPs. Code built with
+ * -fcf-protection starts most functions with ENDBR, so this is where function
+ * entry uprobes land. Emulate it like a NOP rather than single-stepping it out
+ * of line.
+ *
+ * If user space IBT is ever supported, a uprobe must not replace ENDBR with
+ * INT3 in an IBT-enabled task (an indirect branch would raise #CP before the
+ * uprobe runs), so this needs to be revisited then.
+ */
+static bool insn_is_endbr(struct insn *insn)
+{
+	/*
+	 * Match the decoded fields, not the four raw bytes: a compare against
+	 * the 0xfa1e0ff3 immediate would put an ENDBR64 into kernel text.
+	 */
+	return insn->length == 4 &&
+	       insn->prefixes.nbytes == 1 &&
+	       insn->prefixes.bytes[0] == 0xf3 &&
+	       insn->opcode.nbytes == 2 &&
+	       OPCODE1(insn) == 0x0f &&
+	       OPCODE2(insn) == 0x1e &&
+	       insn->modrm.nbytes == 1 &&
+	       (insn->modrm.value == 0xfa || insn->modrm.value == 0xfb);
+}
+
 /* Returns -ENOSYS if branch_xol_ops doesn't handle this insn */
 static int branch_setup_xol_ops(struct arch_uprobe *auprobe, struct insn *insn)
 {
 	u8 opc1 = OPCODE1(insn);
 	insn_byte_t p;
 
-	if (insn_is_nop(insn))
+	if (insn_is_nop(insn) || insn_is_endbr(insn))
 		goto setup;
 
 	switch (opc1) {
