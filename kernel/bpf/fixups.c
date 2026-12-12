@@ -793,6 +793,8 @@ static int collect_pads(struct bpf_verifier_env *env, int s, struct bpf_insn *ne
 			if (verifier_bug_if(!plan->used || plan->conflict, env,
 					    "the landing pad of insn %d was not settled", i))
 				return -EFAULT;
+			if (bpf_must_abort())
+				return -EINTR;
 			n = emit_pad(env, s, plan, new, NULL);
 			for (pad = bpf_pad_can_be_shared(plan) ? 0 : cnt; pad < cnt; pad += len) {
 				for (len = 1; buf[pad + len - 1].code != (BPF_JMP | BPF_EXIT);
