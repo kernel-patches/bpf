@@ -630,7 +630,7 @@ static int emit_pad(struct bpf_verifier_env *env, int s, const struct bpf_pad_pl
 	int cb = env->exception_callback_subprog;
 	int n = 0;
 
-	n += bpf_pad_insns(env, plan, s, buf + n, aux + n);
+	n += bpf_pad_insns(env, plan, s, buf, aux);
 	if (bpf_subprog_is_main(env, s) && cb) {
 		bool cancels = bpf_subprog_cancels(&env->subprog_info[cb]);
 
@@ -762,11 +762,10 @@ static struct bpf_pad_plan *unvisited_plan(struct bpf_verifier_env *env, int i,
 
 /*
  * The landing pads of the sites of subprog @s go after its last insn. Sites whose pads have the
- * same insns share one. @new and @new_aux have room for a pad. Returns the insns in @pads and
- * their number.
+ * same insns share one. @new has room for a pad. Returns the insns in @pads and their number.
  */
 static int collect_pads(struct bpf_verifier_env *env, int s, struct bpf_insn *new,
-			struct bpf_insn_aux_data *new_aux, struct bpf_insn **pads)
+			struct bpf_insn **pads)
 {
 	int last = env->subprog_info[s + 1].start - 1, cnt = 0, i, n, pad, len;
 	struct bpf_insn_aux_data *aux = env->insn_aux_data;
@@ -794,7 +793,9 @@ static int collect_pads(struct bpf_verifier_env *env, int s, struct bpf_insn *ne
 			if (verifier_bug_if(!plan->used || plan->conflict, env,
 					    "the landing pad of insn %d was not settled", i))
 				return -EFAULT;
-			n = emit_pad(env, s, plan, new, new_aux);
+			if (bpf_must_abort())
+				return -EINTR;
+			n = emit_pad(env, s, plan, new, NULL);
 			for (pad = bpf_pad_can_be_shared(plan) ? 0 : cnt; pad < cnt; pad += len) {
 				for (len = 1; buf[pad + len - 1].code != (BPF_JMP | BPF_EXIT);
 				     len++)
@@ -1018,7 +1019,7 @@ static int insert_slot_stores(struct bpf_verifier_env *env, struct bpf_insn *buf
 int bpf_insert_sites(struct bpf_verifier_env *env)
 {
 	struct bpf_insn patch[2] = { BPF_RAW_INSN(BPF_JMP | BPF_JCOND, 0, 0, 0, 0) };
-	struct bpf_insn_aux_data *aux = env->insn_aux_data, *pad_aux;
+	struct bpf_insn_aux_data *aux = env->insn_aux_data;
 	struct bpf_insn *pads = NULL, *new, *insn;
 	const struct bpf_pad_plan *plan;
 	struct bpf_subprog_info *sub;
@@ -1029,8 +1030,7 @@ int bpf_insert_sites(struct bpf_verifier_env *env)
 	added = kvzalloc_objs(int, env->subprog_cnt, BPF_VERIFIER_GFP);
 	new = kvzalloc_objs(*new, max(BPF_PAD_MAX_INSNS + 2, BPF_PAD_MAX_SLOT_INSNS),
 			    BPF_VERIFIER_GFP);
-	pad_aux = kvzalloc_objs(*pad_aux, BPF_PAD_MAX_INSNS + 2, BPF_VERIFIER_GFP);
-	if (!added || !new || !pad_aux) {
+	if (!added || !new) {
 		err = -ENOMEM;
 		goto out;
 	}
@@ -1041,7 +1041,7 @@ int bpf_insert_sites(struct bpf_verifier_env *env)
 				     env->subprog_info[0].can_cancel;
 	for (s = 0; s < env->subprog_cnt && !err; s++) {
 		sub = &env->subprog_info[s];
-		cnt = collect_pads(env, s, new, pad_aux, &pads);
+		cnt = collect_pads(env, s, new, &pads);
 		if (cnt < 0) {
 			err = cnt;
 			break;
@@ -1104,7 +1104,6 @@ int bpf_insert_sites(struct bpf_verifier_env *env)
 out:
 	kvfree(added);
 	kvfree(new);
-	kvfree(pad_aux);
 	kvfree(pads);
 	return err;
 }

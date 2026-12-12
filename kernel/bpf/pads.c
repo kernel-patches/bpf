@@ -379,8 +379,7 @@ static void charge_plan(struct bpf_verifier_env *env, struct bpf_pad_plan *plan)
 {
 	u32 bytes = sizeof(*plan);
 
-	if (plan->ents)
-		bytes += BPF_PAD_MAX_ENTS * sizeof(*plan->ents);
+	bytes += kmalloc_size_roundup(plan->nr_ents * sizeof(*plan->ents));
 	if (plan->nr_callees)
 		bytes += roundup_pow_of_two(plan->nr_callees) * sizeof(*plan->callee);
 	env->mem += bytes - (s64)plan->bytes;
@@ -502,7 +501,7 @@ static int copy_plans(struct bpf_verifier_env *env, struct bpf_pad_plan **to,
 		env->mem += plan->bytes;
 		(*to)->next = NULL;
 		(*to)->ents = !plan->ents ? NULL :
-			kmemdup_array(plan->ents, BPF_PAD_MAX_ENTS, sizeof(*plan->ents),
+			kmemdup_array(plan->ents, plan->nr_ents, sizeof(*plan->ents),
 				      BPF_VERIFIER_GFP);
 		(*to)->callee = !plan->callee ? NULL :
 			kmemdup_array(plan->callee, roundup_pow_of_two(plan->nr_callees),
@@ -1159,10 +1158,11 @@ static struct bpf_pad_ent *add_ent(struct bpf_pad_plan *plan, const struct bpf_p
 	struct bpf_pad_ent *ent;
 	int i;
 
-	if (!plan->ents)
-		plan->ents = kzalloc_objs(*plan->ents, BPF_PAD_MAX_ENTS, BPF_VERIFIER_GFP);
-	if (!plan->ents)
+	/* krealloc() keeps the object until its kmalloc bucket is full */
+	ent = krealloc_array(plan->ents, plan->nr_ents + 1, sizeof(*ent), BPF_VERIFIER_GFP);
+	if (!ent)
 		return NULL;
+	plan->ents = ent;
 	ent = &plan->ents[pos];
 	memmove(ent + 1, ent, (plan->nr_ents++ - pos) * sizeof(*ent));
 	*ent = *new;
@@ -1182,13 +1182,18 @@ static struct bpf_pad_ent *add_ent(struct bpf_pad_plan *plan, const struct bpf_p
  */
 static bool put_before(struct bpf_pad_plan *plan, int a, int b)
 {
+	struct bpf_pad_ent *ents = plan->ents;
 	int i;
 
-	if (plan->before[b] & BIT(a))
+	BUILD_BUG_ON(BPF_PAD_MAX_ENTS > BITS_PER_TYPE(ents->before));
+	if (ents[b].before & BIT_ULL(a))
 		return false;
+	/* already recorded, along with everything that follows from it */
+	if (ents[a].before & BIT_ULL(b))
+		return true;
 	for (i = 0; i < plan->nr_ents; i++)
-		if (i == a || (plan->before[i] & BIT(a)))
-			plan->before[i] |= BIT(b) | plan->before[b];
+		if (i == a || (ents[i].before & BIT_ULL(a)))
+			ents[i].before |= BIT_ULL(b) | ents[b].before;
 	return true;
 }
 
@@ -1227,34 +1232,32 @@ static bool ent_stands_before(const struct bpf_pad_ent *a, const struct bpf_pad_
  */
 static int order_ents(struct bpf_verifier_env *env, struct bpf_pad_plan *plan)
 {
-	int i, j, k, n = plan->nr_ents, next;
-	u8 row, bit;
+	int i, k, n = plan->nr_ents, next;
+	u64 row, bit, after;
 
 	if (plan->ordered)
 		return 0;
 	plan->ordered = true;
 	for (k = 0; k < n; k++) {
+		/* what the releases that are left stand before */
+		for (i = k, after = 0; i < n; i++)
+			after |= plan->ents[i].before;
 		next = -1;
-		for (i = k; i < n; i++) {
-			for (j = k; j < n; j++)
-				if (plan->before[j] & BIT(i))
-					break;
-			if (j == n && (next < 0 ||
-				       ent_stands_before(&plan->ents[i], &plan->ents[next])))
+		for (i = k; i < n; i++)
+			if (!(after & BIT_ULL(i)) && (next < 0 ||
+			    ent_stands_before(&plan->ents[i], &plan->ents[next])))
 				next = i;
-		}
 		/* put_before() keeps cycles out */
 		if (verifier_bug_if(next < 0, env, "the entries of a landing pad have no order"))
 			return -EFAULT;
 		if (next == k)
 			continue;
-		/* swap the two releases, and their rows and columns in 'before' */
+		/* swap the two releases, and their bits in 'before' of each release */
 		swap(plan->ents[k], plan->ents[next]);
-		swap(plan->before[k], plan->before[next]);
 		for (i = 0; i < n; i++) {
-			row = plan->before[i];
-			bit = (!!(row & BIT(k)) << next) | (!!(row & BIT(next)) << k);
-			plan->before[i] = (row & ~(BIT(k) | BIT(next))) | bit;
+			row = plan->ents[i].before;
+			bit = ((row >> k & 1) << next) | ((row >> next & 1) << k);
+			plan->ents[i].before = (row & ~(BIT_ULL(k) | BIT_ULL(next))) | bit;
 		}
 	}
 	return 0;
@@ -1310,6 +1313,7 @@ static int visit_refs(struct bpf_verifier_env *env, struct bpf_pad_plan *plan,
 				continue;
 			if (held_ent(plan, i))
 				continue;
+			bpf_add_cost(env, bpf_xreg_cnt(st), BPF_COST_SCAN);
 			err = ref_ent(env, &new, st, insn_idx, ref);
 			/* no location: a hidden slot may hold it, see plan_needs_slots() */
 			if (ref->type == REF_TYPE_PTR &&
@@ -1343,6 +1347,8 @@ static int visit_refs(struct bpf_verifier_env *env, struct bpf_pad_plan *plan,
 				ent->nr_cands[arg] = common_cands(ent, &new, arg, ent->cand[arg]);
 		}
 	}
+	/* each reference was matched against the releases, and each release against the others */
+	bpf_add_cost(env, (pos + plan->nr_ents) * plan->nr_ents, BPF_COST_SCAN);
 	prev = NULL;
 	for (i = st->frame[st->curframe]->entry_refs; i < st->acquired_refs; i++) {
 		ent = held_ent(plan, i);
@@ -1372,9 +1378,8 @@ static int visit_refs(struct bpf_verifier_env *env, struct bpf_pad_plan *plan,
 	return 0;
 }
 
-/* @sub gets no hidden slots for @groups, for what @st did */
-static void sub_no_slots(struct bpf_subprog_info *sub, const struct bpf_verifier_state *st,
-			 u8 groups)
+/* @sub gets no hidden slots for @groups */
+static void sub_no_slots(struct bpf_subprog_info *sub, u8 groups)
 {
 	sub->no_slots |= groups;
 }
@@ -1391,7 +1396,7 @@ static void took_locks_no_slots(struct bpf_verifier_env *env, const struct bpf_v
 
 	for (f = 0; took; f++, took >>= 1)
 		if (took & 1)
-			sub_no_slots(&env->subprog_info[st->frame[f]->subprogno], st,
+			sub_no_slots(&env->subprog_info[st->frame[f]->subprogno],
 				     BIT(BPF_PAD_GROUP_LOCKS));
 }
 
@@ -1416,7 +1421,7 @@ void bpf_pad_states_meet(struct bpf_verifier_env *env, const struct bpf_verifier
 		fb = b->frame[j];
 		sub = &env->subprog_info[a->frame[j - 1]->subprogno];
 		if (fa->took_arg != fb->took_arg)
-			sub_no_slots(sub, a, BIT(BPF_PAD_GROUP_REFS));
+			sub_no_slots(sub, BIT(BPF_PAD_GROUP_REFS));
 		if (fa->args_off != fb->args_off ||
 		    memcmp(fa->arg_refs, fb->arg_refs, sizeof(fa->arg_refs)))
 			sub->arg_refs_differ = true;
@@ -1612,7 +1617,7 @@ static void left_of_caller(struct bpf_verifier_env *env, enum bpf_pad_class clas
 {
 	const struct bpf_verifier_state *st = env->cur_state;
 
-	sub_no_slots(&env->subprog_info[st->frame[st->curframe]->subprogno], st, BIT(class));
+	sub_no_slots(&env->subprog_info[st->frame[st->curframe]->subprogno], BIT(class));
 }
 
 /*
@@ -2127,13 +2132,13 @@ void bpf_pad_note_return(struct bpf_verifier_env *env, const struct bpf_verifier
 			sub->no_slots |= GENMASK(BPF_PAD_NR_GROUPS - 1, 0);
 		for (i = 0; i < BPF_PAD_NR_SECTIONS; i++)
 			if (frame_sections(st, i))
-				sub_no_slots(sub, st, BIT(i));
+				sub_no_slots(sub, BIT(i));
 		for (i = 0; i < nr; i++)
-			sub_no_slots(sub, st, BIT(class_group(ref_class(&ref[i]))));
+			sub_no_slots(sub, BIT(class_group(ref_class(&ref[i]))));
 		took_locks_no_slots(env, st, callee->took_locks & BIT(caller->frameno));
 		/* the same for a reference that the frame has released for the caller */
 		if (callee->took_arg)
-			sub_no_slots(sub, st, BIT(BPF_PAD_GROUP_REFS));
+			sub_no_slots(sub, BIT(BPF_PAD_GROUP_REFS));
 		goto out;
 	}
 	for (i = 0; i < nr; i++) {
@@ -2161,7 +2166,7 @@ void bpf_pad_note_return(struct bpf_verifier_env *env, const struct bpf_verifier
 			section_ent(&ent, i);
 			note_acquire(env, sub, call_idx, &ent, 0, max(before, 0), true, true);
 		} else if (d) {
-			sub_no_slots(sub, st, BIT(i));
+			sub_no_slots(sub, BIT(i));
 		}
 	}
 
@@ -2174,7 +2179,7 @@ void bpf_pad_note_return(struct bpf_verifier_env *env, const struct bpf_verifier
 			     count_refs(st, caller->entry_refs, callee->entry_refs,
 					BPF_PAD_GROUP_LOCKS), true, true);
 	} else if (nr_locks) {
-		sub_no_slots(sub, st, BIT(BPF_PAD_GROUP_LOCKS));
+		sub_no_slots(sub, BIT(BPF_PAD_GROUP_LOCKS));
 	}
 	if (callee->took_locks & BIT(caller->frameno))
 		takes |= BIT(BPF_PAD_GROUP_LOCKS);
@@ -2255,8 +2260,10 @@ static int load_handle(struct bpf_verifier_env *env, struct bpf_insn *buf,
 		map = env->used_maps[place->at];
 		map->ops->map_direct_value_addr(map, &addr, -place->delta);
 		addr -= place->delta;
-		aux[n].map_index = place->at;
-		aux[n].map_off = -place->delta;
+		if (aux) {
+			aux[n].map_index = place->at;
+			aux[n].map_off = -place->delta;
+		}
 		buf[n++] = BPF_RAW_INSN(BPF_LD | BPF_DW | BPF_IMM, reg, BPF_PSEUDO_MAP_VALUE, 0,
 					(u32)addr);
 		buf[n++] = BPF_RAW_INSN(0, 0, 0, 0, addr >> 32);
@@ -2310,12 +2317,13 @@ static int pad_enters(const struct bpf_pad_plan *plan, enum bpf_pad_class class)
 	return max(-plan->sections[class], 0) + plan->outside[class];
 }
 
-/* Emit the releases of @plan whose turn it is, the last one first. Returns the number of insns. */
+/* Emit at @n the releases of @plan whose turn it is, the last one first. Returns the new @n. */
 static int release_ents(struct bpf_verifier_env *env, const struct bpf_pad_plan *plan,
-			enum pad_turn turn, struct bpf_insn *buf, struct bpf_insn_aux_data *aux)
+			enum pad_turn turn, struct bpf_insn *buf, struct bpf_insn_aux_data *aux,
+			int n)
 {
 	const struct bpf_pad_ent *ent;
-	int i, arg, first, n = 0;
+	int i, arg, first;
 
 	for (i = plan->nr_ents - 1; i >= 0; i--) {
 		ent = &plan->ents[i];
@@ -2323,9 +2331,9 @@ static int release_ents(struct bpf_verifier_env *env, const struct bpf_pad_plan 
 			continue;
 		first = n;
 		for (arg = 0; arg < BPF_PAD_MAX_ARGS && ent->nr_cands[arg]; arg++)
-			n += load_handle(env, &buf[n], &aux[n], BPF_REG_1 + arg, &ent->cand[arg][0],
-					 !arg && ent_is_tested(ent));
-		if (is_obj_drop(&ent->release))
+			n += load_handle(env, &buf[n], aux ? &aux[n] : NULL, BPF_REG_1 + arg,
+					 &ent->cand[arg][0], !arg && ent_is_tested(ent));
+		if (aux && is_obj_drop(&ent->release))
 			aux[n].kptr_struct_meta = btf_find_struct_meta(env->prog->aux->btf,
 								       ent->obj_type);
 		buf[n++] = ent->release;
@@ -2378,7 +2386,8 @@ static bool plan_saves_value(struct bpf_verifier_env *env, const struct bpf_pad_
 /*
  * Emit the insns of the pad of @plan, a site in @subprog, except the last one, which leaves the
  * frame. The main pass does not see these insns, so the aux data that later passes look up for them
- * goes to @aux, one element per insn. Returns the number of insns, at most BPF_PAD_MAX_INSNS.
+ * goes to @aux, one element per insn. @aux is NULL if only the insns are needed, see
+ * collect_pads(). Returns the number of insns, at most BPF_PAD_MAX_INSNS.
  */
 int bpf_pad_insns(struct bpf_verifier_env *env, const struct bpf_pad_plan *plan, int subprog,
 		  struct bpf_insn *buf, struct bpf_insn_aux_data *aux)
@@ -2401,12 +2410,12 @@ int bpf_pad_insns(struct bpf_verifier_env *env, const struct bpf_pad_plan *plan,
 			buf[n++] = BPF_STX_MEM(BPF_DW, BPF_REG_FP, BPF_REG_2,
 					       value_off + BPF_REG_SIZE);
 	}
-	n += release_ents(env, plan, PAD_TURN_RCU_ITERS, &buf[n], &aux[n]);
-	n += release_ents(env, plan, PAD_TURN_LOCKS, &buf[n], &aux[n]);
+	n = release_ents(env, plan, PAD_TURN_RCU_ITERS, buf, aux, n);
+	n = release_ents(env, plan, PAD_TURN_LOCKS, buf, aux, n);
 	for (class = 0; class < BPF_PAD_NR_SECTIONS; class++)
 		for (i = 0; i < pad_leaves(plan, class); i++)
 			buf[n++] = release_call(class);
-	n += release_ents(env, plan, PAD_TURN_POINTERS, &buf[n], &aux[n]);
+	n = release_ents(env, plan, PAD_TURN_POINTERS, buf, aux, n);
 	/* the sections of the callers: last, a release of a pointer may sleep */
 	for (class = 0; class < BPF_PAD_NR_SECTIONS; class++)
 		for (i = 0; i < pad_enters(plan, class); i++)
@@ -2960,6 +2969,7 @@ static int subprog_take_slots(struct bpf_verifier_env *env, int s, int group)
 			err = plan_has_slots(plan) ?
 			      plan_take_slots(plan, group, notes, nr, all_ptrs) : 0;
 			charge_plan(env, plan);
+			err = err ?: bpf_check_limits(env);
 			if (err)
 				return err;
 		}
@@ -3504,6 +3514,8 @@ int bpf_pads_settle(struct bpf_verifier_env *env)
 		return err;
 	/* sort the releases first: hidden slots are inserted into that order */
 	bpf_for_each_pass_insn(env, i) {
+		if (env->insn_aux_data[i].pad_plans && bpf_must_abort())
+			return -EINTR;
 		for (plan = env->insn_aux_data[i].pad_plans; plan; plan = plan->next) {
 			err = order_ents(env, plan);
 			if (err)
@@ -3760,8 +3772,12 @@ void bpf_pads_note_causes(struct bpf_verifier_env *env)
 			if (plan->failed || (plan->used && plan_rejects(env, plan)))
 				note_causes(env, i, plan);
 	note_causes_below(env);
-	/* The caller checks the limits before the next pass. This is for a load that ends here. */
-	bpf_check_limits(env);
+	/*
+	 * The caller checks the limits before the next pass. This is for a load that ends here. A
+	 * pass that went over a limit after its first error has that error in the log, not the limit.
+	 */
+	if (!env->over_limit)
+		bpf_check_limits(env);
 }
 
 /*
@@ -3776,7 +3792,8 @@ static void print_stuck(struct bpf_verifier_env *env, int s)
 	verbose(env, "func#%d cannot unwind", s);
 	switch (sub->stuck_by) {
 	case BPF_STUCK_NO_PAD:
-		verbose(env, ", the call at %u has no landing pad for it", sub->stuck_insn);
+		verbose(env, ", the call at %u cannot pass on a callback that unwinds",
+			sub->stuck_insn);
 		break;
 	case BPF_STUCK_CALLED:
 		verbose(env, ", func#%d calls it at %u and cannot unwind", by, sub->stuck_insn);

@@ -4227,7 +4227,7 @@ u64 bpf_prog_report_recursion(void)
  * that has ->cancelled() gets the call, see pad_reports() in pads.c. It runs in the context of the
  * program, with the locks of the kernel code that called the program.
  */
-u64 bpf_prog_report_cancelled(struct bpf_prog_aux *aux)
+BPF_CALL_1(bpf_prog_report_cancelled, struct bpf_prog_aux *, aux)
 {
 	aux->st_ops->cancelled(aux->prog);
 	return 0;

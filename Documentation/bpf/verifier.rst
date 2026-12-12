@@ -976,7 +976,7 @@ Landing pads
 
 A state that gets to a site leaves its frame there, see ``unwind_frame()``. The
 verifier does not check the insns of the landing pad. The pad is a fixed list
-of calls, so it has to be right for all states at its site. It makes at most 8
+of calls, so it has to be right for all states at its site. It makes at most 64
 releases, and it calls only what the program could call at the site, for
 example under a lock of a caller. For each release the pad has to know two
 things:
