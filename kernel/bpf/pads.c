@@ -2254,8 +2254,10 @@ static int load_handle(struct bpf_verifier_env *env, struct bpf_insn *buf,
 		map = env->used_maps[place->at];
 		map->ops->map_direct_value_addr(map, &addr, -place->delta);
 		addr -= place->delta;
-		aux[n].map_index = place->at;
-		aux[n].map_off = -place->delta;
+		if (aux) {
+			aux[n].map_index = place->at;
+			aux[n].map_off = -place->delta;
+		}
 		buf[n++] = BPF_RAW_INSN(BPF_LD | BPF_DW | BPF_IMM, reg, BPF_PSEUDO_MAP_VALUE, 0,
 					(u32)addr);
 		buf[n++] = BPF_RAW_INSN(0, 0, 0, 0, addr >> 32);
@@ -2309,12 +2311,13 @@ static int pad_enters(const struct bpf_pad_plan *plan, enum bpf_pad_class class)
 	return max(-plan->sections[class], 0) + plan->outside[class];
 }
 
-/* Emit the releases of @plan whose turn it is, the last one first. Returns the number of insns. */
+/* Emit at @n the releases of @plan whose turn it is, the last one first. Returns the new @n. */
 static int release_ents(struct bpf_verifier_env *env, const struct bpf_pad_plan *plan,
-			enum pad_turn turn, struct bpf_insn *buf, struct bpf_insn_aux_data *aux)
+			enum pad_turn turn, struct bpf_insn *buf, struct bpf_insn_aux_data *aux,
+			int n)
 {
 	const struct bpf_pad_ent *ent;
-	int i, arg, first, n = 0;
+	int i, arg, first;
 
 	for (i = plan->nr_ents - 1; i >= 0; i--) {
 		ent = &plan->ents[i];
@@ -2322,9 +2325,9 @@ static int release_ents(struct bpf_verifier_env *env, const struct bpf_pad_plan 
 			continue;
 		first = n;
 		for (arg = 0; arg < BPF_PAD_MAX_ARGS && ent->nr_cands[arg]; arg++)
-			n += load_handle(env, &buf[n], &aux[n], BPF_REG_1 + arg, &ent->cand[arg][0],
-					 !arg && ent_is_tested(ent));
-		if (is_obj_drop(&ent->release))
+			n += load_handle(env, &buf[n], aux ? &aux[n] : NULL, BPF_REG_1 + arg,
+					 &ent->cand[arg][0], !arg && ent_is_tested(ent));
+		if (aux && is_obj_drop(&ent->release))
 			aux[n].kptr_struct_meta = btf_find_struct_meta(env->prog->aux->btf,
 								       ent->obj_type);
 		buf[n++] = ent->release;
@@ -2377,7 +2380,8 @@ static bool plan_saves_value(struct bpf_verifier_env *env, const struct bpf_pad_
 /*
  * Emit the insns of the pad of @plan, a site in @subprog, except the last one, which leaves the
  * frame. The main pass does not see these insns, so the aux data that later passes look up for them
- * goes to @aux, one element per insn. Returns the number of insns, at most BPF_PAD_MAX_INSNS.
+ * goes to @aux, one element per insn. @aux is NULL if only the insns are needed, see
+ * collect_pads(). Returns the number of insns, at most BPF_PAD_MAX_INSNS.
  */
 int bpf_pad_insns(struct bpf_verifier_env *env, const struct bpf_pad_plan *plan, int subprog,
 		  struct bpf_insn *buf, struct bpf_insn_aux_data *aux)
@@ -2400,12 +2404,12 @@ int bpf_pad_insns(struct bpf_verifier_env *env, const struct bpf_pad_plan *plan,
 			buf[n++] = BPF_STX_MEM(BPF_DW, BPF_REG_FP, BPF_REG_2,
 					       value_off + BPF_REG_SIZE);
 	}
-	n += release_ents(env, plan, PAD_TURN_RCU_ITERS, &buf[n], &aux[n]);
-	n += release_ents(env, plan, PAD_TURN_LOCKS, &buf[n], &aux[n]);
+	n = release_ents(env, plan, PAD_TURN_RCU_ITERS, buf, aux, n);
+	n = release_ents(env, plan, PAD_TURN_LOCKS, buf, aux, n);
 	for (class = 0; class < BPF_PAD_NR_SECTIONS; class++)
 		for (i = 0; i < pad_leaves(plan, class); i++)
 			buf[n++] = release_call(class);
-	n += release_ents(env, plan, PAD_TURN_POINTERS, &buf[n], &aux[n]);
+	n = release_ents(env, plan, PAD_TURN_POINTERS, buf, aux, n);
 	/* the sections of the callers: last, a release of a pointer may sleep */
 	for (class = 0; class < BPF_PAD_NR_SECTIONS; class++)
 		for (i = 0; i < pad_enters(plan, class); i++)
