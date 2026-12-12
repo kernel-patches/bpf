@@ -72,10 +72,54 @@ cleanup:
 	syscall__destroy(skel);
 }
 
+struct prog_fd_args {
+	__u32 prog_id;
+	int prog_fd;
+};
+
+static void test_syscall_prog_get_fd_by_id(void)
+{
+	struct prog_fd_args ctx = { .prog_fd = -1 };
+	LIBBPF_OPTS(bpf_test_run_opts, opts,
+		.ctx_in = &ctx,
+		.ctx_size_in = sizeof(ctx),
+	);
+	struct bpf_prog_info info = {};
+	__u32 info_len = sizeof(info);
+	struct syscall *skel;
+	int err, prog_fd;
+
+	skel = syscall__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "skel_load"))
+		return;
+
+	prog_fd = bpf_program__fd(skel->progs.prog_get_fd_by_id);
+	err = bpf_prog_get_info_by_fd(prog_fd, &info, &info_len);
+	if (!ASSERT_OK(err, "prog_get_info"))
+		goto cleanup;
+
+	ctx.prog_id = info.id;
+	err = bpf_prog_test_run_opts(prog_fd, &opts);
+	if (!ASSERT_OK(err, "test_run"))
+		goto cleanup;
+	if (!ASSERT_OK_FD(ctx.prog_fd, "ctx.prog_fd"))
+		goto cleanup;
+
+	memset(&info, 0, sizeof(info));
+	err = bpf_prog_get_info_by_fd(ctx.prog_fd, &info, &info_len);
+	ASSERT_OK(err, "fd_get_info");
+	ASSERT_EQ(info.id, ctx.prog_id, "fd_prog_id");
+	close(ctx.prog_fd);
+cleanup:
+	syscall__destroy(skel);
+}
+
 void test_syscall(void)
 {
 	if (test__start_subtest("load_prog"))
 		test_syscall_load_prog();
 	if (test__start_subtest("update_outer_map"))
 		test_syscall_update_outer_map();
+	if (test__start_subtest("prog_get_fd_by_id"))
+		test_syscall_prog_get_fd_by_id();
 }

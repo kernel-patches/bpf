@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Copyright (c) 2020 Facebook */
 #include <linux/bpf.h>
+#include <linux/btf.h>
+#include <linux/capability.h>
 #include <linux/fs.h>
 #include <linux/filter.h>
 #include <linux/kernel.h>
@@ -97,10 +99,100 @@ static struct bpf_iter_reg bpf_prog_reg_info = {
 	.seq_info		= &bpf_prog_seq_info,
 };
 
+struct bpf_iter_bpf_prog {
+	__u64 __opaque[2];
+} __aligned(8);
+
+struct bpf_iter_bpf_prog_kern {
+	struct bpf_prog *prog;
+	u32 id;
+	bool done;
+} __aligned(8);
+
+__bpf_kfunc_start_defs();
+
+/**
+ * bpf_iter_bpf_prog_new() - Initialize an iterator over all loaded BPF programs
+ * @it: The new bpf_iter_bpf_prog to be created
+ *
+ * Programs are returned in ID order. Each one is held by a reference until
+ * the next call or bpf_iter_bpf_prog_destroy(), so the caller can sleep,
+ * for example in bpf_sys_bpf(), while it looks at one.
+ *
+ * Return: 0 on success, -EPERM if the caller lacks CAP_SYS_ADMIN or runs in
+ * an async callback. On failure, the walk is empty.
+ */
+__bpf_kfunc int bpf_iter_bpf_prog_new(struct bpf_iter_bpf_prog *it)
+{
+	struct bpf_iter_bpf_prog_kern *kit = (void *)it;
+
+	BUILD_BUG_ON(sizeof(*kit) > sizeof(*it));
+	BUILD_BUG_ON(__alignof__(*kit) != __alignof__(*it));
+
+	kit->prog = NULL;
+	kit->id = 0;
+	kit->done = bpf_in_async_cb() || !capable(CAP_SYS_ADMIN);
+	return kit->done ? -EPERM : 0;
+}
+
+__bpf_kfunc struct bpf_prog *bpf_iter_bpf_prog_next(struct bpf_iter_bpf_prog *it)
+{
+	struct bpf_iter_bpf_prog_kern *kit = (void *)it;
+
+	if (kit->prog) {
+		bpf_prog_put(kit->prog);
+		kit->prog = NULL;
+	}
+	if (kit->done)
+		return NULL;
+
+	kit->prog = bpf_prog_get_curr_or_next(&kit->id);
+	if (!kit->prog) {
+		kit->done = true;
+		return NULL;
+	}
+	kit->id++;
+	return kit->prog;
+}
+
+__bpf_kfunc void bpf_iter_bpf_prog_destroy(struct bpf_iter_bpf_prog *it)
+{
+	struct bpf_iter_bpf_prog_kern *kit = (void *)it;
+
+	if (kit->prog)
+		bpf_prog_put(kit->prog);
+	kit->prog = NULL;
+	kit->done = true;
+}
+
+__bpf_kfunc_end_defs();
+
+/*
+ * The IDR walk takes a BH-disabling spinlock, so these are for syscall
+ * programs only, which run in process context. KF_SLEEPABLE keeps them out
+ * of IRQ-, preempt- or BH-disabled regions and bpf_timer callbacks.
+ * bpf_iter_bpf_prog_new() refuses all async callbacks, since current there
+ * is not the task that scheduled them.
+ */
+BTF_KFUNCS_START(bpf_prog_iter_kfunc_ids)
+BTF_ID_FLAGS(func, bpf_iter_bpf_prog_new, KF_ITER_NEW | KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_iter_bpf_prog_next, KF_ITER_NEXT | KF_RET_NULL | KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_iter_bpf_prog_destroy, KF_ITER_DESTROY | KF_SLEEPABLE)
+BTF_KFUNCS_END(bpf_prog_iter_kfunc_ids)
+
+static const struct btf_kfunc_id_set bpf_prog_iter_kfunc_set = {
+	.owner	= THIS_MODULE,
+	.set	= &bpf_prog_iter_kfunc_ids,
+};
+
 static int __init bpf_prog_iter_init(void)
 {
+	int err;
+
 	bpf_prog_reg_info.ctx_arg_info[0].btf_id = *btf_bpf_prog_id;
-	return bpf_iter_reg_target(&bpf_prog_reg_info);
+	err = bpf_iter_reg_target(&bpf_prog_reg_info);
+	return err ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL,
+						&bpf_prog_iter_kfunc_set);
 }
 
 late_initcall(bpf_prog_iter_init);
