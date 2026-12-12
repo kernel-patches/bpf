@@ -984,10 +984,13 @@ static long spins_then_reads_8args(long a, long b, long c, long d, long e, long 
 
 /*
  * The callee is unwound when the time is up: it does not get to the loads of its args, which
- * are behind the jump of may_goto, and tc drops the packet.
+ * are behind the jump of may_goto, and tc drops the packet. Only the JITs that can cancel a
+ * subprog do that.
  */
 SEC("tc")
 __description("stack_arg: the time of may_goto is up, the callee with args in the stack is unwound")
+__arch_x86_64
+__arch_arm64
 __success __retval(2)
 __naked void stack_arg_may_goto_timeout_in_callee(void)
 {
