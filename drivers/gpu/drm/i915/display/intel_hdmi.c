@@ -198,7 +198,7 @@ hsw_dip_data_reg(struct intel_display *display,
 		return GLK_TVIDEO_DIP_DRM_DATA(display, cpu_transcoder, i);
 	default:
 		MISSING_CASE(type);
-		return INVALID_MMIO_REG;
+		return INTEL_REG_INVALID;
 	}
 }
 
@@ -561,8 +561,10 @@ void hsw_write_infoframe(struct intel_encoder *encoder,
 	      !crtc_state->has_panel_replay && type == DP_SDP_VSC))
 		val |= hsw_infoframe_enable(type);
 
-	if (type == DP_SDP_VSC)
+	if (type == DP_SDP_VSC) {
+		val &= ~VSC_SELECT_MASK;
 		val |= VSC_DIP_HW_DATA_SW_HEA;
+	}
 
 	intel_de_write(display, ctl_reg, val);
 	intel_de_posting_read(display, ctl_reg);
@@ -1570,8 +1572,8 @@ int intel_hdmi_hdcp_toggle_signalling(struct intel_digital_port *dig_port,
 					 cpu_transcoder, enable,
 					 TRANS_DDI_HDCP_SIGNALLING);
 	if (ret) {
-		drm_err(display->drm, "%s HDCP signalling failed (%d)\n",
-			enable ? "Enable" : "Disable", ret);
+		drm_err(display->drm, "HDCP signalling %s failed (%pe)\n",
+			str_enable_disable(enable), ERR_PTR(ret));
 		return ret;
 	}
 
@@ -2130,10 +2132,10 @@ intel_hdmi_mode_valid(struct drm_connector *_connector,
 	return intel_mode_valid_max_plane_size(display, mode, 1);
 }
 
-bool intel_hdmi_bpc_possible(const struct intel_crtc_state *crtc_state,
+bool intel_hdmi_bpc_possible(struct intel_atomic_state *state,
+			     const struct intel_crtc_state *crtc_state,
 			     int bpc, bool has_hdmi_sink)
 {
-	struct intel_atomic_state *state = to_intel_atomic_state(crtc_state->uapi.state);
 	struct intel_digital_connector_state *connector_state;
 	struct intel_connector *connector;
 	int i;
@@ -2150,7 +2152,8 @@ bool intel_hdmi_bpc_possible(const struct intel_crtc_state *crtc_state,
 	return true;
 }
 
-static bool hdmi_bpc_possible(const struct intel_crtc_state *crtc_state, int bpc)
+static bool hdmi_bpc_possible(struct intel_atomic_state *state,
+			      const struct intel_crtc_state *crtc_state, int bpc)
 {
 	struct intel_display *display = to_intel_display(crtc_state);
 	const struct drm_display_mode *adjusted_mode =
@@ -2166,10 +2169,12 @@ static bool hdmi_bpc_possible(const struct intel_crtc_state *crtc_state, int bpc
 	     adjusted_mode->crtc_hblank_start) % 8 == 2)
 		return false;
 
-	return intel_hdmi_bpc_possible(crtc_state, bpc, crtc_state->has_hdmi_sink);
+	return intel_hdmi_bpc_possible(state, crtc_state, bpc,
+				       crtc_state->has_hdmi_sink);
 }
 
-static int intel_hdmi_compute_bpc(struct intel_encoder *encoder,
+static int intel_hdmi_compute_bpc(struct intel_atomic_state *state,
+				  struct intel_encoder *encoder,
 				  struct intel_crtc_state *crtc_state,
 				  int clock, bool respect_downstream_limits)
 {
@@ -2194,7 +2199,7 @@ static int intel_hdmi_compute_bpc(struct intel_encoder *encoder,
 		int tmds_clock = intel_hdmi_tmds_clock(clock, bpc,
 						       crtc_state->sink_format);
 
-		if (hdmi_bpc_possible(crtc_state, bpc) &&
+		if (hdmi_bpc_possible(state, crtc_state, bpc) &&
 		    hdmi_port_clock_valid(intel_hdmi, tmds_clock,
 					  respect_downstream_limits,
 					  crtc_state->has_hdmi_sink) == MODE_OK)
@@ -2204,7 +2209,8 @@ static int intel_hdmi_compute_bpc(struct intel_encoder *encoder,
 	return -EINVAL;
 }
 
-static int intel_hdmi_compute_clock(struct intel_encoder *encoder,
+static int intel_hdmi_compute_clock(struct intel_atomic_state *state,
+				    struct intel_encoder *encoder,
 				    struct intel_crtc_state *crtc_state,
 				    bool respect_downstream_limits)
 {
@@ -2216,8 +2222,8 @@ static int intel_hdmi_compute_clock(struct intel_encoder *encoder,
 	if (adjusted_mode->flags & DRM_MODE_FLAG_DBLCLK)
 		clock *= 2;
 
-	bpc = intel_hdmi_compute_bpc(encoder, crtc_state, clock,
-				     respect_downstream_limits);
+	bpc = intel_hdmi_compute_bpc(state, encoder, crtc_state,
+				     clock, respect_downstream_limits);
 	if (bpc < 0)
 		return bpc;
 
@@ -2289,7 +2295,8 @@ intel_hdmi_output_format(const struct intel_crtc_state *crtc_state)
 	return crtc_state->sink_format;
 }
 
-static int intel_hdmi_compute_output_format(struct intel_encoder *encoder,
+static int intel_hdmi_compute_output_format(struct intel_atomic_state *state,
+					    struct intel_encoder *encoder,
 					    struct intel_crtc_state *crtc_state,
 					    struct intel_connector *connector,
 					    bool respect_downstream_limits,
@@ -2304,10 +2311,12 @@ static int intel_hdmi_compute_output_format(struct intel_encoder *encoder,
 	crtc_state->sink_format = sink_format;
 	crtc_state->output_format = intel_hdmi_output_format(crtc_state);
 
-	return intel_hdmi_compute_clock(encoder, crtc_state, respect_downstream_limits);
+	return intel_hdmi_compute_clock(state, encoder, crtc_state,
+					respect_downstream_limits);
 }
 
-static int intel_hdmi_compute_formats(struct intel_encoder *encoder,
+static int intel_hdmi_compute_formats(struct intel_atomic_state *state,
+				      struct intel_encoder *encoder,
 				      struct intel_crtc_state *crtc_state,
 				      const struct drm_connector_state *conn_state,
 				      bool respect_downstream_limits)
@@ -2319,26 +2328,26 @@ static int intel_hdmi_compute_formats(struct intel_encoder *encoder,
 	int ret;
 
 	if (drm_mode_is_420_only(info, adjusted_mode)) {
-		ret = intel_hdmi_compute_output_format(encoder, crtc_state, connector,
-						       respect_downstream_limits,
+		ret = intel_hdmi_compute_output_format(state, encoder, crtc_state,
+						       connector, respect_downstream_limits,
 						       INTEL_OUTPUT_FORMAT_YCBCR420);
 
 		if (ret && !respect_downstream_limits) {
 			drm_dbg_kms(display->drm,
 				    "YCbCr 4:2:0 mode but YCbCr 4:2:0 output not possible. Falling back to RGB.\n");
 
-			ret = intel_hdmi_compute_output_format(encoder, crtc_state, connector,
-							       respect_downstream_limits,
+			ret = intel_hdmi_compute_output_format(state, encoder, crtc_state,
+							       connector, respect_downstream_limits,
 							       INTEL_OUTPUT_FORMAT_RGB);
 		}
 	} else {
-		ret = intel_hdmi_compute_output_format(encoder, crtc_state, connector,
-						       respect_downstream_limits,
+		ret = intel_hdmi_compute_output_format(state, encoder, crtc_state,
+						       connector, respect_downstream_limits,
 						       INTEL_OUTPUT_FORMAT_RGB);
 
 		if (ret && drm_mode_is_420_also(info, adjusted_mode))
-			ret = intel_hdmi_compute_output_format(encoder, crtc_state, connector,
-							       respect_downstream_limits,
+			ret = intel_hdmi_compute_output_format(state, encoder, crtc_state,
+							       connector, respect_downstream_limits,
 							       INTEL_OUTPUT_FORMAT_YCBCR420);
 	}
 
@@ -2380,7 +2389,8 @@ bool intel_hdmi_compute_has_hdmi_sink(struct intel_encoder *encoder,
 		!intel_hdmi_is_cloned(crtc_state);
 }
 
-int intel_hdmi_compute_config(struct intel_encoder *encoder,
+int intel_hdmi_compute_config(struct intel_atomic_state *state,
+			      struct intel_encoder *encoder,
 			      struct intel_crtc_state *pipe_config,
 			      struct drm_connector_state *conn_state)
 {
@@ -2412,9 +2422,11 @@ int intel_hdmi_compute_config(struct intel_encoder *encoder,
 	 * Try to respect downstream TMDS clock limits first, if
 	 * that fails assume the user might know something we don't.
 	 */
-	ret = intel_hdmi_compute_formats(encoder, pipe_config, conn_state, true);
+	ret = intel_hdmi_compute_formats(state, encoder,
+					 pipe_config, conn_state, true);
 	if (ret)
-		ret = intel_hdmi_compute_formats(encoder, pipe_config, conn_state, false);
+		ret = intel_hdmi_compute_formats(state, encoder,
+						 pipe_config, conn_state, false);
 	if (ret) {
 		drm_dbg_kms(display->drm,
 			    "unsupported HDMI clock (%d kHz), rejecting mode\n",
@@ -3226,6 +3238,7 @@ int intel_hdmi_dsc_get_slice_height(int vactive)
  * and dsc decoder capabilities
  *
  * @mode: drm_display_mode for which num of slices are needed
+ * @pixel_clock: pixel clock in kHz used for DSC throughput calculation
  * @output_format : pipe output format
  * @src_max_slices: maximum slices supported by the DSC encoder
  * @src_max_slice_width: maximum slice width supported by DSC encoder
@@ -3237,6 +3250,7 @@ int intel_hdmi_dsc_get_slice_height(int vactive)
  */
 int
 intel_hdmi_dsc_get_num_slices(const struct drm_display_mode *mode,
+			      int pixel_clock,
 			      enum intel_output_format output_format,
 			      int src_max_slices, int src_max_slice_width,
 			      int hdmi_max_slices, int hdmi_throughput)
@@ -3259,7 +3273,6 @@ intel_hdmi_dsc_get_num_slices(const struct drm_display_mode *mode,
 	int max_throughput; /* max clock freq. in khz per slice */
 	int max_slice_width;
 	int slice_width;
-	int pixel_clock = mode->crtc_clock;
 
 	if (!hdmi_throughput)
 		return 0;
@@ -3335,60 +3348,77 @@ intel_hdmi_dsc_get_num_slices(const struct drm_display_mode *mode,
 }
 
 /*
- * intel_hdmi_dsc_get_bpp - get the appropriate compressed bits_per_pixel based on
- * source and sink capabilities.
+ * intel_hdmi_dsc_get_min_max_bpp - get the min and max compressed bpp range
+ * allowed for a given output format and bpc.
  *
- * @src_fraction_bpp: fractional bpp supported by the source
- * @slice_width: dsc slice width supported by the source and sink
- * @num_slices: num of slices supported by the source and sink
  * @output_format: video output format
  * @bpc: bits per color
  * @hdmi_all_bpp: sink supports decoding of 1/16th bpp setting
- * @hdmi_max_chunk_bytes: max bytes in a line of chunks supported by sink
- *
- * @return: compressed bits_per_pixel in step of 1/16 of bits_per_pixel
+ * @min_dsc_bpp: returns the minimum allowed compressed bpp
+ * @max_dsc_bpp: returns the maximum allowed compressed bpp
  */
-int
-intel_hdmi_dsc_get_bpp(int src_fractional_bpp, int slice_width, int num_slices,
-		       enum intel_output_format output_format, int bpc,
-		       bool hdmi_all_bpp, int hdmi_max_chunk_bytes)
+void
+intel_hdmi_dsc_get_min_max_bpp(enum intel_output_format output_format, u8 bpc,
+			       bool hdmi_all_bpp, int *min_dsc_bpp, int *max_dsc_bpp)
 {
-	int max_dsc_bpp, min_dsc_bpp;
-	int target_bytes;
-	bool bpp_found = false;
-	int bpp_decrement_x16;
-	int bpp_target;
-	int bpp_target_x16;
-
 	/*
-	 * Get min bpp and max bpp as per Table 7.23, in HDMI2.1 spec
+	 * Get min bpp and max bpp that can be supported for a
+	 * given bpc and output format.
 	 * Start with the max bpp and keep on decrementing with
-	 * fractional bpp, if supported by PCON DSC encoder
+	 * fractional bpp, if supported by the DSC encoder
 	 *
 	 * for each bpp we check if no of bytes can be supported by HDMI sink
 	 */
 
 	if (output_format == INTEL_OUTPUT_FORMAT_YCBCR420) {
-		min_dsc_bpp = 6;
-		max_dsc_bpp = 3 * bpc / 2;
+		*min_dsc_bpp = 6;
+		*max_dsc_bpp = 3 * bpc / 2;
 	} else if (output_format == INTEL_OUTPUT_FORMAT_YCBCR444 ||
 		   output_format == INTEL_OUTPUT_FORMAT_RGB) {
-		min_dsc_bpp = 8;
-		max_dsc_bpp = 3 * bpc;
+		*min_dsc_bpp = 8;
+		*max_dsc_bpp = 3 * bpc;
 	} else {
 		/* Assuming 4:2:2 encoding */
-		min_dsc_bpp = 7;
-		max_dsc_bpp = 2 * bpc;
+		*min_dsc_bpp = 7;
+		*max_dsc_bpp = 2 * bpc;
 	}
 
 	/*
-	 * Taking into account if all dsc_all_bpp supported by HDMI2.1 sink
-	 * Section 7.7.34 : Source shall not enable compressed Video
-	 * Transport with bpp_target settings above 12 bpp unless
-	 * DSC_all_bpp is set to 1.
+	 * Don't enable DSC bpp_target settings above 12 bpp,
+	 * unless DSC_all_bpp is set to 1.
 	 */
 	if (!hdmi_all_bpp)
-		max_dsc_bpp = min(max_dsc_bpp, 12);
+		*max_dsc_bpp = min(*max_dsc_bpp, 12);
+}
+
+/*
+ * intel_hdmi_dsc_bpp_fits_chunk_bytes - check if a given compressed bpp keeps
+ * the per-scanline chunk size within the sink's max_chunk_bytes limit.
+ *
+ * @bpp: compressed bits per pixel to test
+ * @num_slices: num of slices supported by the source and sink
+ * @slice_width: dsc slice width supported by the source and sink
+ * @hdmi_max_chunk_bytes: max bytes in a line of chunks supported by sink
+ *
+ * @return: true if the resulting chunk size fits the sink limit
+ */
+bool
+intel_hdmi_dsc_bpp_fits_chunk_bytes(int bpp, int num_slices, int slice_width,
+				    int hdmi_max_chunk_bytes)
+{
+	int target_bytes = DIV_ROUND_UP((num_slices * slice_width * bpp), 8);
+
+	return target_bytes <= hdmi_max_chunk_bytes;
+}
+
+static int
+get_dsc_compressed_bpp(int num_slices, int slice_width, int hdmi_max_chunk_bytes,
+		       int src_fractional_bpp, int min_dsc_bpp, int max_dsc_bpp)
+{
+	bool bpp_found = false;
+	int bpp_decrement_x16;
+	int bpp_target;
+	int bpp_target_x16;
 
 	/*
 	 * The Sink has a limit of compressed data in bytes for a scanline,
@@ -3419,8 +3449,8 @@ intel_hdmi_dsc_get_bpp(int src_fractional_bpp, int slice_width, int num_slices,
 		int bpp;
 
 		bpp = DIV_ROUND_UP(bpp_target_x16, 16);
-		target_bytes = DIV_ROUND_UP((num_slices * slice_width * bpp), 8);
-		if (target_bytes <= hdmi_max_chunk_bytes) {
+		if (intel_hdmi_dsc_bpp_fits_chunk_bytes(bpp, num_slices, slice_width,
+							hdmi_max_chunk_bytes)) {
 			bpp_found = true;
 			break;
 		}
@@ -3430,6 +3460,39 @@ intel_hdmi_dsc_get_bpp(int src_fractional_bpp, int slice_width, int num_slices,
 		return bpp_target_x16;
 
 	return 0;
+}
+
+/*
+ * intel_hdmi_dsc_get_bpp - get the appropriate compressed bits_per_pixel based on
+ * source and sink capabilities.
+ *
+ * @src_fraction_bpp: fractional bpp supported by the source
+ * @slice_width: dsc slice width supported by the source and sink
+ * @num_slices: num of slices supported by the source and sink
+ * @output_format: video output format
+ * @bpc: bits per color
+ * @hdmi_all_bpp: sink supports decoding of 1/16th bpp setting
+ * @hdmi_max_chunk_bytes: max bytes in a line of chunks supported by sink
+ *
+ * @return: compressed bits_per_pixel in step of 1/16 of bits_per_pixel
+ */
+int
+intel_hdmi_dsc_get_bpp(int src_fractional_bpp, int slice_width, int num_slices,
+		       enum intel_output_format output_format, int bpc,
+		       bool hdmi_all_bpp, int hdmi_max_chunk_bytes)
+{
+	int max_dsc_bpp, min_dsc_bpp;
+	int dsc_bpp_x16;
+
+	intel_hdmi_dsc_get_min_max_bpp(output_format, bpc, hdmi_all_bpp,
+				       &min_dsc_bpp, &max_dsc_bpp);
+
+	dsc_bpp_x16 = get_dsc_compressed_bpp(num_slices, slice_width,
+					     hdmi_max_chunk_bytes,
+					     src_fractional_bpp,
+					     min_dsc_bpp, max_dsc_bpp);
+
+	return dsc_bpp_x16;
 }
 
 int intel_hdmi_sink_max_frl_rate(struct drm_connector *connector)

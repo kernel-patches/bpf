@@ -77,20 +77,21 @@ static void rt712_sdca_clk_patch(struct rt712_sdca_priv *rt712)
 {
 	rt712_sdca_index_write(rt712, RT712_VENDOR_REG, 0x65, 0x0000);
 	regmap_write(rt712->regmap, RT712_SDW_ROOT_CLK, 0x03);
-	usleep_range(1000, 1100);
+	usleep_range(20000, 21000);
 	regmap_write(rt712->regmap, RT712_SDW_ROOT_CLK, 0x02);
-	usleep_range(1000, 1100);
+	usleep_range(20000, 21000);
 	regmap_update_bits(rt712->regmap, RT712_PLL2_CONF2, 0x0080, 0x0000);
 	regmap_update_bits(rt712->regmap, RT712_PLL2_CONF2, 0x001f, 0x0017);
 	regmap_update_bits(rt712->regmap, RT712_PLL2_CONF3, 0x0010, 0x0000);
 	regmap_update_bits(rt712->regmap, RT712_PLL2_CONF1, 0x0081, 0x0001);
+	usleep_range(10000, 11000);
 	regmap_write(rt712->regmap, RT712_SDW_ROOT_CLK, 0x03);
-	usleep_range(1000, 1100);
+	usleep_range(10000, 11000);
 	regmap_update_bits(rt712->regmap, RT712_PLL2_CONF1, 0x0081, 0x0081);
 	regmap_update_bits(rt712->regmap, RT712_PLL2_CONF2, 0x0080, 0x0080);
 	regmap_update_bits(rt712->regmap, RT712_PLL2_CONF2, 0x001f, 0x0000);
 	regmap_update_bits(rt712->regmap, RT712_PLL2_CONF3, 0x0010, 0x0010);
-	usleep_range(1000, 1100);
+	usleep_range(10000, 11000);
 	rt712_sdca_index_write(rt712, RT712_VENDOR_REG, 0x65, 0x0081);
 }
 
@@ -335,10 +336,10 @@ _cali_fail_:
 	return ret;
 }
 
-static unsigned int rt712_sdca_button_detect(struct rt712_sdca_priv *rt712)
+static int rt712_sdca_button_detect(struct rt712_sdca_priv *rt712)
 {
-	unsigned int btn_type = 0, offset, idx, val, owner;
-	int ret;
+	unsigned int offset, idx, val, owner;
+	int btn_type = 0, ret;
 	unsigned char buf[3];
 
 	/* get current UMP message owner */
@@ -346,7 +347,7 @@ static unsigned int rt712_sdca_button_detect(struct rt712_sdca_priv *rt712)
 		SDW_SDCA_CTL(FUNC_NUM_HID, RT712_SDCA_ENT_HID01, RT712_SDCA_CTL_HIDTX_CURRENT_OWNER, 0),
 		&owner);
 	if (ret < 0)
-		return 0;
+		return ret;
 
 	/* if owner is device then there is no button event from device */
 	if (owner == 1)
@@ -416,6 +417,9 @@ _end_btn_det_:
 					RT712_SDCA_CTL_HIDTX_CURRENT_OWNER, 0), 0x01);
 	}
 
+	if (ret < 0)
+		return ret;
+
 	return btn_type;
 }
 
@@ -484,6 +488,17 @@ static void rt712_sdca_jack_detect_handler(struct work_struct *work)
 	/* SDW_SCP_SDCA_INT_SDCA_8 is used for button detection */
 	if (rt712->scp_sdca_stat2 & SDW_SCP_SDCA_INT_SDCA_8)
 		btn_type = rt712_sdca_button_detect(rt712);
+
+	if (btn_type < 0) {
+		unsigned int mask = SND_JACK_HEADSET;
+
+		if (rt712->jack_type != SND_JACK_HEADSET)
+			mask |= SND_JACK_BTN_0 | SND_JACK_BTN_1 |
+				SND_JACK_BTN_2 | SND_JACK_BTN_3;
+
+		snd_soc_jack_report(rt712->hs_jack, rt712->jack_type, mask);
+		return;
+	}
 
 	if (rt712->jack_type == 0)
 		btn_type = 0;

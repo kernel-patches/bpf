@@ -87,14 +87,14 @@ static int pipe_lock_cmp_fn(const struct lockdep_map *a,
 
 void pipe_lock(struct pipe_inode_info *pipe)
 {
-	if (pipe->files)
+	if (data_race(READ_ONCE(pipe->files)))
 		mutex_lock(&pipe->mutex);
 }
 EXPORT_SYMBOL(pipe_lock);
 
 void pipe_unlock(struct pipe_inode_info *pipe)
 {
-	if (pipe->files)
+	if (data_race(READ_ONCE(pipe->files)))
 		mutex_unlock(&pipe->mutex);
 }
 EXPORT_SYMBOL(pipe_unlock);
@@ -543,6 +543,7 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 		if (!pipe_full(head, pipe->tail, pipe->max_usage)) {
 			struct pipe_buffer *buf;
 			struct page *page;
+			size_t len;
 			int copied;
 
 			page = anon_pipe_get_page(pipe);
@@ -552,8 +553,9 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 				break;
 			}
 
-			copied = copy_page_from_iter(page, 0, PAGE_SIZE, from);
-			if (unlikely(copied < PAGE_SIZE && iov_iter_count(from))) {
+			len = min(PAGE_SIZE, iov_iter_count(from));
+			copied = copy_page_from_iter(page, 0, len, from);
+			if (unlikely(copied < len)) {
 				anon_pipe_put_page(pipe, page);
 				if (!ret)
 					ret = -EFAULT;
@@ -1453,11 +1455,14 @@ out_revert_acct:
  */
 struct pipe_inode_info *get_pipe_info(struct file *file, bool for_splice)
 {
-	struct pipe_inode_info *pipe = file->private_data;
+	struct pipe_inode_info *pipe;
 
-	if (!pipe)
+	file = verify_file(file, &pipefifo_fops) ?:
+	       verify_file(file, &pipeanon_fops);
+	if (!file)
 		return NULL;
-	if (file->f_op != &pipefifo_fops && file->f_op != &pipeanon_fops)
+	pipe = file->private_data;
+	if (!pipe)
 		return NULL;
 	if (for_splice && pipe_has_watch_queue(pipe))
 		return NULL;
@@ -1523,6 +1528,9 @@ static struct file_system_type pipe_fs_type = {
 
 static ulong round_pipe_size_ul(ulong size)
 {
+	if (size > UINT_MAX)
+		return 0;
+
 	return round_pipe_size(size);
 }
 

@@ -198,7 +198,22 @@ SECTIONS
 	 * Force .bss to 64K alignment so that .bss..swapper_pg_dir
 	 * gets that alignment.	 .sbss should be empty, so there will be
 	 * no holes after __init_end. */
-	BSS_SECTION(0, 0x10000, 8)
+	__bss_start = .;
+	.sbss : AT(ADDR(.sbss) - LOAD_OFFSET) {
+		*(.dynsbss)
+		*(SBSS_MAIN)
+		*(.scommon)
+		/*
+		 * gas puts zero-sized local objects in .sbss even with -G 0.
+		 * ld drops an empty .sbss and the symbols in it, except in
+		 * the --emit-relocs link, so the kallsyms passes would not
+		 * match the final symbol table. Keep it in every link.
+		 */
+		. = .;
+	}
+	BSS(0x10000)
+	. = ALIGN(8);
+	__bss_stop = .;
 
 	_end = . ;
 

@@ -86,8 +86,8 @@ int hv_call_withdraw_memory(u64 count, int node, u64 partition_id)
 }
 
 int hv_call_create_partition(u64 flags,
-			     struct hv_partition_creation_properties creation_properties,
-			     union hv_partition_isolation_properties isolation_properties,
+			     struct hv_partition_creation_properties *cr_prop,
+			     union hv_partition_isolation_properties *isol_prop,
 			     u64 *partition_id)
 {
 	struct hv_input_create_partition *input;
@@ -105,11 +105,11 @@ int hv_call_create_partition(u64 flags,
 		input->flags = flags;
 		input->compatibility_version = HV_COMPATIBILITY_21_H2;
 
-		memcpy(&input->partition_creation_properties, &creation_properties,
-		       sizeof(creation_properties));
+		memcpy(&input->partition_creation_properties, cr_prop,
+		       sizeof(*cr_prop));
 
-		memcpy(&input->isolation_properties, &isolation_properties,
-		       sizeof(isolation_properties));
+		memcpy(&input->isolation_properties, isol_prop,
+		       sizeof(*isol_prop));
 
 		status = hv_do_hypercall(HVCALL_CREATE_PARTITION,
 					 input, output);
@@ -643,8 +643,18 @@ int hv_unmap_vp_state_page(u64 partition_id, u32 vp_index, u32 type,
 {
 	int ret = hv_call_unmap_vp_state_page(partition_id, vp_index, type, input_vtl);
 
-	if (mshv_use_overlay_gpfn() && state_page)
-		__free_page(state_page);
+	if (mshv_use_overlay_gpfn() && state_page) {
+		/*
+		 * If the unmap failed, the hypervisor may still be using the
+		 * page as an overlay. Leak it rather than handing it back to
+		 * the page allocator.
+		 */
+		if (ret)
+			pr_err("%s: failed to unmap partition %llu vp %u state page type %u, leaking page: %d\n",
+			       __func__, partition_id, vp_index, type, ret);
+		else
+			__free_page(state_page);
+	}
 
 	return ret;
 }
@@ -995,8 +1005,18 @@ int hv_unmap_stats_page(enum hv_stats_object_type type,
 
 	ret = hv_call_unmap_stats_page(type, identity);
 
-	if (mshv_use_overlay_gpfn() && page_addr)
-		__free_page(virt_to_page(page_addr));
+	if (mshv_use_overlay_gpfn() && page_addr) {
+		/*
+		 * If the unmap failed, the hypervisor may still be updating the
+		 * overlay page. Leak it rather than handing it back to the page
+		 * allocator.
+		 */
+		if (ret)
+			pr_err("%s: failed to unmap stats page type %u, leaking page: %d\n",
+			       __func__, type, ret);
+		else
+			__free_page(virt_to_page(page_addr));
+	}
 
 	return ret;
 }

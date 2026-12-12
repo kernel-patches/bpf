@@ -33,6 +33,14 @@ watchdog core:
 
 -------------------------------------------------
 
+aaeon_mcu_wdt:
+    timeout:
+	Watchdog timeout in seconds. The MCU has a fixed 25 second hardware
+	heartbeat, so the minimum is 25 seconds and longer timeouts are
+	provided by the watchdog core pinging the MCU (default=240)
+
+-------------------------------------------------
+
 acquirewdt:
     wdt_stop:
 	Acquire WDT 'stop' io port (default 0x43)
@@ -267,13 +275,6 @@ it8712f_wdt:
 -------------------------------------------------
 
 it87_wdt:
-    nogameport:
-	Forbid the activation of game port, default=0
-    nocir:
-	Forbid the use of CIR (workaround for some buggy setups); set to 1 if
-system resets despite watchdog daemon running, default=0
-    exclusive:
-	Watchdog exclusive device open, default=1
     timeout:
 	Watchdog timeout in seconds, default=60
     testmode:

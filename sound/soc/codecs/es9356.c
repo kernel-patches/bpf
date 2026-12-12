@@ -8,6 +8,7 @@
 
 #include <linux/cleanup.h>
 #include <linux/device.h>
+#include <linux/dmi.h>
 #include <linux/module.h>
 #include <linux/soundwire/sdw.h>
 #include <linux/soundwire/sdw_type.h>
@@ -293,13 +294,15 @@ static int es9356_sdca_button(unsigned int *buffer)
 
 static int es9356_sdca_button_detect(struct es9356_sdw_priv *es9356)
 {
-	unsigned int btn_type = 0, offset, idx, val, owner;
+	unsigned int offset, idx, val, owner;
 	unsigned int button[3];
-	int ret;
+	int btn_type = 0, ret;
 
 	ret = regmap_read(es9356->regmap,
 		SDW_SDCA_CTL(FUNC_NUM_HID, ES9356_SDCA_ENT_HID01, ES9356_SDCA_CTL_HIDTX_CURRENT_OWNER, 0), &owner);
-	if (ret < 0 || owner == 0x01)
+	if (ret < 0)
+		return ret;
+	if (owner == 0x01)
 		return 0;
 
 	ret = regmap_read(es9356->regmap, ES9356_BUF_ADDR_HID, &offset);
@@ -319,6 +322,9 @@ button_det_end:
 	if (owner == 0x00)
 		regmap_write(es9356->regmap,
 			SDW_SDCA_CTL(FUNC_NUM_HID, ES9356_SDCA_ENT_HID01, ES9356_SDCA_CTL_HIDTX_CURRENT_OWNER, 0), 0x01);
+
+	if (ret < 0)
+		return ret;
 
 	return btn_type;
 }
@@ -836,7 +842,12 @@ static int es9356_register_init(struct es9356_sdw_priv *es9356)
 	regmap_write(es9356->regmap, ES9356_ADC_AMIC_CTL, 0x05);
 	regmap_write(es9356->regmap, ES9356_STATE, 0x0e);
 	regmap_write(es9356->regmap, ES9356_CSM_RESET, 0x00);
-	regmap_write(es9356->regmap, ES9356_HP_TYPE, 0x08);
+	/* The MECHREVO WUJIE 14SAG uses inverted jack detection. */
+	if (dmi_match(DMI_SYS_VENDOR, "MECHREVO") &&
+	    dmi_match(DMI_BOARD_NAME, "WUJIE Series-U4GPLNAV"))
+		regmap_write(es9356->regmap, ES9356_HP_TYPE, 0x08 | BIT(4));
+	else
+		regmap_write(es9356->regmap, ES9356_HP_TYPE, 0x08);
 	regmap_write(es9356->regmap, ES9356_DAC_AUTOMUTE, 0x31);
 	regmap_write(es9356->regmap, ES9356_DAC_AUTOMUTE_WINSIZE, 0x3D);
 	regmap_write(es9356->regmap, ES9356_DAC_AUTOMUTE_RESULT1, 0x80);
@@ -1145,8 +1156,7 @@ static void es9356_sdw_remove(struct sdw_slave *slave)
 		cancel_delayed_work_sync(&es9356->button_detect_work);
 	}
 
-	if (es9356->first_hw_init)
-		pm_runtime_disable(&slave->dev);
+	pm_runtime_disable(&slave->dev);
 
 	mutex_destroy(&es9356->disable_irq_lock);
 	mutex_destroy(&es9356->pde_lock);
@@ -1199,8 +1209,11 @@ static int es9356_sdca_dev_resume(struct device *dev)
 	}
 
 	regcache_cache_only(es9356->regmap, false);
-	regcache_sync(es9356->regmap);
-	return 0;
+	ret = regcache_sync(es9356->regmap);
+	if (ret)
+		regcache_cache_only(es9356->regmap, true);
+
+	return ret;
 }
 
 static const struct dev_pm_ops es9356_sdca_pm = {

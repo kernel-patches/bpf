@@ -562,7 +562,7 @@ intel_ddi_transcoder_func_reg_val_get(struct intel_encoder *encoder,
 			 * eDP when not using the panel fitter, and when not
 			 * using motion blur mitigation (which we don't
 			 * support). */
-			if (crtc_state->pch_pfit.force_thru)
+			if (crtc_state->pfit.force_thru)
 				temp |= TRANS_DDI_EDP_INPUT_A_ONOFF;
 			else
 				temp |= TRANS_DDI_EDP_INPUT_A_ON;
@@ -4550,7 +4550,7 @@ static int intel_ddi_compute_config(struct intel_atomic_state *state,
 		pipe_config->has_hdmi_sink =
 			intel_hdmi_compute_has_hdmi_sink(encoder, pipe_config, conn_state);
 
-		ret = intel_hdmi_compute_config(encoder, pipe_config, conn_state);
+		ret = intel_hdmi_compute_config(state, encoder, pipe_config, conn_state);
 	} else {
 		ret = intel_dp_compute_config(state, encoder, pipe_config, conn_state);
 	}
@@ -4560,8 +4560,8 @@ static int intel_ddi_compute_config(struct intel_atomic_state *state,
 
 	if (display->platform.haswell && crtc->pipe == PIPE_A &&
 	    pipe_config->cpu_transcoder == TRANSCODER_EDP)
-		pipe_config->pch_pfit.force_thru =
-			pipe_config->pch_pfit.enabled ||
+		pipe_config->pfit.force_thru =
+			pipe_config->pfit.enabled ||
 			pipe_config->crc_enabled;
 
 	if (display->platform.geminilake || display->platform.broxton)
@@ -4612,14 +4612,13 @@ static bool crtcs_port_sync_compatible(const struct intel_crtc_state *crtc_state
 }
 
 static u16
-intel_ddi_port_sync_transcoders(const struct intel_crtc_state *ref_crtc_state,
+intel_ddi_port_sync_transcoders(struct intel_atomic_state *state,
+				const struct intel_crtc_state *ref_crtc_state,
 				int tile_group_id)
 {
 	struct intel_display *display = to_intel_display(ref_crtc_state);
 	struct drm_connector *connector;
 	const struct drm_connector_state *conn_state;
-	struct intel_atomic_state *state =
-		to_intel_atomic_state(ref_crtc_state->uapi.state);
 	u16 transcoders = 0;
 	int i;
 
@@ -4678,7 +4677,7 @@ static int intel_ddi_compute_config_late(struct intel_atomic_state *state,
 		    crtc_state->uapi.crtc->base.id, crtc_state->uapi.crtc->name);
 
 	if (connector->has_tile)
-		port_sync_transcoders = intel_ddi_port_sync_transcoders(crtc_state,
+		port_sync_transcoders = intel_ddi_port_sync_transcoders(state, crtc_state,
 									connector->tile_group->id);
 
 	/*
@@ -4988,7 +4987,7 @@ static int intel_ddi_init_hdmi_connector(struct intel_digital_port *dig_port)
 		 * pins or not having enough lanes. Handle them gracefully, but
 		 * don't fail the entire DDI init.
 		 */
-		dig_port->hdmi.hdmi_reg = INVALID_MMIO_REG;
+		dig_port->hdmi.hdmi_reg = INTEL_REG_INVALID;
 		kfree(connector);
 	}
 

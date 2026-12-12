@@ -262,8 +262,14 @@ static int sifive_ccache_probe(struct platform_device *pdev)
 	quirks = (unsigned long)device_get_match_data(dev);
 
 	intr_num = platform_irq_count(pdev);
-	if (!intr_num)
-		return dev_err_probe(dev, -ENODEV, "No interrupts property\n");
+	if (intr_num <= 0)
+		return dev_err_probe(dev, intr_num ?: -ENODEV,
+				     "No interrupts property\n");
+
+	if (intr_num > SIFIVE_CCACHE_MAX_ECCINTR)
+		return dev_err_probe(dev, -EINVAL,
+				     "Too many interrupts: %d (max %d)\n",
+				     intr_num, SIFIVE_CCACHE_MAX_ECCINTR);
 
 	for (int i = 0; i < intr_num; i++) {
 		if (i == DATA_UNCORR && (quirks & QUIRK_BROKEN_DATA_UNCORR))
@@ -301,6 +307,11 @@ static int __init sifive_ccache_init(void)
 	if (!np)
 		return -ENODEV;
 
+	if (!of_device_is_available(np)) {
+		rc = -ENODEV;
+		goto err_node_put;
+	}
+
 	quirks = (uintptr_t)match->data;
 
 	if (of_address_to_resource(np, 0, &res)) {
@@ -332,13 +343,13 @@ static int __init sifive_ccache_init(void)
 	ccache_cache_ops.get_priv_group = ccache_get_priv_group;
 	riscv_set_cacheinfo_ops(&ccache_cache_ops);
 
-#ifdef CONFIG_DEBUG_FS
-	setup_sifive_debug();
-#endif
-
 	rc = platform_driver_register(&sifive_ccache_driver);
 	if (rc)
 		goto err_unmap;
+
+#ifdef CONFIG_DEBUG_FS
+	setup_sifive_debug();
+#endif
 
 	of_node_put(np);
 

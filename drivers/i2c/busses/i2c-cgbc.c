@@ -11,6 +11,7 @@
 #include <linux/mfd/cgbc.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/units.h>
 
 #define CGBC_I2C_PRIMARY_BUS_ID	0
 #define CGBC_I2C_PM_BUS_ID	4
@@ -35,8 +36,8 @@
  * 1kHz is not functional (minimal working freq is 50kHz).
  * So use these values as limits.
  */
-#define CGBC_I2C_FREQ_MIN_HZ	50000	/* 50 kHz */
-#define CGBC_I2C_FREQ_MAX_HZ	1000000 /* 1 MHz */
+#define CGBC_I2C_FREQ_MIN_HZ	(50 * HZ_PER_KHZ)	/* 50 kHz */
+#define CGBC_I2C_FREQ_MAX_HZ	(1 * HZ_PER_MHZ)	/* 1 MHz */
 
 #define CGBC_I2C_FREQ_UNIT_1KHZ		0x40
 #define CGBC_I2C_FREQ_UNIT_10KHZ	0x80
@@ -90,12 +91,12 @@ static u8 cgbc_i2c_freq_to_reg(unsigned int bus_frequency)
 {
 	u8 reg;
 
-	if (bus_frequency <= 10000)
-		reg = CGBC_I2C_FREQ_UNIT_1KHZ | (bus_frequency / 1000);
-	else if (bus_frequency <= 100000)
-		reg = CGBC_I2C_FREQ_UNIT_10KHZ | (bus_frequency / 10000);
+	if (bus_frequency <= (10 * HZ_PER_KHZ))
+		reg = CGBC_I2C_FREQ_UNIT_1KHZ | (bus_frequency / (1 * HZ_PER_KHZ));
+	else if (bus_frequency <= (100 * HZ_PER_KHZ))
+		reg = CGBC_I2C_FREQ_UNIT_10KHZ | (bus_frequency / (10 * HZ_PER_KHZ));
 	else
-		reg = CGBC_I2C_FREQ_UNIT_100KHZ | (bus_frequency / 100000);
+		reg = CGBC_I2C_FREQ_UNIT_100KHZ | (bus_frequency / (100 * HZ_PER_KHZ));
 
 	return reg;
 }
@@ -106,11 +107,11 @@ static unsigned int cgbc_i2c_reg_to_freq(u8 reg)
 	u8 unit = reg & CGBC_I2C_FREQ_UNIT_MASK;
 
 	if (unit == CGBC_I2C_FREQ_UNIT_100KHZ)
-		return freq * 100000;
+		return freq * 100 * HZ_PER_KHZ;
 	else if (unit == CGBC_I2C_FREQ_UNIT_10KHZ)
-		return freq * 10000;
+		return freq * 10 * HZ_PER_KHZ;
 	else
-		return freq * 1000;
+		return freq * 1 * HZ_PER_KHZ;
 }
 
 static int cgbc_i2c_get_status(struct i2c_adapter *adap)
@@ -205,9 +206,9 @@ static int cgbc_i2c_xfer_msg(struct i2c_adapter *adap)
 	struct cgbc_device_data *cgbc = i2c->cgbc;
 	struct i2c_msg *msg = i2c->msg;
 	u8 cmd[CGBC_I2C_CMD_SIZE];
-	int ret, max_len, len, i;
+	int ret, status, max_len, len, i;
 	unsigned int cmd_len;
-	u8 cmd_data;
+	u8 cmd_data, data_len;
 
 	struct cgbc_i2c_transfer xfer = {
 		.bus_id = algo_data->bus_id,
@@ -254,6 +255,22 @@ static int cgbc_i2c_xfer_msg(struct i2c_adapter *adap)
 		ret = cgbc_command(cgbc, &cmd, cmd_len, NULL, 0, NULL);
 		if (ret)
 			goto err;
+
+		ret = read_poll_timeout(cgbc_i2c_get_status, status,
+					status != CGBC_I2C_STAT_BUSY, 0,
+					USEC_PER_SEC, false, adap);
+		if (ret)
+			goto err;
+
+		if (status < 0) {
+			ret = status;
+			goto err;
+		}
+
+		if (status != CGBC_I2C_STAT_IDL) {
+			ret = -EIO;
+			goto err;
+		}
 	} else if (i2c->state == CGBC_I2C_STATE_READ) {
 		xfer.write = 0;
 		xfer.read = len;
@@ -266,17 +283,32 @@ static int cgbc_i2c_xfer_msg(struct i2c_adapter *adap)
 		if (ret)
 			goto err;
 
-		ret = read_poll_timeout(cgbc_i2c_get_status, ret,
-					ret != CGBC_I2C_STAT_BUSY, 0,
+		ret = read_poll_timeout(cgbc_i2c_get_status, status,
+					status != CGBC_I2C_STAT_BUSY, 0,
 					2 * algo_data->read_maxtime_us, false, adap);
-		if (ret < 0)
+		if (ret)
 			goto err;
+
+		if (status < 0) {
+			ret = status;
+			goto err;
+		}
+
+		if (status != CGBC_I2C_STAT_DAT) {
+			ret = -EIO;
+			goto err;
+		}
 
 		cmd_data = CGBC_I2C_CMD_DATA | algo_data->bus_id;
 		ret = cgbc_command(cgbc, &cmd_data, sizeof(cmd_data),
-				   msg->buf + i2c->pos, len, NULL);
+				   msg->buf + i2c->pos, len, &data_len);
 		if (ret)
 			goto err;
+
+		if (data_len != len) {
+			ret = -EIO;
+			goto err;
+		}
 	}
 
 	if (len == (msg->len - i2c->pos)) {

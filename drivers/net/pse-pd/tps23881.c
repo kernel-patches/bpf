@@ -167,7 +167,7 @@ static int tps23881_pi_enable_manual_pol(struct tps23881_priv *priv, int id)
 	u8 chan;
 	u16 val;
 
-	ret = i2c_smbus_read_byte_data(client, TPS23881_REG_FOLDBACK);
+	ret = i2c_smbus_read_word_data(client, TPS23881_REG_FOLDBACK);
 	if (ret < 0)
 		return ret;
 
@@ -177,7 +177,7 @@ static int tps23881_pi_enable_manual_pol(struct tps23881_priv *priv, int id)
 	 */
 	chan = priv->port[id].chan[0];
 	val = tps23881_set_val(ret, chan, 0, BIT(chan % 4), BIT(chan % 4));
-	return i2c_smbus_write_byte_data(client, TPS23881_REG_FOLDBACK, val);
+	return i2c_smbus_write_word_data(client, TPS23881_REG_FOLDBACK, val);
 }
 
 static int tps23881_pi_enable(struct pse_controller_dev *pcdev, int id)
@@ -1336,12 +1336,15 @@ static int tps23881_irq_event_handler(struct tps23881_priv *priv, u16 reg,
 		ret = i2c_smbus_read_word_data(client, TPS23881_REG_FAULT);
 		if (ret < 0)
 			return ret;
-		ret = tps23881_irq_event_over_current(priv, ret, notifs,
+
+		val = ret;
+		ret = tps23881_irq_event_over_current(priv, val, notifs,
 						      notifs_mask);
 		if (ret)
 			return ret;
 
-		tps23881_irq_event_disconnection(priv, ret, notifs, notifs_mask);
+		tps23881_irq_event_disconnection(priv, val, notifs,
+						 notifs_mask);
 	}
 
 	if (reg & (TPS23881_REG_IT_DETC | TPS23881_REG_IT_DETC << 8 |

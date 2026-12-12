@@ -16,6 +16,7 @@
 #include <linux/bitfield.h>
 #include <linux/i2c.h>
 #include <linux/irq.h>
+#include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
 #include <linux/property.h>
@@ -216,16 +217,11 @@ static int fxls8962af_power_on(struct fxls8962af_data *data)
 	return ret;
 }
 
-static int fxls8962af_power_off(struct fxls8962af_data *data)
+static void fxls8962af_power_off(struct fxls8962af_data *data)
 {
 	struct device *dev = regmap_get_device(data->regmap);
-	int ret;
 
-	ret = pm_runtime_put_autosuspend(dev);
-	if (ret)
-		dev_err(dev, "failed to power off\n");
-
-	return ret;
+	pm_runtime_put_autosuspend(dev);
 }
 
 static int fxls8962af_standby(struct fxls8962af_data *data)
@@ -361,8 +357,7 @@ static int fxls8962af_set_full_scale(struct fxls8962af_data *data, u32 scale)
 					FXLS8962AF_SC1_FSR_PREP(i));
 }
 
-static unsigned int fxls8962af_read_full_scale(struct fxls8962af_data *data,
-					       int *val)
+static int fxls8962af_read_full_scale(struct fxls8962af_data *data, int *val)
 {
 	int ret;
 	unsigned int reg;
@@ -397,8 +392,8 @@ static int fxls8962af_set_samp_freq(struct fxls8962af_data *data, u32 val,
 					FXLS8962AF_SC3_WAKE_ODR_PREP(i));
 }
 
-static unsigned int fxls8962af_read_samp_freq(struct fxls8962af_data *data,
-					      int *val, int *val2)
+static int fxls8962af_read_samp_freq(struct fxls8962af_data *data,
+				     int *val, int *val2)
 {
 	int ret;
 	unsigned int reg;
@@ -409,6 +404,8 @@ static unsigned int fxls8962af_read_samp_freq(struct fxls8962af_data *data,
 		return ret;
 
 	range_idx = FXLS8962AF_SC3_WAKE_ODR_GET(reg);
+	if (range_idx >= ARRAY_SIZE(fxls8962af_samp_freq_table))
+		return -ERANGE;
 
 	*val = fxls8962af_samp_freq_table[range_idx][0];
 	*val2 = fxls8962af_samp_freq_table[range_idx][1];
@@ -692,7 +689,7 @@ fxls8962af_write_event_config(struct iio_dev *indio_dev,
 			return -EBUSY;
 
 		/* Not in buffered mode so disable power */
-		ret = fxls8962af_power_off(data);
+		fxls8962af_power_off(data);
 
 		iio_device_release_direct(indio_dev);
 	}
