@@ -38,6 +38,7 @@ int bpf_lsm_verify_prog(struct bpf_verifier_log *vlog,
 			struct bpf_prog *prog);
 
 bool bpf_lsm_is_sleepable_hook(u32 btf_id);
+bool bpf_lsm_is_read_only_hook(const struct bpf_prog *prog);
 bool bpf_lsm_is_trusted(const struct bpf_prog *prog);
 
 static inline struct bpf_storage_blob *bpf_inode(
@@ -68,6 +69,11 @@ bool bpf_lsm_hook_returns_errno(u32 btf_id);
 #define bpf_lsm_initialized false
 
 static inline bool bpf_lsm_is_sleepable_hook(u32 btf_id)
+{
+	return false;
+}
+
+static inline bool bpf_lsm_is_read_only_hook(const struct bpf_prog *prog)
 {
 	return false;
 }

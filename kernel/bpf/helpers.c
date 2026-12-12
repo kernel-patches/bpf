@@ -13,6 +13,7 @@
 #include <linux/ktime.h>
 #include <linux/sched.h>
 #include <linux/uidgid.h>
+#include <linux/bpf_lsm.h>
 #include <linux/filter.h>
 #include <net/xdp.h>
 #include <linux/ctype.h>
@@ -5475,9 +5476,20 @@ BTF_ID_FLAGS(func, bpf_timer_cancel_async)
 BTF_ID_FLAGS(func, bpf_task_real_parent, KF_RCU | KF_RCU_PROTECTED | KF_RET_NULL)
 BTF_KFUNCS_END(common_btf_ids)
 
+BTF_ID_LIST_SINGLE(bpf_dynptr_from_file_ids, func, bpf_dynptr_from_file)
+
+static int common_kfunc_filter(const struct bpf_prog *prog, u32 kfunc_id)
+{
+	if (kfunc_id == bpf_dynptr_from_file_ids[0] && prog->sleepable &&
+	    bpf_lsm_is_read_only_hook(prog))
+		return -EACCES;
+	return 0;
+}
+
 static const struct btf_kfunc_id_set common_kfunc_set = {
-	.owner = THIS_MODULE,
-	.set   = &common_btf_ids,
+	.owner  = THIS_MODULE,
+	.set    = &common_btf_ids,
+	.filter = common_kfunc_filter,
 };
 
 static int __init kfunc_init(void)
