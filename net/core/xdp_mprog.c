@@ -12,6 +12,7 @@
 
 struct xdp_mprog {
 	struct bpf_mprog_entry __rcu *entry;
+	struct bpf_prog __rcu *legacy;
 	struct bpf_mprog_bundle bundle;
 	struct bpf_prog *wrapper;
 };
@@ -46,6 +47,9 @@ static unsigned int xdp_mprog_run(const void *ctx, const struct bpf_insn *insns)
 		if (act != XDP_NEXT)
 			return act;
 	}
+	prog = rcu_dereference_check(chain->legacy, rcu_read_lock_bh_held());
+	if (prog)
+		return __bpf_prog_run(prog, ctx, BPF_DISPATCHER_FUNC(xdp));
 	return XDP_PASS;
 }
 
@@ -105,8 +109,17 @@ static void xdp_mprog_commit(struct xdp_mprog *chain,
 	bpf_mprog_commit(entry);
 }
 
+static void xdp_mprog_set_tail(struct xdp_mprog *chain, struct bpf_prog *legacy)
+{
+	struct bpf_prog *old;
+
+	old = rcu_replace_pointer_rtnl(chain->legacy, legacy);
+	bpf_prog_change_xdp(old, legacy);
+}
+
 static int xdp_mprog_install(struct net_device *dev, enum bpf_xdp_mode mode,
 			     struct xdp_mprog *chain, struct bpf_prog *prog,
+			     struct bpf_prog *legacy,
 			     struct netlink_ext_ack *extack)
 {
 	u32 flags = mode == XDP_MODE_SKB ? XDP_FLAGS_SKB_MODE :
@@ -115,10 +128,12 @@ static int xdp_mprog_install(struct net_device *dev, enum bpf_xdp_mode mode,
 
 	chain->wrapper->aux->xdp_has_frags = mode == XDP_MODE_DRV &&
 					    prog->aux->xdp_has_frags;
+	RCU_INIT_POINTER(chain->legacy, legacy);
 	err = dev_xdp_setup(dev, mode, dev_xdp_bpf_op(dev, mode), extack,
 			    flags, chain->wrapper);
 	if (err)
 		return err;
+	bpf_prog_change_xdp(NULL, legacy);
 	dev->xdp_state[mode].mprog = chain;
 	return 0;
 }
@@ -155,6 +170,7 @@ static void xdp_mprog_remove(struct net_device *dev, enum bpf_xdp_mode mode,
 {
 	if (xdp_mprog_uninstall(dev, mode, NULL))
 		bpf_prog_change_xdp(chain->wrapper, NULL);
+	xdp_mprog_set_tail(chain, NULL);
 	xdp_mprog_free(dev, mode, chain);
 }
 
@@ -163,6 +179,7 @@ static int xdp_mprog_validate(struct net_device *dev, enum bpf_xdp_mode mode,
 			      struct netlink_ext_ack *extack)
 {
 	struct xdp_mprog *chain = dev_xdp_mprog(dev, mode);
+	struct bpf_prog *peer;
 	int err;
 
 	err = dev_xdp_validate(dev, mode, extack, prog);
@@ -170,10 +187,13 @@ static int xdp_mprog_validate(struct net_device *dev, enum bpf_xdp_mode mode,
 		return err;
 
 	/* The installed wrapper fixes the driver's fragment capability even
-	 * when replacing the only member
+	 * when replacing the only member. Without a chain the first member
+	 * must match the legacy program, which is reinstalled in the
+	 * wrapper's place when the last member goes away
 	 */
-	if (mode == XDP_MODE_DRV && chain &&
-	    chain->wrapper->aux->xdp_has_frags != prog->aux->xdp_has_frags) {
+	peer = chain ? chain->wrapper : dev_xdp_prog(dev, mode);
+	if (mode == XDP_MODE_DRV && peer &&
+	    peer->aux->xdp_has_frags != prog->aux->xdp_has_frags) {
 		NL_SET_ERR_MSG(extack,
 			       "Native XDP chain requires matching fragment support");
 		return -EINVAL;
@@ -189,6 +209,7 @@ int xdp_mprog_attach_link(struct net_device *dev, struct bpf_xdp_link *link,
 	struct bpf_mprog_entry *entry, *entry_new;
 	struct bpf_prog *prog = link->link.prog;
 	u32 flags = attr->link_create.flags;
+	struct bpf_prog *legacy;
 	struct xdp_mprog *chain;
 	bool new_chain;
 	int err;
@@ -215,10 +236,11 @@ int xdp_mprog_attach_link(struct net_device *dev, struct bpf_xdp_link *link,
 		return -EINVAL;
 	}
 
-	if (dev_xdp_prog(dev, mode)) {
+	legacy = dev_xdp_prog(dev, mode);
+	if (prog == legacy) {
 		NL_SET_ERR_MSG(extack,
-			       "Can't attach XDP multi link while an XDP program is attached");
-		return -EBUSY;
+			       "Program is already attached as the legacy XDP program");
+		return -EEXIST;
 	}
 	err = xdp_mprog_validate(dev, mode, prog, extack);
 	if (err)
@@ -243,7 +265,7 @@ int xdp_mprog_attach_link(struct net_device *dev, struct bpf_xdp_link *link,
 		goto out_free;
 	xdp_mprog_commit(chain, entry, entry_new);
 	if (new_chain) {
-		err = xdp_mprog_install(dev, mode, chain, prog, extack);
+		err = xdp_mprog_install(dev, mode, chain, prog, legacy, extack);
 		if (err)
 			goto out_free;
 	}
@@ -256,11 +278,30 @@ out_free:
 	return err;
 }
 
+static int xdp_mprog_reinstall(struct net_device *dev, enum bpf_xdp_mode mode,
+			       struct xdp_mprog *chain, struct bpf_prog *prog,
+			       struct netlink_ext_ack *extack)
+{
+	u32 flags = mode == XDP_MODE_SKB ? XDP_FLAGS_SKB_MODE :
+					   XDP_FLAGS_DRV_MODE;
+	int err;
+
+	err = dev_xdp_setup(dev, mode, dev_xdp_bpf_op(dev, mode), extack, flags,
+			    prog);
+	if (err)
+		return err;
+	bpf_prog_change_xdp(rtnl_dereference(chain->legacy), NULL);
+	xdp_mprog_free(dev, mode, chain);
+	return 0;
+}
+
 void xdp_mprog_detach_link(struct net_device *dev, struct bpf_xdp_link *link)
 {
 	enum bpf_xdp_mode mode = dev_xdp_mode(dev, link->flags);
 	struct xdp_mprog *chain = dev_xdp_mprog(dev, mode);
 	struct bpf_mprog_entry *entry, *entry_new;
+	struct bpf_prog *legacy;
+	int err;
 
 	if (WARN_ON_ONCE(!chain))
 		return;
@@ -271,8 +312,18 @@ void xdp_mprog_detach_link(struct net_device *dev, struct bpf_xdp_link *link)
 
 	xdp_mprog_commit(chain, entry, entry_new);
 	bpf_prog_change_xdp(link->link.prog, NULL);
-	if (!bpf_mprog_total(entry_new))
+	if (bpf_mprog_total(entry_new))
+		return;
+	legacy = dev_xdp_prog(dev, mode);
+	if (!legacy) {
 		xdp_mprog_remove(dev, mode, chain);
+		return;
+	}
+	err = xdp_mprog_reinstall(dev, mode, chain, legacy, NULL);
+	if (err)
+		netdev_warn(dev,
+			    "Failed to reinstall the legacy XDP program: %d\n",
+			    err);
 }
 
 int xdp_mprog_update_link(struct net_device *dev, struct bpf_xdp_link *link,
@@ -281,8 +332,12 @@ int xdp_mprog_update_link(struct net_device *dev, struct bpf_xdp_link *link,
 	enum bpf_xdp_mode mode = dev_xdp_mode(dev, link->flags);
 	struct xdp_mprog *chain = dev_xdp_mprog(dev, mode);
 	struct bpf_mprog_entry *entry, *entry_new;
+	struct bpf_prog *legacy;
 	int err;
 
+	legacy = dev_xdp_prog(dev, mode);
+	if (prog == legacy)
+		return -EEXIST;
 	err = xdp_mprog_validate(dev, mode, prog, NULL);
 	if (err)
 		return err;
@@ -297,7 +352,51 @@ int xdp_mprog_update_link(struct net_device *dev, struct bpf_xdp_link *link,
 	return 0;
 }
 
-void xdp_mprog_destroy(struct net_device *dev, enum bpf_xdp_mode mode)
+int xdp_mprog_set_legacy(struct net_device *dev, enum bpf_xdp_mode mode,
+			 struct bpf_prog *prog, struct netlink_ext_ack *extack)
+{
+	struct xdp_mprog *chain = dev_xdp_mprog(dev, mode);
+	struct bpf_mprog_entry *entry;
+	int err;
+
+	entry = rtnl_dereference(chain->entry);
+	if (!bpf_mprog_total(entry)) {
+		if (prog)
+			return xdp_mprog_reinstall(dev, mode, chain, prog,
+						   extack);
+		err = xdp_mprog_uninstall(dev, mode, extack);
+		if (!err) {
+			xdp_mprog_set_tail(chain, NULL);
+			xdp_mprog_free(dev, mode, chain);
+		}
+		return err;
+	}
+	if (prog) {
+		if (bpf_mprog_exists(entry, prog)) {
+			NL_SET_ERR_MSG(extack,
+				       "Program is already attached as an XDP multi link");
+			return -EEXIST;
+		}
+		err = xdp_mprog_validate(dev, mode, prog, extack);
+		if (err)
+			return err;
+	}
+	xdp_mprog_set_tail(chain, prog);
+	return 0;
+}
+
+void xdp_mprog_release_legacy(struct net_device *dev, enum bpf_xdp_mode mode)
+{
+	struct xdp_mprog *chain = dev_xdp_mprog(dev, mode);
+
+	if (!bpf_mprog_total(rtnl_dereference(chain->entry))) {
+		xdp_mprog_remove(dev, mode, chain);
+		return;
+	}
+	xdp_mprog_set_tail(chain, NULL);
+}
+
+bool xdp_mprog_destroy(struct net_device *dev, enum bpf_xdp_mode mode)
 {
 	struct xdp_mprog *chain = dev_xdp_mprog(dev, mode);
 	struct bpf_mprog_entry *entry;
@@ -307,7 +406,7 @@ void xdp_mprog_destroy(struct net_device *dev, enum bpf_xdp_mode mode)
 	struct bpf_tuple tuple;
 
 	if (!chain)
-		return;
+		return false;
 
 	entry = rtnl_dereference(chain->entry);
 	bpf_mprog_foreach_tuple(entry, fp, cp, tuple) {
@@ -315,4 +414,5 @@ void xdp_mprog_destroy(struct net_device *dev, enum bpf_xdp_mode mode)
 		link->dev = NULL;
 	}
 	xdp_mprog_remove(dev, mode, chain);
+	return true;
 }
