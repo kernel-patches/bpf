@@ -5407,6 +5407,12 @@ static struct bpf_insn *bpf_insn_prepare_dump(const struct bpf_prog *prog,
 			continue;
 		}
 
+		/* The mov32 zero-extends without the marker BPF_ZEXT_REG() puts in imm. */
+		if (insn_is_zext(&insns[i])) {
+			insns[i].imm = 0;
+			continue;
+		}
+
 		if (code != (BPF_LD | BPF_IMM | BPF_DW))
 			continue;
 
