@@ -620,42 +620,35 @@ free_out:
 static void trie_free(struct bpf_map *map)
 {
 	struct lpm_trie *trie = container_of(map, struct lpm_trie, map);
-	struct lpm_trie_node __rcu **slot;
-	struct lpm_trie_node *node;
+	struct lpm_trie_node *node, *left, *right, *pending = NULL;
 
-	/* Always start at the root and walk down to a node that has no
-	 * children. Then free that node, nullify its reference in the parent
-	 * and start over.
+	/* Only nodes with two children need to be revisited. Once we
+	 * descend into the left subtree, reuse child[0] to link nodes
+	 * whose right subtrees are still pending. No readers remain
+	 * at this point.
 	 */
+	node = rcu_dereference_protected(trie->root, 1);
+	while (node) {
+		left = rcu_dereference_protected(node->child[0], 1);
+		right = rcu_dereference_protected(node->child[1], 1);
+		if (left && right) {
+			RCU_INIT_POINTER(node->child[0], pending);
+			pending = node;
+			node = left;
+			continue;
+		}
 
-	for (;;) {
-		slot = &trie->root;
+		bpf_mem_cache_raw_free(node);
+		node = left ?: right;
+		if (!node && pending) {
+			struct lpm_trie_node *parent = pending;
 
-		for (;;) {
-			node = rcu_dereference_protected(*slot, 1);
-			if (!node)
-				goto out;
-
-			if (rcu_access_pointer(node->child[0])) {
-				slot = &node->child[0];
-				continue;
-			}
-
-			if (rcu_access_pointer(node->child[1])) {
-				slot = &node->child[1];
-				continue;
-			}
-
-			/* No bpf program may access the map, so freeing the
-			 * node without waiting for the extra RCU GP.
-			 */
-			bpf_mem_cache_raw_free(node);
-			RCU_INIT_POINTER(*slot, NULL);
-			break;
+			pending = rcu_dereference_protected(parent->child[0], 1);
+			node = rcu_dereference_protected(parent->child[1], 1);
+			bpf_mem_cache_raw_free(parent);
 		}
 	}
 
-out:
 	bpf_mem_alloc_destroy(&trie->ma);
 	bpf_map_area_free(trie);
 }
