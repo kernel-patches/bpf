@@ -85,6 +85,7 @@ static const char * const attach_loc_strings[] = {
 	[BPF_TCX_EGRESS]		= "tcx/egress",
 	[BPF_NETKIT_PRIMARY]		= "netkit/primary",
 	[BPF_NETKIT_PEER]		= "netkit/peer",
+	[BPF_XDP_INGRESS]		= "xdp_ingress",
 };
 
 const size_t net_attach_type_size = ARRAY_SIZE(attach_type_strings);
@@ -967,6 +968,12 @@ static int do_show(int argc, char **argv)
 	NET_END_ARRAY("\n");
 
 	if (!ret) {
+		NET_START_ARRAY("xdp_multi", "%s:\n");
+		for (i = 0; i < dev_array.used_len; i++)
+			__show_dev_tc_bpf(&dev_array.devices[i],
+					  BPF_XDP_INGRESS);
+		NET_END_ARRAY("\n");
+
 		NET_START_ARRAY("tc", "%s:\n");
 		for (i = 0; i < dev_array.used_len; i++) {
 			show_dev_tc_bpf(&dev_array.devices[i]);
