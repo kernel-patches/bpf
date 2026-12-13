@@ -973,8 +973,11 @@ static int linker_sanity_check_elf_symtab(struct src_obj *obj, struct src_sec *s
 			return -EINVAL;
 		}
 		if (sym_type == STT_SECTION) {
-			if (sym->st_value != 0)
+			if (sym->st_shndx >= SHN_LORESERVE || sym->st_value != 0) {
+				pr_warn("ELF sym #%d invalid STT_SECTION in %s\n",
+					i, obj->filename);
 				return -EINVAL;
+			}
 			continue;
 		}
 	}
