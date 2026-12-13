@@ -171,6 +171,29 @@ static bool means_failure(int error, bool async)
 	       error != -4 && error != -17;
 }
 
+/*
+ * -ENOMEM, -EACCES, -EFAULT and -EINVAL are generic failures. A caller may treat another
+ * errno, such as -ENOENT, -EBUSY or -EOPNOTSUPP, as a status code.
+ */
+static bool is_generic_errno(int error)
+{
+	return error == -12 || error == -13 || error == -14 || error == -22;
+}
+
+/* If one of the NR ERRORS is generic, keep only those and -EPERM. Return how many are left */
+static size_t prefer_generic_errnos(int *errors, size_t nr)
+{
+	bool has_generic = false;
+	size_t i, n = 0;
+
+	for (i = 0; i < nr; i++)
+		has_generic |= is_generic_errno(errors[i]);
+	for (i = 0; i < nr; i++)
+		if (!has_generic || is_generic_errno(errors[i]) || errors[i] == -1)
+			errors[n++] = errors[i];
+	return n;
+}
+
 static int cmp_error(const void *va, const void *vb)
 {
 	return *(const int *)va - *(const int *)vb;
@@ -197,6 +220,7 @@ static bool format_tag(char *tag, const int64_t *values, size_t nr, __u32 size, 
 		if ((size == 4 || values[i] == error) && means_failure(error, async))
 			errors[n++] = error;
 	}
+	n = prefer_generic_errnos(errors, n);
 	qsort(errors, n, sizeof(*errors), cmp_error);
 	tag += sprintf(tag, TAG);
 	for (i = 0; i < n; i++)
