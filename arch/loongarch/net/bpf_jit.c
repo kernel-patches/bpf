@@ -1765,7 +1765,44 @@ static void restore_stk_args(struct jit_ctx *ctx, int nr_stk_args, int args_off,
 	}
 }
 
+/*
+ * The epilogue of a prog sign-extends a5 from bit 31 into a0. For a bool,
+ * char or short return type, extend a5 and a0 from bit 7 or bit 15 as the
+ * ABI says, and make a bool 0 or 1
+ */
+static void emit_narrow_ret(struct jit_ctx *ctx, const struct btf_func_model *m)
+{
+	enum loongarch_gpr r0 = regmap[BPF_REG_0];
+
+	switch (m->ret_size) {
+	case 1:
+		if (m->ret_flags & BTF_FMODEL_SIGNED_ARG) {
+			emit_insn(ctx, extwb, r0, r0);
+		} else {
+			emit_insn(ctx, andi, r0, r0, 0xff);
+			if (m->ret_flags & BTF_FMODEL_BOOL_RET) {
+				/* the caller may assume that a bool is 0 or 1 */
+				emit_insn(ctx, sltui, r0, r0, 1);
+				emit_insn(ctx, xori, r0, r0, 1);
+			}
+		}
+		break;
+	case 2:
+		if (m->ret_flags & BTF_FMODEL_SIGNED_ARG)
+			emit_insn(ctx, extwh, r0, r0);
+		else
+			emit_insn(ctx, bstrpickd, r0, r0, 15, 0);
+		break;
+	default:
+		/* keep a0 as the epilogue set it */
+		return;
+	}
+
+	move_reg(ctx, LOONGARCH_GPR_A0, r0);
+}
+
 static int invoke_bpf_prog(struct jit_ctx *ctx, struct bpf_tramp_image *im,
+			   const struct btf_func_model *m,
 			   struct bpf_tramp_node *n, int args_off, int retval_off,
 			   int run_ctx_off, bool save_ret)
 {
@@ -1812,6 +1849,7 @@ static int invoke_bpf_prog(struct jit_ctx *ctx, struct bpf_tramp_image *im,
 		return ret;
 
 	if (save_ret) {
+		emit_narrow_ret(ctx, m);
 		emit_insn(ctx, std, LOONGARCH_GPR_A0, LOONGARCH_GPR_FP, -retval_off);
 		emit_insn(ctx, std, regmap[BPF_REG_0], LOONGARCH_GPR_FP, -(retval_off - 8));
 	}
@@ -1837,6 +1875,7 @@ static int invoke_bpf_prog(struct jit_ctx *ctx, struct bpf_tramp_image *im,
 }
 
 static int invoke_bpf(struct jit_ctx *ctx, struct bpf_tramp_image *im,
+		      const struct btf_func_model *m,
 		      struct bpf_tramp_nodes *tn, int args_off, int retval_off,
 		      int run_ctx_off, int func_meta_off, bool save_ret,
 		      u64 func_meta, int cookie_off)
@@ -1852,7 +1891,7 @@ static int invoke_bpf(struct jit_ctx *ctx, struct bpf_tramp_image *im,
 			emit_store_stack_imm64(ctx, LOONGARCH_GPR_T1, -func_meta_off, meta);
 			cur_cookie--;
 		}
-		err = invoke_bpf_prog(ctx, im, tn->nodes[i], args_off, retval_off,
+		err = invoke_bpf_prog(ctx, im, m, tn->nodes[i], args_off, retval_off,
 				      run_ctx_off, save_ret);
 		if (err)
 			return err;
@@ -2096,8 +2135,9 @@ static int __arch_prepare_bpf_trampoline(struct jit_ctx *ctx, struct bpf_tramp_i
 	}
 
 	if (fentry->nr_nodes) {
-		ret = invoke_bpf(ctx, im, fentry, args_off, retval_off, run_ctx_off, func_meta_off,
-				 flags & BPF_TRAMP_F_RET_FENTRY_RET, func_meta, cookie_off);
+		ret = invoke_bpf(ctx, im, m, fentry, args_off, retval_off, run_ctx_off,
+				 func_meta_off, flags & BPF_TRAMP_F_RET_FENTRY_RET,
+				 func_meta, cookie_off);
 		if (ret)
 			return ret;
 	}
@@ -2108,7 +2148,7 @@ static int __arch_prepare_bpf_trampoline(struct jit_ctx *ctx, struct bpf_tramp_i
 
 		emit_insn(ctx, std, LOONGARCH_GPR_ZERO, LOONGARCH_GPR_FP, -retval_off);
 		for (i = 0; i < fmod_ret->nr_nodes; i++) {
-			ret = invoke_bpf_prog(ctx, im, fmod_ret->nodes[i],
+			ret = invoke_bpf_prog(ctx, im, m, fmod_ret->nodes[i],
 					      args_off, retval_off, run_ctx_off, true);
 			if (ret)
 				goto out;
@@ -2144,7 +2184,7 @@ static int __arch_prepare_bpf_trampoline(struct jit_ctx *ctx, struct bpf_tramp_i
 		emit_store_stack_imm64(ctx, LOONGARCH_GPR_T1, -func_meta_off, func_meta);
 
 	if (fexit->nr_nodes) {
-		ret = invoke_bpf(ctx, im, fexit, args_off, retval_off, run_ctx_off,
+		ret = invoke_bpf(ctx, im, m, fexit, args_off, retval_off, run_ctx_off,
 				 func_meta_off, false, func_meta, cookie_off);
 		if (ret)
 			goto out;
