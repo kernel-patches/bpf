@@ -266,6 +266,12 @@ struct {
 SEC("syscall")
 __description("Arena LDSX Disasm")
 __success
+__xlated("r8 = *(s32 *)(r0 +16)")
+__xlated("r8 = *(s16 *)(r0 +24)")
+__xlated("r8 = *(s8 *)(r0 +32)")
+__xlated("r9 = *(s32 *)(r1 +16)")
+__xlated("r9 = *(s16 *)(r1 +24)")
+__xlated("r9 = *(s8 *)(r1 +32)")
 __arch_x86_64
 __jited("movslq	0x10(%rax,%r12), %r14")
 __jited("movswq	0x18(%rax,%r12), %r14")
@@ -453,10 +459,37 @@ __naked void arena_ldsx_s32(void *ctx)
 	);
 }
 
+extern void *bpf_rdonly_cast(const void *obj, __u32 btf_id) __ksym __weak;
+
+/* The load is rewritten into BPF_PROBE_MEMSX, the xlated dump must undo that. */
+SEC("socket")
+__description("LDSX, S8, untrusted mem")
+__success __retval(-2)
+__xlated("r0 = *(s8 *)(r0 +0)")
+__naked void ldsx_s8_untrusted_mem(void)
+{
+	asm volatile (
+	"r1 = 0x3fe;"
+	"*(u64 *)(r10 - 8) = r1;"
+	"r1 = r10;"
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+	"r1 += -8;"
+#else
+	"r1 += -1;"
+#endif
+	"r2 = 0;"
+	"call %[bpf_rdonly_cast];"
+	"r0 = *(s8 *)(r0 + 0);"
+	"exit;"
+	:: __imm(bpf_rdonly_cast)
+	: __clobber_all);
+}
+
 /* to retain debug info for BTF generation */
 void kfunc_root(void)
 {
 	bpf_arena_alloc_pages(0, 0, 0, 0, 0);
+	bpf_rdonly_cast(0, 0);
 }
 
 #else
