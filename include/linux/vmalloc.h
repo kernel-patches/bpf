@@ -38,7 +38,12 @@ struct iov_iter;		/* in uio.h */
 #else
 #define VM_DEFER_KMEMLEAK	0
 #endif
-#define VM_SPARSE		0x00001000	/* sparse vm_area. not all pages are present. */
+/*
+ * sparse vm_area. not all pages are present. Externally backed VM_SPARSE
+ * reservations without VM_ALLOC may share one interior KASAN shadow page and
+ * must not perform per-subrange interior KASAN shadow updates.
+ */
+#define VM_SPARSE		0x00001000
 #define VM_REQUIRE_HUGE_VMAP	0x00002000	/* huge page mapping or nothing */
 
 /* bits [20..32] reserved for arch specific ioremap internals */
@@ -78,14 +83,16 @@ struct vmap_area {
 	struct list_head list;          /* address sorted list */
 
 	/*
-	 * The following two variables can be packed, because
-	 * a vmap_area object can be either:
+	 * The following variables can be packed, because a vmap_area object
+	 * can be in only one state at a time:
 	 *    1) in "free" tree (root is free_vmap_area_root)
-	 *    2) or "busy" tree (root is vmap_area_root)
+	 *    2) in "busy" tree (root is vn->busy.root)
+	 *    3) in "lazy" / "purge" list (vn->lazy / vn->purge_list)
 	 */
 	union {
 		unsigned long subtree_max_size; /* in "free" tree */
 		struct vm_struct *vm;           /* in "busy" tree */
+		struct page *kasan_shared_shadow; /* in "lazy" / "purge" list */
 	};
 	unsigned long flags; /* mark type of vm_map_ram area */
 };

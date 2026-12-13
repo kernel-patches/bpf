@@ -461,6 +461,25 @@ This will require changes in arch-specific code.
 This allows ``VMAP_STACK`` support on x86 and can simplify support of
 architectures that do not have a fixed module region.
 
+Under Generic KASAN with ``CONFIG_KASAN_VMALLOC`` on architectures without
+aliasing data caches (``!cpu_dcache_is_aliasing()``), externally backed
+``VM_SPARSE`` reservations (excluding ``VM_ALLOC``, ``VM_MAP``, ``VM_IOREMAP``,
+``VM_DMA_COHERENT``, ``VM_KASAN``, ``VM_FLUSH_RESET_PERMS``, and
+``VM_MAP_PUT_PAGES``) may back the shadow-page-aligned interior of their
+requested range with a single reservation-private, reference-counted shadow
+page mapped read-only across all interior shadow PTEs. Unaligned boundaries,
+partial-granule tail redzones, and guard pages keep ordinary writable shadow
+and neighbor sharing.
+
+Because interior shadow PTEs alias one backing page, eligible ``VM_SPARSE``
+reservations must not perform independent per-subrange interior KASAN shadow
+updates; callers requiring mutable interior shadow (such as
+``VM_SPARSE | VM_ALLOC``) retain ordinary writable shadow. Activation and
+removal update the reservation-private page in place through its direct
+mapping without replacing shadow PTEs, and lazy vmap purge releases the
+reservation-owned reference after clearing the alias PTEs and flushing shadow
+TLBs.
+
 For developers
 --------------
 

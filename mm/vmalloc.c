@@ -1080,6 +1080,25 @@ va_size(struct vmap_area *va)
 	return (va->va_end - va->va_start);
 }
 
+#if defined(CONFIG_KASAN_GENERIC) && defined(CONFIG_KASAN_VMALLOC) && \
+	!defined(CONFIG_UML)
+/*
+ * Stored in the low byte of vmap_area->flags outside VMAP_FLAGS_MASK (0x3)
+ * and below the node ID encoded at bit BITS_PER_BYTE.
+ */
+#define VMAP_KASAN_SHARED	0x4
+#else
+#define VMAP_KASAN_SHARED	0
+#endif
+
+static inline bool vm_eligible_kasan_shared(const struct vm_struct *vm)
+{
+	return VMAP_KASAN_SHARED && vm && (vm->flags & VM_SPARSE) &&
+	       !(vm->flags & (VM_ALLOC | VM_MAP | VM_IOREMAP |
+			      VM_DMA_COHERENT | VM_KASAN |
+			      VM_FLUSH_RESET_PERMS | VM_MAP_PUT_PAGES));
+}
+
 static __always_inline unsigned long
 get_subtree_max_size(struct rb_node *node)
 {
@@ -2148,7 +2167,20 @@ retry:
 	BUG_ON(va->va_start < vstart);
 	BUG_ON(va->va_end > vend);
 
-	ret = kasan_populate_vmalloc(addr, size, gfp_mask);
+	if (vm_eligible_kasan_shared(vm)) {
+		bool shared = false;
+
+		ret = kasan_populate_vmalloc_shared(addr, size,
+						    vm->requested_size,
+						    gfp_mask, &shared);
+		if (!ret && shared) {
+			spin_lock(&vn->busy.lock);
+			va->flags |= VMAP_KASAN_SHARED;
+			spin_unlock(&vn->busy.lock);
+		}
+	} else {
+		ret = kasan_populate_vmalloc(addr, size, gfp_mask);
+	}
 	if (ret) {
 		free_vmap_area(va);
 		return ERR_PTR(ret);
@@ -2338,6 +2370,13 @@ static void purge_vmap_node(struct work_struct *work)
 	list_for_each_entry_safe(va, n_va, &vn->purge_list, list) {
 		unsigned long nr = va_size(va) >> PAGE_SHIFT;
 		unsigned int vn_id = decode_vn_id(va->flags);
+
+		if (va->flags & VMAP_KASAN_SHARED) {
+			if (va->kasan_shared_shadow)
+				__free_page(va->kasan_shared_shadow);
+			va->kasan_shared_shadow = NULL;
+			va->flags &= ~VMAP_KASAN_SHARED;
+		}
 
 		list_del_init(&va->list);
 
@@ -3292,9 +3331,15 @@ struct vm_struct *__get_vm_area_node(unsigned long size,
 	 * With hardware tag-based KASAN, marking is skipped for
 	 * non-VM_ALLOC mappings, see __kasan_unpoison_vmalloc().
 	 */
-	if (!(flags & VM_ALLOC))
-		area->addr = kasan_unpoison_vmalloc(area->addr, requested_size,
-						    KASAN_VMALLOC_PROT_NORMAL);
+	if (!(flags & VM_ALLOC)) {
+		if (va->flags & VMAP_KASAN_SHARED)
+			kasan_unpoison_vmalloc_shared(area->addr,
+						      requested_size);
+		else
+			area->addr = kasan_unpoison_vmalloc(area->addr,
+							    requested_size,
+							    KASAN_VMALLOC_PROT_NORMAL);
+	}
 
 	return area;
 }
@@ -3384,7 +3429,13 @@ struct vm_struct *remove_vm_area(const void *addr)
 	debug_check_no_locks_freed(vm->addr, get_vm_area_size(vm));
 	debug_check_no_obj_freed(vm->addr, get_vm_area_size(vm));
 	kasan_free_module_shadow(vm);
-	kasan_poison_vmalloc(vm->addr, get_vm_area_size(vm));
+	if (va->flags & VMAP_KASAN_SHARED)
+		va->kasan_shared_shadow =
+			kasan_poison_vmalloc_shared(vm->addr,
+						    get_vm_area_size(vm),
+						    vm->requested_size);
+	else
+		kasan_poison_vmalloc(vm->addr, get_vm_area_size(vm));
 
 	free_unmap_vmap_area(va);
 	return vm;
