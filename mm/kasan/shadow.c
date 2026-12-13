@@ -10,6 +10,7 @@
  *        Andrey Konovalov <andreyknvl@gmail.com>
  */
 
+#include <linux/cacheinfo.h>
 #include <linux/init.h>
 #include <linux/kasan.h>
 #include <linux/kernel.h>
@@ -25,6 +26,7 @@
 #include <asm/tlbflush.h>
 
 #include "kasan.h"
+#include "../vmalloc.h"
 
 bool __kasan_check_read(const volatile void *p, unsigned int size)
 {
@@ -465,8 +467,13 @@ int __kasan_populate_vmalloc(unsigned long addr, unsigned long size, gfp_t gfp_m
 	return 0;
 }
 
+struct vmalloc_reap_data {
+	struct list_head pages;
+	bool cleared;
+};
+
 static int kasan_depopulate_vmalloc_pte(pte_t *ptep, unsigned long addr,
-					void *unused)
+					void *data)
 {
 	pte_t pte;
 	int none;
@@ -480,13 +487,197 @@ static int kasan_depopulate_vmalloc_pte(pte_t *ptep, unsigned long addr,
 		pte_clear(&init_mm, addr, ptep);
 	spin_unlock(&init_mm.page_table_lock);
 
-	if (likely(!none))
-		__free_page(pfn_to_page(pte_pfn(pte)));
+	if (likely(!none)) {
+		struct page *page = pfn_to_page(pte_pfn(pte));
+
+		if (IS_ENABLED(CONFIG_KASAN_GENERIC) &&
+		    !IS_ENABLED(CONFIG_UML) && data) {
+			struct vmalloc_reap_data *reap = data;
+
+			reap->cleared = true;
+			list_add(&page->lru, &reap->pages);
+		} else {
+			__free_page(page);
+		}
+	}
 
 	lazy_mmu_mode_resume();
 
 	return 0;
 }
+
+#if defined(CONFIG_KASAN_GENERIC) && !defined(CONFIG_UML)
+struct vmalloc_shared_data {
+	struct page *page;
+	pte_t pte;
+	unsigned long mapped_end;
+};
+
+static bool kasan_vmalloc_shared_interior(unsigned long addr,
+					  unsigned long size,
+					  unsigned long requested_size,
+					  unsigned long *shared_start,
+					  unsigned long *shared_end)
+{
+	unsigned long end, req_end, start;
+
+	if (!requested_size || requested_size > size)
+		return false;
+
+	if (check_add_overflow(addr, size, &end))
+		return false;
+
+	req_end = addr + requested_size;
+	start = ALIGN(addr, KASAN_MEMORY_PER_SHADOW_PAGE);
+	if (start < addr)
+		return false;
+
+	*shared_start = start;
+	*shared_end = ALIGN_DOWN(req_end, KASAN_MEMORY_PER_SHADOW_PAGE);
+
+	return *shared_start < *shared_end;
+}
+
+static void kasan_reap_stale_vmalloc_shadow(unsigned long shadow_start,
+					    unsigned long shadow_end)
+{
+	struct vmalloc_reap_data reap = {
+		.pages = LIST_HEAD_INIT(reap.pages),
+	};
+	struct page *page, *next;
+
+	apply_to_existing_page_range(&init_mm, shadow_start,
+				     shadow_end - shadow_start,
+				     kasan_depopulate_vmalloc_pte, &reap);
+	if (!reap.cleared)
+		return;
+
+	flush_tlb_kernel_range(shadow_start, shadow_end);
+	list_for_each_entry_safe(page, next, &reap.pages, lru) {
+		list_del(&page->lru);
+		__free_page(page);
+	}
+}
+
+static int kasan_populate_vmalloc_shared_pte(pte_t *ptep, unsigned long addr,
+					     void *_data)
+{
+	struct vmalloc_shared_data *data = _data;
+	bool installed = false;
+	int ret = 0;
+
+	lazy_mmu_mode_pause();
+
+	if (WARN_ON_ONCE(!try_get_page(data->page))) {
+		lazy_mmu_mode_resume();
+		return -EOVERFLOW;
+	}
+
+	spin_lock(&init_mm.page_table_lock);
+	if (likely(pte_none(ptep_get(ptep)))) {
+		set_pte_at(&init_mm, addr, ptep, data->pte);
+		data->mapped_end = addr + PAGE_SIZE;
+		installed = true;
+	}
+	spin_unlock(&init_mm.page_table_lock);
+
+	if (unlikely(!installed)) {
+		WARN_ON_ONCE(1);
+		__free_page(data->page);
+		ret = -EBUSY;
+	}
+
+	lazy_mmu_mode_resume();
+
+	return ret;
+}
+
+int __kasan_populate_vmalloc_shared(unsigned long addr, unsigned long size,
+				    unsigned long requested_size,
+				    gfp_t gfp_mask, bool *shared)
+{
+	unsigned long shared_start, shared_end;
+	unsigned long shadow_start, shadow_end;
+	unsigned long sh_shared_start, sh_shared_end;
+	struct vmalloc_shared_data data;
+	struct page *page;
+	unsigned int flags;
+	int ret;
+
+	*shared = false;
+
+	if (!is_vmalloc_or_module_addr((void *)addr))
+		return 0;
+
+	if (cpu_dcache_is_aliasing() ||
+	    !kasan_vmalloc_shared_interior(addr, size, requested_size,
+					   &shared_start, &shared_end))
+		return __kasan_populate_vmalloc(addr, size, gfp_mask);
+
+	sh_shared_start = (unsigned long)kasan_mem_to_shadow((void *)shared_start);
+	sh_shared_end = (unsigned long)kasan_mem_to_shadow((void *)shared_end);
+	if (PFN_DOWN(sh_shared_end - sh_shared_start) >= FOLIO_REF_COUNT_LIMIT - 1)
+		return __kasan_populate_vmalloc(addr, size, gfp_mask);
+
+	shadow_start = PAGE_ALIGN_DOWN((unsigned long)kasan_mem_to_shadow((void *)addr));
+	shadow_end = PAGE_ALIGN((unsigned long)kasan_mem_to_shadow((void *)addr + size));
+
+	if (sh_shared_start > shadow_start) {
+		ret = __kasan_populate_vmalloc_do(shadow_start, sh_shared_start,
+						  gfp_mask);
+		if (ret)
+			return ret;
+	}
+
+	if (shadow_end > sh_shared_end) {
+		ret = __kasan_populate_vmalloc_do(sh_shared_end, shadow_end,
+						  gfp_mask);
+		if (ret)
+			return ret;
+	}
+
+	page = alloc_page(gfp_mask);
+	if (!page)
+		return -ENOMEM;
+
+	__memset(page_to_virt(page), KASAN_VMALLOC_INVALID, PAGE_SIZE);
+
+	/*
+	 * [sh_shared_start, sh_shared_end) covers whole shadow pages strictly
+	 * inside [addr, addr + requested_size). Clear any residual writable
+	 * shadow left behind by an earlier unpurged boundary before installing
+	 * read-only aliases of the reservation-private page.
+	 */
+	kasan_reap_stale_vmalloc_shadow(sh_shared_start, sh_shared_end);
+
+	data.page = page;
+	data.pte = pte_wrprotect(pfn_pte(page_to_pfn(page), PAGE_KERNEL));
+	data.mapped_end = sh_shared_start;
+
+	flags = memalloc_apply_gfp_scope(gfp_mask);
+	ret = apply_to_page_range(&init_mm, sh_shared_start,
+				  sh_shared_end - sh_shared_start,
+				  kasan_populate_vmalloc_shared_pte, &data);
+	memalloc_restore_scope(flags);
+	if (ret) {
+		if (data.mapped_end > sh_shared_start) {
+			apply_to_existing_page_range(&init_mm, sh_shared_start,
+						     data.mapped_end - sh_shared_start,
+						     kasan_depopulate_vmalloc_pte,
+						     NULL);
+			flush_tlb_kernel_range(sh_shared_start,
+					       data.mapped_end);
+		}
+		__free_page(page);
+		return ret;
+	}
+
+	flush_cache_vmap(shadow_start, shadow_end);
+	*shared = true;
+
+	return 0;
+}
+#endif /* CONFIG_KASAN_GENERIC && !CONFIG_UML */
 
 /*
  * Release the backing for the vmalloc region [start, end), which
@@ -650,6 +841,71 @@ void __kasan_poison_vmalloc(const void *start, unsigned long size)
 	size = round_up(size, KASAN_GRANULE_SIZE);
 	kasan_poison(start, size, KASAN_VMALLOC_INVALID, false);
 }
+
+#if defined(CONFIG_KASAN_GENERIC) && !defined(CONFIG_UML)
+void __kasan_unpoison_vmalloc_shared(const void *start,
+				     unsigned long requested_size)
+{
+	unsigned long addr = (unsigned long)start;
+	unsigned long shared_start, shared_end;
+	unsigned long req_end;
+	struct page *shared_page;
+
+	if (!is_vmalloc_or_module_addr(start))
+		return;
+
+	if (!kasan_vmalloc_shared_interior(addr, requested_size, requested_size,
+					   &shared_start, &shared_end)) {
+		kasan_unpoison(start, requested_size, false);
+		return;
+	}
+
+	if (shared_start > addr)
+		kasan_unpoison(start, shared_start - addr, false);
+
+	shared_page = __vmalloc_to_page(kasan_mem_to_shadow((void *)shared_start));
+	if (!WARN_ON_ONCE(!shared_page))
+		__memset(page_to_virt(shared_page), 0, PAGE_SIZE);
+
+	req_end = addr + requested_size;
+	if (req_end > shared_end)
+		kasan_unpoison((void *)shared_end, req_end - shared_end,
+			       false);
+}
+
+struct page *__kasan_poison_vmalloc_shared(const void *start,
+					   unsigned long size,
+					   unsigned long requested_size)
+{
+	unsigned long addr = (unsigned long)start;
+	unsigned long shared_start, shared_end;
+	unsigned long end;
+	struct page *shared_page;
+
+	if (!is_vmalloc_or_module_addr(start))
+		return NULL;
+
+	if (!kasan_vmalloc_shared_interior(addr, size, requested_size,
+					   &shared_start, &shared_end)) {
+		__kasan_poison_vmalloc(start, size);
+		return NULL;
+	}
+
+	if (shared_start > addr)
+		__kasan_poison_vmalloc(start, shared_start - addr);
+
+	shared_page = __vmalloc_to_page(kasan_mem_to_shadow((void *)shared_start));
+	if (!WARN_ON_ONCE(!shared_page))
+		__memset(page_to_virt(shared_page), KASAN_VMALLOC_INVALID,
+			 PAGE_SIZE);
+
+	end = addr + size;
+	if (end > shared_end)
+		__kasan_poison_vmalloc((void *)shared_end, end - shared_end);
+
+	return shared_page;
+}
+#endif /* CONFIG_KASAN_GENERIC && !CONFIG_UML */
 
 #else /* CONFIG_KASAN_VMALLOC */
 

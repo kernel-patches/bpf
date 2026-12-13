@@ -693,6 +693,72 @@ static inline void kasan_vrealloc(const void *start, unsigned long old_size,
 
 #endif /* CONFIG_KASAN_VMALLOC */
 
+#if defined(CONFIG_KASAN_VMALLOC) && defined(CONFIG_KASAN_GENERIC) && \
+	!defined(CONFIG_UML)
+
+int __kasan_populate_vmalloc_shared(unsigned long addr, unsigned long size,
+				    unsigned long requested_size,
+				    gfp_t gfp_mask, bool *shared);
+void __kasan_unpoison_vmalloc_shared(const void *start,
+				     unsigned long requested_size);
+struct page *__kasan_poison_vmalloc_shared(const void *start,
+					   unsigned long size,
+					   unsigned long requested_size);
+
+static inline int kasan_populate_vmalloc_shared(unsigned long addr,
+						unsigned long size,
+						unsigned long requested_size,
+						gfp_t gfp_mask, bool *shared)
+{
+	*shared = false;
+	if (kasan_enabled())
+		return __kasan_populate_vmalloc_shared(addr, size,
+						       requested_size,
+						       gfp_mask, shared);
+	return 0;
+}
+
+static inline void kasan_unpoison_vmalloc_shared(const void *start,
+						 unsigned long requested_size)
+{
+	if (kasan_enabled())
+		__kasan_unpoison_vmalloc_shared(start, requested_size);
+}
+
+static inline struct page *
+kasan_poison_vmalloc_shared(const void *start, unsigned long size,
+			    unsigned long requested_size)
+{
+	if (kasan_enabled())
+		return __kasan_poison_vmalloc_shared(start, size,
+						     requested_size);
+	return NULL;
+}
+
+#else /* CONFIG_KASAN_VMALLOC && CONFIG_KASAN_GENERIC && !CONFIG_UML */
+
+static inline int kasan_populate_vmalloc_shared(unsigned long addr,
+						unsigned long size,
+						unsigned long requested_size,
+						gfp_t gfp_mask, bool *shared)
+{
+	*shared = false;
+	return kasan_populate_vmalloc(addr, size, gfp_mask);
+}
+
+static inline void kasan_unpoison_vmalloc_shared(const void *start,
+						 unsigned long requested_size)
+{ }
+
+static inline struct page *
+kasan_poison_vmalloc_shared(const void *start, unsigned long size,
+			    unsigned long requested_size)
+{
+	return NULL;
+}
+
+#endif /* CONFIG_KASAN_VMALLOC && CONFIG_KASAN_GENERIC && !CONFIG_UML */
+
 #if (defined(CONFIG_KASAN_GENERIC) || defined(CONFIG_KASAN_SW_TAGS)) && \
 		!defined(CONFIG_KASAN_VMALLOC)
 
