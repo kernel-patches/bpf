@@ -5959,11 +5959,6 @@ retry:
 					relocate_arena_ptrs(obj, map);
 				}
 			}
-			if (map->init_slots_sz && map->def.type != BPF_MAP_TYPE_PROG_ARRAY) {
-				err = init_map_in_map_slots(obj, map);
-				if (err < 0)
-					goto err_out;
-			}
 		}
 
 		if (map->pin_path && !map->pinned) {
@@ -5977,6 +5972,22 @@ retry:
 					map->name, map->pin_path, errstr(err));
 				goto err_out;
 			}
+		}
+	}
+
+	/*
+	 * An inner map can come after its outer map in .maps, so set the
+	 * slots only once every map has been created.
+	 */
+	for (i = 0; i < obj->nr_maps; i++) {
+		map = &obj->maps[i];
+		if (!map->autocreate || map->reused || !map->init_slots_sz ||
+		    map->def.type == BPF_MAP_TYPE_PROG_ARRAY)
+			continue;
+		err = init_map_in_map_slots(obj, map);
+		if (err < 0) {
+			i = obj->nr_maps;
+			goto err_out;
 		}
 	}
 
