@@ -2749,10 +2749,11 @@ static inline bool bpf_map_flags_access_ok(u32 access_flags)
 	       (BPF_F_RDONLY_PROG | BPF_F_WRONLY_PROG);
 }
 
-static inline struct bpf_map_owner *bpf_map_owner_alloc(struct bpf_map *map)
-{
-	return kzalloc_obj(*map->owner, GFP_ATOMIC);
-}
+/*
+ * This has to be a macro for the allocation to be accounted to the caller
+ * (to have its alloc_tag there).
+ */
+#define bpf_map_owner_alloc(_map)	kzalloc_obj(*(_map)->owner, GFP_ATOMIC)
 
 static inline void bpf_map_owner_free(struct bpf_map *map)
 {
