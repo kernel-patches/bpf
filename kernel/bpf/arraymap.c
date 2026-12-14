@@ -1040,6 +1040,17 @@ static long fd_array_map_delete_elem(struct bpf_map *map, void *key)
 	return __fd_array_map_delete_elem(map, key, true);
 }
 
+/*
+ * The interpreter, and JITs without tail calls from subprogs, run a tail
+ * call target in its caller's frame, which is MAX_BPF_STACK deep.
+ */
+static bool prog_fits_tail_call_frame(const struct bpf_prog *prog)
+{
+	if (prog->jited && bpf_jit_supports_subprog_tailcalls())
+		return true;
+	return prog->aux->stack_depth <= MAX_BPF_STACK;
+}
+
 static void *prog_fd_array_get_ptr(struct bpf_map *map,
 				   struct file *map_file, int fd)
 {
@@ -1051,6 +1062,7 @@ static void *prog_fd_array_get_ptr(struct bpf_map *map,
 
 	if (prog->type == BPF_PROG_TYPE_EXT ||
 	    (prog->type == BPF_PROG_TYPE_STRUCT_OPS && prog->aux->jits_use_priv_stack) ||
+	    !prog_fits_tail_call_frame(prog) ||
 	    !bpf_prog_map_compatible(map, prog)) {
 		bpf_prog_put(prog);
 		return ERR_PTR(-EINVAL);
