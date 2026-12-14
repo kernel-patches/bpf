@@ -277,6 +277,9 @@ LIBBPF_API int btf__add_decl_attr(struct btf *btf, const char *value, int ref_ty
 /* location construction APIs */
 LIBBPF_API int btf__add_loc_param(struct btf *btf, __u32 size, __u32 flags);
 
+LIBBPF_API int btf__add_loc_param_named(struct btf *btf, const char *name,
+					__u32 size, __u32 flags);
+
 LIBBPF_API int btf__add_loc_param_value(struct btf *btf, __u32 value);
 
 LIBBPF_API int btf__add_loc_proto(struct btf *btf);
