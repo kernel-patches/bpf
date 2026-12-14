@@ -7,12 +7,22 @@
 
 void test_linked_maps(void)
 {
-	int err;
+	struct bpf_map_info info = {};
+	__u32 len = sizeof(info), id;
+	int err, key = 0;
 	struct linked_maps *skel;
 
 	skel = linked_maps__open_and_load();
 	if (!ASSERT_OK_PTR(skel, "skel_open"))
 		return;
+
+	err = bpf_map_lookup_elem(bpf_map__fd(skel->maps.outer_map), &key, &id);
+	if (!ASSERT_OK(err, "outer_map_lookup"))
+		goto cleanup;
+	err = bpf_map_get_info_by_fd(bpf_map__fd(skel->maps.map2), &info, &len);
+	if (!ASSERT_OK(err, "map2_info"))
+		goto cleanup;
+	ASSERT_EQ(id, info.id, "outer_map_slot");
 
 	err = linked_maps__attach(skel);
 	if (!ASSERT_OK(err, "skel_attach"))
