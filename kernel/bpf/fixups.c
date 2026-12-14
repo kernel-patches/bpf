@@ -4005,7 +4005,13 @@ next_insn:
 			subprogs[cur_subprog].stack_extra = stack_depth_extra;
 
 			stack_depth = subprogs[cur_subprog].stack_depth;
-			if (stack_depth > MAX_BPF_STACK && !prog->jit_requested) {
+			/*
+			 * The interpreter can't run a deeper frame, and a JIT
+			 * without subprog tail calls runs a tail call target in
+			 * its caller's MAX_BPF_STACK frame.
+			 */
+			if (stack_depth > MAX_BPF_STACK &&
+			    !bpf_allow_tail_call_in_subprogs(env)) {
 				verbose(env, "stack size %d(extra %d) is too large\n",
 					stack_depth, stack_depth_extra);
 				return -EINVAL;
