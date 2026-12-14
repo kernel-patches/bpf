@@ -1980,6 +1980,7 @@ struct bpf_prog_aux {
 	bool offload_requested; /* Program is bound and offloaded to the netdev. */
 	bool attach_tracing_prog; /* true if tracing another tracing program */
 	bool tramp_linked; /* true if it was ever linked to a trampoline */
+	bool tasks_trace_linked; /* true if attached under tasks-trace RCU */
 	bool func_proto_unreliable;
 	bool xdp_has_frags;
 	bool async_cb;

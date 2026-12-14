@@ -2000,6 +2000,13 @@ int perf_event_attach_bpf_prog(struct perf_event *event,
 	if (ret < 0)
 		goto unlock;
 
+	/*
+	 * Uprobes and faultable tracepoints run programs under tasks-trace
+	 * RCU, so free the program after a tasks-trace grace period.
+	 */
+	if (!(event->tp_event->flags & TRACE_EVENT_FL_KPROBE))
+		prog->aux->tasks_trace_linked = true;
+
 	/* set the new array to event->tp_event and set event->prog */
 	event->prog = prog;
 	event->bpf_cookie = bpf_cookie;
@@ -2042,16 +2049,8 @@ put:
 unlock:
 	mutex_unlock(&bpf_event_mutex);
 
-	if (prog) {
-		/*
-		 * It could be that the bpf_prog is not sleepable (and will be freed
-		 * via normal RCU), but is called from a point that supports sleepable
-		 * programs and uses tasks-trace-RCU.
-		 */
-		synchronize_rcu_tasks_trace();
-
+	if (prog)
 		bpf_prog_put(prog);
-	}
 }
 
 int perf_event_query_prog_array(struct perf_event *event, void __user *info)
