@@ -4079,7 +4079,8 @@ next_insn:
 	if (ret)
 		return ret;
 	prog = env->prog;
-	prog->aux->stack_depth = subprogs[0].stack_depth;
+	prog->aux->stack_depth = max_t(u32, prog->aux->stack_depth,
+				       subprogs[0].stack_depth);
 
 	/* Since poke tab is now finalized, publish aux to tracker. */
 	for (i = 0; i < prog->aux->size_poke_tab; i++) {
