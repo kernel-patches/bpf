@@ -103,15 +103,18 @@ static int probe_kern_fd_array_cnt(int token_fd)
 			     &map_opts);
 	if (map < 0) {
 		ret = -errno;
-		pr_warn("Error in %s(): %s. Couldn't create simple array map.\n",
-			__func__, errstr(ret));
+		/* a BPF token can deny the map type, see feat_probe_token() */
+		if (ret != -EPERM)
+			pr_warn("Error in %s(): %s. Couldn't create simple array map.\n",
+				__func__, errstr(ret));
 		return ret;
 	}
 
 	prog_opts.fd_array = &map;
 	ret = bpf_prog_load(BPF_PROG_TYPE_SOCKET_FILTER, NULL, "GPL", insns, insn_cnt, &prog_opts);
 	close(map);
-	return probe_fd(ret);
+	/* a BPF token can deny the program type, see feat_probe_token() */
+	return ret == -EPERM ? ret : probe_fd(ret);
 }
 
 /*
@@ -145,12 +148,13 @@ static int probe_kern_excl_map_fd_array_cnt(int token_fd)
 	map = bpf_map_create(BPF_MAP_TYPE_ARRAY, "libbpf_det_excl", sizeof(int), sizeof(int), 1,
 			     &map_opts);
 	if (map < 0)
-		return 0;
+		return map == -EPERM ? map : 0;
 
 	prog_opts.fd_array = &map;
 	ret = bpf_prog_load(BPF_PROG_TYPE_SOCKET_FILTER, NULL, "GPL", insns, insn_cnt, &prog_opts);
 	close(map);
-	return probe_fd(ret);
+	/* a BPF token can deny the program type, see feat_probe_token() */
+	return ret == -EPERM ? ret : probe_fd(ret);
 }
 
 static int probe_kern_btf(int token_fd)
@@ -606,8 +610,10 @@ static int probe_ldimm64_full_range_off(int token_fd)
 	map_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, "arr", sizeof(int), 1, 1, &map_opts);
 	if (map_fd < 0) {
 		ret = -errno;
-		pr_warn("Error in %s(): %s. Couldn't create simple array map.\n",
-			__func__, errstr(ret));
+		/* a BPF token can deny the map type, see feat_probe_token() */
+		if (ret != -EPERM)
+			pr_warn("Error in %s(): %s. Couldn't create simple array map.\n",
+				__func__, errstr(ret));
 		return ret;
 	}
 	insns[0].imm = map_fd;
@@ -623,6 +629,9 @@ static int probe_ldimm64_full_range_off(int token_fd)
 		close(prog_fd);
 		return -EINVAL;
 	}
+	/* a BPF token can deny the program type, see feat_probe_token() */
+	if (ret == -EPERM)
+		return ret;
 
 	/*
 	 * Feature is allowed if we're not failing with the error message
@@ -716,6 +725,9 @@ static int probe_kern_percpu_data(int token_fd)
 	map = bpf_map_create(BPF_MAP_TYPE_PERCPU_ARRAY, "libbpf_percpu", sizeof(int), 8, 1,
 			     &map_opts);
 	if (map < 0) {
+		/* a BPF token can deny the map type, then .percpu cannot be created */
+		if (map == -EPERM)
+			return 0;
 		pr_warn("Error in %s(): %s. Couldn't create simple percpu_array map.\n",
 			__func__, errstr(map));
 		return map;
@@ -725,7 +737,8 @@ static int probe_kern_percpu_data(int token_fd)
 
 	ret = bpf_prog_load(BPF_PROG_TYPE_SOCKET_FILTER, NULL, "GPL", insns, insn_cnt, &prog_opts);
 	close(map);
-	return probe_fd(ret);
+	/* a BPF token can deny the program type, see feat_probe_token() */
+	return ret == -EPERM ? ret : probe_fd(ret);
 }
 
 typedef int (*feature_probe_fn)(int /* token_fd */);
@@ -739,6 +752,8 @@ static struct kern_feature_desc {
 	bool pre_token;
 	/* With a token, a pre_token feature also needs a map of this type */
 	enum bpf_map_type map_type;
+	/* The name of the feature in enum bpf_features of the kernel BTF */
+	const char *kern_enum;
 } feature_probes[__FEAT_CNT] = {
 	[FEAT_PROG_NAME] = {
 		"BPF program name", probe_kern_prog_name,
@@ -817,6 +832,7 @@ static struct kern_feature_desc {
 	},
 	[FEAT_LDIMM64_FULL_RANGE_OFF] = {
 		"full range LDIMM64 support", probe_ldimm64_full_range_off,
+		.kern_enum = "BPF_FEAT_LDIMM64_FULL_RANGE_OFF",
 	},
 	[FEAT_UPROBE_SYSCALL] = {
 		"kernel supports uprobe syscall", probe_uprobe_syscall,
@@ -829,14 +845,73 @@ static struct kern_feature_desc {
 	},
 	[FEAT_PERCPU_DATA] = {
 		"kernel supports percpu data", probe_kern_percpu_data,
+		.kern_enum = "BPF_FEAT_PERCPU_DATA",
 	},
 	[FEAT_FD_ARRAY_CNT] = {
 		"continuous fd_array (fd_array_cnt)", probe_kern_fd_array_cnt,
+		.kern_enum = "BPF_FEAT_FD_ARRAY_CNT",
 	},
 	[FEAT_EXCL_MAP_FD_ARRAY_CNT] = {
 		"exclusive map bound through fd_array_cnt", probe_kern_excl_map_fd_array_cnt,
+		.kern_enum = "BPF_FEAT_EXCL_MAP_FD_ARRAY_CNT",
 	},
 };
+
+/* Check if the enum or enum64 type @t has a value with @name */
+static bool btf_enum_has(const struct btf *btf, const struct btf_type *t, const char *name)
+{
+	__u32 name_off;
+	int i;
+
+	if (!t || !name)
+		return false;
+	for (i = 0; i < btf_vlen(t); i++) {
+		name_off = btf_is_enum(t) ? btf_enum(t)[i].name_off : btf_enum64(t)[i].name_off;
+		if (strcmp(btf__name_by_offset(btf, name_off), name) == 0)
+			return true;
+	}
+	return false;
+}
+
+/* Find enum bpf_features in the kernel BTF */
+static const struct btf_type *btf_find_feat_enum(const struct btf *btf)
+{
+	int id;
+
+	if (!btf)
+		return NULL;
+	id = btf__find_by_name_kind(btf, "bpf_features", BTF_KIND_ENUM);
+	if (id < 0)
+		id = btf__find_by_name_kind(btf, "bpf_features", BTF_KIND_ENUM64);
+	if (id < 0)
+		return NULL;
+	return btf__type_by_id(btf, id);
+}
+
+/* Check if the kernel lists a feature in enum bpf_features of its BTF */
+static bool feat_in_kern_enum(enum kern_feature_id feat_id)
+{
+	static enum kern_feature_result res[__FEAT_CNT];
+	const struct btf_type *t;
+	struct btf *btf;
+	bool found;
+	int i;
+
+	if (READ_ONCE(res[feat_id]) != FEAT_UNKNOWN)
+		return READ_ONCE(res[feat_id]) == FEAT_SUPPORTED;
+
+	btf = btf__load_vmlinux_btf();
+	/* after a temporary error, read the kernel BTF again on the next call */
+	if (!btf && (errno == ENOMEM || errno == EMFILE || errno == ENFILE))
+		return false;
+	t = btf_find_feat_enum(btf);
+	for (i = 0; i < __FEAT_CNT; i++) {
+		found = btf_enum_has(btf, t, feature_probes[i].kern_enum);
+		WRITE_ONCE(res[i], found ? FEAT_SUPPORTED : FEAT_MISSING);
+	}
+	btf__free(btf);
+	return READ_ONCE(res[feat_id]) == FEAT_SUPPORTED;
+}
 
 /* Check that the BPF token allows a map type */
 static int probe_token_map(enum bpf_map_type map_type, int token_fd)
@@ -854,14 +929,22 @@ static int probe_token_map(enum bpf_map_type map_type, int token_fd)
 	return 1;
 }
 
-/* A token can deny a probe program, so do not probe features older than tokens */
+/*
+ * A token can deny a probe program. Do not probe features older than tokens,
+ * and look for the newer ones in enum bpf_features after -EPERM.
+ */
 static int feat_probe_token(enum kern_feature_id feat_id, int token_fd)
 {
 	const struct kern_feature_desc *feat = &feature_probes[feat_id];
+	int ret;
 
 	if (feat->pre_token)
 		return feat->map_type ? probe_token_map(feat->map_type, token_fd) : 1;
-	return feat->probe(token_fd);
+
+	ret = feat->probe(token_fd);
+	if (ret == -EPERM && feat->kern_enum)
+		return feat_in_kern_enum(feat_id);
+	return ret;
 }
 
 bool feat_supported(struct kern_feature_cache *cache, enum kern_feature_id feat_id)
