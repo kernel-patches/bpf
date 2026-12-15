@@ -3230,6 +3230,14 @@ uprobe_multi_link_handler(struct uprobe_consumer *con, struct pt_regs *regs,
 	int ret;
 
 	uprobe = container_of(con, struct bpf_uprobe, consumer);
+	/*
+	 * A child forked from the target inherits the breakpoint, but the
+	 * program never runs there. It's a pointless trap, and we should
+	 * have it removed.
+	 */
+	if (uprobe->link->task && !uprobe_multi_link_filter(con, current->mm))
+		return UPROBE_HANDLER_REMOVE;
+
 	ret = uprobe_prog_run(uprobe, instruction_pointer(regs), regs, false, data);
 	if (uprobe->session)
 		return ret ? UPROBE_HANDLER_IGNORE : 0;
