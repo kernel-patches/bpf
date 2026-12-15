@@ -162,7 +162,7 @@ static inline void stack_map_build_id_set_ip(struct bpf_stack_build_id *id)
 static inline u64 stack_map_build_id_offset(unsigned long vm_pgoff,
 					    unsigned long vm_start, u64 ip)
 {
-	return (vm_pgoff << PAGE_SHIFT) + ip - vm_start;
+	return ((u64)vm_pgoff << PAGE_SHIFT) + ip - vm_start;
 }
 
 static inline void stack_map_build_id_set_valid(struct bpf_stack_build_id *id,
