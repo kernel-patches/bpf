@@ -74,6 +74,8 @@ static const int cgroup_attach_types[] = {
 	"                        cgroup_sysctl | cgroup_getsockopt |\n" \
 	"                        cgroup_setsockopt | cgroup_inet_sock_release }"
 
+#define STRUCT_OPS_VALUE_PREFIX "bpf_struct_ops_"
+
 static unsigned int query_flags;
 static struct btf *btf_vmlinux;
 static __u32 btf_vmlinux_id;
@@ -284,6 +286,87 @@ static int count_attached_bpf_progs(int cgroup_fd, enum bpf_attach_type type)
 	return prog_cnt;
 }
 
+static const char *struct_ops_type_name(const struct bpf_map_info *info)
+{
+	__u32 id = info->btf_vmlinux_value_type_id;
+	const struct btf_type *t;
+
+	if (!btf_vmlinux || id >= btf__type_cnt(btf_vmlinux))
+		return "<unknown>";
+
+	t = btf__type_by_id(btf_vmlinux, id);
+	return btf__name_by_offset(btf_vmlinux, t->name_off) +
+	       strlen(STRUCT_OPS_VALUE_PREFIX);
+}
+
+static int show_struct_ops_map(__u32 id, __u32 attach_flags, int level)
+{
+	const char *attach_type_str = libbpf_bpf_attach_type_str(BPF_STRUCT_OPS);
+	struct bpf_map_info info = {};
+	__u32 info_len = sizeof(info);
+	char attach_flags_str[64];
+	int map_fd;
+
+	map_fd = bpf_map_get_fd_by_id(id);
+	if (map_fd < 0)
+		return -1;
+
+	if (bpf_map_get_info_by_fd(map_fd, &info, &info_len)) {
+		close(map_fd);
+		return -1;
+	}
+	close(map_fd);
+
+	if (json_output) {
+		jsonw_start_object(json_wtr);
+		jsonw_uint_field(json_wtr, "map_id", info.id);
+		jsonw_string_field(json_wtr, "attach_type", attach_type_str);
+		if (!(query_flags & BPF_F_QUERY_EFFECTIVE))
+			show_attach_flags_json(attach_flags);
+		jsonw_string_field(json_wtr, "name", info.name);
+		jsonw_string_field(json_wtr, "kernel_struct_ops",
+				   struct_ops_type_name(&info));
+		jsonw_end_object(json_wtr);
+	} else {
+		printf("%s%-8u %-15s", level ? "    " : "", info.id,
+		       attach_type_str);
+		if (query_flags & BPF_F_QUERY_EFFECTIVE)
+			printf(" %-15s", info.name);
+		else
+			printf(" %-17s %-15s",
+			       format_attach_flags(attach_flags, attach_flags_str,
+						   sizeof(attach_flags_str)),
+			       info.name);
+		printf(" %-15s\n", struct_ops_type_name(&info));
+	}
+
+	return 0;
+}
+
+/* Without a type_id the kernel returns the maps of all struct_ops types. */
+static void show_struct_ops(int cgroup_fd, int level)
+{
+	LIBBPF_OPTS(bpf_prog_query_opts, p);
+	__u32 attach_flags[1024] = {0};
+	__u32 map_ids[1024] = {0};
+	int saved_errno = errno;
+	__u32 iter;
+
+	p.query_flags = query_flags;
+	p.prog_cnt = ARRAY_SIZE(map_ids);
+	p.prog_ids = map_ids;
+	if (!(query_flags & BPF_F_QUERY_EFFECTIVE))
+		p.prog_attach_flags = attach_flags;
+
+	if (!bpf_prog_query_opts(cgroup_fd, BPF_STRUCT_OPS, &p)) {
+		for (iter = 0; iter < p.prog_cnt; iter++)
+			show_struct_ops_map(map_ids[iter], attach_flags[iter],
+					    level);
+	}
+
+	errno = saved_errno;
+}
+
 static int cgroup_has_attached_progs(int cgroup_fd)
 {
 	unsigned int i = 0;
@@ -300,6 +383,9 @@ static int cgroup_has_attached_progs(int cgroup_fd)
 			break;
 		}
 	}
+
+	if (no_prog && count_attached_bpf_progs(cgroup_fd, BPF_STRUCT_OPS) > 0)
+		no_prog = false;
 
 	return no_prog ? 0 : 1;
 }
@@ -432,6 +518,7 @@ static int do_show(int argc, char **argv)
 		if (show_bpf_progs(cgroup_fd, cgroup_attach_types[i], 0) == 0)
 			ret = 0;
 	}
+	show_struct_ops(cgroup_fd, 0);
 
 	if (json_output)
 		jsonw_end_array(json_wtr);
@@ -492,6 +579,7 @@ static int do_show_tree_fn(const char *fpath, const struct stat *sb,
 
 	for (i = 0; i < ARRAY_SIZE(cgroup_attach_types); i++)
 		show_bpf_progs(cgroup_fd, cgroup_attach_types[i], ftw->level);
+	show_struct_ops(cgroup_fd, ftw->level);
 
 	if (errno == EINVAL)
 		/* Last attach type does not support query.
