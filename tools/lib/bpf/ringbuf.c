@@ -37,6 +37,7 @@ struct ring {
 	/* ring__next() state: position of the next record and cached producer_pos */
 	unsigned long next_pos;
 	unsigned long prod_pos;
+	size_t page_size;
 	int map_fd;
 	bool overwrite;
 };
@@ -66,14 +67,14 @@ struct ringbuf_hdr {
 	__u32 pad;
 };
 
-static void ringbuf_free_ring(struct ring_buffer *rb, struct ring *r)
+static void ringbuf_free_ring(struct ring *r)
 {
 	if (r->consumer_pos) {
-		munmap(r->consumer_pos, rb->page_size);
+		munmap(r->consumer_pos, r->page_size);
 		r->consumer_pos = NULL;
 	}
 	if (r->producer_pos) {
-		munmap(r->producer_pos, rb->page_size + 2 * (r->mask + 1));
+		munmap(r->producer_pos, r->page_size + 2 * (r->mask + 1));
 		r->producer_pos = NULL;
 	}
 
@@ -123,14 +124,10 @@ static unsigned long *ringbuf_overwrite_pos(const struct ring *r)
 	return (void *)r->producer_pos + 2 * long_sz;
 }
 
-/* Add extra RINGBUF maps to this ring buffer manager */
-int ring_buffer__add(struct ring_buffer *rb, int map_fd,
-		     ring_buffer_sample_fn sample_cb, void *ctx)
+static int ringbuf_map_ring(struct ring *r, int map_fd)
 {
 	struct bpf_map_info info;
 	__u32 len = sizeof(info);
-	struct epoll_event *e;
-	struct ring *r;
 	__u64 mmap_sz;
 	void *tmp;
 	int err;
@@ -142,43 +139,26 @@ int ring_buffer__add(struct ring_buffer *rb, int map_fd,
 		err = -errno;
 		pr_warn("ringbuf: failed to get map info for fd=%d: %s\n",
 			map_fd, errstr(err));
-		return libbpf_err(err);
+		return err;
 	}
 
 	if (info.type != BPF_MAP_TYPE_RINGBUF) {
 		pr_warn("ringbuf: map fd=%d is not BPF_MAP_TYPE_RINGBUF\n",
 			map_fd);
-		return libbpf_err(-EINVAL);
+		return -EINVAL;
 	}
 
-	tmp = libbpf_reallocarray(rb->rings, rb->ring_cnt + 1, sizeof(*rb->rings));
-	if (!tmp)
-		return libbpf_err(-ENOMEM);
-	rb->rings = tmp;
-
-	tmp = libbpf_reallocarray(rb->events, rb->ring_cnt + 1, sizeof(*rb->events));
-	if (!tmp)
-		return libbpf_err(-ENOMEM);
-	rb->events = tmp;
-
-	r = calloc(1, sizeof(*r));
-	if (!r)
-		return libbpf_err(-ENOMEM);
-	rb->rings[rb->ring_cnt] = r;
-
 	r->map_fd = map_fd;
-	r->sample_cb = sample_cb;
-	r->ctx = ctx;
 	r->mask = info.max_entries - 1;
 	r->overwrite = info.map_flags & BPF_F_RB_OVERWRITE;
 
 	/* Map writable consumer page */
-	tmp = mmap(NULL, rb->page_size, PROT_READ | PROT_WRITE, MAP_SHARED, map_fd, 0);
+	tmp = mmap(NULL, r->page_size, PROT_READ | PROT_WRITE, MAP_SHARED, map_fd, 0);
 	if (tmp == MAP_FAILED) {
 		err = -errno;
 		pr_warn("ringbuf: failed to mmap consumer page for map fd=%d: %s\n",
 			map_fd, errstr(err));
-		goto err_out;
+		return err;
 	}
 	r->consumer_pos = tmp;
 
@@ -186,25 +166,62 @@ int ring_buffer__add(struct ring_buffer *rb, int map_fd,
 	 * data size to allow simple reading of samples that wrap around the
 	 * end of a ring buffer. See kernel implementation for details.
 	 */
-	mmap_sz = rb->page_size + 2 * (__u64)info.max_entries;
+	mmap_sz = r->page_size + 2 * (__u64)info.max_entries;
 	if (mmap_sz != (__u64)(size_t)mmap_sz) {
-		err = -E2BIG;
 		pr_warn("ringbuf: ring buffer size (%u) is too big\n", info.max_entries);
-		goto err_out;
+		return -E2BIG;
 	}
-	tmp = mmap(NULL, (size_t)mmap_sz, PROT_READ, MAP_SHARED, map_fd, rb->page_size);
+	tmp = mmap(NULL, (size_t)mmap_sz, PROT_READ, MAP_SHARED, map_fd, r->page_size);
 	if (tmp == MAP_FAILED) {
 		err = -errno;
 		pr_warn("ringbuf: failed to mmap data pages for map fd=%d: %s\n",
 			map_fd, errstr(err));
-		goto err_out;
+		return err;
 	}
 	r->producer_pos = tmp;
-	r->data = tmp + rb->page_size;
+	r->data = tmp + r->page_size;
 	if (r->overwrite)
 		r->overwrite_pos = ringbuf_overwrite_pos(r);
 	r->next_pos = smp_load_acquire(r->consumer_pos);
 	r->prod_pos = r->next_pos;
+
+	return 0;
+}
+
+/* Add extra RINGBUF maps to this ring buffer manager */
+int ring_buffer__add(struct ring_buffer *rb, int map_fd,
+		     ring_buffer_sample_fn sample_cb, void *ctx)
+{
+	struct epoll_event *e;
+	struct ring *r;
+	void *tmp;
+	int err;
+
+	r = calloc(1, sizeof(*r));
+	if (!r)
+		return libbpf_err(-ENOMEM);
+
+	r->page_size = rb->page_size;
+	r->sample_cb = sample_cb;
+	r->ctx = ctx;
+
+	err = ringbuf_map_ring(r, map_fd);
+	if (err)
+		goto err_out;
+
+	tmp = libbpf_reallocarray(rb->rings, rb->ring_cnt + 1, sizeof(*rb->rings));
+	if (!tmp) {
+		err = -ENOMEM;
+		goto err_out;
+	}
+	rb->rings = tmp;
+
+	tmp = libbpf_reallocarray(rb->events, rb->ring_cnt + 1, sizeof(*rb->events));
+	if (!tmp) {
+		err = -ENOMEM;
+		goto err_out;
+	}
+	rb->events = tmp;
 
 	e = &rb->events[rb->ring_cnt];
 	memset(e, 0, sizeof(*e));
@@ -218,11 +235,12 @@ int ring_buffer__add(struct ring_buffer *rb, int map_fd,
 		goto err_out;
 	}
 
+	rb->rings[rb->ring_cnt] = r;
 	rb->ring_cnt++;
 	return 0;
 
 err_out:
-	ringbuf_free_ring(rb, r);
+	ringbuf_free_ring(r);
 	return libbpf_err(err);
 }
 
@@ -234,7 +252,7 @@ void ring_buffer__free(struct ring_buffer *rb)
 		return;
 
 	for (i = 0; i < rb->ring_cnt; ++i)
-		ringbuf_free_ring(rb, rb->rings[i]);
+		ringbuf_free_ring(rb->rings[i]);
 	if (rb->epoll_fd >= 0)
 		close(rb->epoll_fd);
 
