@@ -433,9 +433,9 @@ int ring_buffer__poll(struct ring_buffer *rb, int timeout_ms)
 	if (err)
 		return libbpf_err(err);
 
-	cnt = epoll_wait(rb->epoll_fd, rb->events, rb->ring_cnt, timeout_ms);
+	cnt = ring_buffer__wait(rb, timeout_ms);
 	if (cnt < 0)
-		return libbpf_err(-errno);
+		return cnt;
 
 	for (i = 0; i < cnt; i++) {
 		__u32 ring_id = rb->events[i].data.fd;
@@ -449,6 +449,18 @@ int ring_buffer__poll(struct ring_buffer *rb, int timeout_ms)
 	if (res > INT_MAX)
 		res = INT_MAX;
 	return res;
+}
+
+/* Wait for data in the ring(s) without consuming it */
+int ring_buffer__wait(struct ring_buffer *rb, int timeout_ms)
+{
+	int cnt;
+
+	cnt = epoll_wait(rb->epoll_fd, rb->events, rb->ring_cnt, timeout_ms);
+	if (cnt < 0)
+		return libbpf_err(-errno);
+
+	return cnt;
 }
 
 /* Get an fd that can be used to sleep until data is available in the ring(s) */
