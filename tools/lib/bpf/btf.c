@@ -1409,6 +1409,11 @@ static struct btf *btf_new(const void *data, __u32 size, struct btf *base_btf, b
 
 done:
 	if (err) {
+		/* the caller unmaps mmap()-ed data on error */
+		if (is_mmap) {
+			btf->raw_data = NULL;
+			btf->raw_data_is_mmap = false;
+		}
 		btf__free(btf);
 		return ERR_PTR(err);
 	}
