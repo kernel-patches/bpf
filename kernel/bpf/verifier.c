@@ -56,8 +56,12 @@ static const struct bpf_verifier_ops * const bpf_verifier_ops[] = {
 };
 
 enum bpf_features {
-	BPF_FEAT_RDONLY_CAST_TO_VOID = 0,
-	BPF_FEAT_STREAMS	     = 1,
+	BPF_FEAT_RDONLY_CAST_TO_VOID	= 0,
+	BPF_FEAT_STREAMS		= 1,
+	BPF_FEAT_PERCPU_DATA		= 2,
+	BPF_FEAT_FD_ARRAY_CNT		= 3,
+	BPF_FEAT_EXCL_MAP_FD_ARRAY_CNT	= 4,
+	BPF_FEAT_LDIMM64_FULL_RANGE_OFF	= 5,
 	__MAX_BPF_FEAT,
 };
 
