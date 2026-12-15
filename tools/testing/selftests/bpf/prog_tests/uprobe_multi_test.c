@@ -1212,6 +1212,147 @@ static void test_pid_filter_process(bool clone_vm)
 	uprobe_multi_pid_filter__destroy(skel);
 }
 
+static bool func_1_armed(const char *insn, size_t len)
+{
+	return memcmp((void *)uprobe_multi_func_1, insn, len);
+}
+
+/*
+ * The target forks after the attach: the child inherits the breakpoint, and
+ * has it removed at its first hit. The target keeps it.
+ */
+static int pid_filter_fork(int go, int ready)
+{
+	char insn[4];
+	char c = 1;
+	int status;
+	pid_t pid;
+
+	memcpy(insn, (void *)uprobe_multi_func_1, sizeof(insn));
+	if (write(ready, &c, 1) != 1 || read(go, &c, 1) != 1)
+		return 1;
+	uprobe_multi_func_1();
+
+	pid = fork();
+	if (pid < 0)
+		return 2;
+	if (pid == 0) {
+		uprobe_multi_func_1();
+		_exit(func_1_armed(insn, sizeof(insn)) ? 3 : 0);
+	}
+	if (waitpid(pid, &status, 0) != pid)
+		return 4;
+	if (status)
+		return WIFEXITED(status) ? WEXITSTATUS(status) : 5;
+	return func_1_armed(insn, sizeof(insn)) ? 0 : 6;
+}
+
+static int leader_exit_fds[2];
+
+static void *pid_filter_leader_exit_thread(void *arg)
+{
+	int go = leader_exit_fds[0], ready = leader_exit_fds[1];
+	char path[64], buf[512];
+	char *state = NULL;
+	char c = 1;
+	FILE *f;
+	int i;
+
+	snprintf(path, sizeof(path), "/proc/self/task/%d/stat", getpid());
+	for (i = 0; i < 5000; i++) {
+		f = fopen(path, "r");
+		if (!f)
+			_exit(1);
+		state = fgets(buf, sizeof(buf), f) ? strrchr(buf, ')') : NULL;
+		fclose(f);
+		if (state && state[1] == ' ' && state[2] == 'Z')
+			break;
+		usleep(1000);
+	}
+	if (i == 5000)
+		_exit(2);
+	if (write(ready, &c, 1) != 1 || read(go, &c, 1) != 1)
+		_exit(3);
+	uprobe_multi_func_1();
+	_exit(0);
+}
+
+/*
+ * The target's thread group leader exits before the attach, while another
+ * thread carries on.
+ */
+static int pid_filter_leader_exit(int go, int ready)
+{
+	pthread_t thread;
+
+	leader_exit_fds[0] = go;
+	leader_exit_fds[1] = ready;
+	if (pthread_create(&thread, NULL, pid_filter_leader_exit_thread, NULL))
+		return 1;
+	pthread_exit(NULL);
+}
+
+/*
+ * Runs fn in a child, and attaches to it, filtered on its pid, once it
+ * writes to ready. fn reads from go once attached, then hits
+ * uprobe_multi_func_1 once in the child, and returns 0.
+ */
+static void run_pid_filter_child(int (*fn)(int go, int ready))
+{
+	int go[2] = { -1, -1 }, ready[2] = { -1, -1 };
+	struct uprobe_multi_pid_filter *skel;
+	struct bpf_link *link = NULL;
+	int status;
+	char c = 1;
+	pid_t pid;
+
+	skel = uprobe_multi_pid_filter__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "uprobe_multi_pid_filter__open_and_load"))
+		return;
+	if (!ASSERT_OK(pipe(go), "pipe") || !ASSERT_OK(pipe(ready), "pipe"))
+		goto cleanup;
+
+	pid = fork();
+	if (!ASSERT_GE(pid, 0, "fork"))
+		goto cleanup;
+	if (pid == 0) {
+		close(go[1]);
+		close(ready[0]);
+		_exit(fn(go[0], ready[1]));
+	}
+	close(ready[1]);
+	ready[1] = -1;
+
+	if (ASSERT_EQ(read(ready[0], &c, 1), 1, "ready")) {
+		skel->bss->pids[0] = pid;
+		link = bpf_program__attach_uprobe_multi(skel->progs.uprobe_multi_0, pid,
+							"/proc/self/exe", "uprobe_multi_func_1",
+							NULL);
+		if (ASSERT_OK_PTR(link, "bpf_program__attach_uprobe_multi"))
+			ASSERT_EQ(write(go[1], &c, 1), 1, "go");
+	}
+	close(go[1]);
+	go[1] = -1;
+
+	if (ASSERT_EQ(waitpid(pid, &status, 0), pid, "waitpid") && link) {
+		ASSERT_EQ(status, 0, "child_status");
+		ASSERT_EQ(skel->bss->test[0][0], 1, "pid");
+		ASSERT_EQ(skel->bss->test[0][1], 0, "unknown");
+	}
+
+cleanup:
+	bpf_link__destroy(link);
+	if (go[0] >= 0)
+		close(go[0]);
+	if (go[1] >= 0)
+		close(go[1]);
+	if (ready[0] >= 0)
+		close(ready[0]);
+	if (ready[1] >= 0)
+		close(ready[1]);
+	uprobe_multi_pid_filter__destroy(skel);
+}
+
 static void test_session_skel_api(void)
 {
 	struct uprobe_multi_session *skel = NULL;
@@ -1460,6 +1601,10 @@ void test_uprobe_multi_test(void)
 		test_pid_filter_process(false);
 	if (test__start_subtest("filter_clone_vm"))
 		test_pid_filter_process(true);
+	if (test__start_subtest("filter_fork_remove"))
+		run_pid_filter_child(pid_filter_fork);
+	if (test__start_subtest("filter_leader_exit"))
+		run_pid_filter_child(pid_filter_leader_exit);
 	if (test__start_subtest("session"))
 		test_session_skel_api();
 	if (test__start_subtest("session_single"))
