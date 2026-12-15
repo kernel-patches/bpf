@@ -21,6 +21,7 @@
 #include "libbpf.h"
 #include "libbpf_internal.h"
 #include "bpf.h"
+#include "btf.h"
 
 struct ring {
 	ring_buffer_sample_fn sample_cb;
@@ -28,6 +29,7 @@ struct ring {
 	void *data;
 	unsigned long *consumer_pos;
 	unsigned long *producer_pos;
+	unsigned long *overwrite_pos;
 	unsigned long mask;
 	int map_fd;
 	bool overwrite;
@@ -70,6 +72,49 @@ static void ringbuf_free_ring(struct ring_buffer *rb, struct ring *r)
 	}
 
 	free(r);
+}
+
+/*
+ * A 32-bit libbpf can run on a 64-bit kernel, so it gets the size of the
+ * kernel's unsigned long from kernel BTF. Returns 0 if kernel BTF is
+ * unavailable.
+ */
+static size_t ringbuf_kern_long_sz(void)
+{
+	static size_t kern_long_sz;
+	struct btf *btf;
+	size_t sz;
+
+	sz = READ_ONCE(kern_long_sz);
+	if (sz)
+		return sz;
+
+	btf = btf__load_vmlinux_btf();
+	if (!btf)
+		return 0;
+	sz = btf__pointer_size(btf);
+	btf__free(btf);
+	WRITE_ONCE(kern_long_sz, sz);
+	return sz;
+}
+
+/*
+ * overwrite_pos is the third unsigned long in the producer page, after
+ * producer_pos and pending_pos, so its offset depends on the size of the
+ * kernel's unsigned long. Returns NULL if a 32-bit libbpf can't find that
+ * size.
+ */
+static unsigned long *ringbuf_overwrite_pos(const struct ring *r)
+{
+	size_t long_sz = sizeof(unsigned long);
+
+	if (long_sz != sizeof(__u64)) {
+		long_sz = ringbuf_kern_long_sz();
+		if (!long_sz)
+			return NULL;
+	}
+
+	return (void *)r->producer_pos + 2 * long_sz;
 }
 
 /* Add extra RINGBUF maps to this ring buffer manager */
@@ -150,6 +195,8 @@ int ring_buffer__add(struct ring_buffer *rb, int map_fd,
 	}
 	r->producer_pos = tmp;
 	r->data = tmp + rb->page_size;
+	if (r->overwrite)
+		r->overwrite_pos = ringbuf_overwrite_pos(r);
 
 	e = &rb->events[rb->ring_cnt];
 	memset(e, 0, sizeof(*e));
@@ -426,11 +473,19 @@ unsigned long ring__producer_pos(const struct ring *r)
 
 size_t ring__avail_data_size(const struct ring *r)
 {
-	unsigned long cons_pos, prod_pos;
+	unsigned long cons_pos, prod_pos, over_pos;
 
 	cons_pos = ring__consumer_pos(r);
+	if (!r->overwrite_pos)
+		return ring__producer_pos(r) - cons_pos;
+
+	/*
+	 * Records before overwrite_pos are gone. Load it before producer_pos, like
+	 * the kernel does, so that it can't be ahead of producer_pos.
+	 */
+	over_pos = smp_load_acquire(r->overwrite_pos);
 	prod_pos = ring__producer_pos(r);
-	return prod_pos - cons_pos;
+	return min(prod_pos - cons_pos, prod_pos - over_pos);
 }
 
 size_t ring__size(const struct ring *r)
