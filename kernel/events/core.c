@@ -8792,6 +8792,20 @@ u64 perf_update_xregs_size(struct perf_event *event, bool intr)
 	return size;
 }
 
+static __always_inline void
+perf_sample_check_size(struct perf_event *event, struct perf_sample_data *data)
+{
+	if (unlikely(perf_sample_data_size(data, event) > U16_MAX)) {
+		perf_sample_clear_raw_data(data);
+		/*
+		 * If this still overflows, some other sample type has
+		 * exceeded the remaining space; the stack and AUX limits
+		 * should have prevented that.
+		 */
+		WARN_ON_ONCE(perf_sample_data_size(data, event) > U16_MAX);
+	}
+}
+
 void perf_prepare_sample(struct perf_sample_data *data,
 			 struct perf_event *event,
 			 struct pt_regs *regs)
@@ -8815,6 +8829,7 @@ void perf_prepare_sample(struct perf_sample_data *data,
 	if (filtered_sample_type == 0) {
 		/* Make sure it has the correct data->type for output */
 		data->type = event->attr.sample_type;
+		perf_sample_check_size(event, data);
 		return;
 	}
 
@@ -8833,6 +8848,13 @@ void perf_prepare_sample(struct perf_sample_data *data,
 		data->dyn_size += sizeof(u64);
 		data->sample_flags |= PERF_SAMPLE_RAW;
 	}
+
+	/*
+	 * A raw record saved by the PMU (or BPF) can be large enough to
+	 * overflow the 16-bit header::size.  Drop it before the stack and
+	 * AUX sizes are computed from the header size.
+	 */
+	perf_sample_check_size(event, data);
 
 	if (filtered_sample_type & PERF_SAMPLE_BRANCH_STACK) {
 		data->br_stack = NULL;

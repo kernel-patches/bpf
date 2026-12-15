@@ -1418,6 +1418,20 @@ static inline void perf_sample_save_raw_data(struct perf_sample_data *data,
 	data->sample_flags |= PERF_SAMPLE_RAW;
 }
 
+static inline void perf_sample_clear_raw_data(struct perf_sample_data *data)
+{
+	struct perf_raw_record *raw = data->raw;
+	u64 size;
+
+	if (!raw)
+		return;
+
+	size = round_up((u64)raw->size + sizeof(u32), sizeof(u64));
+	data->dyn_size -= size;
+	data->dyn_size += sizeof(u64); /* empty raw record */
+	data->raw = NULL;
+}
+
 static inline bool has_branch_stack(struct perf_event *event)
 {
 	return event->attr.sample_type & PERF_SAMPLE_BRANCH_STACK;
