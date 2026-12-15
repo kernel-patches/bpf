@@ -896,7 +896,7 @@ static int ptrace_resume(struct task_struct *child, long request,
 
 #ifdef CONFIG_HAVE_ARCH_TRACEHOOK
 
-static const struct user_regset *
+const struct user_regset *
 find_regset(const struct user_regset_view *view, unsigned int type)
 {
 	const struct user_regset *regset;
