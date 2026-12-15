@@ -735,12 +735,18 @@ static struct kern_feature_cache feature_cache;
 static struct kern_feature_desc {
 	const char *desc;
 	feature_probe_fn probe;
+	/* Older than BPF tokens (v6.9): a kernel with a token has the feature */
+	bool pre_token;
+	/* With a token, a pre_token feature also needs a map of this type */
+	enum bpf_map_type map_type;
 } feature_probes[__FEAT_CNT] = {
 	[FEAT_PROG_NAME] = {
 		"BPF program name", probe_kern_prog_name,
+		.pre_token = true,
 	},
 	[FEAT_GLOBAL_DATA] = {
 		"global variables", probe_kern_global_data,
+		.pre_token = true, .map_type = BPF_MAP_TYPE_ARRAY,
 	},
 	[FEAT_BTF] = {
 		"minimal BTF", probe_kern_btf,
@@ -760,12 +766,15 @@ static struct kern_feature_desc {
 	[FEAT_EXP_ATTACH_TYPE] = {
 		"BPF_PROG_LOAD expected_attach_type attribute",
 		probe_kern_exp_attach_type,
+		.pre_token = true,
 	},
 	[FEAT_PROBE_READ_KERN] = {
 		"bpf_probe_read_kernel() helper", probe_kern_probe_read_kernel,
+		.pre_token = true,
 	},
 	[FEAT_PROG_BIND_MAP] = {
 		"BPF_PROG_BIND_MAP support", probe_prog_bind_map,
+		.pre_token = true, .map_type = BPF_MAP_TYPE_ARRAY,
 	},
 	[FEAT_MODULE_BTF] = {
 		"module BTF support", probe_module_btf,
@@ -775,6 +784,7 @@ static struct kern_feature_desc {
 	},
 	[FEAT_PERF_LINK] = {
 		"BPF perf link support", probe_perf_link,
+		.pre_token = true,
 	},
 	[FEAT_BTF_DECL_TAG] = {
 		"BTF_KIND_DECL_TAG support", probe_kern_btf_decl_tag,
@@ -787,6 +797,7 @@ static struct kern_feature_desc {
 	},
 	[FEAT_BPF_COOKIE] = {
 		"BPF cookie support", probe_kern_bpf_cookie,
+		.pre_token = true,
 	},
 	[FEAT_BTF_ENUM64] = {
 		"BTF_KIND_ENUM64 support", probe_kern_btf_enum64,
@@ -799,6 +810,7 @@ static struct kern_feature_desc {
 	},
 	[FEAT_ARG_CTX_TAG] = {
 		"kernel-side __arg_ctx tag", probe_kern_arg_ctx_tag,
+		.pre_token = true,
 	},
 	[FEAT_BTF_QMARK_DATASEC] = {
 		"BTF DATASEC names starting from '?'", probe_kern_btf_qmark_datasec,
@@ -826,6 +838,32 @@ static struct kern_feature_desc {
 	},
 };
 
+/* Check that the BPF token allows a map type */
+static int probe_token_map(enum bpf_map_type map_type, int token_fd)
+{
+	LIBBPF_OPTS(bpf_map_create_opts, opts,
+		.token_fd = token_fd,
+		.map_flags = BPF_F_TOKEN_FD,
+	);
+	int fd;
+
+	fd = bpf_map_create(map_type, "libbpf_token", sizeof(int), sizeof(int), 1, &opts);
+	if (fd < 0)
+		return fd == -EPERM ? 0 : fd;
+	close(fd);
+	return 1;
+}
+
+/* A token can deny a probe program, so do not probe features older than tokens */
+static int feat_probe_token(enum kern_feature_id feat_id, int token_fd)
+{
+	const struct kern_feature_desc *feat = &feature_probes[feat_id];
+
+	if (feat->pre_token)
+		return feat->map_type ? probe_token_map(feat->map_type, token_fd) : 1;
+	return feat->probe(token_fd);
+}
+
 bool feat_supported(struct kern_feature_cache *cache, enum kern_feature_id feat_id)
 {
 	struct kern_feature_desc *feat = &feature_probes[feat_id];
@@ -836,7 +874,10 @@ bool feat_supported(struct kern_feature_cache *cache, enum kern_feature_id feat_
 		cache = &feature_cache;
 
 	if (READ_ONCE(cache->res[feat_id]) == FEAT_UNKNOWN) {
-		ret = feat->probe(cache->token_fd);
+		if (cache->token_fd)
+			ret = feat_probe_token(feat_id, cache->token_fd);
+		else
+			ret = feat->probe(0);
 		if (ret > 0) {
 			WRITE_ONCE(cache->res[feat_id], FEAT_SUPPORTED);
 		} else if (ret == 0) {
