@@ -1718,7 +1718,7 @@ static bool map_defs_match(const char *sym_name,
 	     && !glob_sym_btf_matches(sym_name, true /*exact*/,
 				      main_btf, main_def->value_type_id,
 				      extra_btf, extra_def->value_type_id)) {
-		reason = "key type";
+		reason = "value type";
 		goto mismatch;
 	}
 
