@@ -5324,6 +5324,7 @@ recur:
 			return false;
 		id1 = t1->type;
 		id2 = t2->type;
+		depth--;
 		goto recur;
 	case BTF_KIND_ARRAY: {
 		struct btf_array *a1, *a2;
