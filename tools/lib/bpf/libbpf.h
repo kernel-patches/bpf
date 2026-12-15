@@ -1692,6 +1692,9 @@ struct ring_rec {
  * Each call overwrites the previously returned struct ring_rec, so copy the
  * struct if its fields are needed across calls.
  *
+ * In an overwritable ring buffer (BPF_F_RB_OVERWRITE) record data can be
+ * overwritten at any time; see **ring__invalidated()**.
+ *
  * @param r A ringbuffer object.
  * @return The next record, or NULL if there is nothing to consume or on error
  * (with errno set; errno is left unchanged when there is nothing to consume).
@@ -1708,8 +1711,9 @@ LIBBPF_API const struct ring_rec *ring__next(struct ring *r);
  * in that case, so that the caller can read the record instead of waiting.
  *
  * @param r A ringbuffer object.
- * @return 1 if the next record is already committed, 0 if not, or a negative
- * error code on failure.
+ * @return 1 if the next record is already committed (or, in overwrite mode, if
+ * the producer has lapped the consumer), 0 if not, or a negative error code on
+ * failure.
  */
 LIBBPF_API int ring__release(struct ring *r);
 
@@ -1720,6 +1724,33 @@ LIBBPF_API int ring__release(struct ring *r);
  * @param r A ringbuffer object.
  */
 LIBBPF_API void ring__rewind(struct ring *r);
+
+/**
+ * @brief **ring__invalidated()** checks if the record last returned by
+ * **ring__next()** may have been overwritten.
+ *
+ * The kernel can overwrite records of an overwritable ring buffer
+ * (BPF_F_RB_OVERWRITE) while they are being read. Copy record data first, and
+ * use the copy only if this function returns false afterwards:
+ *
+ *	do {
+ *		while ((rec = ring__next(r))) {
+ *			memcpy(copy, rec->data, rec->len);
+ *			if (ring__invalidated(r))
+ *				continue;
+ *			handle(copy, rec->len);
+ *		}
+ *	} while (ring__release(r) > 0);
+ *
+ * If records were overwritten, **ring__next()** continues from the oldest
+ * remaining record. *pos* and *len* of a returned record are already validated
+ * and don't need this check.
+ *
+ * @param r A ringbuffer object.
+ * @return true if the record may have been overwritten, false if not. Always
+ * false for a ring buffer that is not overwritable.
+ */
+LIBBPF_API bool ring__invalidated(const struct ring *r);
 
 struct user_ring_buffer_opts {
 	size_t sz; /* size of this struct, for forward/backward compatibility */
