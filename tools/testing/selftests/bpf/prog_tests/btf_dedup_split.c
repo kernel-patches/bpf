@@ -668,6 +668,59 @@ cleanup:
 	btf__free(btf1);
 }
 
+/*
+ * Go can form a type cycle through a typedef, e.g. "type P *P". Struct [5]
+ * is checked against struct [4] before the copies of P are deduped: member
+ * 'a' records [6] as the hypothetical equivalent of [2], so member 'b'
+ * compares [6] with [8] structurally, following P -> PTR -> P.
+ */
+static void test_dedup_typedef_cycle(void)
+{
+	struct btf *btf;
+	int err;
+
+	btf = btf__new_empty();
+	if (!ASSERT_OK_PTR(btf, "empty_btf"))
+		return;
+
+	btf__add_int(btf, "int", 4, BTF_INT_SIGNED);	/* [1] int */
+	btf__add_typedef(btf, "P", 3);			/* [2] typedef P */
+	btf__add_ptr(btf, 2);				/* [3] ptr to P */
+	btf__add_struct(btf, "s", 16);			/* [4] struct s */
+	btf__add_field(btf, "a", 2, 0, 0);
+	btf__add_field(btf, "b", 2, 64, 0);
+	btf__add_struct(btf, "s", 16);			/* [5] struct s */
+	btf__add_field(btf, "a", 6, 0, 0);
+	btf__add_field(btf, "b", 8, 64, 0);
+	btf__add_typedef(btf, "P", 7);			/* [6] typedef P */
+	btf__add_ptr(btf, 6);				/* [7] ptr to P */
+	btf__add_typedef(btf, "P", 9);			/* [8] typedef P */
+	btf__add_ptr(btf, 8);				/* [9] ptr to P */
+
+	err = btf__dedup(btf, NULL);
+	if (!ASSERT_OK(err, "btf_dedup"))
+		goto cleanup;
+
+	/*
+	 * The two structs are kept apart because the structural comparison
+	 * gives up at its depth limit, but all copies of P are merged.
+	 */
+	VALIDATE_RAW_BTF(
+			btf,
+			"[1] INT 'int' size=4 bits_offset=0 nr_bits=32 encoding=SIGNED",
+			"[2] TYPEDEF 'P' type_id=3",
+			"[3] PTR '(anon)' type_id=2",
+			"[4] STRUCT 's' size=16 vlen=2\n"
+			"\t'a' type_id=2 bits_offset=0\n"
+			"\t'b' type_id=2 bits_offset=64",
+			"[5] STRUCT 's' size=16 vlen=2\n"
+			"\t'a' type_id=2 bits_offset=0\n"
+			"\t'b' type_id=2 bits_offset=64");
+
+cleanup:
+	btf__free(btf);
+}
+
 void test_btf_dedup_split()
 {
 	if (test__start_subtest("split_simple"))
@@ -682,4 +735,6 @@ void test_btf_dedup_split()
 		test_split_module();
 	if (test__start_subtest("split_loc"))
 		test_split_loc();
+	if (test__start_subtest("dedup_typedef_cycle"))
+		test_dedup_typedef_cycle();
 }
