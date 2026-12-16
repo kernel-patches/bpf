@@ -1505,6 +1505,35 @@ static inline void bpf_tramp_image_add_skip(struct bpf_tramp_image *im, struct b
 	skip->target = target;
 }
 
+/*
+ * A built-in hook may skip the call when it has no BPF trampoline.
+ * Loading a program can enable the call before the first attachment,
+ * and references to old images can keep it enabled after detach.
+ */
+#if defined(CONFIG_BPF_JIT) && defined(CONFIG_DEBUG_INFO_BTF)
+struct bpf_trampoline_key {
+	const u32 *btf_id;
+	struct static_key_false *key;
+};
+
+extern const struct bpf_trampoline_key __start__bpf_tramp_keys[];
+extern const struct bpf_trampoline_key __stop__bpf_tramp_keys[];
+
+#define DEFINE_BPF_TRAMPOLINE_KEY(name)					\
+	BTF_ID_LIST_SINGLE(__tramp_id_##name, func, name)		\
+	static DEFINE_STATIC_KEY_FALSE(__tramp_key_##name);		\
+	static const struct bpf_trampoline_key __tramp_##name		\
+	__used __aligned(sizeof(void *)) __section("__bpf_tramp_keys") = { \
+		.btf_id = __tramp_id_##name,				\
+		.key = &__tramp_key_##name,				\
+	}
+
+#define bpf_trampoline_enabled(name) static_branch_unlikely(&__tramp_key_##name)
+#else
+#define DEFINE_BPF_TRAMPOLINE_KEY(...)
+#define bpf_trampoline_enabled(...) false
+#endif
+
 struct bpf_trampoline {
 	/* hlist for trampoline_key_table */
 	struct hlist_node hlist_key;

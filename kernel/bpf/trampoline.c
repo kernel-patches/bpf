@@ -370,11 +370,40 @@ static int direct_ops_mod(struct bpf_trampoline *tr, void *ptr, bool lock_direct
 }
 #endif /* CONFIG_DYNAMIC_FTRACE_WITH_DIRECT_CALLS */
 
+static struct static_key_false *bpf_trampoline_find_key(u64 key)
+{
+#ifdef CONFIG_DEBUG_INFO_BTF
+	const struct bpf_trampoline_key *entry;
+	struct btf *btf;
+	u32 id;
+
+	bpf_trampoline_unpack_key(key, NULL, &id);
+	for (entry = __start__bpf_tramp_keys; entry < __stop__bpf_tramp_keys; entry++) {
+		if (id != *entry->btf_id)
+			continue;
+
+		/* A module or a BPF program can have the same type ID. */
+		btf = bpf_get_btf_vmlinux();
+		if (!IS_ERR_OR_NULL(btf) && key == bpf_trampoline_compute_key(NULL, btf, id))
+			return entry->key;
+	}
+#endif
+	return NULL;
+}
+
 static struct bpf_trampoline *bpf_trampoline_lookup(u64 key, unsigned long ip)
 {
+	struct static_key_false *branch = bpf_trampoline_find_key(key);
 	struct bpf_trampoline *tr;
 	struct hlist_head *head;
 	int i;
+
+	/*
+	 * Patch the call site outside trampoline_mutex. Only a new
+	 * trampoline keeps the reference until its final put.
+	 */
+	if (branch && !static_branch_inc(branch))
+		return NULL;
 
 	mutex_lock(&trampoline_mutex);
 	head = &trampoline_key_table[hash_64(key, TRAMPOLINE_HASH_BITS)];
@@ -393,6 +422,7 @@ static struct bpf_trampoline *bpf_trampoline_lookup(u64 key, unsigned long ip)
 		goto out;
 	}
 
+	branch = NULL;
 	tr->key = key;
 	tr->ip = ftrace_location(ip);
 	INIT_HLIST_NODE(&tr->hlist_key);
@@ -406,6 +436,8 @@ static struct bpf_trampoline *bpf_trampoline_lookup(u64 key, unsigned long ip)
 		INIT_HLIST_HEAD(&tr->progs_hlist[i]);
 out:
 	mutex_unlock(&trampoline_mutex);
+	if (branch)
+		static_branch_dec(branch);
 	return tr;
 }
 
@@ -1286,6 +1318,8 @@ out:
 
 void bpf_trampoline_put(struct bpf_trampoline *tr)
 {
+	struct static_key_false *branch;
+	u64 key;
 	int i;
 
 	if (!tr)
@@ -1304,8 +1338,16 @@ void bpf_trampoline_put(struct bpf_trampoline *tr)
 	 */
 	hlist_del(&tr->hlist_key);
 	hlist_del(&tr->hlist_ip);
+	key = tr->key;
 	direct_ops_free(tr);
 	kfree(tr);
+	mutex_unlock(&trampoline_mutex);
+
+	/* Another trampoline for the same target may already exist. */
+	branch = bpf_trampoline_find_key(key);
+	if (branch)
+		static_branch_dec(branch);
+	return;
 out:
 	mutex_unlock(&trampoline_mutex);
 }
