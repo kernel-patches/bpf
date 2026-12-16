@@ -233,7 +233,7 @@ DECLARE_EVENT_CLASS(cgroup_rstat,
 
 /*
  * Related to locks:
- * global rstat_base_lock for base stats
+ * per-CPU rstat_base_lock for base stats
  * cgroup_subsys::rstat_ss_lock for subsystem stats
  */
 DEFINE_EVENT(cgroup_rstat, cgroup_rstat_lock_contended,

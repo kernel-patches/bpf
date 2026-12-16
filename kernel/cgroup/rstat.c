@@ -10,7 +10,9 @@
 
 #include <trace/events/cgroup.h>
 
-static DEFINE_SPINLOCK(rstat_base_lock);
+/* Indexed by the CPU being drained, including offline CPUs. */
+static DEFINE_PER_CPU_SHARED_ALIGNED(spinlock_t, rstat_base_lock);
+static DEFINE_SPINLOCK(rstat_bpf_lock);
 static DEFINE_PER_CPU(struct llist_head, rstat_backlog_list);
 
 static void cgroup_base_stat_flush(struct cgroup *cgrp, int cpu);
@@ -54,12 +56,12 @@ css_rstat_flush_link(struct cgroup_subsys_state *css, int cpu)
 	return &cgroup_rstat_base_cpu(css->cgroup, cpu)->flush_next;
 }
 
-static spinlock_t *ss_rstat_lock(struct cgroup_subsys *ss)
+static spinlock_t *ss_rstat_lock(struct cgroup_subsys *ss, int cpu)
 {
 	if (ss)
 		return &ss->rstat_ss_lock;
 
-	return &rstat_base_lock;
+	return per_cpu_ptr(&rstat_base_lock, cpu);
 }
 
 static inline struct llist_head *ss_lhead_cpu(struct cgroup_subsys *ss, int cpu)
@@ -235,7 +237,7 @@ static struct cgroup_subsys_state *css_rstat_push_children(
 	 * here as the flush list is being constructed to when
 	 * it is consumed later in css_rstat_flush_stats().
 	 */
-	lockdep_assert_held(ss_rstat_lock(head->ss));
+	lockdep_assert_held(ss_rstat_lock(head->ss, cpu));
 	*css_rstat_flush_link(child, cpu) = NULL;
 
 	/*
@@ -376,17 +378,18 @@ __bpf_hook_end();
  *
  * This makes it easier to diagnose locking issues and contention in
  * production environments.  The parameter @cpu_in_loop indicates the
- * CPU from which data is being collected.
+ * CPU from which data is being collected. For base stats, it also
+ * selects the per-CPU lock.
  */
 static inline void __css_rstat_lock(struct cgroup_subsys_state *css,
 		int cpu_in_loop)
-	__acquires(ss_rstat_lock(css->ss))
+	__acquires(ss_rstat_lock(css->ss, cpu_in_loop))
 {
 	struct cgroup *cgrp = css->cgroup;
 	spinlock_t *lock;
 	bool contended;
 
-	lock = ss_rstat_lock(css->ss);
+	lock = ss_rstat_lock(css->ss, cpu_in_loop);
 	contended = !spin_trylock_irq(lock);
 	if (contended) {
 		trace_cgroup_rstat_lock_contended(cgrp, cpu_in_loop, contended);
@@ -397,12 +400,12 @@ static inline void __css_rstat_lock(struct cgroup_subsys_state *css,
 
 static inline void __css_rstat_unlock(struct cgroup_subsys_state *css,
 				      int cpu_in_loop)
-	__releases(ss_rstat_lock(css->ss))
+	__releases(ss_rstat_lock(css->ss, cpu_in_loop))
 {
 	struct cgroup *cgrp = css->cgroup;
 	spinlock_t *lock;
 
-	lock = ss_rstat_lock(css->ss);
+	lock = ss_rstat_lock(css->ss, cpu_in_loop);
 	trace_cgroup_rstat_unlock(cgrp, cpu_in_loop, false);
 	spin_unlock_irq(lock);
 }
@@ -435,10 +438,18 @@ static void css_rstat_flush_stats(struct cgroup_subsys_state *css,
 		for (; pos; pos = *css_rstat_flush_link(pos, cpu)) {
 			if (is_self) {
 				cgroup_base_stat_flush(pos->cgroup, cpu);
+
+				/*
+				 * Concurrent BPF callbacks could lose
+				 * updates to shared counters.
+				 */
+				spin_lock(&rstat_bpf_lock);
 				bpf_rstat_flush(pos->cgroup,
 						cgroup_parent(pos->cgroup), cpu);
-			} else
+				spin_unlock(&rstat_bpf_lock);
+			} else {
 				pos->ss->css_rstat_flush(pos, cpu);
+			}
 		}
 
 		/*
@@ -568,9 +579,12 @@ int __init ss_rstat_init(struct cgroup_subsys *ss)
 		ss->lhead = alloc_percpu(struct llist_head);
 		if (!ss->lhead)
 			return -ENOMEM;
+		spin_lock_init(&ss->rstat_ss_lock);
+	} else {
+		for_each_possible_cpu(cpu)
+			spin_lock_init(per_cpu_ptr(&rstat_base_lock, cpu));
 	}
 
-	spin_lock_init(ss_rstat_lock(ss));
 	for_each_possible_cpu(cpu)
 		init_llist_head(ss_lhead_cpu(ss, cpu));
 
