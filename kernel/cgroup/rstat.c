@@ -373,6 +373,8 @@ __weak noinline void bpf_rstat_flush(struct cgroup *cgrp,
 
 __bpf_hook_end();
 
+DEFINE_BPF_TRAMPOLINE_KEY(bpf_rstat_flush);
+
 /*
  * Helper functions for locking.
  *
@@ -443,6 +445,8 @@ static void css_rstat_flush_stats(struct cgroup_subsys_state *css,
 		for (; pos; pos = *css_rstat_flush_link(pos, cpu)) {
 			if (is_self) {
 				cgroup_base_stat_flush(pos->cgroup, cpu);
+				if (!bpf_trampoline_enabled(bpf_rstat_flush))
+					continue;
 
 				/*
 				 * Concurrent BPF callbacks could lose
