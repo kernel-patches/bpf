@@ -268,10 +268,9 @@ struct cgroup_subsys_state {
 	/*
 	 * A singly-linked list of css structures to be rstat flushed.
 	 * This is a scratch field to be used exclusively by
-	 * css_rstat_flush().
+	 * css_rstat_flush() when css is not cgroup::self.
 	 *
-	 * Protected by rstat_base_lock when css is cgroup::self.
-	 * Protected by css->ss->rstat_ss_lock otherwise.
+	 * Protected by css->ss->rstat_ss_lock.
 	 */
 	struct cgroup_subsys_state *rstat_flush_next;
 };
@@ -445,6 +444,12 @@ struct cgroup_rstat_base_cpu {
 	 * deltas to propagate to the per-cpu subtree_bstat.
 	 */
 	struct cgroup_base_stat last_subtree_bstat;
+
+	/*
+	 * Per-cpu counterpart of rstat_flush_next for cgroup::self.
+	 * Protected by rstat_base_lock.
+	 */
+	struct cgroup_subsys_state *flush_next;
 };
 
 struct cgroup_freezer_state {

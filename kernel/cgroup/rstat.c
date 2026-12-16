@@ -38,6 +38,20 @@ static struct cgroup_rstat_base_cpu *cgroup_rstat_base_cpu(
 	return per_cpu_ptr(cgrp->rstat_base_cpu, cpu);
 }
 
+/*
+ * Controllers can reuse one link per css because the subsystem lock
+ * serializes their flushes across CPUs. Base flushes use the link for
+ * the CPU whose update tree is being drained.
+ */
+static struct cgroup_subsys_state **
+css_rstat_flush_link(struct cgroup_subsys_state *css, int cpu)
+{
+	if (css->ss)
+		return &css->rstat_flush_next;
+
+	return &cgroup_rstat_base_cpu(css->cgroup, cpu)->flush_next;
+}
+
 static spinlock_t *ss_rstat_lock(struct cgroup_subsys *ss)
 {
 	if (ss)
@@ -201,7 +215,7 @@ static void css_process_update_tree(struct cgroup_subsys *ss, int cpu)
  *
  * Iteratively traverse down the css_rstat_cpu updated tree level by
  * level and push all the parents first before their next level children
- * into a singly linked list via the rstat_flush_next pointer built from the
+ * into a singly linked list via the flush list pointer built from the
  * tail backward like "pushing" css's into a stack. The root is pushed by
  * the caller.
  */
@@ -214,18 +228,17 @@ static struct cgroup_subsys_state *css_rstat_push_children(
 	struct cgroup_subsys_state *parent, *grandchild;
 	struct css_rstat_cpu *crstatc;
 
-	child->rstat_flush_next = NULL;
-
 	/*
-	 * The subsystem rstat lock must be held for the whole duration from
-	 * here as the rstat_flush_next list is being constructed to when
+	 * The rstat lock must be held for the whole duration from
+	 * here as the flush list is being constructed to when
 	 * it is consumed later in css_rstat_flush().
 	 */
 	lockdep_assert_held(ss_rstat_lock(head->ss));
+	*css_rstat_flush_link(child, cpu) = NULL;
 
 	/*
 	 * Notation: -> updated_next pointer
-	 *	     => rstat_flush_next pointer
+	 *	     => rstat_flush_next or flush_next pointer
 	 *
 	 * Assuming the following sample updated_children lists:
 	 *  P: C1 -> C2 -> P
@@ -233,28 +246,28 @@ static struct cgroup_subsys_state *css_rstat_push_children(
 	 *  C2: G21 -> G22 -> C2
 	 *
 	 * After 1st iteration:
-	 *  head => C2 => C1 => NULL
+	 *  head => C2 => C1 => P => NULL
 	 *  ghead => G21 => G11 => NULL
 	 *
 	 * After 2nd iteration:
-	 *  head => G12 => G11 => G22 => G21 => C2 => C1 => NULL
+	 *  head => G12 => G11 => G22 => G21 => C2 => C1 => P => NULL
 	 */
 next_level:
 	while (cnext) {
 		child = cnext;
-		cnext = child->rstat_flush_next;
+		cnext = *css_rstat_flush_link(child, cpu);
 		parent = child->parent;
 
 		/* updated_next is parent cgroup terminated if !NULL */
 		while (child != parent) {
-			child->rstat_flush_next = head;
+			*css_rstat_flush_link(child, cpu) = head;
 			head = child;
 			crstatc = css_rstat_cpu(child, cpu);
 			grandchild = crstatc->updated_children;
 			if (grandchild != child) {
 				/* Push the grand child to the next level */
 				crstatc->updated_children = child;
-				grandchild->rstat_flush_next = ghead;
+				*css_rstat_flush_link(grandchild, cpu) = ghead;
 				ghead = grandchild;
 			}
 			child = crstatc->updated_next;
@@ -325,7 +338,7 @@ static struct cgroup_subsys_state *css_rstat_updated_list(
 
 	/* Push @root to the list first before pushing the children */
 	head = root;
-	root->rstat_flush_next = NULL;
+	*css_rstat_flush_link(root, cpu) = NULL;
 	child = rstatc->updated_children;
 	rstatc->updated_children = root;
 	if (child != root)
@@ -426,7 +439,7 @@ __bpf_kfunc void css_rstat_flush(struct cgroup_subsys_state *css)
 		/* Reacquire for each CPU to avoid disabling IRQs too long */
 		__css_rstat_lock(css, cpu);
 		pos = css_rstat_updated_list(css, cpu);
-		for (; pos; pos = pos->rstat_flush_next) {
+		for (; pos; pos = *css_rstat_flush_link(pos, cpu)) {
 			if (is_self) {
 				cgroup_base_stat_flush(pos->cgroup, cpu);
 				bpf_rstat_flush(pos->cgroup,
