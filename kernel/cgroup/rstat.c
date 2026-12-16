@@ -418,8 +418,8 @@ static inline void __css_rstat_unlock(struct cgroup_subsys_state *css,
 static void css_rstat_flush_stats(struct cgroup_subsys_state *css,
 				  struct cgroup_base_stat *sum)
 {
-	int cpu;
 	bool is_self = css_is_self(css);
+	int cpu, start = 0;
 
 	/*
 	 * Since bpf programs can call css_rstat_flush(), prevent access to
@@ -429,7 +429,12 @@ static void css_rstat_flush_stats(struct cgroup_subsys_state *css,
 		return;
 
 	might_sleep();
-	for_each_possible_cpu(cpu) {
+
+	/* Avoid starting concurrent cpu.stat reads on the same lock. */
+	if (sum)
+		start = raw_smp_processor_id();
+
+	for_each_possible_cpu_wrap(cpu, start) {
 		struct cgroup_subsys_state *pos;
 
 		/* Reacquire for each CPU to avoid disabling IRQs too long */
