@@ -454,6 +454,15 @@ int btf_relocate(struct btf *btf, const struct btf *base_btf, __u32 **id_map,
 	r.dist_base_btf = btf__base_btf(btf);
 	if (!base_btf || !r.dist_base_btf || r.dist_base_btf == base_btf)
 		return -EINVAL;
+	/* Base name offsets index base_name_cnt[], which is sized by base BTF's
+	 * own string section, and split BTF string offsets are shifted by that
+	 * same length. Both assume base BTF's strings start at offset 0, which
+	 * does not hold for split base BTF.
+	 */
+	if (btf__base_btf(base_btf)) {
+		pr_warn("base BTF for relocation must not be split BTF\n");
+		return -EINVAL;
+	}
 
 	r.nr_dist_base_types = btf__type_cnt(r.dist_base_btf);
 	r.nr_base_types = btf__type_cnt(base_btf);
