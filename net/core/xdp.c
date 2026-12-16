@@ -607,6 +607,45 @@ struct xdp_frame *xdp_convert_zc_to_xdp_frame(struct xdp_buff *xdp)
 	xdpf->frame_sz = PAGE_SIZE;
 	xdpf->mem_type = MEM_TYPE_PAGE_ORDER0;
 
+	if (unlikely(xdp_buff_has_frags(xdp))) {
+		const struct skb_shared_info *xinfo;
+		struct skb_shared_info *sinfo;
+		u32 i, nr_frags;
+
+		/* Like the head, copy the frags into order-0 pages, so that
+		 * xdp_return_frame() releases the whole frame with put_page().
+		 */
+		xinfo = xdp_get_shared_info_from_buff(xdp);
+		sinfo = xdp_get_shared_info_from_frame(xdpf);
+		nr_frags = xinfo->nr_frags;
+
+		for (i = 0; i < nr_frags; i++) {
+			const skb_frag_t *frag = &xinfo->frags[i];
+			u32 len = skb_frag_size(frag);
+
+			page = dev_alloc_page();
+			if (unlikely(!page))
+				break;
+
+			memcpy(page_address(page), skb_frag_address(frag), len);
+			__skb_fill_page_desc_noacc(sinfo, i, page, 0, len);
+
+			if (page_is_pfmemalloc(page))
+				xdpf->flags |= XDP_FLAGS_FRAGS_PF_MEMALLOC;
+		}
+
+		xdpf->flags |= XDP_FLAGS_HAS_FRAGS;
+		sinfo->nr_frags = i;
+		sinfo->xdp_frags_size = xinfo->xdp_frags_size;
+		sinfo->xdp_frags_truesize = i * PAGE_SIZE;
+
+		/* On failure, free the head and the frags copied so far. */
+		if (unlikely(i < nr_frags)) {
+			xdp_return_frame(xdpf);
+			return NULL;
+		}
+	}
+
 	xsk_buff_free(xdp);
 	return xdpf;
 }
