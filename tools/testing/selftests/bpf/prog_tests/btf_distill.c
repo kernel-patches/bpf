@@ -775,6 +775,76 @@ cleanup:
 	btf__free(btf1);
 }
 
+/* btf__relocate() takes split BTF; non-split BTF has no distilled base and
+ * must be rejected.
+ */
+static void test_relocate_non_split_err(void)
+{
+	struct btf *btf1 = NULL, *btf2 = NULL;
+
+	btf1 = btf__new_empty();
+	if (!ASSERT_OK_PTR(btf1, "empty_main_btf"))
+		return;
+	btf__add_int(btf1, "int", 4, BTF_INT_SIGNED);   /* [1] int */
+	btf2 = btf__new_empty();
+	if (!ASSERT_OK_PTR(btf2, "empty_reloc_btf"))
+		goto cleanup;
+	btf__add_int(btf2, "int", 4, BTF_INT_SIGNED);   /* [1] int */
+	ASSERT_EQ(btf__relocate(btf1, btf2), -EINVAL, "relocate_non_split");
+cleanup:
+	btf__free(btf2);
+	btf__free(btf1);
+}
+
+/* Relocation against base BTF that is itself split must be rejected. The
+ * long name in the split base's own base puts the split base's name offsets
+ * beyond its own string section.
+ */
+static void test_distilled_base_split_base_err(void)
+{
+	struct btf *btf1 = NULL, *btf2 = NULL, *btf3 = NULL, *btf4 = NULL;
+	struct btf *btf5 = NULL, *btf6 = NULL;
+
+	btf1 = btf__new_empty();
+	if (!ASSERT_OK_PTR(btf1, "empty_main_btf"))
+		return;
+	btf__add_int(btf1, "int", 4, BTF_INT_SIGNED);   /* [1] int */
+	btf__add_struct(btf1, "s1", 4);                 /* [2] struct s1 { */
+	btf__add_field(btf1, "f1", 1, 0, 0);            /*      int f1; } */
+	btf2 = btf__new_empty_split(btf1);
+	if (!ASSERT_OK_PTR(btf2, "empty_split_btf"))
+		goto cleanup;
+	btf__add_ptr(btf2, 2);                          /* [3] ptr to struct s1 */
+	if (!ASSERT_EQ(0, btf__distill_base(btf2, &btf3, &btf4),
+		       "distilled_base") ||
+	    !ASSERT_OK_PTR(btf3, "distilled_base") ||
+	    !ASSERT_OK_PTR(btf4, "distilled_split"))
+		goto cleanup;
+
+	btf5 = btf__new_empty();
+	if (!ASSERT_OK_PTR(btf5, "empty_reloc_btf"))
+		goto cleanup;
+	btf__add_int(btf5, "int", 4, BTF_INT_SIGNED);   /* [1] int */
+	btf__add_struct(btf5, "s1", 4);                 /* [2] struct s1 { */
+	btf__add_field(btf5, "f1", 1, 0, 0);            /*      int f1; } */
+	btf__add_struct(btf5, "a_long_struct_name_in_the_base_of_the_base", 4);
+	btf__add_field(btf5, "f1", 1, 0, 0);            /* [3] */
+	btf6 = btf__new_empty_split(btf5);
+	if (!ASSERT_OK_PTR(btf6, "empty_reloc_split_btf"))
+		goto cleanup;
+	btf__add_struct(btf6, "m", 4);                  /* [4] struct m { */
+	btf__add_field(btf6, "f1", 1, 0, 0);            /*      int f1; } */
+	ASSERT_EQ(btf__relocate(btf4, btf6), -EINVAL, "relocate_split_base");
+
+cleanup:
+	btf__free(btf6);
+	btf__free(btf5);
+	btf__free(btf4);
+	btf__free(btf3);
+	btf__free(btf2);
+	btf__free(btf1);
+}
+
 void test_btf_distill(void)
 {
 	if (test__start_subtest("distilled_base"))
@@ -795,4 +865,8 @@ void test_btf_distill(void)
 		test_distilled_endianness();
 	if (test__start_subtest("distilled_loc"))
 		test_distilled_loc();
+	if (test__start_subtest("relocate_non_split_err"))
+		test_relocate_non_split_err();
+	if (test__start_subtest("distilled_base_split_base_err"))
+		test_distilled_base_split_base_err();
 }
