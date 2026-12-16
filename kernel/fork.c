@@ -1077,6 +1077,8 @@ static void mm_init_uprobes_state(struct mm_struct *mm)
 {
 #ifdef CONFIG_UPROBES
 	mm->uprobes_state.xol_area = NULL;
+	INIT_LIST_HEAD(&mm->uprobes_state.pending_fixups);
+	mm->uprobes_state.in_fork = false;
 #endif
 }
 
@@ -1533,23 +1535,21 @@ static struct mm_struct *dup_mm(struct task_struct *tsk,
 	if (!mm)
 		goto fail_nomem;
 
-	uprobe_start_dup_mmap();
 	if (mmap_write_lock_killable(oldmm)) {
 		free_mm(mm);
-		goto fail_uprobe;
+		goto fail_nomem;
 	}
 
 	memcpy(mm, oldmm, sizeof(*mm));
 
 	if (!mm_init(mm, tsk)) {
 		mmap_write_unlock(oldmm);
-		goto fail_uprobe;
+		goto fail_nomem;
 	}
 
 	err = dup_mmap(mm, oldmm);
 	if (err)
 		goto free_pt;
-	uprobe_end_dup_mmap();
 
 	mm->hiwater_rss = get_mm_rss(mm);
 	mm->hiwater_vm = mm->total_vm;
@@ -1566,8 +1566,6 @@ free_pt:
 	mmput(mm);
 	if (!err)
 		return NULL;
-fail_uprobe:
-	uprobe_end_dup_mmap();
 fail_nomem:
 	return NULL;
 }
@@ -2328,6 +2326,8 @@ __latent_entropy struct task_struct *copy_process(
 	retval = copy_mm(clone_flags, p);
 	if (retval)
 		goto bad_fork_cleanup_signal;
+	if (p->mm && !(clone_flags & CLONE_VM))
+		uprobe_flush_pending_mm(p->mm);
 	retval = user_events_fork(p, clone_flags);
 	if (retval)
 		goto bad_fork_cleanup_mm;

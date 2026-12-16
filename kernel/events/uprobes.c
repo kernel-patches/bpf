@@ -21,7 +21,6 @@
 #include <linux/swap.h>		/* folio_free_swap */
 #include <linux/ptrace.h>	/* user_enable_single_step */
 #include <linux/kdebug.h>	/* notifier mechanism */
-#include <linux/percpu-rwsem.h>
 #include <linux/task_work.h>
 #include <linux/shmem_fs.h>
 #include <linux/khugepaged.h>
@@ -51,7 +50,21 @@ static seqcount_rwlock_t uprobes_seqcount = SEQCNT_RWLOCK_ZERO(uprobes_seqcount,
 static struct mutex uprobes_mmap_mutex[UPROBES_HASH_SZ];
 #define uprobes_mmap_hash(v)	(&uprobes_mmap_mutex[((unsigned long)(v)) % UPROBES_HASH_SZ])
 
-DEFINE_STATIC_PERCPU_RWSEM(dup_mmap_sem);
+atomic_t uprobes_fork_deferred[1 << UPROBES_FORK_DEFERRED_BITS] __read_mostly;
+
+static void uprobes_fork_deferred_inc(struct address_space *mapping)
+{
+	u32 idx = hash_ptr(mapping, UPROBES_FORK_DEFERRED_BITS);
+
+	atomic_inc(&uprobes_fork_deferred[idx]);
+}
+
+static void uprobes_fork_deferred_dec(struct address_space *mapping)
+{
+	u32 idx = hash_ptr(mapping, UPROBES_FORK_DEFERRED_BITS);
+
+	atomic_dec(&uprobes_fork_deferred[idx]);
+}
 
 /* Covers return_instance's uprobe lifetime. */
 DEFINE_STATIC_SRCU_FAST_UPDOWN(uretprobes_srcu);
@@ -117,6 +130,13 @@ struct xol_area {
 	 * the vma go away, and we must handle that reasonably gracefully.
 	 */
 	unsigned long			vaddr;		/* Page(s) of instruction slots */
+};
+
+struct uprobe_fixup {
+	struct list_head list;
+	struct uprobe *uprobe;
+	struct file *file;
+	unsigned long vaddr;
 };
 
 static void uprobe_warn(struct task_struct *t, const char *msg)
@@ -1271,14 +1291,45 @@ build_map_info(struct address_space *mapping, loff_t offset, bool is_register)
 	return curr;
 }
 
+static void free_uprobe_fixup(struct uprobe_fixup *fixup)
+{
+	list_del(&fixup->list);
+	put_uprobe(fixup->uprobe);
+	fput(fixup->file);
+	kfree(fixup);
+}
+
+/* Queue the fixup in the associated mm-specific uprobes_state. */
+static int __queue_uprobe_fixup(struct uprobe *uprobe,
+		struct vm_area_struct *vma, unsigned long vaddr)
+{
+	struct uprobe_fixup *fixup;
+
+	mmap_assert_write_locked(vma->vm_mm);
+
+	fixup = kmalloc_obj(*fixup);
+	if (!fixup)
+		return -ENOMEM;
+
+	fixup->uprobe = get_uprobe(uprobe);
+	fixup->file = get_file(vma->vm_file);
+	fixup->vaddr = vaddr;
+	list_add_tail(&fixup->list,
+		&vma->vm_mm->uprobes_state.pending_fixups);
+
+	return 0;
+}
+
 static int
 register_for_each_vma(struct uprobe *uprobe, struct uprobe_consumer *new)
 {
+	struct inode *inode = uprobe->inode;
 	bool is_register = !!new;
 	struct map_info *info;
 	int err = 0;
 
-	percpu_down_write(&dup_mmap_sem);
+	uprobes_fork_deferred_inc(inode->i_mapping);
+
 	info = build_map_info(uprobe->inode->i_mapping,
 					uprobe->offset, is_register);
 	if (IS_ERR(info)) {
@@ -1312,7 +1363,9 @@ register_for_each_vma(struct uprobe *uprobe, struct uprobe_consumer *new)
 		    vaddr_to_offset(vma, info->vaddr) != uprobe->offset)
 			goto unlock;
 
-		if (is_register) {
+		if (mm->uprobes_state.in_fork) {
+			err |= __queue_uprobe_fixup(uprobe, vma, info->vaddr);
+		} else if (is_register) {
 			/* consult only the "caller", new consumer. */
 			if (consumer_filter(new, mm))
 				err = install_breakpoint(uprobe, vma, info->vaddr);
@@ -1328,7 +1381,7 @@ register_for_each_vma(struct uprobe *uprobe, struct uprobe_consumer *new)
 		info = free_map_info(info);
 	}
  out:
-	percpu_up_write(&dup_mmap_sem);
+	uprobes_fork_deferred_dec(inode->i_mapping);
 	return err;
 }
 
@@ -1560,6 +1613,81 @@ static void build_probe_list(struct inode *inode,
 		}
 	}
 	read_unlock(&uprobes_treelock);
+}
+
+/*
+ * Use to defer breakpoint installation/removal for given VMA
+ * when fork is in progress.
+ */
+int uprobe_queue_fixup(struct vm_area_struct *vma)
+{
+	struct list_head candidate_uprobes;
+	struct uprobe *uprobe, *u;
+	struct inode *inode;
+	int ret = 0;
+
+	if (!valid_vma(vma, false))
+		return 0;
+
+	inode = file_inode(vma->vm_file);
+	if (!inode)
+		return 0;
+
+	mutex_lock(uprobes_mmap_hash(inode));
+	build_probe_list(inode, vma, vma->vm_start, vma->vm_end, &candidate_uprobes);
+	list_for_each_entry_safe(uprobe, u, &candidate_uprobes, pending_list) {
+		unsigned long vaddr = offset_to_vaddr(vma, uprobe->offset);
+
+		list_del_init(&uprobe->pending_list);
+
+		if (ret)
+			goto loop_put;
+
+		ret = __queue_uprobe_fixup(uprobe, vma, vaddr);
+
+loop_put:
+		put_uprobe(uprobe);
+	}
+	mutex_unlock(uprobes_mmap_hash(inode));
+
+	return ret;
+}
+
+/* Use after fork to drain pending fixups for given mm. */
+void uprobe_flush_pending_mm(struct mm_struct *mm)
+{
+	struct uprobes_state *state = &mm->uprobes_state;
+	struct list_head *fixup_list = &state->pending_fixups;
+	struct uprobe_fixup *fixup, *f;
+
+	mmap_write_lock(mm);
+
+	list_for_each_entry_safe(fixup, f, fixup_list, list) {
+		struct vm_area_struct *vma;
+
+		vma = find_vma(mm, fixup->vaddr);
+		if (!vma || (fixup->vaddr < vma->vm_start) || !valid_vma(vma, false))
+			goto loop_discard;
+		if (file_inode(vma->vm_file) != fixup->uprobe->inode)
+			goto loop_discard;
+		if (vaddr_to_offset(vma, fixup->vaddr) != fixup->uprobe->offset)
+			goto loop_discard;
+
+		if (filter_chain(fixup->uprobe, mm)) {
+			if (valid_vma(vma, true))
+				install_breakpoint(fixup->uprobe, vma, fixup->vaddr);
+		} else if (remove_breakpoint(fixup->uprobe, vma, fixup->vaddr) &&
+				!fatal_signal_pending(current)) {
+			uprobe_warn(current, "remove after fork, leaking uprobe");
+			get_uprobe(fixup->uprobe);
+		}
+
+loop_discard:
+		free_uprobe_fixup(fixup);
+	}
+
+	state->in_fork = false;
+	mmap_write_unlock(mm);
 }
 
 /* @vma contains reference counter, not the probed instruction. */
@@ -1815,6 +1943,10 @@ static struct xol_area *get_xol_area(void)
 void uprobe_clear_state(struct mm_struct *mm)
 {
 	struct xol_area *area = mm->uprobes_state.xol_area;
+	struct uprobe_fixup *fixup, *f;
+
+	list_for_each_entry_safe(fixup, f, &mm->uprobes_state.pending_fixups, list)
+		free_uprobe_fixup(fixup);
 
 	mutex_lock(&delayed_uprobe_lock);
 	delayed_uprobe_remove(NULL, mm);
@@ -1828,18 +1960,10 @@ void uprobe_clear_state(struct mm_struct *mm)
 	kfree(area);
 }
 
-void uprobe_start_dup_mmap(void)
-{
-	percpu_down_read(&dup_mmap_sem);
-}
-
-void uprobe_end_dup_mmap(void)
-{
-	percpu_up_read(&dup_mmap_sem);
-}
-
 void uprobe_dup_mmap(struct mm_struct *oldmm, struct mm_struct *newmm)
 {
+	newmm->uprobes_state.in_fork = true;
+
 	if (mm_flags_test(MMF_HAS_UPROBES, oldmm)) {
 		mm_flags_set(MMF_HAS_UPROBES, newmm);
 		/* unconditionally, dup_mmap() skips VM_DONTCOPY vmas */

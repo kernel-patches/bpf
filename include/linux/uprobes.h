@@ -11,7 +11,9 @@
  * Copyright (C) 2011-2012 Red Hat, Inc., Peter Zijlstra
  */
 
+#include <linux/atomic.h>
 #include <linux/errno.h>
+#include <linux/hash.h>
 #include <linux/rbtree.h>
 #include <linux/types.h>
 #include <linux/wait.h>
@@ -20,6 +22,7 @@
 #include <linux/mutex.h>
 
 struct uprobe;
+struct address_space;
 struct vm_area_struct;
 struct mm_struct;
 struct inode;
@@ -187,7 +190,19 @@ struct xol_area;
 
 struct uprobes_state {
 	struct xol_area		*xol_area;
+	struct list_head	pending_fixups;
+	bool			in_fork;	/* protected by mmap_lock */
 };
+
+#define UPROBES_FORK_DEFERRED_BITS	8
+extern atomic_t uprobes_fork_deferred[1 << UPROBES_FORK_DEFERRED_BITS];
+
+static inline bool uprobes_fork_deferred_check(struct address_space *mapping)
+{
+	u32 idx = hash_ptr(mapping, UPROBES_FORK_DEFERRED_BITS);
+
+	return atomic_read(&uprobes_fork_deferred[idx]);
+}
 
 typedef int (*uprobe_write_verify_t)(struct page *page, unsigned long vaddr,
 				     uprobe_opcode_t *insn, int nbytes, void *data);
@@ -210,9 +225,9 @@ extern void uprobe_unregister_nosync(struct uprobe *uprobe, struct uprobe_consum
 extern void uprobe_unregister_sync(void);
 extern int uprobe_mmap(struct vm_area_struct *vma);
 extern void uprobe_munmap(struct vm_area_struct *vma, unsigned long start, unsigned long end);
-extern void uprobe_start_dup_mmap(void);
-extern void uprobe_end_dup_mmap(void);
 extern void uprobe_dup_mmap(struct mm_struct *oldmm, struct mm_struct *newmm);
+extern int uprobe_queue_fixup(struct vm_area_struct *vma);
+extern void uprobe_flush_pending_mm(struct mm_struct *mm);
 extern void uprobe_free_utask(struct task_struct *t);
 extern void uprobe_copy_process(struct task_struct *t, u64 flags);
 extern int uprobe_post_sstep_notifier(struct pt_regs *regs);
@@ -275,15 +290,20 @@ static inline void
 uprobe_munmap(struct vm_area_struct *vma, unsigned long start, unsigned long end)
 {
 }
-static inline void uprobe_start_dup_mmap(void)
-{
-}
-static inline void uprobe_end_dup_mmap(void)
-{
-}
 static inline void
 uprobe_dup_mmap(struct mm_struct *oldmm, struct mm_struct *newmm)
 {
+}
+static inline int uprobe_queue_fixup(struct vm_area_struct *vma)
+{
+	return 0;
+}
+static inline void uprobe_flush_pending_mm(struct mm_struct *mm)
+{
+}
+static inline bool uprobes_fork_deferred_check(struct address_space *mapping)
+{
+	return false;
 }
 static inline void uprobe_notify_resume(struct pt_regs *regs)
 {
