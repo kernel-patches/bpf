@@ -14,6 +14,8 @@ static DEFINE_SPINLOCK(rstat_base_lock);
 static DEFINE_PER_CPU(struct llist_head, rstat_backlog_list);
 
 static void cgroup_base_stat_flush(struct cgroup *cgrp, int cpu);
+static void cgroup_base_stat_add(struct cgroup_base_stat *dst_bstat,
+				 struct cgroup_base_stat *src_bstat);
 
 /*
  * Determines whether a given css can participate in rstat.
@@ -231,7 +233,7 @@ static struct cgroup_subsys_state *css_rstat_push_children(
 	/*
 	 * The rstat lock must be held for the whole duration from
 	 * here as the flush list is being constructed to when
-	 * it is consumed later in css_rstat_flush().
+	 * it is consumed later in css_rstat_flush_stats().
 	 */
 	lockdep_assert_held(ss_rstat_lock(head->ss));
 	*css_rstat_flush_link(child, cpu) = NULL;
@@ -373,10 +375,8 @@ __bpf_hook_end();
  * Helper functions for locking.
  *
  * This makes it easier to diagnose locking issues and contention in
- * production environments.  The parameter @cpu_in_loop indicate lock
- * was released and re-taken when collection data from the CPUs. The
- * value -1 is used when obtaining the main lock else this is the CPU
- * number processed last.
+ * production environments.  The parameter @cpu_in_loop indicates the
+ * CPU from which data is being collected.
  */
 static inline void __css_rstat_lock(struct cgroup_subsys_state *css,
 		int cpu_in_loop)
@@ -407,26 +407,19 @@ static inline void __css_rstat_unlock(struct cgroup_subsys_state *css,
 	spin_unlock_irq(lock);
 }
 
-/**
- * css_rstat_flush - flush stats in @css's rstat subtree
- * @css: target cgroup subsystem state
- *
- * Collect all per-cpu stats in @css's subtree into the global counters
- * and propagate them upwards. After this function returns, all rstat
- * nodes in the subtree have up-to-date ->stat.
- *
- * This also gets all rstat nodes in the subtree including @css off the
- * ->updated_children lists.
- *
- * This function may block.
+/*
+ * Non-root cpu.stat readers pass a zeroed accumulator. Add the target's
+ * subtree total once per CPU while the lock still protects it against
+ * updates from other flushers. A NULL sum requests propagation only.
  */
-__bpf_kfunc void css_rstat_flush(struct cgroup_subsys_state *css)
+static void css_rstat_flush_stats(struct cgroup_subsys_state *css,
+				  struct cgroup_base_stat *sum)
 {
 	int cpu;
 	bool is_self = css_is_self(css);
 
 	/*
-	 * Since bpf programs can call this function, prevent access to
+	 * Since bpf programs can call css_rstat_flush(), prevent access to
 	 * uninitialized rstat pointers.
 	 */
 	if (!css_uses_rstat(css))
@@ -447,10 +440,39 @@ __bpf_kfunc void css_rstat_flush(struct cgroup_subsys_state *css)
 			} else
 				pos->ss->css_rstat_flush(pos, cpu);
 		}
+
+		/*
+		 * Even with an empty flush list, the target's subtree total
+		 * includes time charged before tasks migrated or the CPU
+		 * went offline.
+		 */
+		if (sum) {
+			struct cgroup_rstat_base_cpu *bc;
+
+			bc = cgroup_rstat_base_cpu(css->cgroup, cpu);
+			cgroup_base_stat_add(sum, &bc->subtree_bstat);
+		}
 		__css_rstat_unlock(css, cpu);
 		if (!cond_resched())
 			cpu_relax();
 	}
+}
+
+/**
+ * css_rstat_flush - flush stats in @css's rstat subtree
+ * @css: target cgroup subsystem state
+ *
+ * Collect all per-cpu stats in @css's subtree and propagate them
+ * upwards. Base stats are kept in per-cpu subtree counters.
+ *
+ * This also gets all rstat nodes in the subtree including @css off the
+ * ->updated_children lists. Concurrent updates can queue them again.
+ *
+ * This function may block.
+ */
+__bpf_kfunc void css_rstat_flush(struct cgroup_subsys_state *css)
+{
+	css_rstat_flush_stats(css, NULL);
 }
 
 int css_rstat_init(struct cgroup_subsys_state *css)
@@ -601,19 +623,13 @@ static void cgroup_base_stat_flush(struct cgroup *cgrp, int cpu)
 		delta = rstatbc->bstat;
 	} while (__u64_stats_fetch_retry(&rstatbc->bsync, seq));
 
-	/* propagate per-cpu delta to cgroup and per-cpu global statistics */
+	/* propagate per-cpu delta to per-cpu subtree statistics */
 	cgroup_base_stat_sub(&delta, &rstatbc->last_bstat);
-	cgroup_base_stat_add(&cgrp->bstat, &delta);
 	cgroup_base_stat_add(&rstatbc->last_bstat, &delta);
 	cgroup_base_stat_add(&rstatbc->subtree_bstat, &delta);
 
-	/* propagate cgroup and per-cpu global delta to parent (unless that's root) */
+	/* propagate per-cpu subtree delta to parent (unless that's root) */
 	if (cgroup_parent(parent)) {
-		delta = cgrp->bstat;
-		cgroup_base_stat_sub(&delta, &cgrp->last_bstat);
-		cgroup_base_stat_add(&parent->bstat, &delta);
-		cgroup_base_stat_add(&cgrp->last_bstat, &delta);
-
 		delta = rstatbc->subtree_bstat;
 		prstatbc = cgroup_rstat_base_cpu(parent, cpu);
 		cgroup_base_stat_sub(&delta, &rstatbc->last_subtree_bstat);
@@ -736,15 +752,18 @@ static void cgroup_force_idle_show(struct seq_file *seq, struct cgroup_base_stat
 void cgroup_base_stat_cputime_show(struct seq_file *seq)
 {
 	struct cgroup *cgrp = seq_css(seq)->cgroup;
-	struct cgroup_base_stat bstat;
+	struct cgroup_base_stat bstat = {};
 
 	if (cgroup_parent(cgrp)) {
-		css_rstat_flush(&cgrp->self);
-		__css_rstat_lock(&cgrp->self, -1);
-		bstat = cgrp->bstat;
-		cputime_adjust(&cgrp->bstat.cputime, &cgrp->prev_cputime,
+		/*
+		 * Never submit an older sample to cputime_adjust() after a
+		 * newer one. Propagation takes no ancestor reader mutexes.
+		 */
+		mutex_lock(&cgrp->cpu_stat_mutex);
+		css_rstat_flush_stats(&cgrp->self, &bstat);
+		cputime_adjust(&bstat.cputime, &cgrp->prev_cputime,
 			       &bstat.cputime.utime, &bstat.cputime.stime);
-		__css_rstat_unlock(&cgrp->self, -1);
+		mutex_unlock(&cgrp->cpu_stat_mutex);
 	} else {
 		root_cgroup_cputime(&bstat);
 	}

@@ -427,7 +427,7 @@ struct cgroup_rstat_base_cpu {
 
 	/*
 	 * Snapshots at the last reading.  These are used to calculate the
-	 * deltas to propagate to the global counters.
+	 * deltas to propagate to the per-cpu subtree_bstat.
 	 */
 	struct cgroup_base_stat last_bstat;
 
@@ -441,7 +441,7 @@ struct cgroup_rstat_base_cpu {
 
 	/*
 	 * Snapshots at the last reading. These are used to calculate the
-	 * deltas to propagate to the per-cpu subtree_bstat.
+	 * deltas to propagate to the parent's per-cpu subtree_bstat.
 	 */
 	struct cgroup_base_stat last_subtree_bstat;
 
@@ -614,14 +614,13 @@ struct cgroup {
 
 	/*
 	 * Add padding to keep the read mostly rstat per-cpu pointer on a
-	 * different cacheline than the following *bstat fields which can have
-	 * frequent updates.
+	 * different cacheline than the following cpu_stat_mutex and
+	 * prev_cputime fields which can have frequent updates.
 	 */
 	CACHELINE_PADDING(_pad_);
 
-	/* cgroup basic resource statistics */
-	struct cgroup_base_stat last_bstat;
-	struct cgroup_base_stat bstat;
+	/* Serialize sampling and cputime adjustment of this cgroup only. */
+	struct mutex cpu_stat_mutex;
 	struct prev_cputime prev_cputime;	/* for printing out cputime */
 
 	/*
