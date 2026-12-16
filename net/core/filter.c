@@ -4784,12 +4784,25 @@ int xdp_do_redirect(struct net_device *dev, struct xdp_buff *xdp,
 {
 	struct bpf_redirect_info *ri = bpf_net_ctx_get_ri();
 	enum bpf_map_type map_type = ri->map_type;
+	struct xdp_frame *xdpf;
+	bool zc;
+	int err;
 
 	if (map_type == BPF_MAP_TYPE_XSKMAP)
 		return __xdp_do_redirect_xsk(ri, dev, xdp, xdp_prog);
 
-	return __xdp_do_redirect_frame(ri, dev, xdp_convert_buff_to_frame(xdp),
-				       xdp_prog);
+	zc = xdp->rxq->mem.type == MEM_TYPE_XSK_BUFF_POOL;
+	xdpf = xdp_convert_buff_to_frame(xdp);
+	err = __xdp_do_redirect_frame(ri, dev, xdpf, xdp_prog);
+
+	/* A frame converted from an XSK buff is a copy in a page of its own,
+	 * and the XSK buff has already been released, so the caller cannot
+	 * free it on error.
+	 */
+	if (unlikely(err) && zc && xdpf)
+		xdp_return_frame(xdpf);
+
+	return err;
 }
 EXPORT_SYMBOL_GPL(xdp_do_redirect);
 
