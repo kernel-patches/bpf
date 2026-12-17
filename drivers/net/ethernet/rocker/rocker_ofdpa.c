@@ -1974,7 +1974,7 @@ static void ofdpa_fdb_cleanup(struct timer_list *t)
 	struct ofdpa_port *ofdpa_port;
 	struct ofdpa_fdb_tbl_entry *entry;
 	struct hlist_node *tmp;
-	unsigned long next_timer = jiffies + ofdpa->ageing_time;
+	unsigned long next_timer = jiffies + READ_ONCE(ofdpa->ageing_time);
 	unsigned long expires;
 	unsigned long lock_flags;
 	int flags = OFDPA_OP_FLAG_NOWAIT | OFDPA_OP_FLAG_REMOVE |
@@ -1987,7 +1987,7 @@ static void ofdpa_fdb_cleanup(struct timer_list *t)
 		if (!entry->learned)
 			continue;
 		ofdpa_port = entry->key.ofdpa_port;
-		expires = entry->touched + ofdpa_port->ageing_time;
+		expires = entry->touched + READ_ONCE(ofdpa_port->ageing_time);
 		if (time_before_eq(expires, jiffies)) {
 			ofdpa_port_fdb_learn(ofdpa_port, flags,
 					     entry->key.addr,
@@ -2528,12 +2528,13 @@ static int
 ofdpa_port_attr_bridge_ageing_time_set(struct rocker_port *rocker_port,
 				       u32 ageing_time)
 {
+	unsigned long ageing = clock_t_to_jiffies(ageing_time);
 	struct ofdpa_port *ofdpa_port = rocker_port->wpriv;
 	struct ofdpa *ofdpa = ofdpa_port->ofdpa;
 
-	ofdpa_port->ageing_time = clock_t_to_jiffies(ageing_time);
-	if (ofdpa_port->ageing_time < ofdpa->ageing_time)
-		ofdpa->ageing_time = ofdpa_port->ageing_time;
+	WRITE_ONCE(ofdpa_port->ageing_time, ageing);
+	if (ageing < READ_ONCE(ofdpa->ageing_time))
+		WRITE_ONCE(ofdpa->ageing_time, ageing);
 	mod_timer(&ofdpa_port->ofdpa->fdb_cleanup_timer, jiffies);
 
 	return 0;
