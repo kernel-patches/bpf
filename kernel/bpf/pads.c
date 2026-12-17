@@ -1910,6 +1910,7 @@ void bpf_pad_note_release(struct bpf_verifier_env *env, int idx)
 	int r, nr = 0, group = class_group(ref_class(ref));
 	const struct bpf_stack_state *obj;
 	struct bpf_pad_place place = {};
+	const struct bpf_insn *insn = &env->prog->insnsi[env->insn_idx];
 	struct bpf_pad_note *note;
 	struct bpf_reg_state addr;
 
@@ -1937,9 +1938,13 @@ void bpf_pad_note_release(struct bpf_verifier_env *env, int idx)
 	 * The insns in front of a call that releases a reference clear its slot, with R0 for a
 	 * temporary register, which the call clobbers anyway. The atomic exchange insn of a kptr
 	 * releases without a call, see check_kptr_xchg(), and the program may still need R0 there.
-	 * So the function gets no hidden slots for references.
+	 * bpf_kptr_xchg() inlined on a typed arena object can fault before the exchange, and its
+	 * landing pad then has to release the pointer whose slot would be cleared already. In both
+	 * cases the function gets no hidden slots for references.
 	 */
-	if (env->prog->insnsi[env->insn_idx].code != (BPF_JMP | BPF_CALL)) {
+	if (insn->code != (BPF_JMP | BPF_CALL) ||
+	    (bpf_helper_call(insn) && env->insn_aux_data[env->insn_idx].typed_access &&
+	     bpf_helper_inlined_to_access(env, insn->imm, true))) {
 		sub->no_slots |= BIT(group);
 		return;
 	}

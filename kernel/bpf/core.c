@@ -2083,6 +2083,19 @@ bool bpf_insn_fault_unwinds(const struct bpf_verifier_env *env, const struct bpf
 	return env->insn_aux_data[insn_idx].fault_unwinds;
 }
 
+/*
+ * Is the access to arena at @insn_idx of @prog made through a typed arena
+ * pointer? That is a kernel address, and a JIT adds no arena base to it.
+ */
+bool bpf_insn_typed_access(const struct bpf_verifier_env *env, const struct bpf_prog *prog,
+			   int insn_idx)
+{
+	if (!env)
+		return false;
+	insn_idx += prog->aux->subprog_start;
+	return env->insn_aux_data[insn_idx].typed_access;
+}
+
 bool bpf_insn_maybe_misaligned(const struct bpf_verifier_env *env, const struct bpf_prog *prog,
 			       int insn_idx)
 {

@@ -5613,7 +5613,7 @@ static bool atomic_ptr_type_ok(struct bpf_verifier_env *env, int regno,
 		return false;
 	if (is_sk_reg(env, regno))
 		return false;
-	if (is_arena_reg(env, regno))
+	if (is_arena_reg(env, regno) || type_is_typed_arena_obj(reg_state(env, regno)->type))
 		return bpf_jit_supports_insn(insn, true);
 	if (is_load_acq_unsafe(env, regno, insn))
 		return false;
@@ -10436,9 +10436,25 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 arg, u32 slot, u32 p
 		return 0;
 	}
 
-	/* A helper or kfunc that gets a pointer into arena can fault there. */
-	if ((is_helper(meta) || is_kfunc(meta)) && base_type(arg_type) == ARG_PTR_TO_ARENA)
-		meta->arena_arg = true;
+	/*
+	 * The code of the helper or kfunc can fault in arena, see check_arena_call_site(). But a
+	 * helper that is inlined into an access through the pointer is an access of the program, like
+	 * the atomic exchange insn. bpf_do_misc_fixups() inlines the helper on the same condition,
+	 * bpf_helper_inlined_to_access(), so both agree.
+	 */
+	if ((is_helper(meta) || is_kfunc(meta)) &&
+	    (base_type(arg_type) == ARG_PTR_TO_ARENA || type_is_typed_arena_obj(reg->type))) {
+		cur_aux(env)->typed_access |= type_is_typed_arena_obj(reg->type);
+		if (is_helper(meta) && type_is_typed_arena_obj(reg->type) &&
+		    bpf_helper_inlined_to_access(env, meta->func_id, true)) {
+			meta->arena_access = true;
+			err = check_arena_site(env, reg);
+			if (err)
+				return err;
+		} else {
+			meta->arena_arg = true;
+		}
+	}
 
 	err = resolve_func_arg_type(env, reg, arg, argno, meta, &arg_type, &arg_size);
 	if (err)
@@ -21516,6 +21532,9 @@ static enum bpf_reg_type merge_ptr_types(enum bpf_reg_type type_a,
 					PTR_UNTRUSTED;
 	else
 		type_merged |= ((type_a | type_b) & MEM_RDONLY);
+	/* Both or neither are typed arena objects, see save_aux_ptr_type(). */
+	if (!to_mem)
+		type_merged |= type_a & MEM_TYPED_ARENA;
 	return type_merged;
 }
 
@@ -21540,7 +21559,8 @@ static int save_aux_ptr_type(struct bpf_verifier_env *env, enum bpf_reg_type typ
 		 */
 		if (allow_trust_mismatch &&
 		    bpf_is_ptr_to_mem_or_btf_id(type) &&
-		    bpf_is_ptr_to_mem_or_btf_id(*prev_type)) {
+		    bpf_is_ptr_to_mem_or_btf_id(*prev_type) &&
+		    type_is_typed_arena_obj(type) == type_is_typed_arena_obj(*prev_type)) {
 			/*
 			 * Have to support a use case when one path through
 			 * the program yields a TRUSTED pointer while another
@@ -22733,7 +22753,8 @@ static int check_arena_site(struct bpf_verifier_env *env, const struct bpf_reg_s
 	bool visits;
 
 	/* frame_cannot_unwind() does not ask the JIT about a frame that the kernel called. */
-	if (reg->type != PTR_TO_ARENA || !bpf_jit_supports_unwind())
+	if ((reg->type != PTR_TO_ARENA && !type_is_typed_arena_obj(reg->type)) ||
+	    !bpf_jit_supports_unwind())
 		return 0;
 	if (sub->stuck || frame_cannot_unwind(env, st)) {
 		env->faults_late |= (sub->soft_unwinds || sub->made_calls) && !sub->stuck;
@@ -22769,6 +22790,13 @@ static int check_arena_site(struct bpf_verifier_env *env, const struct bpf_reg_s
 	return push_unwind_edge(env, BPF_SITE_FAULT);
 }
 
+/* How a call passes pointers into arena, see arena_call of struct bpf_insn_aux_data */
+enum {
+	ARENA_CALL_NONE = 1,
+	ARENA_CALL_SITE,	/* the helper or kfunc gets one */
+	ARENA_CALL_ACCESS,	/* the helper is inlined into an access through it */
+};
+
 /*
  * The helper or kfunc of this call gets a pointer into arena, see check_func_arg(). If it touches
  * a page that is not mapped, the arena page fault handler maps a scratch page there so that the
@@ -22776,6 +22804,9 @@ static int check_arena_site(struct bpf_verifier_env *env, const struct bpf_reg_s
  * bpf_arena_handle_page_fault(). This is like a call of bpf_throw(), except that the call can also
  * return normally. So the verifier also explores, from the state after the call, the path on which
  * the frame is cancelled there.
+ *
+ * The cancel_goto, and the exception table entry of an inlined access, are there for all paths.
+ * So the call has to pass a pointer into arena in the same way on all of them.
  *
  * As at an access to arena, the call is not a site in a function that cannot be cancelled
  * ('stuck'): the function works on scratch memory, and the program goes on. It is not a site
@@ -22786,8 +22817,14 @@ static int check_arena_call_site(struct bpf_verifier_env *env, struct bpf_insn *
 				 const struct bpf_call_arg_meta *meta)
 {
 	struct bpf_subprog_info *sub = &env->subprog_info[cur_func(env)->subprogno];
+	struct bpf_insn_aux_data *aux = cur_aux(env);
+	u8 kind = meta->arena_arg ? ARENA_CALL_SITE :
+		  meta->arena_access ? ARENA_CALL_ACCESS : ARENA_CALL_NONE;
 
-	if (!meta->arena_arg || !bpf_jit_supports_unwind() ||
+	if (aux->arena_call && aux->arena_call != kind)
+		return fixups_differ(env, "same call cannot be used with and without arena pointer");
+	aux->arena_call = kind;
+	if (kind != ARENA_CALL_SITE || !bpf_jit_supports_unwind() ||
 	    bpf_is_sync_callback_calling_insn(insn))
 		return 0;
 	if (sub->stuck || frame_cannot_unwind(env, env->cur_state)) {

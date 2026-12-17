@@ -1287,12 +1287,13 @@ static u8 emit_atomic_addr(u8 reg, s32 off, const u8 tmp, struct jit_ctx *ctx)
 	return tmp;
 }
 
-static int emit_atomic_ld_st(const struct bpf_insn *insn, struct jit_ctx *ctx)
+/* @typed: the access is to arena through a typed pointer, a kernel address. No base is added. */
+static int emit_atomic_ld_st(const struct bpf_insn *insn, struct jit_ctx *ctx, bool typed)
 {
 	const s32 imm = insn->imm;
 	const s16 off = insn->off;
 	const u8 code = insn->code;
-	const bool arena = BPF_MODE(code) == BPF_PROBE_ATOMIC;
+	const bool arena = BPF_MODE(code) == BPF_PROBE_ATOMIC && !typed;
 	const u8 arena_vm_base = bpf2a64[ARENA_VM_START];
 	const u8 dst = bpf2a64[insn->dst_reg];
 	const u8 src = bpf2a64[insn->src_reg];
@@ -1371,7 +1372,7 @@ static int emit_atomic_ld_st(const struct bpf_insn *insn, struct jit_ctx *ctx)
 	return 0;
 }
 
-static int emit_lse_atomic(const struct bpf_insn *insn, struct jit_ctx *ctx)
+static int emit_lse_atomic(const struct bpf_insn *insn, struct jit_ctx *ctx, bool typed)
 {
 	const u8 code = insn->code;
 	const u8 arena_vm_base = bpf2a64[ARENA_VM_START];
@@ -1381,7 +1382,7 @@ static int emit_lse_atomic(const struct bpf_insn *insn, struct jit_ctx *ctx)
 	const u8 tmp2 = bpf2a64[TMP_REG_2];
 	const u8 tmp3 = bpf2a64[TMP_REG_3];
 	const bool isdw = BPF_SIZE(code) == BPF_DW;
-	const bool arena = BPF_MODE(code) == BPF_PROBE_ATOMIC;
+	const bool arena = BPF_MODE(code) == BPF_PROBE_ATOMIC && !typed;
 	const s16 off = insn->off;
 	u8 reg = dst;
 
@@ -2590,6 +2591,8 @@ static int build_insn(const struct bpf_verifier_env *env, const struct bpf_insn 
 	const int i = insn - ctx->prog->insnsi;
 	const bool is64 = BPF_CLASS(code) == BPF_ALU64 ||
 			  BPF_CLASS(code) == BPF_JMP;
+	/* A typed arena pointer is a kernel address. The arena base is not added. */
+	const bool typed = bpf_insn_typed_access(env, ctx->prog, i);
 	u8 jmp_op = BPF_OP(code);
 	s32 cmp_imm = imm;
 	u8 jmp_cond;
@@ -3193,8 +3196,8 @@ emit_cond_jmp:
 			emit(A64_MOVZ(1, dst, 0, 0), ctx);
 			emit(A64_B(2), ctx);
 		}
-		if (BPF_MODE(insn->code) == BPF_PROBE_MEM32 ||
-		    BPF_MODE(insn->code) == BPF_PROBE_MEM32SX)
+		if ((BPF_MODE(insn->code) == BPF_PROBE_MEM32 ||
+		     BPF_MODE(insn->code) == BPF_PROBE_MEM32SX) && !typed)
 			emit_arena_ldst(code, dst, src, off, tmp2, tmp, ctx);
 		else
 			emit_ldst(code, dst, src, off_adj, tmp, ctx);
@@ -3231,7 +3234,7 @@ emit_cond_jmp:
 		/* A zero comes from the zero register, any other imm through a register */
 		if (imm)
 			emit_a64_mov_i(1, tmp, imm, ctx);
-		if (BPF_MODE(insn->code) == BPF_PROBE_MEM32)
+		if (BPF_MODE(insn->code) == BPF_PROBE_MEM32 && !typed)
 			emit_arena_ldst(code, imm ? tmp : A64_ZR, dst, off, tmp3, tmp2, ctx);
 		else
 			emit_ldst(code, imm ? tmp : A64_ZR, dst, off, tmp2, ctx);
@@ -3255,7 +3258,7 @@ emit_cond_jmp:
 	case BPF_STX | BPF_PROBE_MEM32 | BPF_H:
 	case BPF_STX | BPF_PROBE_MEM32 | BPF_W:
 	case BPF_STX | BPF_PROBE_MEM32 | BPF_DW:
-		if (BPF_MODE(insn->code) == BPF_PROBE_MEM32)
+		if (BPF_MODE(insn->code) == BPF_PROBE_MEM32 && !typed)
 			emit_arena_ldst(code, src, dst, off, tmp2, tmp, ctx);
 		else
 			emit_ldst(code, src, dst, off, tmp, ctx);
@@ -3274,9 +3277,9 @@ emit_cond_jmp:
 	case BPF_STX | BPF_PROBE_ATOMIC | BPF_W:
 	case BPF_STX | BPF_PROBE_ATOMIC | BPF_DW:
 		if (bpf_atomic_is_load_store(insn))
-			ret = emit_atomic_ld_st(insn, ctx);
+			ret = emit_atomic_ld_st(insn, ctx, typed);
 		else if (cpus_have_cap(ARM64_HAS_LSE_ATOMICS))
-			ret = emit_lse_atomic(insn, ctx);
+			ret = emit_lse_atomic(insn, ctx, typed);
 		else
 			ret = emit_ll_sc_atomic(insn, ctx);
 		if (ret)

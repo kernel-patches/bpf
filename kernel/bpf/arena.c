@@ -1950,19 +1950,30 @@ unsigned long bpf_arena_fault(bool write, unsigned long addr, unsigned long faul
 			      unsigned long end, bool unwinds)
 {
 	unsigned long pad = unwinds ? end : bpf_fault_unwind_target(end);
+	struct typed_region *r = NULL;
+	struct arena_base *base;
 	struct bpf_prog *prog;
 
 	/*
-	 * The RCU read lock is held to safely traverse the latch tree, but we
-	 * don't need its protection when accessing the prog, since it will not
-	 * disappear while we are handling the fault.
+	 * The RCU read lock is held to safely traverse the latch trees, but we
+	 * don't need its protection when accessing the prog or a region of its
+	 * arena, since they will not disappear while we are handling the fault.
 	 */
 	rcu_read_lock();
 	prog = bpf_prog_ksym_find(fault_ip);
+	/*
+	 * A typed arena pointer is a kernel address in its region. An address
+	 * in the raw arena has the low 32 bits, and is in no region.
+	 */
+	base = arena_find(addr);
 	rcu_read_unlock();
+	if (base) {
+		r = arena_typed(base);
+		addr -= base->start;
+	}
 	if (prog && unwinds)
 		pad = prog->aux->fault_pad;
 	if (prog)
-		__bpf_prog_report_arena_violation(prog, NULL, write, addr, fault_ip, pad != end);
+		__bpf_prog_report_arena_violation(prog, r, write, addr, fault_ip, pad != end);
 	return pad;
 }

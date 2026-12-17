@@ -1460,9 +1460,18 @@ static void emit_ldsx(u8 **pprog, u32 size, u32 dst_reg, u32 src_reg, int off)
 	*pprog = prog;
 }
 
-static void emit_ldx_index(u8 **pprog, u32 size, u32 dst_reg, u32 src_reg, u32 index_reg, int off)
+/*
+ * The _index emitters serve the accesses to arena. @index_reg is X86_REG_R12,
+ * the arena base, or -1 for a typed arena pointer, which is a kernel address.
+ */
+static void emit_ldx_index(u8 **pprog, u32 size, u32 dst_reg, u32 src_reg, int index_reg, int off)
 {
 	u8 *prog = *pprog;
+
+	if (index_reg < 0) {
+		emit_ldx(pprog, size, dst_reg, src_reg, off);
+		return;
+	}
 
 	switch (size) {
 	case BPF_B:
@@ -1486,9 +1495,14 @@ static void emit_ldx_index(u8 **pprog, u32 size, u32 dst_reg, u32 src_reg, u32 i
 	*pprog = prog;
 }
 
-static void emit_ldsx_index(u8 **pprog, u32 size, u32 dst_reg, u32 src_reg, u32 index_reg, int off)
+static void emit_ldsx_index(u8 **pprog, u32 size, u32 dst_reg, u32 src_reg, int index_reg, int off)
 {
 	u8 *prog = *pprog;
+
+	if (index_reg < 0) {
+		emit_ldsx(pprog, size, dst_reg, src_reg, off);
+		return;
+	}
 
 	switch (size) {
 	case BPF_B:
@@ -1506,16 +1520,6 @@ static void emit_ldsx_index(u8 **pprog, u32 size, u32 dst_reg, u32 src_reg, u32 
 	}
 	emit_insn_suffix_SIB(&prog, src_reg, dst_reg, index_reg, off, 0);
 	*pprog = prog;
-}
-
-static void emit_ldx_r12(u8 **pprog, u32 size, u32 dst_reg, u32 src_reg, int off)
-{
-	emit_ldx_index(pprog, size, dst_reg, src_reg, X86_REG_R12, off);
-}
-
-static void emit_ldsx_r12(u8 **prog, u32 size, u32 dst_reg, u32 src_reg, int off)
-{
-	emit_ldsx_index(prog, size, dst_reg, src_reg, X86_REG_R12, off);
 }
 
 /* STX: *(u8*)(dst_reg + off) = src_reg */
@@ -1553,9 +1557,14 @@ static void emit_stx(u8 **pprog, u32 size, u32 dst_reg, u32 src_reg, int off)
 }
 
 /* STX: *(u8*)(dst_reg + index_reg + off) = src_reg */
-static void emit_stx_index(u8 **pprog, u32 size, u32 dst_reg, u32 src_reg, u32 index_reg, int off)
+static void emit_stx_index(u8 **pprog, u32 size, u32 dst_reg, u32 src_reg, int index_reg, int off)
 {
 	u8 *prog = *pprog;
+
+	if (index_reg < 0) {
+		emit_stx(pprog, size, dst_reg, src_reg, off);
+		return;
+	}
 
 	switch (size) {
 	case BPF_B:
@@ -1577,11 +1586,6 @@ static void emit_stx_index(u8 **pprog, u32 size, u32 dst_reg, u32 src_reg, u32 i
 	}
 	emit_insn_suffix_SIB(&prog, dst_reg, src_reg, index_reg, off, 0);
 	*pprog = prog;
-}
-
-static void emit_stx_r12(u8 **pprog, u32 size, u32 dst_reg, u32 src_reg, int off)
-{
-	emit_stx_index(pprog, size, dst_reg, src_reg, X86_REG_R12, off);
 }
 
 /* ST: *(u8*)(dst_reg + index_reg + off) = imm32 */
@@ -1816,7 +1820,7 @@ static int emit_atomic_ld_st(struct bpf_verifier_env *env, u8 **pprog,
 }
 
 static int emit_atomic_ld_st_index(u8 **pprog, u32 atomic_op, u32 size,
-				   u32 dst_reg, u32 src_reg, u32 index_reg,
+				   u32 dst_reg, u32 src_reg, int index_reg,
 				   int off)
 {
 	switch (atomic_op) {
@@ -1839,7 +1843,8 @@ static int emit_atomic_ld_st_index(u8 **pprog, u32 atomic_op, u32 size,
 
 /*
  * A fetching AND/OR/XOR can't be implemented with a single x86 insn, so do a
- * CMPXCHG loop. @index_reg is X86_REG_R12 for an arena access or -1 otherwise.
+ * CMPXCHG loop. @index_reg is X86_REG_R12 for an access to the raw arena or -1
+ * otherwise.
  * The caller has saved R0 in BPF_REG_AX and has substituted BPF_REG_AX for R0
  * in @dst_reg and @src_reg.
  *
@@ -3125,6 +3130,7 @@ static int do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int *
 		u32 jmp_op = BPF_OP(insn->code);
 		bool has_flags = false;
 		u32 fixup_flags;
+		int arena_idx;
 		s32 cmp_imm;
 		int fused;
 
@@ -3153,6 +3159,8 @@ static int do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int *
 			      false;
 		fixup_flags = bpf_insn_fault_unwinds(env, bpf_prog, i - 1) ?
 			      FIXUP_ARENA_UNWINDS : 0;
+		/* A typed arena pointer is a kernel address. The arena base is not added. */
+		arena_idx = bpf_insn_typed_access(env, bpf_prog, i - 1) ? -1 : X86_REG_R12;
 
 		/* prev is what has run right before insn */
 		if (test_bit(i - 1, ctx->jmp_target))
@@ -3603,7 +3611,10 @@ static int do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int *
 		case BPF_ST | BPF_PROBE_MEM32 | BPF_W:
 		case BPF_ST | BPF_PROBE_MEM32 | BPF_DW:
 			start_of_ldx = prog;
-			emit_st_r12(&prog, BPF_SIZE(insn->code), dst_reg, insn->off, insn->imm);
+			if (arena_idx < 0)
+				emit_st(&prog, insn, dst_reg, insn->off);
+			else
+				emit_st_r12(&prog, BPF_SIZE(insn->code), dst_reg, insn->off, insn->imm);
 			goto populate_extable;
 
 			/* LDX: dst_reg = *(u8*)(src_reg + r12 + off) */
@@ -3621,15 +3632,19 @@ static int do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int *
 			start_of_ldx = prog;
 			if (BPF_CLASS(insn->code) == BPF_LDX) {
 				if (BPF_MODE(insn->code) == BPF_PROBE_MEM32SX)
-					emit_ldsx_r12(&prog, BPF_SIZE(insn->code), dst_reg, src_reg, insn->off);
+					emit_ldsx_index(&prog, BPF_SIZE(insn->code), dst_reg, src_reg,
+							arena_idx, insn->off);
 				else if (BPF_SIZE(insn->code) == BPF_DW &&
 					 !test_bit(i, ctx->jmp_target) &&
 					 is_zext(insn + 1, dst_reg))
-					emit_ldx_r12(&prog, BPF_W, dst_reg, src_reg, insn->off);
+					emit_ldx_index(&prog, BPF_W, dst_reg, src_reg, arena_idx,
+						       insn->off);
 				else
-					emit_ldx_r12(&prog, BPF_SIZE(insn->code), dst_reg, src_reg, insn->off);
+					emit_ldx_index(&prog, BPF_SIZE(insn->code), dst_reg, src_reg,
+						       arena_idx, insn->off);
 			} else {
-				emit_stx_r12(&prog, BPF_SIZE(insn->code), dst_reg, src_reg, insn->off);
+				emit_stx_index(&prog, BPF_SIZE(insn->code), dst_reg, src_reg,
+					       arena_idx, insn->off);
 			}
 populate_extable:
 			{
@@ -3907,7 +3922,7 @@ populate_extable:
 				}
 				err = emit_atomic_fetch_rmw(&prog, insn, real_dst_reg,
 							    real_src_reg, X86_REG_R11,
-							    X86_REG_R12, fault);
+							    arena_idx, fault);
 				if (err)
 					return err;
 				if (has_may_goto)
@@ -3934,14 +3949,18 @@ populate_extable:
 				}
 				break;
 			}
-			if (!bpf_atomic_is_load_store(insn))
+			/* The verifier has checked the alignment of a typed access. */
+			if (!bpf_atomic_is_load_store(insn) && arena_idx >= 0)
 				emit_arena_align_check(&prog, insn, dst_reg, tmp);
 			start_of_ldx = prog;
 
 			if (bpf_atomic_is_load_store(insn))
 				err = emit_atomic_ld_st_index(&prog, insn->imm,
 							      BPF_SIZE(insn->code), dst_reg,
-							      src_reg, X86_REG_R12, insn->off);
+							      src_reg, arena_idx, insn->off);
+			else if (arena_idx < 0)
+				err = emit_atomic_rmw(&prog, insn->imm, dst_reg, src_reg,
+						      insn->off, BPF_SIZE(insn->code));
 			else
 				err = emit_atomic_rmw_index(&prog, insn->imm, BPF_SIZE(insn->code),
 							    tmp, src_reg, X86_REG_R12,

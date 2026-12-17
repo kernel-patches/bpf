@@ -292,6 +292,8 @@ static void patch_list_adj_aux(struct bpf_prog *prog, struct bpf_insn_patch *p,
 			last->non_stack_access = false;
 			slot[i].fault_unwinds = last->fault_unwinds;
 			last->fault_unwinds = false;
+			slot[i].typed_access = last->typed_access;
+			last->typed_access = false;
 			slot[i].maybe_misaligned = last->maybe_misaligned;
 			last->maybe_misaligned = false;
 		} else if (bpf_is_mem_insn(&patch[i])) {
@@ -1884,6 +1886,23 @@ static int insert_prologue(struct bpf_verifier_env *env, int s)
 	return 0;
 }
 
+/*
+ * An atomic access to arena faults like any other access to arena, see check_arena_site(). Where
+ * the fault cannot cancel the program, the access is skipped. An exchange on a typed arena object
+ * stays a plain atomic there instead, because a skipped kptr exchange would lose the pointer that
+ * the program gave it. Its fault reaches the arena page fault handler, which maps scratch memory
+ * there, see bpf_arena_handle_page_fault(), and the exchange is made in scratch memory.
+ */
+static void probe_arena_atomic(struct bpf_verifier_env *env, struct bpf_insn *insn,
+			       const struct bpf_insn_aux_data *aux)
+{
+	if (aux->typed_access && insn->imm == BPF_XCHG &&
+	    (aux->fault_skips || !bpf_jit_supports_unwind()))
+		return;
+	insn->code = BPF_STX | BPF_PROBE_ATOMIC | BPF_SIZE(insn->code);
+	env->prog->aux->num_exentries++;
+}
+
 int bpf_convert_ctx_accesses(struct bpf_verifier_env *env)
 {
 	struct bpf_subprog_info *subprogs = env->subprog_info;
@@ -1985,9 +2004,11 @@ int bpf_convert_ctx_accesses(struct bpf_verifier_env *env)
 			    insn->code == (BPF_STX | BPF_ATOMIC | BPF_H) ||
 			    insn->code == (BPF_STX | BPF_ATOMIC | BPF_W) ||
 			    insn->code == (BPF_STX | BPF_ATOMIC | BPF_DW)) &&
-			   env->insn_aux_data[i].ptr_type == PTR_TO_ARENA) {
-			insn->code = BPF_STX | BPF_PROBE_ATOMIC | BPF_SIZE(insn->code);
-			env->prog->aux->num_exentries++;
+			   (env->insn_aux_data[i].ptr_type == PTR_TO_ARENA ||
+			    type_is_typed_arena_obj(env->insn_aux_data[i].ptr_type))) {
+			env->insn_aux_data[i].typed_access =
+				env->insn_aux_data[i].ptr_type != PTR_TO_ARENA;
+			probe_arena_atomic(env, insn, &env->insn_aux_data[i]);
 			continue;
 		} else if (bpf_is_pad_goto(insn)) {
 			/* jit_subprogs() counts them too, but only for a prog with subprogs */
@@ -2054,6 +2075,15 @@ int bpf_convert_ctx_accesses(struct bpf_verifier_env *env)
 		}
 
 		ptr_type = env->insn_aux_data[i].ptr_type;
+		/*
+		 * A typed arena object is accessed like the raw arena, so that
+		 * a fault cancels the program in the same way. Its pointer is
+		 * a kernel address, see bpf_insn_typed_access().
+		 */
+		if (type_is_typed_arena_obj(ptr_type)) {
+			env->insn_aux_data[i].typed_access = true;
+			ptr_type = PTR_TO_ARENA;
+		}
 		switch ((int)ptr_type) {
 		case PTR_TO_CTX:
 			if (!ops->convert_ctx_access)
@@ -3190,6 +3220,21 @@ static int div_by_const(const struct bpf_insn *insn, struct bpf_insn *buf)
 }
 #endif
 
+/*
+ * Is the call of helper @func_id inlined into an access through its pointer argument, see
+ * bpf_do_misc_fixups()? Only bpf_kptr_xchg() is, into the atomic exchange insn. @arena says that
+ * the pointer is to a typed arena object; the JIT then has to have that insn for arena too. The
+ * access is then the program's own: a fault cancels the program before the exchange, as at the
+ * insn.
+ */
+bool bpf_helper_inlined_to_access(const struct bpf_verifier_env *env, int func_id, bool arena)
+{
+	struct bpf_insn xchg = BPF_ATOMIC_OP(BPF_DW, BPF_XCHG, BPF_REG_1, BPF_REG_0, 0);
+
+	return func_id == BPF_FUNC_kptr_xchg && env->prog->jit_requested && BITS_PER_LONG == 64 &&
+	       bpf_jit_supports_ptr_xchg() && (!arena || bpf_jit_supports_insn(&xchg, true));
+}
+
 /* Do various post-verification rewrites in a single program pass.
  * These rewrites simplify JIT and interpreter implementations.
  */
@@ -3979,12 +4024,14 @@ patch_map_ops_generic:
 		}
 
 		/* Implement bpf_kptr_xchg inline */
-		if (prog->jit_requested && BITS_PER_LONG == 64 &&
-		    insn->imm == BPF_FUNC_kptr_xchg &&
-		    bpf_jit_supports_ptr_xchg()) {
+		if (bpf_helper_inlined_to_access(env, insn->imm,
+						 env->insn_aux_data[i].typed_access)) {
 			insn_buf[0] = BPF_MOV64_REG(BPF_REG_0, BPF_REG_2);
 			insn_buf[1] = BPF_ATOMIC_OP(BPF_DW, BPF_XCHG, BPF_REG_1, BPF_REG_0, 0);
 			cnt = 2;
+			/* the atomic exchange insn on a typed arena object, see check_func_arg() */
+			if (env->insn_aux_data[i].typed_access)
+				probe_arena_atomic(env, &insn_buf[1], &env->insn_aux_data[i]);
 
 			insn = bpf_patch_list_add(env, i, insn_buf, cnt);
 			if (IS_ERR(insn))

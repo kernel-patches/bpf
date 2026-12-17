@@ -1326,6 +1326,8 @@ struct bpf_insn_aux_data {
 	u64 non_sleepable:1; /* helper/kfunc may be called from non-sleepable context */
 	u64 cast_arena:1; /* addr_space_cast of an address in arena */
 	u64 cast_mov:1; /* addr_space_cast of a pointer that is not in arena, it's a move */
+	/* how a call passes pointers into arena, the same on all paths, see check_arena_call_site() */
+	u64 arena_call:2;
 	u64 loop_guard:1; /* may_goto is added in front of this instruction */
 	u64 needs_guard:1; /* these two: of the loop header, see bpf_flow_note_guards() */
 	u64 no_guard_edges:1;
@@ -1359,6 +1361,7 @@ struct bpf_insn_aux_data {
 	u64 fault_skips:1; /* a fault is skipped: its subprog cannot be cancelled */
 	u64 fault_empty:1; /* in this pass a state that holds nothing passed without a record */
 	u64 fault_unwinds:1; /* in the final program a fault goes to 'fault_pad' of the subprog */
+	u64 typed_access:1; /* the address is a typed arena pointer: no arena base is added */
 	u64 unwind_goto_follows:1; /* the verifier added an unwind_goto after the insn */
 	u64 cancel_goto_follows:1; /* the verifier added a cancel_goto after the insn */
 	);
@@ -2486,6 +2489,7 @@ int bpf_flow_return(struct bpf_verifier_env *env, struct bpf_verifier_state *cal
 int bpf_insert_sites(struct bpf_verifier_env *env);
 int bpf_mark_subprogs_that_unwind(struct bpf_verifier_env *env, bool in_pass);
 bool bpf_site_is_used(struct bpf_verifier_env *env, int i, const struct bpf_pad_plan *plan);
+bool bpf_helper_inlined_to_access(const struct bpf_verifier_env *env, int func_id, bool arena);
 bool bpf_insn_is_iter_next(struct bpf_verifier_env *env, struct bpf_insn *insn);
 bool bpf_insn_leaves_loop(struct bpf_verifier_env *env, int h, int n);
 int bpf_insert_recursion_checks(struct bpf_verifier_env *env);
@@ -3051,6 +3055,8 @@ struct bpf_call_arg_meta {
 	struct arg_raw_mem_desc arg_raw_mem;
 	/* the helper or kfunc gets a pointer into arena, see check_arena_call_site() */
 	bool arena_arg;
+	/* the helper is inlined into an access to arena through it, see check_func_arg() */
+	bool arena_access;
 
 	/* Only set by subprog */
 	bool subprog_may_change_pkt;
