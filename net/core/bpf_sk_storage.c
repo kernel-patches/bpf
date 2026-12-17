@@ -17,6 +17,28 @@
 
 DEFINE_BPF_STORAGE_CACHE(sk_cache);
 
+DEFINE_STATIC_KEY_FALSE(bpf_sk_storage_xmit_key);
+
+/*
+ * The TCP transmit hooks are on while an sk storage map exists. Map create can
+ * run with migration disabled (a light skeleton loader is a BPF syscall
+ * program), and map free always runs with migration disabled. A change of a
+ * static key takes cpus_read_lock(), which can then deadlock with a CPU
+ * offline. So only a work item changes the key. The key gates a prefetch only,
+ * so it can lag behind the maps.
+ */
+static atomic_t sk_storage_maps;
+
+static void bpf_sk_storage_key_fn(struct work_struct *work)
+{
+	if (atomic_read(&sk_storage_maps))
+		static_branch_enable(&bpf_sk_storage_xmit_key);
+	else
+		static_branch_disable(&bpf_sk_storage_xmit_key);
+}
+
+static DECLARE_DELAYED_WORK(sk_storage_key_work, bpf_sk_storage_key_fn);
+
 static struct bpf_local_storage_data *
 bpf_sk_storage_lookup(struct sock *sk, struct bpf_map *map, bool cacheit_lockit)
 {
@@ -64,11 +86,18 @@ out:
 static void bpf_sk_storage_map_free(struct bpf_map *map)
 {
 	bpf_local_storage_map_free(map, &sk_cache);
+	/* Later, so that maps that come and go patch less text */
+	if (atomic_dec_and_test(&sk_storage_maps))
+		mod_delayed_work(system_dfl_wq, &sk_storage_key_work, HZ);
 }
 
 static struct bpf_map *bpf_sk_storage_map_alloc(union bpf_attr *attr)
 {
-	return bpf_local_storage_map_alloc(attr, &sk_cache);
+	struct bpf_map *map = bpf_local_storage_map_alloc(attr, &sk_cache);
+
+	if (!IS_ERR(map) && atomic_inc_return(&sk_storage_maps) == 1)
+		mod_delayed_work(system_dfl_wq, &sk_storage_key_work, 0);
+	return map;
 }
 
 static int notsupp_get_next_key(struct bpf_map *map, void *key,
