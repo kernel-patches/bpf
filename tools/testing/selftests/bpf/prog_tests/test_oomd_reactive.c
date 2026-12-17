@@ -704,6 +704,158 @@ cleanup:
 	test_oomd_reactive__destroy(skel);
 }
 
+static int find_builtin_oomd_reactive_link(int *out_link_fd, int *out_map_fd)
+{
+	__u32 id = 0;
+
+	while (bpf_link_get_next_id(id, &id) == 0) {
+		struct bpf_link_info link_info = {};
+		struct bpf_map_info map_info = {};
+		__u32 link_len = sizeof(link_info);
+		__u32 map_len = sizeof(map_info);
+		int link_fd, map_fd;
+
+		link_fd = bpf_link_get_fd_by_id(id);
+		if (link_fd < 0)
+			continue;
+
+		if (bpf_link_get_info_by_fd(link_fd, &link_info, &link_len) ||
+		    link_info.type != BPF_LINK_TYPE_STRUCT_OPS ||
+		    !link_info.struct_ops.map_id) {
+			close(link_fd);
+			continue;
+		}
+
+		map_fd = bpf_map_get_fd_by_id(link_info.struct_ops.map_id);
+		if (map_fd < 0) {
+			close(link_fd);
+			continue;
+		}
+
+		if (!bpf_map_get_info_by_fd(map_fd, &map_info, &map_len) &&
+		    !strcmp(map_info.name, "oomd_react_ops")) {
+			*out_link_fd = link_fd;
+			*out_map_fd = map_fd;
+			return 0;
+		}
+
+		close(map_fd);
+		close(link_fd);
+	}
+
+	return -ENOENT;
+}
+
+static bool param_enabled(const char *path)
+{
+	char c = 0;
+	int fd = open(path, O_RDONLY);
+
+	if (fd < 0)
+		return false;
+	if (read(fd, &c, 1) != 1)
+		c = 0;
+	close(fd);
+	return c == 'Y' || c == '1';
+}
+
+static void run_builtin_oomd_reactive_test(void)
+{
+	/*
+	 * Verify the boot-attached CONFIG_BPF_PRELOAD_OOMD_REACTIVE policy
+	 * works out of the box using only cgroup xattrs (no user BPF load,
+	 * attach, or map configuration), is visible via BPF link iteration,
+	 * and supports BPF_LINK_UPDATE as well as target_fd=0 attach +
+	 * BPF_LINK_DETACH.
+	 */
+	struct oomd_cgroup_desc descs[] = {
+		{ .path = "/oomd_test", .max = 225 * MB },
+		{ .path = "/oomd_test/system.slice" },
+		{ .path = "/oomd_test/system.slice/critical.service",
+		  .target = 120 * MB, .xattr = XATTR_OMIT },
+		{ .path = "/oomd_test/workload.slice" },
+		{ .path = "/oomd_test/workload.slice/batch-a.service",
+		  .target = 35 * MB, .xattr = XATTR_AVOID },
+		{ .path = "/oomd_test/workload.slice/batch-b.service",
+		  .target = 35 * MB, .trigger = true,
+		  .expect_terminated = true },
+		{ .path = "/oomd_test/workload.slice/batch-c.service",
+		  .target = 15 * MB },
+		{ .path = "/oomd_test/workload.slice/exempt.service",
+		  .target = 30 * MB, .oom_score_adj = OOM_SCORE_ADJ_MIN },
+	};
+	struct test_oomd_reactive *skel = NULL;
+	struct bpf_link *extra_link = NULL;
+	int boot_link_fd = -1, boot_map_fd = -1;
+	int status = 0;
+	size_t i;
+
+	if (!param_enabled("/sys/module/bpf_preload_oomd_reactive/parameters/enabled")) {
+		printf("%s:SKIP: CONFIG_BPF_PRELOAD_OOMD_REACTIVE not enabled\n",
+		       __func__);
+		test__skip();
+		return;
+	}
+
+	if (!ASSERT_OK(find_builtin_oomd_reactive_link(&boot_link_fd,
+						       &boot_map_fd),
+		       "find_builtin_oomd_reactive_link"))
+		return;
+
+	if (setup_hierarchy(descs, ARRAY_SIZE(descs)))
+		goto cleanup;
+
+	if (!ASSERT_OK(memory_holder_start(&descs[5].worker),
+		       "start trigger task"))
+		goto cleanup;
+
+	if (!ASSERT_OK(wait_pid_terminated(descs[5].worker.pid, &status),
+		       "wait builtin oomd target"))
+		goto cleanup;
+	descs[5].worker.pid = -1;
+
+	if (!ASSERT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
+			 "builtin oomd terminated expected target"))
+		goto cleanup;
+
+	for (i = 0; i < ARRAY_SIZE(descs); i++) {
+		if (descs[i].worker.pid > 0) {
+			pid_t w = waitpid(descs[i].worker.pid, &status,
+					  WNOHANG);
+
+			if (w == descs[i].worker.pid)
+				descs[i].worker.pid = -1;
+			ASSERT_EQ(w, 0, "non-target task survived");
+		}
+	}
+
+	skel = test_oomd_reactive__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_and_load_replacement"))
+		goto cleanup;
+
+	extra_link = bpf_map__attach_struct_ops(skel->maps.oomd_react_ops);
+	if (!ASSERT_OK_PTR(extra_link, "attach_struct_ops_target_fd_0"))
+		goto cleanup;
+	ASSERT_OK(bpf_link_detach(bpf_link__fd(extra_link)),
+		  "detach_extra_link");
+
+	ASSERT_OK(bpf_link_update(boot_link_fd,
+				  bpf_map__fd(skel->maps.oomd_react_ops), NULL),
+		  "update_boot_link");
+	ASSERT_OK(bpf_link_update(boot_link_fd, boot_map_fd, NULL),
+		  "restore_boot_link");
+
+cleanup:
+	bpf_link__destroy(extra_link);
+	if (boot_map_fd >= 0)
+		close(boot_map_fd);
+	if (boot_link_fd >= 0)
+		close(boot_link_fd);
+	test_oomd_reactive__destroy(skel);
+	cleanup_workers(descs, ARRAY_SIZE(descs));
+	cleanup_cgroup_environment();
+}
+
 void serial_test_oomd_reactive(void)
 {
 	if (test__start_subtest("user_oomd_xattrs"))
@@ -718,4 +870,6 @@ void serial_test_oomd_reactive(void)
 		run_user_oomd_pgscan_delta_test(false);
 	if (test__start_subtest("user_oomd_pgscan_stale"))
 		run_user_oomd_pgscan_delta_test(true);
+	if (test__start_subtest("builtin_oomd_reactive"))
+		run_builtin_oomd_reactive_test();
 }
