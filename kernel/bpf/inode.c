@@ -473,6 +473,21 @@ static int bpf_iter_link_pin_kernel(struct dentry *parent,
 	return ret;
 }
 
+static int bpf_pin_map_in_bpffs(struct dentry *parent,
+			      const char *name, struct bpf_map *map)
+{
+	umode_t mode = S_IFREG | S_IRUSR | S_IWUSR;
+	struct dentry *dentry;
+	int ret;
+
+	dentry = simple_start_creating(parent, name);
+	if (IS_ERR(dentry))
+		return PTR_ERR(dentry);
+	ret = bpf_mkmap(dentry, mode, map);
+	simple_done_creating(dentry);
+	return ret;
+}
+
 static int bpf_obj_do_pin(int path_fd, const char __user *pathname, void *raw,
 			  enum bpf_type type)
 {
@@ -1130,6 +1145,42 @@ bad_value:
 struct bpf_preload_ops *bpf_preload_ops;
 EXPORT_SYMBOL_GPL(bpf_preload_ops);
 
+static LIST_HEAD(bpf_preload_map_providers);
+static DEFINE_MUTEX(bpf_preload_lock);
+static DEFINE_MUTEX(bpf_preload_maps_lock);
+
+/**
+ * bpf_preload_maps_register - Register a provider of preloaded bpffs maps
+ * @ops: provider descriptor; must stay alive until unregistered
+ *
+ * Registers @ops so subsequent init_user_ns bpffs mounts pin the maps returned
+ * by @ops->preload(). May sleep; must not be called from @ops->preload().
+ */
+void bpf_preload_maps_register(struct bpf_preload_map_ops *ops)
+{
+	mutex_lock(&bpf_preload_maps_lock);
+	list_add_tail(&ops->list, &bpf_preload_map_providers);
+	mutex_unlock(&bpf_preload_maps_lock);
+}
+EXPORT_SYMBOL_GPL(bpf_preload_maps_register);
+
+/**
+ * bpf_preload_maps_unregister - Unregister a preloaded bpffs map provider
+ * @ops: previously registered provider descriptor
+ *
+ * Prevents future init_user_ns bpffs mounts from invoking @ops->preload() and
+ * waits for any in-flight mount using @ops to finish. Existing pinned dentries
+ * are left intact. May sleep; must not be called from @ops->preload() or under
+ * a lock acquired by @ops->preload().
+ */
+void bpf_preload_maps_unregister(struct bpf_preload_map_ops *ops)
+{
+	mutex_lock(&bpf_preload_maps_lock);
+	list_del_init(&ops->list);
+	mutex_unlock(&bpf_preload_maps_lock);
+}
+EXPORT_SYMBOL_GPL(bpf_preload_maps_unregister);
+
 static bool bpf_preload_mod_get(void)
 {
 	/* If bpf_preload.ko wasn't loaded earlier then load it now.
@@ -1157,8 +1208,6 @@ static void bpf_preload_mod_put(void)
 		/* now user can "rmmod bpf_preload" if necessary */
 		module_put(bpf_preload_ops->owner);
 }
-
-static DEFINE_MUTEX(bpf_preload_lock);
 
 static int populate_bpffs(struct dentry *parent)
 {
@@ -1190,6 +1239,44 @@ out_put:
 	bpf_preload_mod_put();
 out:
 	mutex_unlock(&bpf_preload_lock);
+
+	if (parent->d_sb->s_user_ns == &init_user_ns) {
+		struct bpf_preload_map_ops *mops;
+
+		mutex_lock(&bpf_preload_maps_lock);
+		list_for_each_entry(mops, &bpf_preload_map_providers, list) {
+			struct bpf_preload_map_info *maps;
+			int map_err;
+
+			if (!mops->num_maps || !try_module_get(mops->owner))
+				continue;
+
+			maps = kcalloc(mops->num_maps, sizeof(*maps), GFP_KERNEL);
+			if (!maps) {
+				if (!err)
+					err = -ENOMEM;
+				module_put(mops->owner);
+				break;
+			}
+
+			map_err = mops->preload(maps);
+			for (i = 0; !map_err && i < mops->num_maps; i++) {
+				if (!maps[i].map)
+					continue;
+				bpf_map_inc_with_uref(maps[i].map);
+				map_err = bpf_pin_map_in_bpffs(parent,
+							     maps[i].map_name,
+							     maps[i].map);
+				if (map_err)
+					bpf_map_put_with_uref(maps[i].map);
+			}
+			kfree(maps);
+			module_put(mops->owner);
+			if (map_err && !err)
+				err = map_err;
+		}
+		mutex_unlock(&bpf_preload_maps_lock);
+	}
 	return err;
 }
 
