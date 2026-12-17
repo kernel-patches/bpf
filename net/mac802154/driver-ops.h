@@ -216,6 +216,10 @@ static inline void drv_stop(struct ieee802154_local *local)
 {
 	might_sleep();
 
+	/* The scan code may stop a device that is already stopped */
+	if (!local->started)
+		return;
+
 	trace_802154_drv_stop(local);
 	local->ops->stop(&local->hw);
 	trace_802154_drv_return_void(local);
