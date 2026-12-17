@@ -1920,6 +1920,16 @@ void bpf_pad_note_release(struct bpf_verifier_env *env, int idx)
 		released_arg_of_caller(env, idx);
 		return;
 	}
+	/*
+	 * The insns in front of a call that releases a reference clear its slot, with R0 for a
+	 * temporary register, which the call clobbers anyway. The atomic exchange insn of a kptr
+	 * releases without a call, see check_kptr_xchg(), and the program may still need R0 there.
+	 * So the function gets no hidden slots for references.
+	 */
+	if (env->prog->insnsi[env->insn_idx].code != (BPF_JMP | BPF_CALL)) {
+		sub->no_slots |= BIT(group);
+		return;
+	}
 	obj = find_obj(st, ref, &addr);
 	/* irq flags that a lock saved are the second word of its slot */
 	if (ref->type == REF_TYPE_IRQ && obj && obj->spilled_ptr.irq.kfunc_class == IRQ_LOCK_KFUNC)

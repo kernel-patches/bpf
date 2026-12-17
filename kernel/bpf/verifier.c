@@ -211,6 +211,8 @@ static int acquire_reference(struct bpf_verifier_env *env, int insn_idx, int par
 static int __release_reference_nomark(struct bpf_verifier_state *state, int id);
 static int release_reference_nomark(struct bpf_verifier_env *env, int id);
 static int release_reference(struct bpf_verifier_env *env, int id);
+static int release_reg(struct bpf_verifier_env *env, struct bpf_reg_state *reg,
+		       bool convert_rcu, bool release_dynptr);
 static int invalidate_reference(struct bpf_verifier_env *env, int id);
 static u32 reg_lifetime_id(struct bpf_verifier_env *env,
 			   const struct bpf_reg_state *reg);
@@ -8171,10 +8173,97 @@ static int check_store_reg(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	return err;
 }
 
+static bool is_kptr_xchg_dest(enum bpf_reg_type type);
+
+/*
+ * 'src_reg = xchg(dst_reg + off, src_reg)' on a referenced kptr field is bpf_kptr_xchg() as an
+ * instruction, the one that the helper is inlined to. Returns the field, or NULL if the insn is
+ * not such an exchange and is checked as any other atomic.
+ */
+static struct btf_field *kptr_xchg_field(struct bpf_verifier_env *env, const struct bpf_insn *insn)
+{
+	const struct bpf_reg_state *reg = reg_state(env, insn->dst_reg);
+	const struct btf_record *rec;
+
+	if (insn->imm != BPF_XCHG || BPF_SIZE(insn->code) != BPF_DW ||
+	    !tnum_is_const(reg->var_off))
+		return NULL;
+	if (!is_kptr_xchg_dest(reg->type))
+		return NULL;
+	rec = reg_btf_record(reg);
+	if (IS_ERR_OR_NULL(rec))
+		return NULL;
+	return btf_record_find(rec, reg->var_off.value + insn->off,
+			       BPF_KPTR_REF | BPF_KPTR_PERCPU);
+}
+
+/*
+ * The field takes the pointer of src_reg, which is NULL or one that the program owns. src_reg
+ * gets the old pointer, which may be NULL and which the program owns from then on, like R0 of
+ * bpf_kptr_xchg().
+ */
+static int check_kptr_xchg(struct bpf_verifier_env *env, struct bpf_insn *insn,
+			   struct btf_field *field)
+{
+	struct bpf_reg_state *regs = cur_regs(env), *src = &regs[insn->src_reg];
+	bool convert_rcu;
+	int err, id;
+
+	/* only these JITs inline bpf_kptr_xchg() to this insn */
+	if (!env->bpf_capable || !env->prog->jit_requested || BITS_PER_LONG != 64 ||
+	    !bpf_jit_supports_ptr_xchg()) {
+		verbose(env, "atomic exchange of the kptr at off=%u needs CAP_BPF and a JIT that inlines bpf_kptr_xchg(), use bpf_kptr_xchg()\n",
+			field->offset);
+		return -EOPNOTSUPP;
+	}
+	if (insn->src_reg == insn->dst_reg) {
+		verbose(env, "R%d cannot be exchanged with a kptr of its own object\n",
+			insn->src_reg);
+		return -EACCES;
+	}
+	if (!bpf_register_is_null(src)) {
+		if (!reg_is_referenced(env, src)) {
+			verbose(env, "R%d must be NULL or a referenced pointer for the kptr at off=%u\n",
+				insn->src_reg, field->offset);
+			return -EACCES;
+		}
+		if (map_kptr_match_type(env, field, src, insn->src_reg))
+			return -EACCES;
+	}
+	err = save_aux_ptr_type(env, regs[insn->dst_reg].type, false);
+	if (err)
+		return err;
+	mark_non_stack_access(env, env->insn_idx);
+	convert_rcu = in_rcu_cs(env) && (src->type & MEM_ALLOC) && (src->type & MEM_PERCPU);
+	err = release_reg(env, src, convert_rcu, false);
+	if (err)
+		return err;
+
+	err = check_reg_arg(env, insn->src_reg, DST_OP);
+	if (err)
+		return err;
+	mark_reg_known_zero(env, regs, insn->src_reg);
+	src->type = PTR_TO_BTF_ID | PTR_MAYBE_NULL;
+	if (!btf_is_kernel(field->kptr.btf)) {
+		src->type |= MEM_ALLOC;
+		if (field->type == BPF_KPTR_PERCPU)
+			src->type |= MEM_PERCPU;
+	}
+	src->btf = field->kptr.btf;
+	src->btf_id = field->kptr.btf_id;
+	id = acquire_reference(env, env->insn_idx, 0);
+	if (id < 0)
+		return id;
+	src->id = id;
+	bpf_pad_note_acquire(env, src);
+	return 0;
+}
+
 static int check_atomic_rmw(struct bpf_verifier_env *env,
 			    struct bpf_insn *insn)
 {
 	struct bpf_reg_state *dst_reg;
+	struct btf_field *kptr_field;
 	int load_reg;
 	int err;
 
@@ -8207,7 +8296,8 @@ static int check_atomic_rmw(struct bpf_verifier_env *env,
 		}
 	}
 
-	if (is_pointer_value(env, insn->src_reg)) {
+	kptr_field = kptr_xchg_field(env, insn);
+	if (!kptr_field && is_pointer_value(env, insn->src_reg)) {
 		verbose(env, "R%d leaks addr into mem\n", insn->src_reg);
 		return -EACCES;
 	}
@@ -8223,6 +8313,9 @@ static int check_atomic_rmw(struct bpf_verifier_env *env,
 	err = check_arena_site(env, cur_regs(env) + insn->dst_reg);
 	if (err)
 		return err;
+
+	if (kptr_field)
+		return check_kptr_xchg(env, insn, kptr_field);
 
 	load_reg = bpf_atomic_load_reg(insn);
 	if (load_reg >= 0) {
@@ -9747,6 +9840,21 @@ static const struct bpf_reg_types *compatible_reg_types[__BPF_ARG_TYPE_MAX] = {
 	[ARG_PTR_TO_ARENA]		= &arena_types,
 	[ARG_PTR_TO_CTX_OUT]		= &ctx_out_types,
 };
+
+/*
+ * Is @type a destination that bpf_kptr_xchg() takes, see check_reg_type()? The atomic exchange
+ * insn takes the same ones, see kptr_xchg_field().
+ */
+static bool is_kptr_xchg_dest(enum bpf_reg_type type)
+{
+	const struct bpf_reg_types *dest = compatible_reg_types[ARG_KPTR_XCHG_DEST];
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(dest->types) && dest->types[i] != NOT_INIT; i++)
+		if (type == dest->types[i])
+			return true;
+	return false;
+}
 
 static void bpf_diag_call_arg(struct bpf_verifier_env *env, u32 insn_idx, argno_t argno,
 			      const char *call_name, const char *reason,
@@ -11526,9 +11634,14 @@ static int release_reference_nomark(struct bpf_verifier_env *env, int id)
 	struct bpf_verifier_state *state = env->cur_state;
 	int i;
 
-	for (i = 0; i < state->acquired_refs; i++)
-		if (state->refs[i].type == REF_TYPE_PTR && state->refs[i].id == id)
-			bpf_pad_note_release(env, i);
+	for (i = 0; i < state->acquired_refs; i++) {
+		if (state->refs[i].type != REF_TYPE_PTR || state->refs[i].id != id)
+			continue;
+		bpf_pad_note_release(env, i);
+		/* A caller holds less from here on, see check_arena_site(). */
+		if (i < cur_func(env)->entry_refs)
+			cur_func(env)->fault_edge = false;
+	}
 	return __release_reference_nomark(state, id);
 }
 
@@ -22541,8 +22654,9 @@ static int check_may_goto_site(struct bpf_verifier_env *env)
  * A program can have thousands of such accesses. So nothing is recorded where no state holds
  * anything: the landing pad releases nothing. If a state that holds something comes after states
  * that passed without a record, the pass is repeated and all states record, see bpf_pad_visit().
- * And one cancelled copy of the state serves a stretch of insns without a call or a store to the
- * stack of a caller ('fault_edge'), because only those change what the caller gets.
+ * And one cancelled copy of the state serves a stretch of insns without a call, a store to the stack
+ * of a caller or a release of a reference of a caller ('fault_edge'), because only those change
+ * what the caller gets. The exchange insn of a kptr releases without a call.
  */
 static int check_arena_site(struct bpf_verifier_env *env, const struct bpf_reg_state *reg)
 {
