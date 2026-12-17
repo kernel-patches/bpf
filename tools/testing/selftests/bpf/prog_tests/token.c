@@ -19,6 +19,8 @@
 #include "sysctl_helpers.h"
 #include "test_progs.h"
 #include "trace_helpers.h"
+#include "unpriv_helpers.h"
+#include "bpf/libbpf_internal.h"
 
 #include "priv_map.skel.h"
 #include "priv_prog.skel.h"
@@ -27,6 +29,7 @@
 #include "token_lsm.skel.h"
 #include "priv_freplace_prog.skel.h"
 #include "priv_module.skel.h"
+#include "token_narrow.skel.h"
 
 static inline int sys_mount(const char *dev_name, const char *dir_name,
 			    const char *type, unsigned long flags,
@@ -1130,11 +1133,85 @@ out:
 
 #define bit(n) (1ULL << (n))
 
+/*
+ * Load @prog_name of token_narrow with a token from the BPF FS at @mnt_fd. With
+ * a token, libbpf must also give the program its name.
+ */
+static int narrow_token_load(int mnt_fd, const char *prog_name)
+{
+	LIBBPF_OPTS(bpf_object_open_opts, opts);
+	struct bpf_prog_info info = {};
+	__u32 len = sizeof(info);
+	struct token_narrow *skel;
+	struct bpf_program *prog;
+	int err = -EINVAL;
+	char buf[256];
+
+	snprintf(buf, sizeof(buf), "/proc/self/fd/%d", mnt_fd);
+	opts.bpf_token_path = buf;
+	skel = token_narrow__open_opts(&opts);
+	if (!ASSERT_OK_PTR(skel, "narrow_open"))
+		return -EINVAL;
+
+	prog = bpf_object__find_program_by_name(skel->obj, prog_name);
+	if (!ASSERT_OK_PTR(prog, "narrow_find_prog") ||
+	    !ASSERT_OK(bpf_program__set_autoload(prog, true), "narrow_autoload") ||
+	    !ASSERT_OK(token_narrow__load(skel), "narrow_load") ||
+	    !ASSERT_OK(bpf_prog_get_info_by_fd(bpf_program__fd(prog), &info, &len), "narrow_info"))
+		goto out;
+	if (ASSERT_STREQ(info.name, prog_name, "narrow_name"))
+		err = 0;
+out:
+	token_narrow__destroy(skel);
+	return err;
+}
+
+/*
+ * The token does not allow the FEAT_EXP_ATTACH_TYPE, FEAT_PROG_NAME and
+ * FEAT_GLOBAL_DATA probes, so libbpf must not run them.
+ */
+static int userns_obj_narrow_pre_token(int mnt_fd, struct token_lsm *lsm_skel)
+{
+	return narrow_token_load(mnt_fd, "skb_pre_token");
+}
+
+/*
+ * The token does not allow the per-CPU data probe program, so libbpf must find
+ * the feature with a map probe.
+ */
+static int userns_obj_narrow_percpu(int mnt_fd, struct token_lsm *lsm_skel)
+{
+	return narrow_token_load(mnt_fd, "skb_percpu");
+}
+
+/*
+ * Run a subtest with a token for CGROUP_SKB egress programs and ARRAY and
+ * PERCPU_ARRAY maps. Disable unprivileged BPF, so that probes without the token
+ * fail. Values 1 and 2 already disable it, so change only 0, and restore it.
+ */
+static void subtest_narrow(child_callback_fn cb)
+{
+	struct bpffs_opts opts = {
+		.cmds = bit(BPF_MAP_CREATE) | bit(BPF_BTF_LOAD) | bit(BPF_PROG_LOAD),
+		.maps = bit(BPF_MAP_TYPE_ARRAY) | bit(BPF_MAP_TYPE_PERCPU_ARRAY),
+		.progs = bit(BPF_PROG_TYPE_CGROUP_SKB),
+		.attachs = bit(BPF_CGROUP_INET_EGRESS),
+	};
+	bool changed = false;
+
+	if (!get_unpriv_sysctl_disabled())
+		changed = !sysctl_set_or_fail("/proc/sys/" UNPRIV_SYSCTL, NULL, "2");
+	if (ASSERT_TRUE(get_unpriv_sysctl_disabled(), "unpriv_bpf_disabled"))
+		subtest_userns(&opts, cb);
+	if (changed)
+		sysctl_set_or_fail("/proc/sys/" UNPRIV_SYSCTL, NULL, "0");
+}
+
 static int userns_bpf_token_info(int mnt_fd, struct token_lsm *lsm_skel)
 {
 	int err, token_fd = -1;
 	struct bpf_token_info info;
-	u32 len = sizeof(struct bpf_token_info);
+	__u32 len = sizeof(struct bpf_token_info);
 
 	/* create BPF token from BPF FS mount */
 	token_fd = bpf_token_create(mnt_fd, NULL);
@@ -1306,5 +1383,13 @@ cleanup:
 			sysctl_set_or_fail("/proc/sys/kernel/perf_event_paranoid", NULL, perf_paranoid_orig);
 		if (kptr_restrict_orig[0])
 			sysctl_set_or_fail("/proc/sys/kernel/kptr_restrict", NULL, kptr_restrict_orig);
+	}
+	if (test__start_subtest("obj_narrow_pre_token"))
+		subtest_narrow(userns_obj_narrow_pre_token);
+	if (test__start_subtest("obj_narrow_percpu")) {
+		if (feat_supported(NULL, FEAT_PERCPU_DATA))
+			subtest_narrow(userns_obj_narrow_percpu);
+		else
+			test__skip();
 	}
 }
