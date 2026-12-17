@@ -2,12 +2,13 @@
 /*
  * BPF OOMd proactive free memory threshold trigger policy.
  *
- * Polls free memory every 1 second in a non-sleepable bpf_timer callback.
- * When free memory drops below free_mem_target (in bytes), schedules a
- * sleepable bpf_wq callback to declare a proactive OOM via
- * bpf_out_of_memory() on the policy's base memcg (or globally when base_cgid
- * is 0). Victim selection and termination are delegated to the attached
- * bpf_oom_ops policy (such as oomd_reactive).
+ * Polls available memory (free memory plus clean evictable file page cache)
+ * every 1 second in a non-sleepable bpf_timer callback. When available memory
+ * drops below free_mem_target (in bytes), schedules a sleepable bpf_wq
+ * callback to flush memcg stats, re-check headroom, and declare a proactive
+ * OOM via bpf_out_of_memory() on the policy's base memcg (or globally when
+ * base_cgid is 0). Victim selection and termination are delegated to the
+ * attached bpf_oom_ops policy (such as oomd_reactive).
  */
 #include <stdint.h>
 #include "oomd_common.bpf.h"
@@ -21,7 +22,18 @@ enum zone_stat_item {
 	NR_FREE_PAGES,
 };
 
+enum node_stat_item {
+	NR_INACTIVE_FILE,
+	NR_ACTIVE_FILE,
+	NR_FILE_DIRTY,
+	NR_WRITEBACK,
+};
+
 extern const char vm_zone_stat __ksym __weak;
+extern const char vm_node_stat __ksym __weak;
+
+unsigned long bpf_mem_cgroup_page_state(struct mem_cgroup *memcg, int idx) __ksym;
+void bpf_mem_cgroup_flush_stats(struct mem_cgroup *memcg) __ksym;
 
 /*
  * Atomic trigger configuration: target free memory in bytes (0 disables
@@ -127,6 +139,116 @@ static __always_inline int oomd_read_memcg_max(struct mem_cgroup *memcg,
 	return err;
 }
 
+static __always_inline int read_vm_stat_pages(const char *arr, __u32 index,
+					      __u32 long_sz, __s64 *out_pages)
+{
+	int err;
+
+	if (long_sz == 4) {
+		__s32 pages32 = 0;
+
+		err = bpf_probe_read_kernel(&pages32, sizeof(pages32),
+					    arr + index * sizeof(pages32));
+		if (!err)
+			*out_pages = pages32;
+	} else {
+		__s64 pages64 = 0;
+
+		err = bpf_probe_read_kernel(&pages64, sizeof(pages64),
+					    arr + index * sizeof(pages64));
+		if (!err)
+			*out_pages = pages64;
+	}
+	return err;
+}
+
+static __always_inline __u64 host_node_stat_bytes(__u32 index, __u64 page_size,
+						  __u32 long_sz)
+{
+	__s64 pages = 0;
+
+	if (read_vm_stat_pages(&vm_node_stat, index, long_sz, &pages) ||
+	    pages <= 0)
+		return 0;
+	return (__u64)pages * page_size;
+}
+
+/*
+ * Host-wide clean evictable file page cache in bytes:
+ *   max(0, NR_INACTIVE_FILE + NR_ACTIVE_FILE - NR_FILE_DIRTY - NR_WRITEBACK)
+ * Summing both active and inactive file LRUs handles MGLRU 2-generation
+ * collapse while excluding tmpfs/shmem (anon LRUs) and unevictable pages.
+ */
+static __always_inline __u64 host_clean_file_bytes(__u64 page_size,
+						   __u32 long_sz)
+{
+	__u64 file_lru = 0, dirty_wb = 0;
+
+	if (!bpf_ksym_exists(&vm_node_stat))
+		return 0;
+
+	if (bpf_core_enum_value_exists(enum node_stat_item, NR_INACTIVE_FILE))
+		file_lru += host_node_stat_bytes(
+			bpf_core_enum_value(enum node_stat_item,
+					    NR_INACTIVE_FILE),
+			page_size, long_sz);
+	if (bpf_core_enum_value_exists(enum node_stat_item, NR_ACTIVE_FILE))
+		file_lru += host_node_stat_bytes(
+			bpf_core_enum_value(enum node_stat_item,
+					    NR_ACTIVE_FILE),
+			page_size, long_sz);
+	if (bpf_core_enum_value_exists(enum node_stat_item, NR_FILE_DIRTY))
+		dirty_wb += host_node_stat_bytes(
+			bpf_core_enum_value(enum node_stat_item, NR_FILE_DIRTY),
+			page_size, long_sz);
+	if (bpf_core_enum_value_exists(enum node_stat_item, NR_WRITEBACK))
+		dirty_wb += host_node_stat_bytes(
+			bpf_core_enum_value(enum node_stat_item, NR_WRITEBACK),
+			page_size, long_sz);
+
+	return file_lru > dirty_wb ? file_lru - dirty_wb : 0;
+}
+
+static __always_inline __u64 memcg_stat_bytes(struct mem_cgroup *memcg,
+					      __u32 index, __u32 long_sz)
+{
+	__u64 err_sentinel = long_sz == 4 ? (__u64)UINT32_MAX : ~0ULL;
+	__u64 bytes = bpf_mem_cgroup_page_state(memcg, (int)index);
+
+	return bytes == err_sentinel ? 0 : bytes;
+}
+
+static __always_inline __u64 memcg_clean_file_bytes(struct mem_cgroup *memcg,
+						    __u32 long_sz)
+{
+	__u64 file_lru = 0, dirty_wb = 0;
+
+	if (bpf_core_enum_value_exists(enum node_stat_item, NR_INACTIVE_FILE))
+		file_lru += memcg_stat_bytes(
+			memcg,
+			bpf_core_enum_value(enum node_stat_item,
+					    NR_INACTIVE_FILE),
+			long_sz);
+	if (bpf_core_enum_value_exists(enum node_stat_item, NR_ACTIVE_FILE))
+		file_lru += memcg_stat_bytes(
+			memcg,
+			bpf_core_enum_value(enum node_stat_item,
+					    NR_ACTIVE_FILE),
+			long_sz);
+	if (bpf_core_enum_value_exists(enum node_stat_item, NR_FILE_DIRTY))
+		dirty_wb += memcg_stat_bytes(
+			memcg,
+			bpf_core_enum_value(enum node_stat_item, NR_FILE_DIRTY),
+			long_sz);
+	if (bpf_core_enum_value_exists(enum node_stat_item, NR_WRITEBACK))
+		dirty_wb += memcg_stat_bytes(
+			memcg,
+			bpf_core_enum_value(enum node_stat_item, NR_WRITEBACK),
+			long_sz);
+
+	return file_lru > dirty_wb ? file_lru - dirty_wb : 0;
+}
+
 static __always_inline int base_free_bytes(struct mem_cgroup *memcg,
 					   __u64 *out_free)
 {
@@ -157,8 +279,12 @@ static __always_inline int base_free_bytes(struct mem_cgroup *memcg,
 			if (!oomd_read_memcg_max(m, long_sz, &max) &&
 			    max < pc_max) {
 				__u64 usage = bpf_mem_cgroup_usage(m);
+				__u64 clean = memcg_clean_file_bytes(m, long_sz);
+				__u64 non_reclaimable = usage > clean ?
+							usage - clean : 0;
 				__u64 limit = max * page_size;
-				__u64 avail = limit > usage ? limit - usage : 0;
+				__u64 avail = limit > non_reclaimable ?
+					      limit - non_reclaimable : 0;
 
 				if (!has_limit || avail < min_free) {
 					min_free = avail;
@@ -179,22 +305,12 @@ static __always_inline int base_free_bytes(struct mem_cgroup *memcg,
 		return -ENOENT;
 
 	index = bpf_core_enum_value(enum zone_stat_item, NR_FREE_PAGES);
-	if (long_sz == 4) {
-		__s32 pages32 = 0;
-
-		err = bpf_probe_read_kernel(&pages32, sizeof(pages32),
-					    &vm_zone_stat +
-					    index * sizeof(pages32));
-		pages = pages32;
-	} else {
-		err = bpf_probe_read_kernel(&pages, sizeof(pages),
-					    &vm_zone_stat +
-					    index * sizeof(pages));
-	}
+	err = read_vm_stat_pages(&vm_zone_stat, index, long_sz, &pages);
 	if (err)
 		return err;
 
-	*out_free = pages > 0 ? (__u64)pages * page_size : 0;
+	*out_free = (pages > 0 ? (__u64)pages * page_size : 0) +
+		    host_clean_file_bytes(page_size, long_sz);
 	return 0;
 }
 
@@ -216,6 +332,14 @@ static int reclaim_wq_cb(void *map, int *key, void *value)
 	base = resolve_base_memcg(base_id);
 	if (base_id && !base)
 		goto rearm;
+	if (base) {
+		struct mem_cgroup *root = bpf_get_root_mem_cgroup();
+
+		if (root) {
+			bpf_mem_cgroup_flush_stats(root);
+			bpf_put_mem_cgroup(root);
+		}
+	}
 	if (base_free_bytes(base, &free_bytes) || free_bytes >= target) {
 		if (base)
 			bpf_put_mem_cgroup(base);
