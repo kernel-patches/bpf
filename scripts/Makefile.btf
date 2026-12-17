@@ -18,6 +18,8 @@ pahole-flags-$(call test-ge, $(pahole-ver), 126)  = -j$(JOBS) --btf_features=enc
 
 pahole-flags-$(call test-ge, $(pahole-ver), 131) += --btf_features=layout
 
+pahole-flags-$(CONFIG_DEBUG_INFO_BTF_GLOBAL) += --btf_features=global_var
+
 endif
 
 pahole-flags-y						+= --lang_exclude=rust
