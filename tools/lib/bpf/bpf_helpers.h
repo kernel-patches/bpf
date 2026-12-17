@@ -340,6 +340,18 @@ enum libbpf_tristate {
 /* Helper macro to print out debug messages */
 #define bpf_printk(fmt, args...) ___bpf_pick_printk(args)(fmt, ##args)
 
+/*
+ * Cast @v, a scalar or a pointer into arena, to a pointer to @type. If @type
+ * is a struct with special fields, the result points to the object of @type
+ * in its typed arena at offset (u32)@v, rounded down to the start of an
+ * object; otherwise the value is unchanged. A NULL @v gives the first object,
+ * so test for NULL before the cast.
+ */
+#ifdef __BPF_FEATURE_ARENA_TYPE_CAST
+#define bpf_arena_type_cast(v, type)					\
+	((typeof(type) *)__builtin_bpf_arena_type_cast((v), *(typeof(type) *)0))
+#endif
+
 struct bpf_iter_num;
 
 extern int bpf_iter_num_new(struct bpf_iter_num *it, int start, int end) __weak __ksym;
