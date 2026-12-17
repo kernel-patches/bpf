@@ -1990,6 +1990,10 @@ struct bpf_verifier_env {
 	u32 loop_entry_cnt;		/* see loop_stack_entry.entry_id */
 	);
 	struct bpf_verifier_state *cur_state; /* current verifier state */
+	/* The typed arenas that the program uses, one reference each until bpf_check() ends. */
+	struct bpf_typed_arena **typed_arenas;
+	struct bpf_index typed_arena_index;
+	u32 typed_arena_cnt;
 	struct bpf_map **used_maps;	/* array of map's used by eBPF program */
 	struct btf_mod_pair *used_btfs;	/* array of BTF's used by BPF program */
 	struct bpf_index used_index;	/* address of a map or BTF -> entry of these two */
@@ -2789,6 +2793,18 @@ static inline bool type_is_ptr_alloc_obj(u32 type)
 	return base_type(type) == PTR_TO_BTF_ID &&
 	       type_flag(type) & MEM_ALLOC &&
 	       !(type_flag(type) & PTR_UNTRUSTED);
+}
+
+/* A pointer to an object in a typed arena. */
+static inline bool type_is_typed_arena_obj(u32 type)
+{
+	return base_type(type) == PTR_TO_BTF_ID && type_flag(type) & MEM_TYPED_ARENA;
+}
+
+/* An object of a program-BTF struct: allocated by the program, or in a typed arena. */
+static inline bool type_is_local_obj(u32 type)
+{
+	return type & (MEM_ALLOC | MEM_TYPED_ARENA);
 }
 
 static inline bool type_is_non_owning_ref(u32 type)

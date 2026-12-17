@@ -8225,13 +8225,14 @@ int btf_struct_access(struct bpf_verifier_log *log,
 	t = btf_type_by_id(btf, id);
 	do {
 		err = btf_struct_walk(log, btf, t, off, size, &id, &tmp_flag,
-				      field_name, !type_is_alloc(reg->type), arrays, &arrays_cnt);
+				      field_name, !type_is_local_obj(reg->type), arrays, &arrays_cnt);
 		switch (err) {
 		case WALK_PTR:
-			/* For local types, the destination register cannot
+			/*
+			 * For local types, the destination register cannot
 			 * become a pointer again.
 			 */
-			if (type_is_alloc(reg->type)) {
+			if (type_is_local_obj(reg->type)) {
 				ret = SCALAR_VALUE;
 				goto check_variable_offset;
 			}
@@ -8247,6 +8248,11 @@ int btf_struct_access(struct bpf_verifier_log *log,
 			ret = PTR_TO_BTF_ID;
 			goto check_variable_offset;
 		case WALK_PTR_UNTRUSTED:
+			/* Every pointer member of a typed arena object is plain memory. */
+			if (type_is_typed_arena_obj(reg->type)) {
+				ret = SCALAR_VALUE;
+				goto check_variable_offset;
+			}
 			*flag = MEM_RDONLY | PTR_UNTRUSTED;
 			ret = PTR_TO_MEM;
 			goto check_variable_offset;

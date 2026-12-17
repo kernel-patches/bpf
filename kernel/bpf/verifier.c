@@ -390,13 +390,26 @@ static bool reg_not_null(struct bpf_verifier_env *env, const struct bpf_reg_stat
 		type == CONST_PTR_TO_MAP;
 }
 
-static struct btf_record *reg_btf_record(const struct bpf_reg_state *reg)
+static struct bpf_typed_arena *find_typed_arena(struct bpf_verifier_env *env, u32 id)
+{
+	int i = bpf_index_find(&env->typed_arena_index, id);
+
+	return i < 0 ? NULL : env->typed_arenas[i];
+}
+
+static struct btf_record *reg_btf_record(struct bpf_verifier_env *env,
+					 const struct bpf_reg_state *reg)
 {
 	struct btf_record *rec = NULL;
 	struct btf_struct_meta *meta;
+	struct bpf_typed_arena *ta;
 
 	if (reg->type == PTR_TO_MAP_VALUE) {
 		rec = reg->map_ptr->record;
+	} else if (type_is_typed_arena_obj(reg->type)) {
+		ta = find_typed_arena(env, reg->btf_id);
+		if (ta)
+			rec = ta->record;
 	} else if (type_is_ptr_alloc_obj(reg->type)) {
 		meta = btf_find_struct_meta(reg->btf, reg->btf_id);
 		if (meta)
@@ -540,9 +553,10 @@ static bool subprog_is_exc_cb(struct bpf_verifier_env *env, int subprog)
 	return subprog_info(env, subprog)->is_exception_cb;
 }
 
-static bool reg_may_point_to_spin_lock(const struct bpf_reg_state *reg)
+static bool reg_may_point_to_spin_lock(struct bpf_verifier_env *env,
+				       const struct bpf_reg_state *reg)
 {
-	return btf_record_has_field(reg_btf_record(reg), BPF_SPIN_LOCK | BPF_RES_SPIN_LOCK);
+	return btf_record_has_field(reg_btf_record(env, reg), BPF_SPIN_LOCK | BPF_RES_SPIN_LOCK);
 }
 
 static bool type_is_rdonly_mem(u32 type)
@@ -7204,6 +7218,39 @@ static int check_arena_member_load(struct bpf_verifier_env *env, struct bpf_reg_
 	return 0;
 }
 
+/*
+ * A program can access a typed arena object at a constant offset inside its
+ * struct, outside its special fields. Only helpers, kfuncs and the atomic
+ * exchange instruction touch those.
+ */
+static int check_typed_arena_access(struct bpf_verifier_env *env, const struct bpf_reg_state *reg,
+				    const char *tname, int off, int size)
+{
+	const struct btf_type *t = btf_type_by_id(reg->btf, reg->btf_id);
+	const struct btf_record *rec = reg_btf_record(env, reg);
+	s64 start;
+	u32 i;
+
+	if (!tnum_is_const(reg->var_off)) {
+		verbose(env, "variable offset access to struct %s in a typed arena\n", tname);
+		return -EACCES;
+	}
+	start = reg->var_off.value + off;
+	if (start < 0 || start + size > t->size) {
+		verbose(env, "access beyond struct %s at off %lld size %d\n", tname, start, size);
+		return -EACCES;
+	}
+	if (verifier_bug_if(!rec, env, "typed arena of struct %s has no record", tname))
+		return -EFAULT;
+	i = btf_record_first_field(rec, start);
+	if (i < rec->cnt && rec->fields[i].offset < start + size) {
+		verbose(env, "direct access to %s is disallowed\n",
+			btf_field_type_name(rec->fields[i].type));
+		return -EACCES;
+	}
+	return 0;
+}
+
 static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 				   struct bpf_reg_state *regs, struct bpf_reg_state *reg,
 				   argno_t argno, int off, int size,
@@ -7264,7 +7311,7 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 		return -EACCES;
 	}
 
-	if (env->ops->btf_struct_access && !type_is_alloc(reg->type) && atype == BPF_WRITE) {
+	if (env->ops->btf_struct_access && !type_is_local_obj(reg->type) && atype == BPF_WRITE) {
 		if (!tnum_is_const(reg->var_off)) {
 			char tn_buf[48];
 
@@ -7287,10 +7334,13 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 				"%s cannot write into ptr_%s at off=%d size=%d\n",
 				reg_arg_name(env, argno), tname, off, size);
 	} else {
-		/* Writes are permitted with default btf_struct_access for
-		 * program allocated objects (which always have id > 0).
+		/*
+		 * Writes are permitted with default btf_struct_access for
+		 * program allocated objects (which always have id > 0) and
+		 * for typed arena objects, see check_typed_arena_access().
 		 */
-		if (atype != BPF_READ && !type_is_ptr_alloc_obj(reg->type)) {
+		if (atype != BPF_READ && !type_is_ptr_alloc_obj(reg->type) &&
+		    !type_is_typed_arena_obj(reg->type)) {
 			verbose(env, "only read is supported\n");
 			return -EACCES;
 		}
@@ -7307,6 +7357,11 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 			return -EFAULT;
 		}
 
+		if (type_is_typed_arena_obj(reg->type)) {
+			ret = check_typed_arena_access(env, reg, tname, off, size);
+			if (ret)
+				return ret;
+		}
 		ret = btf_struct_access(&env->log, reg, off, size, atype, &btf_id, &flag, &field_name);
 	}
 
@@ -8192,7 +8247,7 @@ static struct btf_field *kptr_xchg_field(struct bpf_verifier_env *env, const str
 		return NULL;
 	if (!is_kptr_xchg_dest(reg->type))
 		return NULL;
-	rec = reg_btf_record(reg);
+	rec = reg_btf_record(env, reg);
 	if (IS_ERR_OR_NULL(rec))
 		return NULL;
 	return btf_record_find(rec, reg->var_off.value + insn->off,
@@ -8920,7 +8975,7 @@ static int process_spin_lock(struct bpf_verifier_env *env, struct bpf_reg_state 
 		btf = reg->btf;
 	}
 
-	rec = reg_btf_record(reg);
+	rec = reg_btf_record(env, reg);
 	if (!btf_record_has_field(rec, is_res_lock ? BPF_RES_SPIN_LOCK : BPF_SPIN_LOCK)) {
 		verbose(env, "%s '%s' has no valid %s_lock\n", map ? "map" : "local",
 			map ? map->name : "kptr", lock_str);
@@ -9120,8 +9175,8 @@ static int process_kptr_func(struct bpf_verifier_env *env, int regno,
 	struct btf_record *rec;
 	u32 kptr_off;
 
-	if (type_is_ptr_alloc_obj(reg->type)) {
-		rec = reg_btf_record(reg);
+	if (type_is_ptr_alloc_obj(reg->type) || type_is_typed_arena_obj(reg->type)) {
+		rec = reg_btf_record(env, reg);
 	} else { /* PTR_TO_MAP_VALUE */
 		map_ptr = reg->map_ptr;
 		if (!map_ptr->btf) {
@@ -9791,6 +9846,7 @@ static const struct bpf_reg_types kptr_xchg_dest_types = {
 		PTR_TO_BTF_ID | MEM_ALLOC,
 		PTR_TO_BTF_ID | MEM_ALLOC | NON_OWN_REF,
 		PTR_TO_BTF_ID | MEM_ALLOC | NON_OWN_REF | MEM_RCU,
+		PTR_TO_BTF_ID | MEM_TYPED_ARENA,
 	}
 };
 static const struct bpf_reg_types dynptr_types = {
@@ -9994,6 +10050,7 @@ static int check_reg_type(struct bpf_verifier_env *env, struct bpf_reg_state *re
 		return -EFAULT;
 	}
 	if (is_kfunc(meta) && base_type(arg_type) == ARG_PTR_TO_BTF_ID &&
+	    !type_is_typed_arena_obj(type) &&
 	    (base_type(type) == PTR_TO_BTF_ID || reg2btf_ids[base_type(type)]))
 		goto found;
 
@@ -10054,12 +10111,13 @@ found:
 }
 
 static struct btf_field *
-reg_find_field_offset(const struct bpf_reg_state *reg, s32 off, u32 fields)
+reg_find_field_offset(struct bpf_verifier_env *env, const struct bpf_reg_state *reg, s32 off,
+		      u32 fields)
 {
 	struct btf_field *field;
 	struct btf_record *rec;
 
-	rec = reg_btf_record(reg);
+	rec = reg_btf_record(env, reg);
 	if (!rec)
 		return NULL;
 
@@ -10127,6 +10185,7 @@ static int check_func_arg_reg_off(struct bpf_verifier_env *env,
 	case PTR_TO_BTF_ID | MEM_RCU:
 	case PTR_TO_BTF_ID | MEM_ALLOC | NON_OWN_REF:
 	case PTR_TO_BTF_ID | MEM_ALLOC | NON_OWN_REF | MEM_RCU:
+	case PTR_TO_BTF_ID | MEM_TYPED_ARENA:
 		/* When referenced PTR_TO_BTF_ID is passed to release function,
 		 * its fixed offset must be 0. bpf_refcount_acquire() returns the
 		 * pointer it was given while incrementing the refcount at the
@@ -10853,7 +10912,7 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 arg, u32 slot, u32 p
 		if (!type_is_non_owning_ref(reg->type) && reg_is_referenced(env, reg))
 			meta->arg_owning_ref = true;
 
-		rec = reg_btf_record(reg);
+		rec = reg_btf_record(env, reg);
 		if (!rec) {
 			verifier_bug(env, "Couldn't find btf_record");
 			return -EFAULT;
@@ -13174,7 +13233,7 @@ static int set_rbtree_add_callback_state(struct bpf_verifier_env *env,
 	 */
 	struct btf_field *field;
 
-	field = reg_find_field_offset(&caller->regs[BPF_REG_1],
+	field = reg_find_field_offset(env, &caller->regs[BPF_REG_1],
 				      caller->regs[BPF_REG_1].var_off.value,
 				      BPF_RB_ROOT);
 	if (!field || !field->graph_root.value_btf_id)
@@ -15768,7 +15827,7 @@ static int process_irq_flag(struct bpf_verifier_env *env, struct bpf_reg_state *
 
 static int ref_set_non_owning(struct bpf_verifier_env *env, struct bpf_reg_state *reg)
 {
-	struct btf_record *rec = reg_btf_record(reg);
+	struct btf_record *rec = reg_btf_record(env, reg);
 
 	if (!env->cur_state->active_locks) {
 		verifier_bug(env, "%s w/o active lock", __func__);
@@ -16048,7 +16107,7 @@ __process_kf_arg_ptr_to_graph_root(struct bpf_verifier_env *env,
 		return -EINVAL;
 	}
 
-	rec = reg_btf_record(reg);
+	rec = reg_btf_record(env, reg);
 	head_off = reg->var_off.value;
 	field = btf_record_find(rec, head_off, head_field_type);
 	if (!field) {
@@ -16117,7 +16176,7 @@ __process_kf_arg_ptr_to_graph_node(struct bpf_verifier_env *env,
 	}
 
 	node_off = reg->var_off.value;
-	field = reg_find_field_offset(reg, node_off, node_field_type);
+	field = reg_find_field_offset(env, reg, node_off, node_field_type);
 	if (!field) {
 		verbose(env, "%s not found at offset=%u\n", node_type_name, node_off);
 		return -EINVAL;
@@ -17271,7 +17330,7 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			ref_set_non_owning(env, &regs[BPF_REG_0]);
 		}
 
-		if (reg_may_point_to_spin_lock(&regs[BPF_REG_0]) && !regs[BPF_REG_0].id)
+		if (reg_may_point_to_spin_lock(env, &regs[BPF_REG_0]) && !regs[BPF_REG_0].id)
 			regs[BPF_REG_0].id = bpf_new_id(env);
 	} else if (btf_type_is_void(t)) {
 		if (meta.btf == btf_vmlinux) {
