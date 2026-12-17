@@ -13175,20 +13175,28 @@ static int set_loop_callback_state(struct bpf_verifier_env *env,
 	return 0;
 }
 
+/*
+ * An async callback gets (map, key, value): those of the map value that holds
+ * the timer, workqueue or task work.
+ */
+static void set_async_callback_regs(struct bpf_verifier_env *env, struct bpf_func_state *callee,
+				    const struct bpf_reg_state *field)
+{
+	struct bpf_reg_state *regs = callee->regs;
+
+	mark_map_callback_reg(&regs[BPF_REG_1], field, CONST_PTR_TO_MAP);
+	mark_map_callback_reg(&regs[BPF_REG_2], field, PTR_TO_MAP_KEY);
+	mark_map_callback_reg(&regs[BPF_REG_3], field, PTR_TO_MAP_VALUE);
+	regs[BPF_REG_3].id = bpf_new_id(env);
+	callee->in_async_callback_fn = true;
+}
+
 static int set_timer_callback_state(struct bpf_verifier_env *env,
 				    struct bpf_func_state *caller,
 				    struct bpf_func_state *callee,
 				    int insn_idx)
 {
-	/* bpf_timer_set_callback(struct bpf_timer *timer, void *callback_fn);
-	 * callback_fn(struct bpf_map *map, void *key, void *value);
-	 */
-	mark_map_callback_reg(&callee->regs[BPF_REG_1], &caller->regs[BPF_REG_1], CONST_PTR_TO_MAP);
-	mark_map_callback_reg(&callee->regs[BPF_REG_2], &caller->regs[BPF_REG_1], PTR_TO_MAP_KEY);
-	mark_map_callback_reg(&callee->regs[BPF_REG_3], &caller->regs[BPF_REG_1], PTR_TO_MAP_VALUE);
-	callee->regs[BPF_REG_3].id = bpf_new_id(env);
-
-	callee->in_async_callback_fn = true;
+	set_async_callback_regs(env, callee, &caller->regs[BPF_REG_1]);
 	return 0;
 }
 
@@ -13271,15 +13279,7 @@ static int set_task_work_schedule_callback_state(struct bpf_verifier_env *env,
 						 struct bpf_func_state *callee,
 						 int insn_idx)
 {
-	/*
-	 * callback_fn(struct bpf_map *map, void *key, void *value);
-	 */
-	mark_map_callback_reg(&callee->regs[BPF_REG_1], &caller->regs[BPF_REG_3], CONST_PTR_TO_MAP);
-	mark_map_callback_reg(&callee->regs[BPF_REG_2], &caller->regs[BPF_REG_3], PTR_TO_MAP_KEY);
-	mark_map_callback_reg(&callee->regs[BPF_REG_3], &caller->regs[BPF_REG_3], PTR_TO_MAP_VALUE);
-	callee->regs[BPF_REG_3].id = bpf_new_id(env);
-
-	callee->in_async_callback_fn = true;
+	set_async_callback_regs(env, callee, &caller->regs[BPF_REG_2]);
 	callee->callback_ret_range = retval_range(S32_MIN, S32_MAX);
 	return 0;
 }
