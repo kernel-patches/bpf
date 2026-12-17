@@ -816,6 +816,8 @@ int bpf_dynptr_from_file_sleepable(struct file *file, u32 flags,
 struct bpf_typed_arena *bpf_typed_arena_get(struct bpf_map *map, struct btf *btf, u32 btf_id,
 					    const struct btf_record *record);
 void bpf_typed_arena_put(struct bpf_map *map, struct bpf_typed_arena *ta, bool success);
+void *bpf_typed_arena_obj(struct bpf_map *map, const void *ptr);
+bool bpf_typed_arena_allocated(struct bpf_map *map, const void *obj);
 void *bpf_arena_alloc_pages_non_sleepable(void *p__map, void *addr__ign, u32 page_cnt, int node_id,
 					  u64 flags);
 void bpf_arena_free_pages_non_sleepable(void *p__map, void *ptr__ign, u32 page_cnt);
@@ -832,6 +834,16 @@ static inline struct bpf_typed_arena *bpf_typed_arena_get(struct bpf_map *map, s
 static inline void bpf_typed_arena_put(struct bpf_map *map, struct bpf_typed_arena *ta,
 				       bool success)
 {
+}
+
+static inline void *bpf_typed_arena_obj(struct bpf_map *map, const void *ptr)
+{
+	return NULL;
+}
+
+static inline bool bpf_typed_arena_allocated(struct bpf_map *map, const void *obj)
+{
+	return false;
 }
 
 static inline void *bpf_arena_alloc_pages_non_sleepable(void *p__map, void *addr__ign, u32 page_cnt,

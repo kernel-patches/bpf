@@ -1142,6 +1142,8 @@ const struct bpf_func_proto bpf_snprintf_proto = {
 
 static void *map_key_from_value(struct bpf_map *map, void *value, u32 *arr_idx)
 {
+	if (map->map_type == BPF_MAP_TYPE_ARENA)
+		return NULL;
 	if (map->map_type == BPF_MAP_TYPE_ARRAY) {
 		struct bpf_array *array = container_of(map, struct bpf_array, map);
 
@@ -1154,9 +1156,21 @@ static void *map_key_from_value(struct bpf_map *map, void *value, u32 *arr_idx)
 /* Is the element that holds this value still in the map? */
 static bool bpf_map_value_is_linked(struct bpf_map *map, void *value)
 {
+	void *key;
 	u32 idx;
-	void *key = map_key_from_value(map, value, &idx);
 
+	/*
+	 * An object in a typed arena has no key. It is in the map while its chunk
+	 * is allocated. A timer or workqueue set up in scratch memory can be
+	 * reached through any address that maps the same scratch page, but its
+	 * value is the object it was set up at. The scratch page stays mapped in
+	 * the chunk of that object until the region is destroyed, so the chunk is
+	 * never allocated and no callback is set.
+	 */
+	if (map->map_type == BPF_MAP_TYPE_ARENA)
+		return bpf_typed_arena_allocated(map, value);
+
+	key = map_key_from_value(map, value, &idx);
 	/* It's not a use of the element. Don't set the ref bit of LRU node. */
 	if (map->ops->map_lookup_elem_sys_only)
 		return map->ops->map_lookup_elem_sys_only(map, key) == value;
@@ -1422,15 +1436,20 @@ static int __bpf_async_init(struct bpf_async_kern *async, struct bpf_map *map, u
 
 		atomic_set(&t->cancelling, 0);
 		hrtimer_setup(&t->timer, bpf_timer_cb, clockid, HRTIMER_MODE_REL_SOFT);
-		cb->value = (void *)async - map->record->timer_off;
 		break;
 	case BPF_ASYNC_TYPE_WQ:
 		w = (struct bpf_work *)cb;
 
 		INIT_WORK(&w->work, bpf_wq_work);
-		cb->value = (void *)async - map->record->wq_off;
 		break;
 	}
+	/* An arena map has no btf_record for typed arena objects: take the start of the slot. */
+	if (map->map_type == BPF_MAP_TYPE_ARENA)
+		cb->value = bpf_typed_arena_obj(map, async);
+	else if (type == BPF_ASYNC_TYPE_TIMER)
+		cb->value = (void *)async - map->record->timer_off;
+	else
+		cb->value = (void *)async - map->record->wq_off;
 	cb->map = map;
 	cb->prog = NULL;
 	cb->flags = flags;
@@ -4880,7 +4899,7 @@ static struct bpf_task_work_ctx *bpf_task_work_fetch_ctx(struct bpf_task_work *t
 }
 
 static struct bpf_task_work_ctx *bpf_task_work_acquire_ctx(struct bpf_task_work *tw,
-							   struct bpf_map *map)
+							   struct bpf_map *map, void *value)
 {
 	struct bpf_task_work_ctx *ctx;
 
@@ -4927,7 +4946,7 @@ static struct bpf_task_work_ctx *bpf_task_work_acquire_ctx(struct bpf_task_work 
 	 * the lookup doesn't find the element or bpf_task_work_cancel_and_free() finds the ctx.
 	 * An idle ctx stays in the element until the element is reused or freed.
 	 */
-	if (!bpf_map_value_is_linked(map, (void *)tw - map->record->task_work_off)) {
+	if (!bpf_map_value_is_linked(map, value)) {
 		(void)cmpxchg(&ctx->state, BPF_TW_PENDING, BPF_TW_STANDBY);
 		bpf_task_work_ctx_put(ctx);
 		return ERR_PTR(-ENOENT);
@@ -4959,12 +4978,18 @@ static int bpf_task_work_schedule(struct task_struct *task, struct bpf_task_work
 {
 	struct bpf_prog *prog;
 	struct bpf_task_work_ctx *ctx;
+	void *value;
 	int err;
 
 	BTF_TYPE_EMIT(struct bpf_task_work);
 
 	if (task->flags & PF_KTHREAD)
 		return -EPERM;
+
+	if (map->map_type == BPF_MAP_TYPE_ARENA)
+		value = bpf_typed_arena_obj(map, tw);
+	else
+		value = (void *)tw - map->record->task_work_off;
 
 	prog = bpf_prog_inc_not_zero(aux->prog);
 	if (IS_ERR(prog))
@@ -4975,7 +5000,7 @@ static int bpf_task_work_schedule(struct task_struct *task, struct bpf_task_work
 		goto release_prog;
 	}
 
-	ctx = bpf_task_work_acquire_ctx(tw, map);
+	ctx = bpf_task_work_acquire_ctx(tw, map, value);
 	if (IS_ERR(ctx)) {
 		err = PTR_ERR(ctx);
 		goto release_all;
@@ -4986,7 +5011,7 @@ static int bpf_task_work_schedule(struct task_struct *task, struct bpf_task_work
 	ctx->prog = prog;
 	ctx->mode = mode;
 	ctx->map = map;
-	ctx->map_val = (void *)tw - map->record->task_work_off;
+	ctx->map_val = value;
 	init_task_work(&ctx->work, bpf_task_work_callback);
 
 	irq_work_queue(&ctx->irq_work);
@@ -5003,8 +5028,8 @@ release_prog:
  * bpf_task_work_schedule_signal - Schedule BPF callback using task_work_add with TWA_SIGNAL
  * mode
  * @task: Task struct for which callback should be scheduled
- * @tw: Pointer to struct bpf_task_work in BPF map value for internal bookkeeping
- * @map__const_map: bpf_map that embeds struct bpf_task_work in the values
+ * @tw: Pointer to struct bpf_task_work in a map value or typed arena object
+ * @map__const_map: Map owning the task work field
  * @callback: pointer to BPF subprogram to call
  * @aux: pointer to bpf_prog_aux of the caller BPF program, implicitly set by the verifier
  *
@@ -5023,8 +5048,8 @@ __bpf_kfunc int bpf_task_work_schedule_signal(struct task_struct *task, struct b
  * bpf_task_work_schedule_resume - Schedule BPF callback using task_work_add with TWA_RESUME
  * mode
  * @task: Task struct for which callback should be scheduled
- * @tw: Pointer to struct bpf_task_work in BPF map value for internal bookkeeping
- * @map__const_map: bpf_map that embeds struct bpf_task_work in the values
+ * @tw: Pointer to struct bpf_task_work in a map value or typed arena object
+ * @map__const_map: Map owning the task work field
  * @callback: pointer to BPF subprogram to call
  * @aux: pointer to bpf_prog_aux of the caller BPF program, implicitly set by the verifier
  *

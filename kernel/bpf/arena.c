@@ -269,11 +269,11 @@ static long compute_pgoff(struct bpf_arena *arena, long uaddr)
  *
  * A typed arena holds objects of one struct type from a program's BTF, so that
  * the verifier can check accesses to them against the struct's special fields,
- * such as kptrs, as it does for a map value. Programs and user space can write
- * any value at any address of the raw arena, so these fields cannot live there.
- * A typed arena is a separate 4 GiB region of kernel address space, which user
- * space does not map. An arena map gets one for each struct with special fields
- * that its programs use, see bpf_typed_arena_get().
+ * such as kptrs and timers, as it does for a map value. Programs and user space
+ * can write any value at any address of the raw arena, so these fields cannot
+ * live there. A typed arena is a separate 4 GiB region of kernel address space,
+ * which user space does not map. An arena map gets one for each struct with
+ * special fields that its programs use, see bpf_typed_arena_get().
  *
  * The region is an array of slots, each the size of the struct rounded up to a
  * power of two. Pages are allocated and freed in chunks, each the larger of a
@@ -310,10 +310,10 @@ static long compute_pgoff(struct bpf_arena *arena, long uaddr)
  * the arena page fault handler then maps a scratch page at the faulting
  * address. The scratch memory of a typed arena is one chunk of pages, and page
  * i of any chunk gets scratch page i, so a field in scratch memory has the same
- * offset and type as in an object. A helper can leave a kptr there, so scratch
- * memory stays mapped, and the chunk that holds it is never allocated, until
- * the region is destroyed. Its fields are freed then. The other pages mapped
- * in the region are called data pages.
+ * offset and type as in an object. A helper can leave a kptr or a timer there,
+ * so scratch memory stays mapped, and the chunk that holds it is never
+ * allocated, until the region is destroyed. Its fields are freed then. The
+ * other pages mapped in the region are called data pages.
  */
 struct typed_region {
 	struct arena_base base;
@@ -1340,7 +1340,11 @@ static int arena_map_direct_value_addr(const struct bpf_map *map, u64 *imm, u32 
 }
 
 BTF_ID_LIST_SINGLE(bpf_arena_map_btf_ids, struct, bpf_arena)
+
+static void arena_release_uref(struct bpf_map *map);
+
 const struct bpf_map_ops arena_map_ops = {
+	.map_release_uref = arena_release_uref,
 	.map_meta_equal = bpf_map_meta_equal,
 	.map_alloc = arena_map_alloc,
 	.map_free = arena_map_free,
@@ -1833,6 +1837,76 @@ static struct typed_region *typed_region_of(struct bpf_map *map, const void *ptr
 	return r;
 }
 
+/* The start of the object in a typed arena of @map that holds @ptr. */
+void *bpf_typed_arena_obj(struct bpf_map *map, const void *ptr)
+{
+	struct typed_region *r = typed_region_of(map, ptr);
+
+	/* The verifier passes only pointers into typed arena objects. */
+	if (WARN_ON_ONCE(!r))
+		return NULL;
+	return (void *)round_down((unsigned long)ptr, bpf_typed_arena_slot(&r->ta));
+}
+
+/*
+ * Is the object at @obj in a typed arena of @map allocated? The helpers of
+ * timers, workqueues and task work call this in an RCU or RCU Tasks Trace
+ * read-side section. A free can clear the bit right after the test. The object
+ * then stays mapped until the free worker's grace period has waited for the
+ * caller, and the worker cancels whatever the caller set up in it.
+ */
+bool bpf_typed_arena_allocated(struct bpf_map *map, const void *obj)
+{
+	struct typed_region *r = typed_region_of(map, obj);
+
+	return r && test_bit((obj - r->ta.base) >> r->ta.chunk_shift, r->allocated);
+}
+
+static bool typed_has_async(struct typed_region *r)
+{
+	return btf_record_has_field(r->ta.record, BPF_TIMER | BPF_WORKQUEUE | BPF_TASK_WORK);
+}
+
+/*
+ * Cancel the timers, workqueues and task work of all allocated objects when the
+ * last user reference goes away, as other maps do: a callback holds its program
+ * and the program holds the arena, so the arena would never be freed. The
+ * helpers set up nothing new once usercnt is zero.
+ */
+static void arena_release_uref(struct bpf_map *map)
+{
+	struct bpf_arena *arena = container_of(map, struct bpf_arena, map);
+	unsigned long chunk, nr;
+	struct typed_region *r;
+	void *obj, *end;
+
+	guard(mutex)(&arena->lock);
+	list_for_each_entry(r, &arena->typed_arenas, node) {
+		if (!typed_has_async(r))
+			continue;
+		nr = typed_nr_chunks(r);
+		for (chunk = 0; ; chunk++) {
+			/* An outdated answer is fine, test_bit() below decides. */
+			chunk = data_race(find_next_bit(r->allocated, nr, chunk));
+			if (chunk >= nr)
+				break;
+			/*
+			 * A free that clears the bit after the test leaves the chunk
+			 * mapped until its worker's grace period has waited for us.
+			 */
+			rcu_read_lock();
+			if (test_bit(chunk, r->allocated)) {
+				obj = r->ta.base + (chunk << r->ta.chunk_shift);
+				for (end = obj + bpf_typed_arena_chunk(&r->ta); obj < end;
+				     obj += bpf_typed_arena_slot(&r->ta))
+					bpf_obj_free_internal_structs(r->ta.record, obj);
+			}
+			rcu_read_unlock();
+			cond_resched();
+		}
+	}
+}
+
 static void typed_queue_free(struct typed_region *r, struct arena_free_span *span,
 			     unsigned long start, u32 pages)
 {
@@ -1919,8 +1993,8 @@ static unsigned long typed_map_pages(struct typed_region *r, unsigned long addr,
  *
  * The free worker frees a range in three steps:
  *
- * 1. typed_claim_range() clears the bits of the range: its allocated chunks
- *    are now being freed. Free chunks stay in the tree.
+ * 1. typed_claim_range() clears the bits of the range, so that the helpers set
+ *    up nothing new in its chunks. Free chunks stay in the tree.
  * 2. arena_free_worker() waits for the programs that may still use the chunks.
  * 3. typed_free_range() unmaps the chunks of the range that are being freed,
  *    frees their pages and special fields, and gives them back to the tree. A
@@ -1998,7 +2072,10 @@ static void arena_free_worker(struct work_struct *work)
 			typed_claim_range(r, s);
 		/*
 		 * Wait for the programs that started before typed_claim_range(),
-		 * sleepable ones too: they can still use the chunks.
+		 * sleepable ones too. They can still use the chunks, and a helper
+		 * they called may have found a chunk allocated and still be setting
+		 * up a timer, workqueue or task work in it. Once they finish,
+		 * typed_free_range() cancels what they set up.
 		 */
 		synchronize_rcu_mult(call_rcu_hurry, call_rcu_tasks_trace);
 	}
