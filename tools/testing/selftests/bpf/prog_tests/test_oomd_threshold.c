@@ -77,6 +77,37 @@ static unsigned long long read_cg_usage(const char *rel_path)
 	return strtoull(buf, NULL, 10);
 }
 
+static unsigned long long read_cg_stat(const char *rel_path, const char *name)
+{
+	char stat_buf[8192] = {};
+	char needle[64];
+	char *p;
+
+	if (read_cgroup_file(rel_path, "memory.stat", stat_buf,
+			     sizeof(stat_buf) - 1))
+		return 0;
+
+	snprintf(needle, sizeof(needle), "\n%s ", name);
+	p = strstr(stat_buf, needle);
+	if (p)
+		return strtoull(p + strlen(needle), NULL, 10);
+
+	snprintf(needle, sizeof(needle), "%s ", name);
+	if (!strncmp(stat_buf, needle, strlen(needle)))
+		return strtoull(stat_buf + strlen(needle), NULL, 10);
+	return 0;
+}
+
+static unsigned long long read_cg_clean_file(const char *rel_path)
+{
+	unsigned long long file_lru = read_cg_stat(rel_path, "inactive_file") +
+				      read_cg_stat(rel_path, "active_file");
+	unsigned long long dirty_wb = read_cg_stat(rel_path, "file_dirty") +
+				      read_cg_stat(rel_path, "file_writeback");
+
+	return file_lru > dirty_wb ? file_lru - dirty_wb : 0;
+}
+
 static unsigned long long base_free_bytes(void)
 {
 	unsigned long long usage = read_cg_usage(TEST_BASE_CG);
@@ -627,6 +658,148 @@ out:
 	ctx_cleanup(&ctx);
 }
 
+static void test_clean_file_cache_credited(void)
+{
+	struct threshold_ctx ctx;
+	struct holder anon_h;
+	char cache_path[128], pbuf[32], c;
+	int cache_fd = -1, stats_fd, cfg_fd;
+	int start_pipe[2] = { -1, -1 };
+	int ready_pipe[2] = { -1, -1 };
+	pid_t parent_pid = getpid();
+	pid_t cache_pid = -1;
+	unsigned long long raw_free, clean_file, target;
+	__u64 base_ticks;
+
+	if (ctx_setup(&ctx, false))
+		return;
+	holder_init(&anon_h);
+	stats_fd = bpf_map__fd(ctx.skel->maps.stats);
+	cfg_fd = bpf_map__fd(ctx.skel->maps.config);
+
+	if (spawn_holder(&anon_h, "anon_cg", 32 * MB, 0))
+		goto out;
+
+	snprintf(cache_path, sizeof(cache_path), "%s/cache_cg", TEST_BASE_CG);
+	cache_fd = create_and_get_cgroup(cache_path);
+	if (!ASSERT_GE(cache_fd, 0, "create_cache_cg"))
+		goto out;
+
+	if (!ASSERT_OK(pipe(start_pipe), "start_pipe") ||
+	    !ASSERT_OK(pipe(ready_pipe), "ready_pipe"))
+		goto out;
+
+	cache_pid = fork();
+	if (!ASSERT_GE(cache_pid, 0, "fork_cache_holder"))
+		goto out;
+	if (cache_pid == 0) {
+		struct stat st;
+		size_t page_sz = (size_t)getpagesize();
+		size_t len, off;
+		void *map = MAP_FAILED;
+		int fd;
+
+		if (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 ||
+		    getppid() != parent_pid)
+			_exit(1);
+		close(start_pipe[1]);
+		close(ready_pipe[0]);
+		if (read(start_pipe[0], &c, 1) != 1)
+			_exit(1);
+
+		fd = open("/proc/self/exe", O_RDONLY);
+		if (fd >= 0 && !fstat(fd, &st) && st.st_size > 0) {
+			len = (size_t)st.st_size;
+			if (len > 16UL * MB)
+				len = 16UL * MB;
+			len &= ~(page_sz - 1);
+			if (len > 0) {
+				posix_fadvise(fd, 0, len, POSIX_FADV_DONTNEED);
+				map = mmap(NULL, len, PROT_READ, MAP_PRIVATE,
+					   fd, 0);
+				if (map != MAP_FAILED) {
+					volatile unsigned char *p = map;
+					unsigned char sum = 0;
+
+					for (off = 0; off < len; off += page_sz)
+						sum += p[off];
+					asm volatile("" : : "r"(sum) : "memory");
+				}
+			}
+		}
+		if (write(ready_pipe[1], "r", 1) != 1)
+			_exit(1);
+		for (;;)
+			sleep(1000);
+	}
+
+	close(start_pipe[0]);
+	start_pipe[0] = -1;
+	close(ready_pipe[1]);
+	ready_pipe[1] = -1;
+
+	snprintf(pbuf, sizeof(pbuf), "%d", cache_pid);
+	if (!ASSERT_OK(write_cgroup_file(cache_path, "cgroup.procs", pbuf),
+		       "place_cache_holder") ||
+	    !ASSERT_EQ(write(start_pipe[1], "g", 1), 1, "release_cache_holder") ||
+	    !ASSERT_EQ(read(ready_pipe[0], &c, 1), 1, "wait_cache_holder"))
+		goto out;
+
+	clean_file = read_cg_clean_file(TEST_BASE_CG);
+	if (clean_file < 4 * MB) {
+		printf("%s:SKIP: clean file cache unavailable (%llu bytes)\n",
+		       __func__, clean_file);
+		test__skip();
+		goto out;
+	}
+
+	/*
+	 * Place target strictly between raw (limit - usage) and clean-file
+	 * credited headroom so raw accounting would trigger an OOM while
+	 * clean file cache accounting stays above target.
+	 */
+	raw_free = base_free_bytes();
+	target = raw_free + clean_file / 2;
+	if (!ASSERT_OK(set_threshold_config(cfg_fd, target, ctx.test_base_id),
+		       "set_clean_cache_target"))
+		goto out;
+
+	base_ticks = read_stat_fd(stats_fd, OOM_THRESHOLD_STAT_TIMER_TICKS);
+	ASSERT_TRUE(wait_stat_above(stats_fd, OOM_THRESHOLD_STAT_TIMER_TICKS,
+				    base_ticks + 1),
+		    "clean_cache_ticks");
+	ASSERT_EQ(read_stat_fd(stats_fd, OOM_THRESHOLD_STAT_BELOW_THRESHOLD_EVENTS),
+		  0, "clean_cache_no_below_events");
+	ASSERT_EQ(read_stat_fd(stats_fd, OOM_THRESHOLD_STAT_RECLAIM_RUNS),
+		  0, "clean_cache_no_reclaim_runs");
+	assert_survived(&anon_h, "anon_survived_with_clean_cache");
+out:
+	if (cache_pid > 0) {
+		kill(cache_pid, SIGKILL);
+		waitpid(cache_pid, NULL, 0);
+	}
+	if (start_pipe[0] >= 0)
+		close(start_pipe[0]);
+	if (start_pipe[1] >= 0)
+		close(start_pipe[1]);
+	if (ready_pipe[0] >= 0)
+		close(ready_pipe[0]);
+	if (ready_pipe[1] >= 0)
+		close(ready_pipe[1]);
+	if (cache_fd >= 0)
+		close(cache_fd);
+	{
+		int fd = open("/proc/self/exe", O_RDONLY);
+
+		if (fd >= 0) {
+			posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+			close(fd);
+		}
+	}
+	holder_cleanup(&anon_h);
+	ctx_cleanup(&ctx);
+}
+
 void serial_test_oomd_threshold(void)
 {
 	if (test__start_subtest("no_reclaim_above_target"))
@@ -639,4 +812,6 @@ void serial_test_oomd_threshold(void)
 		test_pgscan_delta_ranking();
 	if (test__start_subtest("oom_group_and_reactive_allocation_oom"))
 		test_oom_group_and_reactive_allocation_oom();
+	if (test__start_subtest("clean_file_cache_credited"))
+		test_clean_file_cache_credited();
 }
