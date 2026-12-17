@@ -4380,6 +4380,47 @@ static int reset_qualcomm_modem(struct pci_dev *pdev, bool probe)
 	return 0;
 }
 
+#define PCI_DEVICE_ID_NXP_ENETC_VF	0xef00
+#define NXP_ENETC_REV4			0x4
+#define NXP_ENETC_SIBCAR		0x40
+#define NXP_ENETC_SICCAR		0x48
+
+/*
+ * NXP ENETC v4 VFs (erratum ERR053454): a VSI FLR loads SIBCAR and SICCAR,
+ * the VSI buffer and command BD ring cache attribute registers, with the
+ * register map reset values instead of the values programmed in the IERB.
+ * Save both registers before the FLR and restore them afterwards.
+ */
+static int reset_nxp_enetc4_vf(struct pci_dev *pdev, bool probe)
+{
+	u32 sibcar, siccar;
+	void __iomem *bar;
+	int ret;
+
+	if (pdev->revision != NXP_ENETC_REV4)
+		return -ENOTTY;
+
+	if (probe)
+		return pcie_reset_flr(pdev, PCI_RESET_PROBE);
+
+	bar = pci_iomap(pdev, 0, NXP_ENETC_SICCAR + sizeof(u32));
+	if (!bar)
+		return -ENOMEM;
+
+	sibcar = ioread32(bar + NXP_ENETC_SIBCAR);
+	siccar = ioread32(bar + NXP_ENETC_SICCAR);
+
+	ret = pcie_reset_flr(pdev, PCI_RESET_DO_RESET);
+	if (!ret) {
+		iowrite32(sibcar, bar + NXP_ENETC_SIBCAR);
+		iowrite32(siccar, bar + NXP_ENETC_SICCAR);
+	}
+
+	pci_iounmap(pdev, bar);
+
+	return ret;
+}
+
 static const struct pci_dev_reset_methods pci_dev_reset_methods[] = {
 	{ PCI_VENDOR_ID_INTEL, PCI_DEVICE_ID_INTEL_82599_SFP_VF,
 		 reset_intel_82599_sfp_virtfn },
@@ -4398,6 +4439,8 @@ static const struct pci_dev_reset_methods pci_dev_reset_methods[] = {
 	{ PCI_VENDOR_ID_QCOM, 0x0308, reset_qualcomm_modem }, /* SDX62/SDX65 modems */
 	{ PCI_VENDOR_ID_QCOM, 0x1103, reset_qualcomm_wlan },  /* WCN6855 WLAN */
 	{ PCI_VENDOR_ID_QCOM, 0x1107, reset_qualcomm_wlan },  /* WCN7850 WLAN */
+	{ PCI_VENDOR_ID_PHILIPS, PCI_DEVICE_ID_NXP_ENETC_VF,
+		reset_nxp_enetc4_vf },
 	{ 0 }
 };
 
