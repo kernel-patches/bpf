@@ -545,6 +545,16 @@ static inline bool mem_cgroup_is_root(const struct mem_cgroup *memcg)
 	return (memcg == root_mem_cgroup);
 }
 
+static inline bool
+mem_cgroup_oom_kill_disabled(const struct mem_cgroup *memcg)
+{
+#ifdef CONFIG_MEMCG_V1
+	return READ_ONCE(memcg->oom_kill_disable);
+#else
+	return false;
+#endif
+}
+
 /**
  * mem_cgroup_shrink_is_root - is this a global or root-memcg shrink invocation?
  * @sc: shrink_control describing the current shrinker call
@@ -1141,6 +1151,12 @@ static inline bool PageMemcgKmem(const struct page *page)
 static inline bool mem_cgroup_is_root(const struct mem_cgroup *memcg)
 {
 	return true;
+}
+
+static inline bool
+mem_cgroup_oom_kill_disabled(const struct mem_cgroup *memcg)
+{
+	return false;
 }
 
 static inline bool mem_cgroup_shrink_is_root(const struct shrink_control *sc)
