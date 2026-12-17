@@ -18,4 +18,12 @@ config BPF_PRELOAD_UMD
 	help
 	  This builds bpf_preload kernel module with embedded BPF programs for
 	  introspection in bpffs.
+
+config BPF_PRELOAD_OOMD_REACTIVE
+	bool "Built-in BPF OOMd reactive policy"
+	depends on 64BIT && NET && CGROUP_BPF && MEMCG && BPF_JIT && BPF_JIT_DEFAULT_ON && BPF_EVENTS && BPF_LSM && DEBUG_INFO_BTF
+	help
+	  Attach the BPF OOMd reactive policy to the root cgroup at boot.
+	  bpf_preload_oomd_reactive.enabled=0 on the kernel command line
+	  turns it off.
 endif
