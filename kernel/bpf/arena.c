@@ -68,7 +68,7 @@ struct arena_base {
 	struct vm_struct *vm;
 	unsigned long start;		/* address of offset 0 */
 	unsigned long end;		/* end of the addresses that the fault handler covers */
-	struct page *scratch_page;
+	struct page *scratch_page;	/* raw arena only, see typed_region.scratch_pages */
 
 	/* Protects the range tree and nr_pages. */
 	rqspinlock_t spinlock;
@@ -302,6 +302,14 @@ static long compute_pgoff(struct bpf_arena *arena, long uaddr)
  * page is contiguous only in the region, not in the direct mapping. The
  * kernel frees the special fields of such a page through the page's direct
  * mapping, with a btf_record for that page; see typed_split_record().
+ *
+ * A helper or kfunc can be passed a slot that has no page. As in the raw arena,
+ * the arena page fault handler then maps a scratch page at the faulting
+ * address. The scratch memory of a typed arena is one chunk of pages, and page
+ * i of any chunk gets scratch page i, so a field in scratch memory has the same
+ * offset and type as in an object. A helper can leave a kptr there, so scratch
+ * memory stays mapped until the region is destroyed. Its fields are freed
+ * then. The other pages mapped in the region are called data pages.
  */
 struct typed_region {
 	struct arena_base base;
@@ -311,7 +319,16 @@ struct typed_region {
 	refcount_t loads;
 	bool kept;			/* kept by the map until the map is freed */
 	struct btf_record **page_records;	/* fields of each page, if a chunk has several */
+	struct page **scratch_pages;		/* one chunk */
 };
+
+/* The typed arena that @base belongs to, or NULL for the raw arena. */
+static inline struct typed_region *arena_typed(struct arena_base *base)
+{
+	if (base == &base->arena->raw)
+		return NULL;
+	return container_of(base, struct typed_region, base);
+}
 
 static unsigned long typed_nr_chunks(const struct typed_region *r)
 {
@@ -321,6 +338,35 @@ static unsigned long typed_nr_chunks(const struct typed_region *r)
 static unsigned int typed_chunk_pages(const struct typed_region *r)
 {
 	return bpf_typed_arena_chunk(&r->ta) >> PAGE_SHIFT;
+}
+
+/*
+ * The scratch page for page @index of a chunk. Chunks are aligned to their size,
+ * which divides PMD_SIZE, so pte_index() of the address works as @index too.
+ */
+static struct page *arena_scratch_page(struct arena_base *base, unsigned int index)
+{
+	struct typed_region *r = arena_typed(base);
+
+	if (r)
+		return r->scratch_pages[index & (typed_chunk_pages(r) - 1)];
+	return base->scratch_page;
+}
+
+/*
+ * A helper that touches a slot with no page relies on the arena page fault
+ * handler to map a scratch page there with ptep_try_set(). Only x86-64 and
+ * arm64 call bpf_arena_handle_page_fault() from their fault handler. A chunk
+ * must fit in a PMD, see arena_scratch_page().
+ */
+static bool typed_arena_supported(void)
+{
+#ifdef ptep_try_set
+	return (IS_ENABLED(CONFIG_X86_64) || IS_ENABLED(CONFIG_ARM64)) &&
+	       BPF_TYPED_ARENA_MAX_SLOT <= PMD_SIZE;
+#else
+	return false;
+#endif
 }
 
 struct apply_range_data {
@@ -432,7 +478,7 @@ static int apply_range_clear_cb(pte_t *pte, unsigned long addr, void *data)
 
 static int apply_range_set_scratch_cb(pte_t *pte, unsigned long addr, void *data)
 {
-	struct page *scratch_page = data;
+	struct arena_base *base = data;
 
 	if (!pte_none(ptep_get(pte)))
 		return 0;
@@ -444,7 +490,7 @@ static int apply_range_set_scratch_cb(pte_t *pte, unsigned long addr, void *data
 	 * No flush_tlb_kernel_range() needed. Stale "not mapped" entries just
 	 * cause one extra re-fault through this same path.
 	 */
-	ptep_try_set(pte, mk_pte(scratch_page, PAGE_KERNEL));
+	ptep_try_set(pte, mk_pte(arena_scratch_page(base, pte_index(addr)), PAGE_KERNEL));
 	return 0;
 }
 
@@ -610,6 +656,23 @@ static int typed_split_record(struct typed_region *r)
 	return 0;
 }
 
+/* Free page @index of a chunk with the special fields in it. */
+static void typed_free_page(struct typed_region *r, struct page *page, unsigned int index)
+{
+	u32 off;
+
+	/* bpf_obj_free_fields() can free to the BPF memory allocator, which needs this. */
+	migrate_disable();
+	if (r->page_records) {
+		bpf_obj_free_fields(r->page_records[index], page_address(page));
+	} else {
+		for (off = 0; off < PAGE_SIZE; off += bpf_typed_arena_slot(&r->ta))
+			bpf_obj_free_fields(r->ta.record, page_address(page) + off);
+	}
+	migrate_enable();
+	__free_page(page);
+}
+
 static int existing_page_cb(pte_t *ptep, unsigned long addr, void *data)
 {
 	struct arena_base *base = data;
@@ -637,6 +700,22 @@ static int existing_page_cb(pte_t *ptep, unsigned long addr, void *data)
 	return 0;
 }
 
+static int typed_alloc_scratch(struct typed_region *r)
+{
+	unsigned int nr = typed_chunk_pages(r);
+	unsigned int i;
+
+	r->scratch_pages = kvcalloc(nr, sizeof(*r->scratch_pages), GFP_KERNEL_ACCOUNT);
+	if (!r->scratch_pages)
+		return -ENOMEM;
+	for (i = 0; i < nr; i++) {
+		r->scratch_pages[i] = bpf_alloc_page(r->base.arena->map.numa_node, true);
+		if (!r->scratch_pages[i])
+			return -ENOMEM;
+	}
+	return 0;
+}
+
 /* Free a region that nothing can reach, including one typed_init() did not finish. */
 static void typed_destroy(struct typed_region *r)
 {
@@ -646,6 +725,13 @@ static void typed_destroy(struct typed_region *r)
 	if (base->vm)
 		free_vm_area(base->vm);
 	range_tree_destroy(&base->rt);
+	if (r->scratch_pages) {
+		for (i = 0; i < typed_chunk_pages(r); i++) {
+			if (r->scratch_pages[i])
+				typed_free_page(r, r->scratch_pages[i], i);
+		}
+		kvfree(r->scratch_pages);
+	}
 	if (r->page_records) {
 		for (i = 0; i < typed_chunk_pages(r); i++)
 			kvfree(r->page_records[i]);
@@ -667,6 +753,9 @@ static int typed_init(struct typed_region *r, u32 size)
 	if (err)
 		return err;
 	err = typed_split_record(r);
+	if (err)
+		return err;
+	err = typed_alloc_scratch(r);
 	if (err)
 		return err;
 
@@ -724,6 +813,8 @@ struct bpf_typed_arena *bpf_typed_arena_get(struct bpf_map *map, struct btf *btf
 	struct typed_region *r, *found;
 	int err = -ENOMEM;
 
+	if (!typed_arena_supported())
+		return ERR_PTR(-EOPNOTSUPP);
 	if (!t || !t->size || !record)
 		return ERR_PTR(-EINVAL);
 	if (t->size > BPF_TYPED_ARENA_MAX_SLOT)
@@ -1793,7 +1884,7 @@ bool bpf_arena_handle_page_fault(unsigned long addr, bool is_write, unsigned lon
 	kbase = base->start;
 
 	apply_to_page_range(&init_mm, page_addr, PAGE_SIZE,
-			    apply_range_set_scratch_cb, base->scratch_page);
+			    apply_range_set_scratch_cb, base);
 	flush_vmap_cache(page_addr, PAGE_SIZE);
 
 	/*
