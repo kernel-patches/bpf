@@ -65,6 +65,8 @@ struct arena_base {
 	struct bpf_arena *arena;
 	struct latch_tree_node tnode;	/* in arena_tree, looked up by address on a fault */
 	struct vm_struct *vm;
+	unsigned long start;		/* address of offset 0 */
+	unsigned long end;		/* end of the addresses that the fault handler covers */
 	struct page *scratch_page;
 
 	/* Protects the range tree and nr_pages. */
@@ -129,7 +131,7 @@ struct arena_free_span {
 
 u64 bpf_arena_get_kern_vm_start(struct bpf_arena *arena)
 {
-	return arena ? (u64) (long) arena->raw.vm->addr + GUARD_SZ / 2 : 0;
+	return arena ? arena->raw.start : 0;
 }
 
 u64 bpf_arena_get_user_vm_start(struct bpf_arena *arena)
@@ -169,18 +171,17 @@ static __always_inline bool arena_tree_less(struct latch_tree_node *a,
 	struct arena_base *left = container_of(a, struct arena_base, tnode);
 	struct arena_base *right = container_of(b, struct arena_base, tnode);
 
-	return bpf_arena_get_kern_vm_start(left->arena) < bpf_arena_get_kern_vm_start(right->arena);
+	return left->start < right->start;
 }
 
 static __always_inline int arena_tree_comp(void *key, struct latch_tree_node *node)
 {
 	struct arena_base *base = container_of(node, struct arena_base, tnode);
-	unsigned long kbase = bpf_arena_get_kern_vm_start(base->arena);
 	unsigned long addr = (unsigned long)key;
 
-	if (addr < kbase)
+	if (addr < base->start)
 		return -1;
-	if (addr >= kbase + SZ_4G + GUARD_SZ / 2)
+	if (addr >= base->end)
 		return 1;
 	return 0;
 }
@@ -345,11 +346,10 @@ static int apply_range_set_scratch_cb(pte_t *pte, unsigned long addr, void *data
 	return 0;
 }
 
-static int populate_pgtable_except_pte(struct bpf_arena *arena)
+static int populate_pgtable_except_pte(struct arena_base *base)
 {
-	/* Populate intermediates for the recovery range (4 GiB + upper half-guard). */
-	return apply_to_page_range(&init_mm, bpf_arena_get_kern_vm_start(arena),
-				   SZ_4G + GUARD_SZ / 2, apply_range_set_cb, NULL);
+	return apply_to_page_range(&init_mm, base->start, base->end - base->start,
+				   apply_range_set_cb, NULL);
 }
 
 static struct bpf_map *arena_map_alloc(union bpf_attr *attr)
@@ -392,6 +392,8 @@ static struct bpf_map *arena_map_alloc(union bpf_attr *attr)
 
 	arena->raw.arena = arena;
 	arena->raw.vm = kern_vm;
+	arena->raw.start = (unsigned long)kern_vm->addr + GUARD_SZ / 2;
+	arena->raw.end = arena->raw.start + SZ_4G + GUARD_SZ / 2;
 	arena->user_vm_start = attr->map_extra;
 	if (arena->user_vm_start)
 		arena->user_vm_end = arena->user_vm_start + vm_range;
@@ -413,7 +415,7 @@ static struct bpf_map *arena_map_alloc(union bpf_attr *attr)
 	mutex_init(&arena->lock);
 	mutex_init(&arena->zap_mutex);
 	raw_res_spin_lock_init(&arena->raw.spinlock);
-	err = populate_pgtable_except_pte(arena);
+	err = populate_pgtable_except_pte(&arena->raw);
 	if (err)
 		goto err_destroy_rt;
 
@@ -436,7 +438,7 @@ err:
 
 static int existing_page_cb(pte_t *ptep, unsigned long addr, void *data)
 {
-	struct bpf_arena *arena = data;
+	struct arena_base *base = data;
 	struct page *page;
 	pte_t pte;
 
@@ -448,7 +450,7 @@ static int existing_page_cb(pte_t *ptep, unsigned long addr, void *data)
 	 * Skip the scratch page. The walk is page-table-driven, not range-tree-driven,
 	 * so it can visit scratch PTEs at uaddrs the BPF program never allocated.
 	 */
-	if (page == arena->raw.scratch_page)
+	if (page == base->scratch_page)
 		return 0;
 	/*
 	 * We do not update pte here:
@@ -472,8 +474,8 @@ static void arena_map_destroy(struct work_struct *work)
 	 * Call apply_to_existing_page_range() first to find populated ptes and
 	 * free those pages.
 	 */
-	apply_to_existing_page_range(&init_mm, bpf_arena_get_kern_vm_start(arena),
-				     SZ_4G + GUARD_SZ / 2, existing_page_cb, arena);
+	apply_to_existing_page_range(&init_mm, arena->raw.start, arena->raw.end - arena->raw.start,
+				     existing_page_cb, &arena->raw);
 	free_vm_area(arena->raw.vm);
 	range_tree_destroy(&arena->raw.rt);
 	__free_page(arena->raw.scratch_page);
