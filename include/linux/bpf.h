@@ -47,6 +47,7 @@ struct bpf_prog;
 struct bpf_prog_aux;
 struct bpf_map;
 struct bpf_arena;
+struct bpf_typed_arena;
 struct sock;
 struct seq_file;
 struct btf;
@@ -273,6 +274,40 @@ struct btf_record {
 	int rcu_head_off;
 	struct btf_field fields[];
 };
+
+/*
+ * A typed arena holds objects of one struct type (btf_id in btf), one per slot,
+ * in a 4 GiB kernel-only region of an arena map. kernel/bpf/arena.c describes
+ * the layout.
+ */
+struct bpf_typed_arena {
+	struct btf *btf;
+	u32 btf_id;
+	u8 slot_shift;		/* log2 of the struct size, rounded up */
+	u8 chunk_shift;		/* log2 of the larger of a slot and a page */
+	void *base;		/* start of the region, aligned to its size */
+};
+
+static inline u64 bpf_typed_arena_size(const struct bpf_typed_arena *ta)
+{
+	return SZ_4G;
+}
+
+static inline u32 bpf_typed_arena_slot(const struct bpf_typed_arena *ta)
+{
+	return 1u << ta->slot_shift;
+}
+
+static inline u32 bpf_typed_arena_chunk(const struct bpf_typed_arena *ta)
+{
+	return 1u << ta->chunk_shift;
+}
+
+/* base + ((u32)value & mask) is the start of a slot for any value. */
+static inline u32 bpf_typed_arena_mask(const struct bpf_typed_arena *ta)
+{
+	return -bpf_typed_arena_slot(ta);
+}
 
 /* Non-opaque version of bpf_rb_node in uapi/linux/bpf.h */
 struct bpf_rb_node_kern {

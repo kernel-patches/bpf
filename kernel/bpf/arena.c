@@ -59,7 +59,8 @@ static void arena_free_pages(struct bpf_arena *arena, long uaddr, long page_cnt,
  * The kernel range of an arena: the kernel addresses that programs access it
  * at, the range tree of its free pages, and the work that frees pages.
  * bpf_arena.raw is the kernel range described at the top of this file, which
- * user space maps too; it is called the raw arena below.
+ * user space maps too; it is called the raw arena below. Each typed arena has
+ * a kernel range of its own, see struct typed_region.
  */
 struct arena_base {
 	struct bpf_arena *arena;
@@ -260,6 +261,45 @@ static long compute_pgoff(struct bpf_arena *arena, long uaddr)
 {
 	return (u32)(uaddr - (u32)arena->user_vm_start) >> PAGE_SHIFT;
 }
+
+/*
+ * Typed arenas
+ *
+ * A typed arena holds objects of one struct type from a program's BTF, so that
+ * the verifier can check accesses to them against the struct's special fields,
+ * such as kptrs, as it does for a map value. Programs and user space can write
+ * any value at any address of the raw arena, so these fields cannot live there.
+ * A typed arena is a separate 4 GiB region of kernel address space, which user
+ * space does not map.
+ *
+ * The region is an array of slots, each the size of the struct rounded up to a
+ * power of two. Pages are allocated and freed in chunks, each the larger of a
+ * slot and a page. With 4 KiB pages:
+ *
+ *   struct of 500 bytes: slot of 512 bytes, chunk of 4 KiB
+ *
+ *   base
+ *   | slot 0 | slot 1 | ... | slot 7 | slot 8 | ...
+ *   | chunk 0                        | chunk 1 ...
+ *
+ *   struct of 10000 bytes: slot and chunk of 16 KiB
+ *
+ *   base
+ *   | page 0 | page 1 | page 2 | page 3 | page 0 | ...
+ *   | chunk 0 = slot 0                  | chunk 1 = slot 1 ...
+ *
+ * The start of the region, base (ta.base), is aligned to 4 GiB, so the low 32
+ * bits of an address in the region are its offset from base. For any value,
+ * base + ((u32)value & ~(slot - 1)) is thus the start of a slot, and the start
+ * of a slot maps to itself. So a program can turn a scalar or a raw arena
+ * pointer into a pointer to an object, see bpf_typed_arena_mask(). Whatever
+ * the value, the result points to the start of a slot, so each access through
+ * it lands on the field that the verifier checked it against.
+ */
+struct typed_region {
+	struct arena_base base;
+	struct bpf_typed_arena ta;	/* what the verifier and the JITs use */
+};
 
 struct apply_range_data {
 	struct arena_base *base;
