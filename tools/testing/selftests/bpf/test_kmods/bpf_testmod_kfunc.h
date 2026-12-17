@@ -206,6 +206,11 @@ void bpf_kfunc_call_test_mem_len_pass1(void *mem, int len) __ksym;
 void bpf_kfunc_call_test_const_mem(const void *mem, int mem__sz) __ksym;
 void bpf_kfunc_call_test_const_struct(const struct prog_test_pass1 *p) __ksym;
 __u64 bpf_kfunc_arena_arg_test(__u64 *val__arena) __ksym;
+__u64 bpf_kfunc_arena_arg_nested_test(__u64 *val__arena) __ksym;
+__u64 bpf_kfunc_arena_tail_test(__u64 *val__arena) __ksym;
+__u64 bpf_kfunc_arena_softirq_test(__u64 *val__arena) __ksym;
+void bpf_kfunc_arena_stash(__u64 *val__arena) __ksym;
+__u64 bpf_kfunc_arena_stash_read(void) __ksym;
 __u64 bpf_kfunc_arena_cap_test(__u64 *val__arena) __ksym;
 __u64 bpf_kfunc_arena_cap_nullable_test(__u64 *val__arena__nullable) __ksym;
 __u64 bpf_kfunc_arena_args5_test(__u64 *a__arena, __u64 *b__arena,

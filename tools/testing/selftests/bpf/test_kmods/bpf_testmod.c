@@ -315,6 +315,82 @@ __bpf_kfunc u64 bpf_kfunc_arena_arg_test(u64 *val__arena)
 	return old;
 }
 
+/* Not inlined, so that the kfunc below saves its return address before the access */
+static noinline u64 bpf_testmod_arena_read(u64 *val)
+{
+	return READ_ONCE(*val);
+}
+
+__bpf_kfunc u64 bpf_kfunc_arena_arg_nested_test(u64 *val__arena)
+{
+	return bpf_testmod_arena_read(val__arena) + 1;
+}
+
+static u64 *bpf_testmod_arena_val;
+
+/* Keep an arena address for code that does not get it from the program */
+__bpf_kfunc void bpf_kfunc_arena_stash(u64 *val__arena)
+{
+	bpf_testmod_arena_val = val__arena;
+}
+
+/* Read the address that bpf_kfunc_arena_stash() kept */
+__bpf_kfunc u64 bpf_kfunc_arena_stash_read(void)
+{
+	return READ_ONCE(*bpf_testmod_arena_val);
+}
+
+/* set while the kfunc below runs the tasklet, and by the tasklet when it ran */
+static bool bpf_testmod_softirq_armed, bpf_testmod_softirq_ran;
+
+static void bpf_testmod_softirq_read(struct tasklet_struct *t)
+{
+	if (!READ_ONCE(bpf_testmod_softirq_armed))
+		return;
+	bpf_kfunc_arena_stash_read();
+	WRITE_ONCE(bpf_testmod_softirq_ran, true);
+}
+
+static DECLARE_TASKLET(bpf_testmod_softirq_tasklet, bpf_testmod_softirq_read);
+
+/*
+ * Let a softirq run that reads the arena. local_bh_enable() runs it on the
+ * stack of the kfunc, but not on its behalf. Return 1 if it did not run there
+ * but is left to ksoftirqd, which then does not read the arena.
+ */
+__bpf_kfunc u64 bpf_kfunc_arena_softirq_test(u64 *val__arena)
+{
+	bool ran;
+
+	bpf_kfunc_arena_stash(val__arena);
+	WRITE_ONCE(bpf_testmod_softirq_ran, false);
+	WRITE_ONCE(bpf_testmod_softirq_armed, true);
+	local_bh_disable();
+	tasklet_schedule(&bpf_testmod_softirq_tasklet);
+	local_bh_enable();
+	WRITE_ONCE(bpf_testmod_softirq_armed, false);
+	ran = READ_ONCE(bpf_testmod_softirq_ran);
+	return !ran;
+}
+
+/* Not static, so that tracers can find it by name */
+noinline u64 bpf_testmod_arena_tail(u64 *val)
+{
+	return READ_ONCE(*val);
+}
+
+/*
+ * Jump to the function above, which returns to the caller of the kfunc. A tracer
+ * of either function then sees the same return address.
+ */
+__bpf_kfunc u64 bpf_kfunc_arena_tail_test(u64 *val__arena)
+{
+#if __has_attribute(musttail)
+	__attribute__((musttail))
+#endif
+	return bpf_testmod_arena_tail(val__arena);
+}
+
 __bpf_kfunc u64 bpf_kfunc_arena_cap_test(u64 *val__arena)
 {
 	return (u64)val__arena;
@@ -1062,6 +1138,11 @@ BTF_ID_FLAGS(func, bpf_iter_testmod_current_next,
 BTF_ID_FLAGS(func, bpf_iter_testmod_current_destroy, KF_ITER_DESTROY)
 BTF_ID_FLAGS(func, bpf_kfunc_common_test)
 BTF_ID_FLAGS(func, bpf_kfunc_arena_arg_test)
+BTF_ID_FLAGS(func, bpf_kfunc_arena_arg_nested_test)
+BTF_ID_FLAGS(func, bpf_kfunc_arena_tail_test)
+BTF_ID_FLAGS(func, bpf_kfunc_arena_softirq_test)
+BTF_ID_FLAGS(func, bpf_kfunc_arena_stash)
+BTF_ID_FLAGS(func, bpf_kfunc_arena_stash_read)
 BTF_ID_FLAGS(func, bpf_kfunc_arena_cap_test)
 BTF_ID_FLAGS(func, bpf_kfunc_arena_cap_nullable_test)
 BTF_ID_FLAGS(func, bpf_kfunc_arena_args5_test)
@@ -2773,6 +2854,7 @@ static void bpf_testmod_exit(void)
 	/* Clean up irqwork and tasklet */
 	irq_work_sync(&ctx_check_irq);
 	tasklet_kill(&ctx_check_tasklet);
+	tasklet_kill(&bpf_testmod_softirq_tasklet);
 
 	bpf_kfunc_close_sock();
 	sysfs_remove_bin_file(kernel_kobj, &bin_attr_bpf_testmod_file);

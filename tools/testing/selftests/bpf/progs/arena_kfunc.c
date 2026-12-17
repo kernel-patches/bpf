@@ -9,6 +9,8 @@
 #include <bpf_arena_common.h>
 #include "../test_kmods/bpf_testmod_kfunc.h"
 
+#define ECANCELED 125
+
 struct {
 	__uint(type, BPF_MAP_TYPE_ARENA);
 	__uint(map_flags, BPF_F_MMAPABLE);
@@ -165,12 +167,8 @@ int arena_arg_mixed(void *ctx)
 	return 0;
 }
 
-/* kernel-side faults on unpopulated pages recover via the scratch page */
-SEC("syscall")
-__arch_x86_64
-__arch_arm64
-__success __retval(0)
-int arena_arg_unpopulated(void *ctx)
+/* A kfunc is given an address past the two pages of the arena. */
+static __always_inline int touch_unpopulated(bool nested)
 {
 	u64 __arena *val;
 
@@ -178,11 +176,93 @@ int arena_arg_unpopulated(void *ctx)
 	if (!val)
 		return 1;
 
-	stash = (u64)val + PAGE_SIZE;
-	bpf_kfunc_arena_arg_test((u64 *)stash);
+	stash = (u64)val + 2 * PAGE_SIZE;
+	if (nested)
+		bpf_kfunc_arena_arg_nested_test((u64 *)stash);
+	else
+		bpf_kfunc_arena_arg_test((u64 *)stash);
 
 	bpf_arena_free_pages(&arena, (void __arena *)val, 1);
 	return 0;
+}
+
+/*
+ * A kernel-side fault on an unpopulated page recovers via the scratch page,
+ * and the program is cancelled when the kfunc returns.
+ */
+SEC("syscall")
+__arch_x86_64
+__arch_arm64
+__success __retval(-ECANCELED)
+__stderr("ERROR: Arena READ access at unmapped address 0x{{[0-9a-f]+}}. The program is unwound")
+int arena_arg_unpopulated(void *ctx)
+{
+	return touch_unpopulated(false);
+}
+
+/* The same with the fault in a function that the kfunc calls */
+SEC("syscall")
+__arch_x86_64
+__arch_arm64
+__success __retval(-ECANCELED)
+__stderr("ERROR: Arena READ access at unmapped address 0x{{[0-9a-f]+}}. The program is unwound")
+int arena_arg_unpopulated_nested(void *ctx)
+{
+	return touch_unpopulated(true);
+}
+
+/*
+ * The program holds a reference over the call, and the landing pad of the call
+ * releases it.
+ */
+SEC("syscall")
+__arch_x86_64
+__arch_arm64
+__success __retval(-ECANCELED)
+__xlated("...")
+__xlated("cancel_goto pc+{{[0-9]+}}")
+__xlated("...")
+__xlated("exit")
+/* the landing pad after the last insn */
+__xlated("r1 = r{{[6-9]}}")
+__xlated("call kernel-function")
+__xlated("r0 = -125")
+__xlated("exit")
+int arena_arg_unpopulated_ref(void *ctx)
+{
+	struct prog_test_ref_kfunc *p;
+	unsigned long sp = 0;
+	int ret;
+
+	p = bpf_kfunc_call_test_acquire(&sp);
+	if (!p)
+		return 1;
+	ret = touch_unpopulated(false);
+	bpf_kfunc_call_test_release(p);
+	return ret;
+}
+
+/*
+ * The fault is in a softirq that the kfunc lets run, which runs on the stack of
+ * the kfunc but not on its behalf, so the program is not cancelled. The kfunc
+ * returns 1 if the softirq did not run while it waited.
+ */
+SEC("syscall")
+__arch_x86_64
+__arch_arm64
+__success __retval(0)
+int arena_arg_softirq_fault(void *ctx)
+{
+	u64 __arena *val;
+	int ret;
+
+	val = bpf_arena_alloc_pages(&arena, NULL, 1, NUMA_NO_NODE, 0);
+	if (!val)
+		return 2;
+	stash = (u64)val + 2 * PAGE_SIZE;
+	ret = bpf_kfunc_arena_softirq_test((u64 *)stash);
+	bpf_arena_free_pages(&arena, (void __arena *)val, 1);
+	return ret;
 }
 
 /*
