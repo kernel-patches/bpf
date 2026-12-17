@@ -111,6 +111,9 @@ static int probe_kern_fd_array_cnt(int token_fd)
 	prog_opts.fd_array = &map;
 	ret = bpf_prog_load(BPF_PROG_TYPE_SOCKET_FILTER, NULL, "GPL", insns, insn_cnt, &prog_opts);
 	close(map);
+	/* the kernel rejects an unknown attribute before it checks the token */
+	if (token_fd && ret == -EPERM)
+		return 1;
 	return probe_fd(ret);
 }
 
@@ -696,6 +699,32 @@ static int probe_bpf_syscall_common_attrs(int token_fd)
 	return probe_sys_bpf_ext();
 }
 
+/* PERCPU_ARRAY takes DATASEC as the value only in a kernel with per-CPU data */
+static int probe_percpu_datasec(int token_fd)
+{
+	static const char strs[] = "\0.percpu";
+	__u32 types[] = {
+		/* .percpu DATASEC with no variables */
+		BTF_TYPE_ENC(1, BTF_INFO_ENC(BTF_KIND_DATASEC, 0, 0), 8),
+	};
+	LIBBPF_OPTS(bpf_map_create_opts, opts,
+		.token_fd = token_fd,
+		.map_flags = token_fd ? BPF_F_TOKEN_FD : 0,
+		.btf_value_type_id = 1,
+	);
+	int btf_fd, map;
+
+	btf_fd = libbpf__load_raw_btf((char *)types, sizeof(types),
+				      strs, sizeof(strs), token_fd);
+	if (btf_fd < 0)
+		return 0;
+
+	opts.btf_fd = btf_fd;
+	map = bpf_map_create(BPF_MAP_TYPE_PERCPU_ARRAY, "libbpf_percpu", sizeof(int), 8, 1, &opts);
+	close(btf_fd);
+	return probe_fd(map);
+}
+
 static int probe_kern_percpu_data(int token_fd)
 {
 	struct bpf_insn insns[] = {
@@ -725,6 +754,8 @@ static int probe_kern_percpu_data(int token_fd)
 
 	ret = bpf_prog_load(BPF_PROG_TYPE_SOCKET_FILTER, NULL, "GPL", insns, insn_cnt, &prog_opts);
 	close(map);
+	if (token_fd && ret == -EPERM)
+		return probe_percpu_datasec(token_fd);
 	return probe_fd(ret);
 }
 
