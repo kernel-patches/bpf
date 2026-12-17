@@ -1136,6 +1136,12 @@ static int arena_free_range(struct bpf_arena *arena, long uaddr, long page_cnt)
 	return 0;
 }
 
+static void arena_defer_free(struct arena_base *base, struct llist_node *node)
+{
+	llist_add(node, &base->free_spans);
+	irq_work_queue(&base->free_irq);
+}
+
 static void arena_free_pages(struct bpf_arena *arena, long uaddr, long page_cnt, bool sleepable)
 {
 	/* The first mmap() may be setting the user range right now */
@@ -1177,8 +1183,7 @@ defer:
 
 	s->page_cnt = page_cnt;
 	s->uaddr = uaddr;
-	llist_add(&s->node, &arena->raw.free_spans);
-	irq_work_queue(&arena->raw.free_irq);
+	arena_defer_free(&arena->raw, &s->node);
 }
 
 /* Called when a program that uses BPF_REG_ARENA_SP is loaded */
