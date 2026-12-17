@@ -386,6 +386,26 @@ static int apply_range_set_scratch_cb(pte_t *pte, unsigned long addr, void *data
 	return 0;
 }
 
+static int arena_install_pages(struct apply_range_data *data, unsigned long start, u32 nr)
+{
+	int err;
+
+	err = apply_to_page_range(&init_mm, start, (unsigned long)nr << PAGE_SHIFT,
+				  apply_range_set_cb, data);
+	if (data->i)
+		flush_vmap_cache(start, (unsigned long)data->i << PAGE_SHIFT);
+	return err;
+}
+
+static void arena_remove_pages(struct arena_base *base, unsigned long addr, u32 nr,
+			       struct llist_head *pages)
+{
+	struct clear_range_data data = { .base = base, .free_pages = pages };
+
+	apply_to_existing_page_range(&init_mm, addr, (unsigned long)nr << PAGE_SHIFT,
+				     apply_range_clear_cb, &data);
+}
+
 static int populate_pgtable_except_pte(struct arena_base *base)
 {
 	return apply_to_page_range(&init_mm, base->start, base->end - base->start,
@@ -704,14 +724,13 @@ static vm_fault_t arena_vm_fault(struct vm_fault *vmf)
 	data.pages = &pages;
 	data.i = 0;
 
-	ret = apply_to_page_range(&init_mm, kaddr, PAGE_SIZE, apply_range_set_cb, &data);
+	ret = arena_install_pages(&data, kaddr, 1);
 	if (ret) {
 		llist_del_first(&pages);
 		range_tree_set(&arena->raw.rt, vmf->pgoff, 1);
 		fault_ret = VM_FAULT_SIGBUS;
 		goto out_err_locked_memcg;
 	}
-	flush_vmap_cache(kaddr, PAGE_SIZE);
 	bpf_map_memcg_exit(old_memcg, new_memcg);
 	/* new_page was consumed */
 	page = new_page;
@@ -957,13 +976,11 @@ static long arena_alloc_pages(struct bpf_arena *arena, long uaddr, long page_cnt
 	 * kern_vm_start + uaddr32 + page_cnt * PAGE_SIZE - 1 can overflow
 	 * lower 32-bit and it's ok.
 	 */
-	ret = apply_to_page_range(&init_mm, kern_vm_start + uaddr32,
-				  page_cnt << PAGE_SHIFT, apply_range_set_cb, &data);
+	ret = arena_install_pages(&data, kern_vm_start + uaddr32, page_cnt);
 	mapped = data.i;
 	if (ret)
 		goto out_unmap;
 
-	flush_vmap_cache(kern_vm_start + uaddr32, mapped << PAGE_SHIFT);
 	raw_res_spin_unlock_irqrestore(&arena->raw.spinlock, flags);
 	if (data.flush)
 		flush_tlb_kernel_range(kern_vm_start + uaddr32,
@@ -974,7 +991,6 @@ static long arena_alloc_pages(struct bpf_arena *arena, long uaddr, long page_cnt
 
 out_unmap:
 	/* Error handling: Undo partial mappings, unmap the scratch page. */
-	flush_vmap_cache(kern_vm_start + uaddr32, mapped << PAGE_SHIFT);
 	raw_res_spin_unlock_irqrestore(&arena->raw.spinlock, flags);
 	arena_free_pages(arena, uaddr32, page_cnt, sleepable);
 
@@ -1060,7 +1076,6 @@ static int arena_free_range(struct bpf_arena *arena, long uaddr, long page_cnt)
 	u64 full_uaddr = clear_lo32(arena->user_vm_start) + uaddr;
 	long kaddr = bpf_arena_get_kern_vm_start(arena) + uaddr;
 	long pgoff = compute_pgoff(arena, uaddr);
-	struct clear_range_data cdata;
 	struct llist_node *pos, *t;
 	LLIST_HEAD(free_pages);
 	unsigned long flags;
@@ -1083,11 +1098,7 @@ static int arena_free_range(struct bpf_arena *arena, long uaddr, long page_cnt)
 		return 0;
 	}
 
-	cdata.base = &arena->raw;
-	cdata.free_pages = &free_pages;
-	/* clear ptes and collect struct pages */
-	apply_to_existing_page_range(&init_mm, kaddr, page_cnt << PAGE_SHIFT,
-				     apply_range_clear_cb, &cdata);
+	arena_remove_pages(&arena->raw, kaddr, page_cnt, &free_pages);
 
 	/* drop the lock to do the tlb flush and zap pages */
 	raw_res_spin_unlock_irqrestore(&arena->raw.spinlock, flags);
