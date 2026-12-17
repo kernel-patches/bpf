@@ -2353,10 +2353,10 @@ static int ofdpa_init(struct rocker *rocker)
 	hash_init(ofdpa->neigh_tbl);
 	spin_lock_init(&ofdpa->neigh_tbl_lock);
 
+	ofdpa->ageing_time = BR_DEFAULT_AGEING_TIME;
+
 	timer_setup(&ofdpa->fdb_cleanup_timer, ofdpa_fdb_cleanup, 0);
 	mod_timer(&ofdpa->fdb_cleanup_timer, jiffies);
-
-	ofdpa->ageing_time = BR_DEFAULT_AGEING_TIME;
 
 	return 0;
 }
