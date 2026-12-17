@@ -283,10 +283,14 @@ struct btf_record {
 struct bpf_typed_arena {
 	struct btf *btf;
 	u32 btf_id;
+	struct btf_record *record;	/* special fields of the struct, owned by the typed arena */
 	u8 slot_shift;		/* log2 of the struct size, rounded up */
 	u8 chunk_shift;		/* log2 of the larger of a slot and a page */
 	void *base;		/* start of the region, aligned to its size */
 };
+
+/* The largest struct that a typed arena holds, and so its largest slot. */
+#define BPF_TYPED_ARENA_MAX_SLOT	SZ_2M
 
 static inline u64 bpf_typed_arena_size(const struct bpf_typed_arena *ta)
 {
@@ -801,12 +805,21 @@ int bpf_dynptr_from_file_sleepable(struct file *file, u32 flags,
 				   struct bpf_dynptr *ptr__uninit);
 
 #if defined(CONFIG_MMU) && defined(CONFIG_64BIT)
+struct bpf_typed_arena *bpf_typed_arena_get(struct bpf_map *map, struct btf *btf, u32 btf_id,
+					    const struct btf_record *record);
 void *bpf_arena_alloc_pages_non_sleepable(void *p__map, void *addr__ign, u32 page_cnt, int node_id,
 					  u64 flags);
 void bpf_arena_free_pages_non_sleepable(void *p__map, void *ptr__ign, u32 page_cnt);
 void *bpf_arena_alloc_pages_sleepable(void *p__map, void *addr__ign, u32 page_cnt, int node_id,
 				      u64 flags);
 #else
+static inline struct bpf_typed_arena *bpf_typed_arena_get(struct bpf_map *map, struct btf *btf,
+							  u32 btf_id,
+							  const struct btf_record *record)
+{
+	return ERR_PTR(-EOPNOTSUPP);
+}
+
 static inline void *bpf_arena_alloc_pages_non_sleepable(void *p__map, void *addr__ign, u32 page_cnt,
 							int node_id, u64 flags)
 {
