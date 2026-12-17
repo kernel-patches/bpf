@@ -5769,6 +5769,13 @@ static void css_free_rwork_fn(struct work_struct *work)
 
 		if (cgroup_parent(cgrp)) {
 			/*
+			 * Cancel and free PSI before dropping the parent ref so
+			 * psi_avgs_work() cannot observe a freed parent->psi
+			 * via group->parent.
+			 */
+			psi_cgroup_free(cgrp);
+
+			/*
 			 * We get a ref to the parent, and put the ref when
 			 * this cgroup is being freed, so it's guaranteed
 			 * that the parent won't be destroyed before its
@@ -5776,7 +5783,6 @@ static void css_free_rwork_fn(struct work_struct *work)
 			 */
 			cgroup_put(cgroup_parent(cgrp));
 			kernfs_put(cgrp->kn);
-			psi_cgroup_free(cgrp);
 			kfree(cgrp);
 		} else {
 			/*
