@@ -12,13 +12,11 @@
 #include "oomd/oomd_threshold.lskel-big-endian.h"
 #endif
 
-static bool enabled = true;
-module_param(enabled, bool, 0444);
-MODULE_PARM_DESC(enabled, "Start built-in BPF OOMd free memory threshold trigger at boot (default: 1)");
-
+static struct bpf_prog *stop_prog;
 static struct bpf_map *config_map;
 static struct bpf_map *stats_map;
 static struct bpf_map *reclaim_timer_map;
+static bool maps_registered;
 
 static int threshold_preload_maps(struct bpf_preload_map_info *maps)
 {
@@ -37,21 +35,37 @@ static struct bpf_preload_map_ops threshold_preload_ops = {
 	.num_maps = 2,
 };
 
-static void free_maps(void)
+static void threshold_teardown(void)
 {
+	if (maps_registered) {
+		bpf_preload_maps_unregister(&threshold_preload_ops);
+		maps_registered = false;
+	}
+	if (stop_prog) {
+		oomd_preload_run_syscall_prog(stop_prog);
+		bpf_prog_put(stop_prog);
+		stop_prog = NULL;
+	}
+	oomd_preload_put_map_uref(&reclaim_timer_map);
 	oomd_preload_put_map(&config_map);
 	oomd_preload_put_map(&stats_map);
-	oomd_preload_put_map_uref(&reclaim_timer_map);
 }
+
+DEFINE_OOMD_PRELOAD_STATE(threshold_state, threshold_teardown);
+module_param_cb(enabled, &oomd_preload_enabled_ops, &threshold_state, 0644);
+MODULE_PARM_DESC(enabled, "Start built-in BPF OOMd free memory threshold trigger at boot (default: 1; write 0 to stop and release)");
 
 static int __init bpf_preload_oomd_threshold_init(void)
 {
-	struct oomd_threshold_bpf *skel;
-	struct bpf_prog *start_prog = NULL;
-	int err;
+	struct oomd_threshold_bpf *skel = NULL;
+	struct bpf_prog *start_prog;
+	int err = 0;
 
-	if (!enabled || mem_cgroup_disabled()) {
-		enabled = false;
+	mutex_lock(&threshold_state.lock);
+	if (!threshold_state.enabled || mem_cgroup_disabled()) {
+		threshold_state.enabled = false;
+		threshold_state.initialized = true;
+		mutex_unlock(&threshold_state.lock);
 		return 0;
 	}
 
@@ -73,7 +87,7 @@ static int __init bpf_preload_oomd_threshold_init(void)
 
 	/*
 	 * Keep usercnt >= 1 on reclaim_timer so bpf_timer and bpf_wq stay
-	 * active after the skeleton fds are closed.
+	 * active until runtime disable.
 	 */
 	reclaim_timer_map = bpf_map_get_with_uref(skel->maps.reclaim_timer.map_fd);
 	if (IS_ERR(reclaim_timer_map)) {
@@ -82,11 +96,18 @@ static int __init bpf_preload_oomd_threshold_init(void)
 		goto out_close;
 	}
 
+	stop_prog = bpf_prog_get_type(skel->progs.stop.prog_fd,
+				      BPF_PROG_TYPE_SYSCALL);
+	if (IS_ERR(stop_prog)) {
+		err = PTR_ERR(stop_prog);
+		stop_prog = NULL;
+		goto out_close;
+	}
+
 	start_prog = bpf_prog_get_type(skel->progs.start.prog_fd,
 				       BPF_PROG_TYPE_SYSCALL);
 	if (IS_ERR(start_prog)) {
 		err = PTR_ERR(start_prog);
-		start_prog = NULL;
 		goto out_close;
 	}
 	err = oomd_preload_run_syscall_prog(start_prog);
@@ -95,6 +116,7 @@ static int __init bpf_preload_oomd_threshold_init(void)
 		goto out_close;
 
 	bpf_preload_maps_register(&threshold_preload_ops);
+	maps_registered = true;
 
 out_close:
 	/*
@@ -110,9 +132,11 @@ out_close:
 out:
 	oomd_threshold_bpf__destroy(skel);
 	if (err) {
-		free_maps();
+		threshold_teardown();
 		pr_warn("failed to start threshold OOM trigger: %d\n", err);
 	}
+	threshold_state.initialized = true;
+	mutex_unlock(&threshold_state.lock);
 	return err;
 }
 late_initcall_sync(bpf_preload_oomd_threshold_init);

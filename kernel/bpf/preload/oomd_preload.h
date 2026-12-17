@@ -3,9 +3,85 @@
 #define _BPF_PRELOAD_OOMD_PRELOAD_H
 
 #include <linux/bpf.h>
+#include <linux/capability.h>
 #include <linux/fdtable.h>
 #include <linux/filter.h>
+#include <linux/moduleparam.h>
+#include <linux/mutex.h>
 #include <linux/rcupdate_trace.h>
+#include <linux/sysfs.h>
+
+struct oomd_preload_state {
+	struct mutex lock;
+	void (*teardown)(void);
+	bool enabled;
+	bool initialized;
+};
+
+#define DEFINE_OOMD_PRELOAD_STATE(name, teardown_fn)	\
+	static struct oomd_preload_state name = {	\
+		.lock = __MUTEX_INITIALIZER(name.lock),	\
+		.teardown = (teardown_fn),		\
+		.enabled = true,			\
+	}
+
+static inline int oomd_preload_param_set_enabled(const char *val,
+						 const struct kernel_param *kp)
+{
+	struct oomd_preload_state *st = kp->arg;
+	bool new_val;
+	int err;
+
+	if (!val) {
+		new_val = true;
+	} else {
+		err = kstrtobool(val, &new_val);
+		if (err)
+			return err;
+	}
+
+	mutex_lock(&st->lock);
+	if (!st->initialized) {
+		st->enabled = new_val;
+		mutex_unlock(&st->lock);
+		return 0;
+	}
+	if (!capable(CAP_SYS_ADMIN)) {
+		mutex_unlock(&st->lock);
+		return -EPERM;
+	}
+	if (new_val == st->enabled) {
+		mutex_unlock(&st->lock);
+		return 0;
+	}
+	if (new_val) {
+		mutex_unlock(&st->lock);
+		return -EOPNOTSUPP;
+	}
+
+	st->teardown();
+	st->enabled = false;
+	mutex_unlock(&st->lock);
+	return 0;
+}
+
+static inline int oomd_preload_param_get_enabled(char *buffer,
+						 const struct kernel_param *kp)
+{
+	struct oomd_preload_state *st = kp->arg;
+	bool val;
+
+	mutex_lock(&st->lock);
+	val = st->enabled;
+	mutex_unlock(&st->lock);
+	return sysfs_emit(buffer, "%c\n", val ? 'Y' : 'N');
+}
+
+static const struct kernel_param_ops oomd_preload_enabled_ops = {
+	.flags = KERNEL_PARAM_OPS_FL_NOARG,
+	.set = oomd_preload_param_set_enabled,
+	.get = oomd_preload_param_get_enabled,
+};
 
 static inline int oomd_preload_run_syscall_prog(struct bpf_prog *prog)
 {
