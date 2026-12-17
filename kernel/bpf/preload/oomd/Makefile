@@ -53,7 +53,7 @@ clean:
 	$(call msg,GEN-SKEL,$@)
 	$(Q)$(BPFTOOL) gen skeleton -L $< > $@
 
-OOMD_BPF_HDRS := oomd_common.bpf.h oomd_cgroup_priority.bpf.h oomd_pgscan.bpf.h oomd_cgroup_selection.bpf.h
+OOMD_BPF_HDRS := oomd_priority.h oomd_common.bpf.h oomd_cgroup_priority.bpf.h oomd_pgscan.bpf.h oomd_cgroup_selection.bpf.h
 
 $(OUTPUT)/little-endian/%.bpf.o: %.bpf.c %.h $(OOMD_BPF_HDRS) $(BPFOBJ) | $(OUTPUT)
 	$(call msg,BPF,$@)

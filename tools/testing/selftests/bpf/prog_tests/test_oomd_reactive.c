@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <sys/stat.h>
 #include <sys/wait.h>
-#include <linux/oom.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 #include <test_progs.h>
@@ -19,6 +18,7 @@ enum xattr_kind {
 	XATTR_NONE,
 	XATTR_OMIT,
 	XATTR_AVOID,
+	XATTR_PRIORITY,
 };
 
 struct oomd_cgroup_desc {
@@ -30,6 +30,7 @@ struct oomd_cgroup_desc {
 	size_t max;
 	int oom_score_adj;
 	enum xattr_kind xattr;
+	int priority;
 	uid_t owner_uid;
 	gid_t owner_gid;
 	mode_t mode;
@@ -37,12 +38,19 @@ struct oomd_cgroup_desc {
 	bool expect_terminated;
 };
 
-static int set_cgroup_oomd_xattr(int fd, enum xattr_kind kind)
+static int set_cgroup_oomd_xattr(int fd, enum xattr_kind kind, int prio)
 {
+	char buf[16];
+
 	if (kind == XATTR_OMIT)
 		return fsetxattr(fd, "user.oomd_omit", "1", 1, 0);
 	if (kind == XATTR_AVOID)
 		return fsetxattr(fd, "user.oomd_avoid", "1", 1, 0);
+	if (kind == XATTR_PRIORITY) {
+		int len = snprintf(buf, sizeof(buf), "%d", prio);
+
+		return fsetxattr(fd, "user.oomd_priority", buf, len, 0);
+	}
 	return 0;
 }
 
@@ -112,7 +120,8 @@ static int setup_hierarchy(struct oomd_cgroup_desc *descs, size_t n)
 
 		if (descs[i].xattr != XATTR_NONE) {
 			err = set_cgroup_oomd_xattr(descs[i].fd,
-						    descs[i].xattr);
+						    descs[i].xattr,
+						    descs[i].priority);
 			if (!ASSERT_OK(err, "set oomd xattr"))
 				return -1;
 		}
@@ -519,6 +528,70 @@ cleanup:
 	test_oomd_reactive__destroy(skel);
 }
 
+static void run_user_oomd_scalar_priority_test(void)
+{
+	/*
+	 * Verify scalar user.oomd_priority on [-1000, 1000]:
+	 *  - omitted.service (40 MB, priority=-1000) is omitted;
+	 *  - out_of_range.service (35 MB, priority=2000) is rejected (-EINVAL)
+	 *    and treated as unset (0), not clamped to 1000;
+	 *  - avoid_and_prio.service (35 MB, avoid=1 + priority=500) resolves
+	 *    to min(-500, 500) = -500 (most protective xattr wins);
+	 *  - prioritized.service (15 MB, priority=500) is chosen ahead of all.
+	 */
+	struct oomd_cgroup_desc descs[] = {
+		{ .path = "/oomd_test", .max = 145 * MB },
+		{ .path = "/oomd_test/workload.slice" },
+		{ .path = "/oomd_test/workload.slice/omitted.service",
+		  .target = 40 * MB, .xattr = XATTR_PRIORITY,
+		  .priority = OOMD_PRIORITY_OMIT },
+		{ .path = "/oomd_test/workload.slice/out_of_range.service",
+		  .target = 35 * MB, .xattr = XATTR_PRIORITY, .priority = 2000 },
+		{ .path = "/oomd_test/workload.slice/avoid_and_prio.service",
+		  .target = 35 * MB, .xattr = XATTR_PRIORITY, .priority = 500 },
+		{ .path = "/oomd_test/workload.slice/prioritized.service",
+		  .target = 15 * MB, .xattr = XATTR_PRIORITY, .priority = 500,
+		  .expect_terminated = true },
+		{ .path = "/oomd_test/workload.slice/trigger.service",
+		  .target = 25 * MB, .trigger = true },
+	};
+	LIBBPF_OPTS(bpf_cgroup_opts, root_opts, .flags = BPF_F_BEFORE);
+	struct bpf_link *root_link = NULL;
+	struct test_oomd_reactive *skel = NULL;
+	int root_cg_fd = -1;
+
+	if (setup_hierarchy(descs, ARRAY_SIZE(descs)))
+		goto cleanup;
+
+	if (!ASSERT_OK(fsetxattr(descs[4].fd, "user.oomd_avoid", "1", 1, 0),
+		       "set avoid on avoid_and_prio"))
+		goto cleanup;
+
+	skel = test_oomd_reactive__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_and_load"))
+		goto cleanup;
+
+	root_cg_fd = get_root_cgroup();
+	if (!ASSERT_GE(root_cg_fd, 0, "get_root_cgroup"))
+		goto cleanup;
+
+	root_link = bpf_map__attach_cgroup_opts(skel->maps.oomd_react_ops,
+						root_cg_fd, &root_opts);
+	if (!ASSERT_OK_PTR(root_link, "attach_oomd_root"))
+		goto cleanup;
+
+	ASSERT_OK(run_and_verify_oom(skel, descs, ARRAY_SIZE(descs), 1, 0),
+		  "run_and_verify_oom");
+
+cleanup:
+	bpf_link__destroy(root_link);
+	if (root_cg_fd >= 0)
+		close(root_cg_fd);
+	cleanup_workers(descs, ARRAY_SIZE(descs));
+	cleanup_cgroup_environment();
+	test_oomd_reactive__destroy(skel);
+}
+
 static int run_syscall_prog(struct bpf_program *prog)
 {
 	LIBBPF_OPTS(bpf_test_run_opts, topts);
@@ -637,6 +710,8 @@ void serial_test_oomd_reactive(void)
 		run_user_oomd_xattrs_test();
 	if (test__start_subtest("user_oomd_xattr_inheritance_and_root_only"))
 		run_user_oomd_xattr_inheritance_and_root_only_test();
+	if (test__start_subtest("user_oomd_scalar_priority"))
+		run_user_oomd_scalar_priority_test();
 	if (test__start_subtest("user_oomd_kill_whole_cgroup"))
 		run_user_oomd_kill_whole_cgroup_test();
 	if (test__start_subtest("user_oomd_pgscan_delta"))

@@ -5,9 +5,12 @@
  * Implements a systemd-oomd-style reactive OOM selector:
  * - candidates are leaf cgroups, or cgroups marked with memory.oom.group,
  *   selected via greedy top-down DFS with backtracking;
- * - honors root-owned cgroup xattrs inherited from ancestors:
- *   user.oomd_omit=1 (ignored) and user.oomd_avoid=1 (deprioritized);
- * - non-avoided cgroups are selected ahead of avoided ones, breaking ties by
+ * - honors root-owned cgroup xattrs inherited from ancestors on the
+ *   oom_score_adj scale [-1000, 1000]: user.oomd_omit=1 (-1000, ignored),
+ *   user.oomd_avoid=1 (-500, deprioritized), and user.oomd_priority=<int>
+ *   (out-of-range values ignored); when multiple xattrs are set, the lowest
+ *   (most protective) value wins;
+ * - higher priority cgroups are selected first, breaking ties by
  *   memory.stat pgscan delta (sampled asynchronously every second) and then
  *   memory.current;
  * - terminates all eligible tasks in the chosen cgroup (and descendants for
@@ -142,6 +145,7 @@ int BPF_PROG(oomd_reactive_oom, struct oom_control *oc,
 		.visited_map = &visited_cgroups,
 		.pgscan_map = &oomd_pgscan_state,
 		.pgscan_max_age_ns = OOMD_PGSCAN_MAX_AGE_NS,
+		.min_priority = OOMD_PRIORITY_OMIT + 1,
 		.skip_base = !oc->memcg,
 	};
 	struct oomd_select_stats sel_stats = {};
