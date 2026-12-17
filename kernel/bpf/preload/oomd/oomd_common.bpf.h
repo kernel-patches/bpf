@@ -59,6 +59,10 @@ struct cgroup_subsys_state {
 	int nr_populated_children;
 } __attribute__((preserve_access_index));
 
+enum page_size_enum {
+	__PAGE_SIZE,
+};
+
 struct cgroup {
 	struct cgroup_subsys_state self;
 	struct kernfs_node *kn;
@@ -95,6 +99,13 @@ int bpf_wq_start(struct bpf_wq *wq, unsigned int flags) __ksym;
 int bpf_wq_set_callback(struct bpf_wq *wq,
 			int (callback_fn)(void *map, int *key, void *value),
 			unsigned int flags) __ksym;
+
+int bpf_out_of_memory(struct mem_cgroup *memcg, int order, __u64 flags) __ksym;
+
+static __always_inline __u64 oomd_page_size(void)
+{
+	return bpf_core_enum_value(enum page_size_enum, __PAGE_SIZE);
+}
 
 static __always_inline __u64 oomd_cgroup_id(struct cgroup *cgrp)
 {
