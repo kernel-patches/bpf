@@ -1315,7 +1315,7 @@ struct bpf_insn_aux_data {
 	};
 	union {
 		struct btf_struct_meta *kptr_struct_meta;
-		struct bpf_typed_arena *typed_arena; /* arena_type_cast */
+		struct bpf_typed_arena *typed_arena; /* arena_type_cast, typed arena alloc kfunc */
 	};
 	u64 suspect_loops; /* of the states that got here */
 	u64 map_key_state; /* constant (32 bit) key tracking for maps */

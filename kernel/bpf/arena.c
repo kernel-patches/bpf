@@ -14,6 +14,7 @@
 #include <linux/printk.h>
 #include <linux/ratelimit.h>
 #include <linux/rbtree_latch.h>
+#include <linux/rcupdate_wait.h>
 #include <asm/tlbflush.h>
 #include "range_tree.h"
 
@@ -127,7 +128,7 @@ static void arena_free_irq(struct irq_work *iw);
 
 struct arena_free_span {
 	struct llist_node node;
-	unsigned long uaddr;
+	unsigned long addr;
 	u32 page_cnt;
 };
 
@@ -300,17 +301,19 @@ static long compute_pgoff(struct bpf_arena *arena, long uaddr)
  * checked it against.
  *
  * The pages of a chunk are separate allocations, so an object larger than a
- * page is contiguous only in the region, not in the direct mapping. The
- * kernel frees the special fields of such a page through the page's direct
- * mapping, with a btf_record for that page; see typed_split_record().
+ * page is contiguous only in the region, not in the direct mapping. When a
+ * chunk is freed, the kernel unmaps it first, so that no program can reach its
+ * objects, and then frees the special fields of each page through the page's
+ * direct mapping, with a btf_record for that page; see typed_split_record().
  *
  * A helper or kfunc can be passed a slot that has no page. As in the raw arena,
  * the arena page fault handler then maps a scratch page at the faulting
  * address. The scratch memory of a typed arena is one chunk of pages, and page
  * i of any chunk gets scratch page i, so a field in scratch memory has the same
  * offset and type as in an object. A helper can leave a kptr there, so scratch
- * memory stays mapped until the region is destroyed. Its fields are freed
- * then. The other pages mapped in the region are called data pages.
+ * memory stays mapped, and the chunk that holds it is never allocated, until
+ * the region is destroyed. Its fields are freed then. The other pages mapped
+ * in the region are called data pages.
  */
 struct typed_region {
 	struct arena_base base;
@@ -321,6 +324,10 @@ struct typed_region {
 	bool kept;			/* kept by the map until the map is freed */
 	struct btf_record **page_records;	/* fields of each page, if a chunk has several */
 	struct page **scratch_pages;		/* one chunk */
+	/* One bit per chunk, set while the chunk is allocated. Changed under base.spinlock. */
+	unsigned long *allocated;
+	/* Chunks that typed_free_range() unmapped and has not given back. Only it uses this. */
+	unsigned long *unmapped;
 	u64 fixed_mem;				/* bytes it holds besides its data pages */
 };
 
@@ -415,6 +422,9 @@ static int apply_range_set_cb(pte_t *pte, unsigned long addr, void *data)
 
 		if (pte_none(old))
 			continue;
+		/* A typed arena keeps its scratch pages, see typed_map_pages(). */
+		if (arena_typed(d->base))
+			return -EBUSY;
 		if (WARN_ON_ONCE(pte_page(old) != d->base->scratch_page))
 			return -EBUSY;
 #ifndef flush_tlb_before_set
@@ -450,8 +460,22 @@ static void flush_vmap_cache(unsigned long start, unsigned long size)
 static int apply_range_clear_cb(pte_t *pte, unsigned long addr, void *data)
 {
 	struct clear_range_data *d = data;
+	struct typed_region *r = arena_typed(d->base);
 	pte_t old_pte;
 	struct page *page;
+
+	/*
+	 * A typed arena keeps its scratch pages until the region is destroyed,
+	 * see struct typed_region. Leave an empty PTE alone too: the arena page
+	 * fault handler can map a scratch page there at any time. Only a data
+	 * page is cleared, and nothing else changes a PTE that maps one.
+	 */
+	if (r) {
+		old_pte = ptep_get(pte);
+		if (!pte_present(old_pte) ||
+		    pte_page(old_pte) == arena_scratch_page(d->base, pte_index(addr)))
+			return 0;
+	}
 
 	/*
 	 * Pairs with ptep_try_set() in the kernel-fault scratch installer.
@@ -470,8 +494,11 @@ static int apply_range_clear_cb(pte_t *pte, unsigned long addr, void *data)
 	 * scratches its PTE. A later bpf_arena_free_pages() over that range walks
 	 * here. Without the skip, scratch_page would be freed.
 	 */
-	if (page == d->base->scratch_page)
+	if (page == arena_scratch_page(d->base, pte_index(addr)))
 		return 0;
+	if (r)
+		/* Keep the index of the page in its chunk for typed_free_range(). */
+		set_page_private(page, pte_index(addr) & (typed_chunk_pages(r) - 1));
 
 	__llist_add(&page->pcp_llist, d->free_pages);
 	WRITE_ONCE(d->base->nr_pages, d->base->nr_pages - 1);
@@ -484,6 +511,12 @@ static int apply_range_set_scratch_cb(pte_t *pte, unsigned long addr, void *data
 
 	if (!pte_none(ptep_get(pte)))
 		return 0;
+	/*
+	 * typed_free_range() clears the PTEs under the lock and flushes the TLB
+	 * after dropping it, so the page that it freed can still be in a TLB here.
+	 */
+	if (arena_typed(base))
+		flush_tlb_before_set(addr);
 	/*
 	 * Best-effort install. ptep_try_set() returns false only if another
 	 * installer (real allocation or concurrent fault) won the cmpxchg.
@@ -660,7 +693,7 @@ static int typed_split_record(struct typed_region *r)
 	return 0;
 }
 
-/* Free page @index of a chunk with the special fields in it. */
+/* Free page @index of a chunk, a data or scratch page, with the special fields in it. */
 static void typed_free_page(struct typed_region *r, struct page *page, unsigned int index)
 {
 	u32 off;
@@ -704,6 +737,39 @@ static int existing_page_cb(pte_t *ptep, unsigned long addr, void *data)
 	return 0;
 }
 
+/* Free pages that arena_remove_pages() collected, with their special fields. */
+static void typed_free_pages(struct typed_region *r, struct llist_node *first)
+{
+	struct page *page, *tmp;
+
+	llist_for_each_entry_safe(page, tmp, first, pcp_llist) {
+		unsigned int index = page_private(page);
+
+		set_page_private(page, 0);
+		typed_free_page(r, page, index);
+		cond_resched();
+	}
+}
+
+/*
+ * Free the data pages of a region that nothing can reach any more. Take them
+ * out of the page tables first and free them with their special fields after
+ * the walk, as typed_free_range() does: the destructors of kptrs and the
+ * teardown of timers do not belong in the walk's lazy MMU section.
+ */
+static void typed_free_mapped_pages(struct typed_region *r)
+{
+	struct arena_base *base = &r->base;
+	unsigned long addr;
+	LLIST_HEAD(pages);
+
+	for (addr = base->start; addr != base->end; addr += PMD_SIZE) {
+		arena_remove_pages(base, addr, PMD_SIZE >> PAGE_SHIFT, &pages);
+		typed_free_pages(r, __llist_del_all(&pages));
+		cond_resched();
+	}
+}
+
 static int typed_alloc_scratch(struct typed_region *r)
 {
 	unsigned int nr = typed_chunk_pages(r);
@@ -727,9 +793,12 @@ static void typed_destroy(struct typed_region *r)
 	struct arena_base *base = &r->base;
 	unsigned int i;
 
-	if (base->vm)
+	if (base->vm) {
+		typed_free_mapped_pages(r);
 		free_vm_area(base->vm);
+	}
 	range_tree_destroy(&base->rt);
+	kvfree(r->allocated);
 	if (r->scratch_pages) {
 		for (i = 0; i < typed_chunk_pages(r); i++) {
 			if (r->scratch_pages[i])
@@ -758,6 +827,12 @@ static int typed_init(struct typed_region *r, u32 size)
 	err = arena_base_init(base, typed_nr_chunks(r));
 	if (err)
 		return err;
+	/* r->unmapped is the second half of the allocation of r->allocated. */
+	r->allocated = kvcalloc(2 * BITS_TO_LONGS(typed_nr_chunks(r)), sizeof(long), GFP_KERNEL_ACCOUNT);
+	if (!r->allocated)
+		return -ENOMEM;
+	r->unmapped = r->allocated + BITS_TO_LONGS(typed_nr_chunks(r));
+	r->fixed_mem += 2 * BITS_TO_LONGS(typed_nr_chunks(r)) * sizeof(long);
 	err = typed_split_record(r);
 	if (err)
 		return err;
@@ -880,7 +955,8 @@ void bpf_typed_arena_put(struct bpf_map *map, struct bpf_typed_arena *ta, bool s
 
 	scoped_guard(mutex, &arena->lock) {
 		if (success && !r->kept) {
-			r->kept = true;
+			/* Read without the lock by typed_region_of(). */
+			WRITE_ONCE(r->kept, true);
 			return;
 		}
 		if (!refcount_dec_and_test(&r->loads))
@@ -1581,7 +1657,7 @@ defer:
 		return;
 
 	s->page_cnt = page_cnt;
-	s->uaddr = uaddr;
+	s->addr = uaddr;
 	arena_defer_free(&arena->raw, &s->node);
 }
 
@@ -1738,20 +1814,203 @@ out:
 	return ret;
 }
 
+/*
+ * The typed arena of @map that holds @ptr, or NULL. Only a typed arena that the
+ * map keeps is returned: it stays until @map is freed, and the program that
+ * called the helper or kfunc holds @map. A typed arena used only by loads in
+ * progress can be destroyed as soon as the RCU read lock is dropped.
+ */
+static struct typed_region *typed_region_of(struct bpf_map *map, const void *ptr)
+{
+	struct arena_base *base;
+	struct typed_region *r;
+
+	guard(rcu)();
+	base = arena_find((unsigned long)ptr);
+	r = base ? arena_typed(base) : NULL;
+	if (!r || &base->arena->map != map || !READ_ONCE(r->kept))
+		return NULL;
+	return r;
+}
+
+static void typed_queue_free(struct typed_region *r, struct arena_free_span *span,
+			     unsigned long start, u32 pages)
+{
+	span->addr = start;
+	span->page_cnt = pages;
+	arena_defer_free(&r->base, &span->node);
+}
+
+/*
+ * Reserve @count chunks, at @addr if it is not 0, map @pages there and mark the
+ * chunks allocated. Return the address of the first chunk, or 0.
+ */
+static unsigned long typed_map_pages(struct typed_region *r, unsigned long addr,
+				     long count, struct llist_head *pages)
+{
+	struct arena_base *base = &r->base;
+	struct apply_range_data data = { .base = base, .pages = pages };
+	long first = (addr - base->start) >> r->ta.chunk_shift;
+	unsigned int chunk_pages = typed_chunk_pages(r);
+	struct arena_free_span *span;
+	unsigned long start, flags;
+	long i, done;
+	int err;
+
+	if (raw_res_spin_lock_irqsave(&base->spinlock, flags))
+		return 0;
+	if (arena_adjust_tree(base, addr != 0, count, &first)) {
+		raw_res_spin_unlock_irqrestore(&base->spinlock, flags);
+		return 0;
+	}
+
+	start = base->start + (first << r->ta.chunk_shift);
+	err = arena_install_pages(&data, start, count * chunk_pages);
+	if (!err) {
+		for (i = first; i < first + count; i++)
+			set_bit(i, r->allocated);
+		raw_res_spin_unlock_irqrestore(&base->spinlock, flags);
+		return start;
+	}
+
+	/*
+	 * Mapping stopped at page data.i, whose PTE already maps a scratch page:
+	 * kernel code touched that address while it was not allocated, and the
+	 * arena page fault handler mapped the scratch page there without the lock.
+	 * For example, with four chunks of two pages asked for and the scratch
+	 * page at page 1 of chunk 2:
+	 *
+	 *   chunk 0    chunk 1    chunk 2                 chunk 3
+	 *   mapped     mapped     page 0 mapped,          not mapped
+	 *                         page 1 scratch
+	 *   freed through the     kept out of the tree    back to the tree
+	 *   free worker
+	 *
+	 * The scratch page stays until the region is destroyed, so chunk 2 is never
+	 * allocated, and its page mapped before the scratch page stays with it. A
+	 * program can already reach chunks 0 and 1 through a cast, so they cannot
+	 * be unmapped here: mark them allocated and queue them for the free worker,
+	 * which waits for the programs that run. If there is no memory to queue
+	 * them, they stay until the map is destroyed or a free covers them.
+	 */
+	done = data.i / chunk_pages;
+	if (done + 1 < count)
+		range_tree_set(&base->rt, first + done + 1, count - done - 1);
+	if (done && (span = kmalloc_nolock(sizeof(*span), __GFP_ACCOUNT, NUMA_NO_NODE))) {
+		for (i = first; i < first + done; i++)
+			set_bit(i, r->allocated);
+		typed_queue_free(r, span, start, done * chunk_pages);
+	}
+	raw_res_spin_unlock_irqrestore(&base->spinlock, flags);
+	return 0;
+}
+
+/*
+ * A chunk of a typed arena is in one of three states, which change only under
+ * base->spinlock:
+ *
+ *   free         in the range tree, its bit in r->allocated clear
+ *   allocated    its bit set, all its pages mapped
+ *   being freed  neither, from typed_claim_range() to typed_free_range()
+ *
+ * A chunk that typed_map_pages() keeps out because it holds scratch looks like
+ * one being freed. A free that covers it frees the pages before scratch and
+ * gives the chunk back to the tree, where it keeps its scratch.
+ *
+ * The free worker frees a range in three steps:
+ *
+ * 1. typed_claim_range() clears the bits of the range: its allocated chunks
+ *    are now being freed. Free chunks stay in the tree.
+ * 2. arena_free_worker() waits for the programs that may still use the chunks.
+ * 3. typed_free_range() unmaps the chunks of the range that are being freed,
+ *    frees their pages and special fields, and gives them back to the tree. A
+ *    chunk that another free in the same batch gave back first, or that was
+ *    allocated again since, is not being freed, so no chunk is freed twice.
+ *    It gives back only the chunks it unmapped, so a chunk that
+ *    typed_map_pages() keeps out while it frees the pages stays out until a
+ *    later free covers it, like any chunk that typed_map_pages() keeps out.
+ */
+static void typed_claim_range(struct typed_region *r, struct arena_free_span *span)
+{
+	struct arena_base *base = &r->base;
+	unsigned long first = (span->addr - base->start) >> r->ta.chunk_shift;
+	unsigned long i, flags, count = span->page_cnt / typed_chunk_pages(r);
+
+	while (raw_res_spin_lock_irqsave(&base->spinlock, flags))
+		cond_resched();
+	for (i = first; i < first + count; i++)
+		clear_bit(i, r->allocated);
+	raw_res_spin_unlock_irqrestore(&base->spinlock, flags);
+}
+
+static bool typed_chunk_being_freed(struct typed_region *r, unsigned long chunk)
+{
+	return !test_bit(chunk, r->allocated) && is_range_tree_set(&r->base.rt, chunk, 1);
+}
+
+static void typed_free_range(struct typed_region *r, struct arena_free_span *span)
+{
+	struct arena_base *base = &r->base;
+	unsigned long first = (span->addr - base->start) >> r->ta.chunk_shift;
+	unsigned long count = span->page_cnt / typed_chunk_pages(r);
+	unsigned long start = span->addr, flags, i;
+	unsigned long end = start + ((unsigned long)span->page_cnt << PAGE_SHIFT);
+	LLIST_HEAD(pages);
+
+	flush_cache_vunmap(start, end);
+	while (raw_res_spin_lock_irqsave(&base->spinlock, flags))
+		cond_resched();
+	for (i = first; i < first + count; i++) {
+		if (!typed_chunk_being_freed(r, i))
+			continue;
+		__set_bit(i, r->unmapped);
+		arena_remove_pages(base, base->start + (i << r->ta.chunk_shift),
+				   typed_chunk_pages(r), &pages);
+	}
+	raw_res_spin_unlock_irqrestore(&base->spinlock, flags);
+	flush_tlb_kernel_range(start, end);
+	typed_free_pages(r, pages.first);
+
+	/* Give back the chunks unmapped above. */
+	while (raw_res_spin_lock_irqsave(&base->spinlock, flags))
+		cond_resched();
+	for (i = first; i < first + count; i++) {
+		if (__test_and_clear_bit(i, r->unmapped))
+			range_tree_set(&base->rt, i, 1);
+	}
+	raw_res_spin_unlock_irqrestore(&base->spinlock, flags);
+}
+
 static void arena_free_worker(struct work_struct *work)
 {
 	struct arena_base *base = container_of(work, struct arena_base, free_work);
 	struct bpf_arena *arena = base->arena;
 	struct mem_cgroup *new_memcg, *old_memcg;
-	struct llist_node *pos, *t;
+	struct typed_region *r = arena_typed(base);
+	struct llist_node *pos, *t, *batch;
 	struct arena_free_span *s;
 
-	bpf_map_memcg_enter(&arena->map, &old_memcg, &new_memcg);
+	batch = llist_del_all(&base->free_spans);
+	if (!batch)
+		return;
+	if (r) {
+		llist_for_each_entry(s, batch, node)
+			typed_claim_range(r, s);
+		/*
+		 * Wait for the programs that started before typed_claim_range(),
+		 * sleepable ones too: they can still use the chunks.
+		 */
+		synchronize_rcu_mult(call_rcu_hurry, call_rcu_tasks_trace);
+	}
 
-	llist_for_each_safe(pos, t, llist_del_all(&base->free_spans)) {
+	bpf_map_memcg_enter(&arena->map, &old_memcg, &new_memcg);
+	llist_for_each_safe(pos, t, batch) {
 		s = llist_entry(pos, struct arena_free_span, node);
-		while (arena_free_range(arena, s->uaddr, s->page_cnt))
-			cond_resched();
+		if (r)
+			typed_free_range(r, s);
+		else
+			while (arena_free_range(arena, s->addr, s->page_cnt))
+				cond_resched();
 		kfree_nolock(s);
 	}
 
@@ -1765,7 +2024,84 @@ static void arena_free_irq(struct irq_work *iw)
 	schedule_work(&base->free_work);
 }
 
+/*
+ * The number of chunks that @pages pages cover from the start of the chunk that
+ * holds @addr, or 0 if @addr is outside the region or the chunks do not fit.
+ */
+static unsigned long typed_chunk_count(struct typed_region *r, unsigned long addr, u32 pages)
+{
+	unsigned long count = DIV_ROUND_UP((unsigned long)pages, typed_chunk_pages(r));
+	unsigned long off = addr - (unsigned long)r->ta.base;
+
+	if (!pages || off >= bpf_typed_arena_size(&r->ta) ||
+	    count > typed_nr_chunks(r) - (off >> r->ta.chunk_shift))
+		return 0;
+	return count;
+}
+
 __bpf_kfunc_start_defs();
+
+/*
+ * Allocate @page_cnt pages, rounded up to whole chunks, at the chunk that holds
+ * @addr__ign, or anywhere if it is NULL. Return the first object, or NULL. The
+ * verifier replaces local_type_id__k, the program's BTF ID of the struct, with
+ * its typed arena.
+ */
+__bpf_kfunc void *bpf_typed_arena_alloc_pages(void *p__map, u64 local_type_id__k, void *addr__ign,
+					      u32 page_cnt, int node_id)
+{
+	struct bpf_typed_arena *ta = (struct bpf_typed_arena *)local_type_id__k;
+	struct typed_region *r = container_of(ta, struct typed_region, ta);
+	struct mem_cgroup *old_memcg, *new_memcg;
+	unsigned long count, start = 0;
+	LLIST_HEAD(pages);
+
+	if (&r->base.arena->map != p__map)
+		return NULL;
+	if (node_id != NUMA_NO_NODE &&
+	    ((unsigned int)node_id >= nr_node_ids || !node_online(node_id)))
+		return NULL;
+	count = typed_chunk_count(r, (unsigned long)(addr__ign ?: ta->base), page_cnt);
+	if (!count)
+		return NULL;
+	bpf_map_memcg_enter(&r->base.arena->map, &old_memcg, &new_memcg);
+	if (bpf_alloc_pages(node_id, count * typed_chunk_pages(r), &pages, false))
+		goto out;
+	start = typed_map_pages(r, (unsigned long)addr__ign, count, &pages);
+	bpf_free_pages(&pages);
+out:
+	bpf_map_memcg_exit(old_memcg, new_memcg);
+	return (void *)start;
+}
+
+/*
+ * Free the chunks that @page_cnt pages cover from the start of the chunk that
+ * holds @ptr__ign, an address in a typed arena of @p__map. The free worker
+ * frees them, see typed_claim_range(). Like bpf_arena_free_pages(), ignore any
+ * other address or a range past the end, and do nothing if there is no memory
+ * to queue the request.
+ */
+__bpf_kfunc void bpf_typed_arena_free_pages(void *p__map, void *ptr__ign, u32 page_cnt)
+{
+	unsigned long count, addr = (unsigned long)ptr__ign;
+	struct mem_cgroup *old_memcg, *new_memcg;
+	struct arena_free_span *span;
+	struct typed_region *r;
+
+	r = typed_region_of(p__map, ptr__ign);
+	if (!r)
+		return;
+	count = typed_chunk_count(r, addr, page_cnt);
+	if (!count)
+		return;
+	bpf_map_memcg_enter(p__map, &old_memcg, &new_memcg);
+	span = kmalloc_nolock(sizeof(*span), __GFP_ACCOUNT, NUMA_NO_NODE);
+	bpf_map_memcg_exit(old_memcg, new_memcg);
+	if (!span)
+		return;
+	typed_queue_free(r, span, round_down(addr, bpf_typed_arena_chunk(&r->ta)),
+			 count * typed_chunk_pages(r));
+}
 
 __bpf_kfunc void *bpf_arena_alloc_pages(void *p__map, void *addr__ign, u32 page_cnt,
 					int node_id, u64 flags)
@@ -1843,6 +2179,8 @@ BTF_ID_FLAGS(func, bpf_arena_alloc_pages,
 	     KF_ARENA_RET | KF_ARENA_ARG2 | KF_SPINLOCK_SAFE | KF_PERFMON)
 BTF_ID_FLAGS(func, bpf_arena_free_pages, KF_ARENA_ARG2 | KF_SPINLOCK_SAFE | KF_PERFMON)
 BTF_ID_FLAGS(func, bpf_arena_reserve_pages, KF_ARENA_ARG2 | KF_SPINLOCK_SAFE | KF_PERFMON)
+BTF_ID_FLAGS(func, bpf_typed_arena_alloc_pages, KF_RET_NULL | KF_SPINLOCK_SAFE | KF_PERFMON)
+BTF_ID_FLAGS(func, bpf_typed_arena_free_pages, KF_SPINLOCK_SAFE | KF_PERFMON)
 BTF_KFUNCS_END(arena_kfuncs)
 
 static const struct btf_kfunc_id_set common_kfunc_set = {
