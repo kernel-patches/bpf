@@ -801,9 +801,11 @@ reference counter and sequence numbers belonging to the containing
 :c:struct:`!struct mm_struct` and the VMA.
 
 Read locks are acquired via :c:func:`!vma_start_read`, which is an optimistic
-operation, i.e. it tries to acquire a read lock but returns false if it is
-unable to do so. At the end of the read operation, :c:func:`!vma_end_read` is
-called to release the VMA read lock.
+operation, i.e. it tries to acquire a read lock, returning 0 on success or a
+negative error code if it is unable to do so: ``-EAGAIN`` if the VMA got
+detached and the lookup should be repeated, ``-EBUSY`` if the VMA is
+write-locked, or ``-EOVERFLOW`` if there are too many readers. At the end of the
+read operation, :c:func:`!vma_end_read` is called to release the VMA read lock.
 
 Invoking :c:func:`!vma_start_read` requires that :c:func:`!rcu_read_lock` has
 been called first, establishing that we are in an RCU critical section upon VMA
