@@ -269,7 +269,8 @@ int bpf_map_create(enum bpf_map_type map_type,
 	union bpf_attr attr;
 	int fd;
 
-	bump_rlimit_memlock();
+	if (!(OPTS_GET(opts, map_flags, 0) & BPF_F_TOKEN_FD))
+		bump_rlimit_memlock();
 
 	memset(&attr, 0, attr_sz);
 
@@ -277,7 +278,8 @@ int bpf_map_create(enum bpf_map_type map_type,
 		return libbpf_err(-EINVAL);
 
 	attr.map_type = map_type;
-	if (map_name && feat_supported(NULL, FEAT_PROG_NAME))
+	if (map_name && ((OPTS_GET(opts, map_flags, 0) & BPF_F_TOKEN_FD) ||
+			 feat_supported(NULL, FEAT_PROG_NAME)))
 		libbpf_strlcpy(attr.map_name, map_name, sizeof(attr.map_name));
 	attr.key_size = key_size;
 	attr.value_size = value_size;
@@ -343,7 +345,8 @@ int bpf_prog_load(enum bpf_prog_type prog_type,
 	union bpf_attr attr;
 	char *log_buf;
 
-	bump_rlimit_memlock();
+	if (!(OPTS_GET(opts, prog_flags, 0) & BPF_F_TOKEN_FD))
+		bump_rlimit_memlock();
 
 	if (!OPTS_VALID(opts, bpf_prog_load_opts))
 		return libbpf_err(-EINVAL);
@@ -365,7 +368,8 @@ int bpf_prog_load(enum bpf_prog_type prog_type,
 	attr.kern_version = OPTS_GET(opts, kern_version, 0);
 	attr.prog_token_fd = OPTS_GET(opts, token_fd, 0);
 
-	if (prog_name && feat_supported(NULL, FEAT_PROG_NAME))
+	if (prog_name && ((attr.prog_flags & BPF_F_TOKEN_FD) ||
+			  feat_supported(NULL, FEAT_PROG_NAME)))
 		libbpf_strlcpy(attr.prog_name, prog_name, sizeof(attr.prog_name));
 	attr.license = ptr_to_u64(license);
 
@@ -1410,7 +1414,8 @@ int bpf_btf_load(const void *btf_data, size_t btf_size, struct bpf_btf_load_opts
 	__u32 log_level;
 	int fd;
 
-	bump_rlimit_memlock();
+	if (!(OPTS_GET(opts, btf_flags, 0) & BPF_F_TOKEN_FD))
+		bump_rlimit_memlock();
 
 	memset(&attr, 0, attr_sz);
 
