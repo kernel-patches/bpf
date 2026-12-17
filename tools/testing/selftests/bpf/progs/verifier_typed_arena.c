@@ -303,4 +303,479 @@ int cast_rejects_oversized(void *ctx)
 	return obj->pad[0];
 }
 
+SEC("typed_arena")
+__description("a program reads and writes the scalar fields of an object, up to its last byte")
+__success __retval(0)
+int access_scalar_field(void *ctx)
+{
+	struct typed_obj *obj = alloc_obj(struct typed_obj);
+	volatile __u8 *last;
+
+	if (!obj)
+		return 1;
+	obj->value = 7;
+	barrier();
+	if (obj->value != 7)
+		return 2;
+	last = (void *)obj + sizeof(*obj) - 1;
+	*last = 9;
+	return *last != 9;
+}
+
+SEC("typed_arena")
+__description("atomic operations work on a scalar field")
+__success __retval(7)
+int access_atomic(void *ctx)
+{
+	struct typed_obj *obj = alloc_obj(struct typed_obj);
+
+	if (!obj)
+		return 1;
+	obj->value = 1;
+	__sync_fetch_and_add(&obj->value, 2);
+	if (__sync_fetch_and_or(&obj->value, 4) != 3)
+		return 2;
+	return obj->value;
+}
+
+SEC("typed_arena")
+__description("an access to an object without a page cancels the program")
+__success __retval(-ECANCELED)
+__stderr("ERROR: Arena WRITE access to struct typed_obj at unmapped offset 0x{{[0-9a-f]+}}. The program is unwound")
+int access_without_page(void *ctx)
+{
+	struct typed_obj *obj = bpf_arena_type_cast(addr, struct typed_obj);
+
+	obj->value = 7;
+	return 0;
+}
+
+SEC("typed_arena")
+__description("an atomic operation on an object without a page cancels the program")
+__success __retval(-ECANCELED)
+int access_atomic_without_page(void *ctx)
+{
+	struct typed_obj *obj = bpf_arena_type_cast(addr, struct typed_obj);
+
+	return __sync_fetch_and_or(&obj->value, 4);
+}
+
+SEC("typed_arena")
+__description("the slot padding after the struct is not part of the object")
+__failure __msg("access beyond struct other_obj at off 24 size 1")
+int access_past_struct(void *ctx)
+{
+	struct other_obj *obj = bpf_arena_type_cast(addr, struct other_obj);
+
+	return *((__u8 *)obj + sizeof(*obj));
+}
+
+SEC("typed_arena")
+__description("an access to an object needs a constant offset")
+__failure __msg("variable offset access to struct typed_obj in a typed arena")
+int access_variable_offset(void *ctx)
+{
+	struct typed_obj *obj = bpf_arena_type_cast(addr, struct typed_obj);
+	void *p;
+
+	p = (void *)obj + (bpf_get_prandom_u32() & 8);
+	return *(__u64 *)p;
+}
+
+/* 24 bytes, in 32-byte slots, with a link to another node */
+struct node_obj {
+	struct task_struct __kptr *task;
+	struct node_obj *next;
+	__u64 value;
+};
+
+SEC("typed_arena")
+__description("a pointer member of an object loads as a scalar")
+__failure __msg("invalid mem access 'scalar'")
+int ptr_member_loads_scalar(void *ctx)
+{
+	struct node_obj *node = bpf_arena_type_cast(addr, struct node_obj);
+
+	return node->next->value;
+}
+
+SEC("typed_arena")
+__description("objects linked by pointer members are walked by testing each link and casting it")
+__success __retval(3)
+int ptr_member_walk(void *ctx)
+{
+	struct node_obj *first, *second, *node, *next;
+	__u64 sum = 0;
+	int i;
+
+	first = alloc_obj(struct node_obj);
+	second = alloc_obj(struct node_obj);
+	if (!first || !second)
+		return -1;
+	first->value = 1;
+	first->next = second;
+	second->value = 2;
+	second->next = NULL;
+
+	node = first;
+	for (i = 0; i < 3; i++) {
+		sum += node->value;
+		next = node->next;
+		if (!next)
+			break;
+		node = bpf_arena_type_cast(next, struct node_obj);
+	}
+	return sum;
+}
+
+/* 32-byte slot with a link that has no struct type */
+struct void_link_obj {
+	struct task_struct __kptr *task;
+	void *link;
+	__u64 value;
+};
+
+SEC("typed_arena")
+__description("a void pointer member loads as a scalar, which casts to an object")
+__success __retval(0)
+int void_member_cast(void *ctx)
+{
+	struct void_link_obj *obj, *next;
+
+	obj = bpf_typed_arena_alloc_pages(&arena, TYPE_ID(struct void_link_obj), NULL, 1,
+					  NUMA_NO_NODE);
+	if (!obj)
+		return 1;
+	obj->value = 3;
+	obj->link = obj;
+	barrier();
+	next = bpf_arena_type_cast(obj->link, struct void_link_obj);
+	return next->value - 3;
+}
+
+SEC("typed_arena")
+__description("a helper does not take a typed arena pointer as memory")
+__failure __msg("R1 type=typed_arena_ptr_ expected=")
+int helper_rejects_typed_pointer(void *ctx)
+{
+	struct typed_obj *obj = bpf_arena_type_cast(addr, struct typed_obj);
+	__u64 src = 0;
+
+	bpf_probe_read_kernel(&obj->value, sizeof(obj->value), &src);
+	return 0;
+}
+
+SEC("typed_arena")
+__description("bpf_obj_drop() does not take a typed arena object")
+__failure __msg("R1 type=typed_arena_ptr_ expected=ptr_, percpu_ptr_")
+int obj_drop_rejects_typed_pointer(void *ctx)
+{
+	struct typed_obj *obj = bpf_arena_type_cast(addr, struct typed_obj);
+
+	bpf_obj_drop(obj);
+	return 0;
+}
+
+/*
+ * A load from a typed arena object becomes an access to arena, which can fault,
+ * and a load from an allocated object does not. One insn cannot be both.
+ */
+SEC("typed_arena")
+__description("one load cannot serve a typed arena object and an allocated object")
+__failure __msg("same insn cannot be used with different pointers")
+int load_typed_or_allocated(void *ctx)
+{
+	struct node_obj *node, *allocated;
+
+	allocated = bpf_obj_new(struct node_obj);
+	if (!allocated)
+		return 1;
+	node = bpf_arena_type_cast(addr, struct node_obj);
+	asm volatile("call %[bpf_get_prandom_u32];"
+		     "if r0 == 0 goto 1f;"
+		     "r1 = %[node];"
+		     "goto 2f;"
+		     "1: r1 = %[allocated];"
+		     "2: r2 = *(u64 *)(r1 + 16);"
+		     :: [node] "r"(node), [allocated] "r"(allocated), __imm(bpf_get_prandom_u32)
+		     : "r0", "r1", "r2", "r3", "r4", "r5", "memory");
+	bpf_obj_drop(allocated);
+	return 0;
+}
+
+struct local_node {
+	__u64 value;
+};
+
+struct kptr_obj {
+	struct task_struct __kptr *task;
+	struct local_node __kptr *node;
+	__u64 value;
+};
+
+SEC("typed_arena")
+__description("a task moves into a kptr with bpf_kptr_xchg() and out with the atomic exchange")
+__success __retval(0)
+int kptr_xchg(void *ctx)
+{
+	struct task_struct *task;
+	struct kptr_obj *obj;
+
+	obj = alloc_obj(struct kptr_obj);
+	if (!obj)
+		return 1;
+	task = bpf_task_acquire(bpf_get_current_task_btf());
+	if (!task)
+		return 2;
+	/* The object is new, so the field held NULL. */
+	task = bpf_kptr_xchg(&obj->task, task);
+	if (task) {
+		bpf_task_release(task);
+		return 3;
+	}
+	task = __sync_lock_test_and_set(&obj->task, NULL);
+	if (!task)
+		return 4;
+	bpf_task_release(task);
+	return 0;
+}
+
+/* bpf_kptr_xchg() is inlined to the atomic exchange, an access like any other. */
+SEC("typed_arena")
+__description("an exchange in an object without a page cancels the program before it is made")
+__success __retval(-ECANCELED)
+__stderr("ERROR: Arena WRITE access to struct kptr_obj at unmapped offset 0x{{[0-9a-f]+}}. The program is unwound")
+int kptr_xchg_without_page(void *ctx)
+{
+	struct kptr_obj *obj = bpf_arena_type_cast(addr, struct kptr_obj);
+	struct task_struct *task;
+
+	task = bpf_task_acquire(bpf_get_current_task_btf());
+	if (!task)
+		return 2;
+	task = bpf_kptr_xchg(&obj->task, task);
+	if (task)
+		bpf_task_release(task);
+	return 0;
+}
+
+/*
+ * Whether the program still holds the task in keep depends on own, so the landing pad of the
+ * exchange would need a hidden slot for it. The exchange can fault before it takes task, which a
+ * hidden slot cleared in front of the call would lose. So the function gets no hidden slots for
+ * references.
+ */
+SEC("typed_arena")
+__description("an exchange that can fault leaves its function without hidden slots for references")
+__failure __msg("landing pad of arena access at {{[0-9]+}}: conflict: a resource is held on some paths only")
+int kptr_xchg_own(void *ctx)
+{
+	struct kptr_obj *obj = bpf_arena_type_cast(addr, struct kptr_obj);
+	struct task_struct *cur = bpf_get_current_task_btf(), *task, *keep;
+	__u64 own = bpf_get_prandom_u32() & 1;
+
+	keep = own ? bpf_task_acquire(cur) : cur;
+	if (!keep)
+		return 1;
+	task = bpf_task_acquire(cur);
+	if (task) {
+		task = bpf_kptr_xchg(&obj->task, task);
+		if (task)
+			bpf_task_release(task);
+	}
+	if (own)
+		bpf_task_release(keep);
+	return 0;
+}
+
+struct kptr_value {
+	struct task_struct __kptr *task;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, int);
+	__type(value, struct kptr_value);
+} kptr_map SEC(".maps");
+
+/*
+ * Inlined, the exchange in a typed arena object is an access that can fault, and the exchange in
+ * a map value is not. One insn cannot be both.
+ */
+SEC("typed_arena")
+__description("a call cannot take a typed arena object on some paths only")
+__failure __msg("same call cannot be used with and without arena pointer")
+int kptr_xchg_arena_or_map(void *ctx)
+{
+	struct kptr_obj *obj = bpf_arena_type_cast(addr, struct kptr_obj);
+	struct task_struct *task, **dst;
+	struct kptr_value *v;
+	int key = 0;
+
+	v = bpf_map_lookup_elem(&kptr_map, &key);
+	if (!v)
+		return 1;
+	task = bpf_task_acquire(bpf_get_current_task_btf());
+	if (!task)
+		return 2;
+	dst = bpf_get_prandom_u32() & 1 ? &obj->task : &v->task;
+	task = bpf_kptr_xchg(dst, task);
+	if (task)
+		bpf_task_release(task);
+	return 0;
+}
+
+/* The object goes away with the map, and the kernel drops the node then. */
+SEC("typed_arena")
+__description("an object can keep a kptr to an object of bpf_obj_new()")
+__success __retval(0)
+int kptr_local_object(void *ctx)
+{
+	struct local_node *node;
+	struct kptr_obj *obj;
+
+	obj = alloc_obj(struct kptr_obj);
+	if (!obj)
+		return 1;
+	node = bpf_obj_new(struct local_node);
+	if (!node)
+		return 2;
+	node = bpf_kptr_xchg(&obj->node, node);
+	if (node)
+		bpf_obj_drop(node);
+	return 0;
+}
+
+SEC("typed_arena")
+__description("a kptr is not written directly")
+__failure __msg("direct access to kptr is disallowed")
+int kptr_write_directly(void *ctx)
+{
+	struct kptr_obj *obj = bpf_arena_type_cast(addr, struct kptr_obj);
+
+	obj->task = NULL;
+	return 0;
+}
+
+SEC("typed_arena")
+__description("an exchange checks the pointer against the type of the kptr")
+__failure __msg("invalid kptr access, R2 type=ptr_local_node expected=ptr_task_struct")
+int kptr_xchg_wrong_type(void *ctx)
+{
+	struct kptr_obj *obj = bpf_arena_type_cast(addr, struct kptr_obj);
+	struct local_node *node;
+
+	node = bpf_obj_new(struct local_node);
+	if (!node)
+		return 2;
+	node = bpf_kptr_xchg(&obj->task, node);
+	if (node)
+		bpf_obj_drop(node);
+	return 0;
+}
+
+SEC("typed_arena")
+__description("the allocation kfunc gets the typed arena in place of the type ID")
+__success __retval(0)
+__xlated("r2 = 0x{{[0-9a-f]+[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]}}")
+__xlated("call kernel-function")
+int pages_alloc(void *ctx)
+{
+	struct typed_obj *obj = alloc_obj(struct typed_obj);
+
+	if (!obj)
+		return 1;
+	obj->value = 5;
+	barrier();
+	return obj->value != 5;
+}
+
+SEC("typed_arena")
+__description("an allocation at an allocated chunk fails")
+__success __retval(0)
+int pages_alloc_at_allocated_chunk(void *ctx)
+{
+	struct typed_obj *obj, *second;
+
+	obj = bpf_typed_arena_alloc_pages(&arena, TYPE_ID(struct typed_obj), NULL, 2, NUMA_NO_NODE);
+	if (!obj)
+		return 1;
+	if (bpf_typed_arena_alloc_pages(&arena, TYPE_ID(struct typed_obj), obj, 1, NUMA_NO_NODE))
+		return 2;
+	second = bpf_arena_type_cast((void *)obj + __PAGE_SIZE, struct typed_obj);
+	if (bpf_typed_arena_alloc_pages(&arena, TYPE_ID(struct typed_obj), second, 1, NUMA_NO_NODE))
+		return 3;
+	return 0;
+}
+
+SEC("typed_arena")
+__description("an allocation must fit in the 4 GiB region")
+__success __retval(0)
+int pages_alloc_past_region_end(void *ctx)
+{
+	struct typed_obj *last, *obj;
+
+	last = bpf_arena_type_cast(0x100000000ULL - __PAGE_SIZE, struct typed_obj);
+	if (bpf_typed_arena_alloc_pages(&arena, TYPE_ID(struct typed_obj), last, 2, NUMA_NO_NODE))
+		return 1;
+	obj = bpf_typed_arena_alloc_pages(&arena, TYPE_ID(struct typed_obj), last, 1, NUMA_NO_NODE);
+	return obj != last;
+}
+
+/*
+ * The free worker waits for the programs that run, so a freed object stays
+ * until the program ends, and no allocation takes its chunk before then.
+ */
+SEC("typed_arena")
+__description("a freed object stays usable until the program ends")
+__success __retval(0)
+int pages_free_is_deferred(void *ctx)
+{
+	struct typed_obj *obj = alloc_obj(struct typed_obj);
+
+	if (!obj)
+		return 1;
+	obj->value = 7;
+	bpf_typed_arena_free_pages(&arena, obj, 1);
+	barrier();
+	if (obj->value != 7)
+		return 2;
+	if (bpf_typed_arena_alloc_pages(&arena, TYPE_ID(struct typed_obj), obj, 1, NUMA_NO_NODE))
+		return 3;
+	return 0;
+}
+
+SEC("typed_arena")
+__description("the allocation kfunc needs a struct with special fields")
+__failure __msg("kfunc bpf_typed_arena_alloc_pages needs a struct with special fields, plain_obj has none")
+int pages_alloc_plain_struct(void *ctx)
+{
+	return alloc_obj(struct plain_obj) == NULL;
+}
+
+/* The verifier puts the typed arena of the type into the call, once for all paths. */
+SEC("typed_arena")
+__description("one call of the allocation kfunc takes one type")
+__failure __msg("same call cannot be used with different types")
+int pages_alloc_one_type_per_call(void *ctx)
+{
+	asm volatile("r6 = %[typed];"
+		     "r7 = %[other];"
+		     "call %[bpf_get_prandom_u32];"
+		     "r2 = r6;"
+		     "if r0 == 0 goto 1f;"
+		     "r2 = r7;"
+		     "1: r1 = %[arena] ll;"
+		     "r3 = 0;"
+		     "r4 = 1;"
+		     "r5 = -1;"
+		     "call %[bpf_typed_arena_alloc_pages];"
+		     :: [typed] "r"(TYPE_ID(struct typed_obj)), [other] "r"(TYPE_ID(struct other_obj)),
+			__imm_addr(arena), __imm(bpf_get_prandom_u32),
+			__imm(bpf_typed_arena_alloc_pages)
+		     : "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "memory");
+	return 0;
+}
+
 char _license[] SEC("license") = "GPL";

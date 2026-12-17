@@ -177,10 +177,304 @@ out:
 	typed_arena__destroy(skel);
 }
 
+/* Run @prog once and return what it returned. */
+static int run(struct bpf_program *prog)
+{
+	LIBBPF_OPTS(bpf_test_run_opts, opts);
+	int err;
+
+	err = bpf_prog_test_run_opts(bpf_program__fd(prog), &opts);
+	if (!ASSERT_OK(err, bpf_program__name(prog)))
+		return -1;
+	return opts.retval;
+}
+
+/* The reference count of the test module's object */
+static long ref_cnt(struct typed_arena *skel)
+{
+	if (!ASSERT_OK(run(skel->progs.read_ref_cnt), "read_ref_cnt"))
+		return -1;
+	return skel->bss->ref_cnt;
+}
+
+/*
+ * The free worker and the teardown of a map run after a grace period, and
+ * callbacks run asynchronously. Wait up to five seconds for @cond to hold.
+ */
+#define poll_until(cond) ({						\
+	bool __ok;							\
+	int __i;							\
+									\
+	for (__i = 0; !(__ok = (cond)) && __i < 500; __i++)		\
+		usleep(10000);						\
+	__ok;								\
+})
+
+/*
+ * An object is zeroed when it is allocated and keeps what a program writes
+ * until it is freed. The free unmaps it and drops its kptrs, and then its
+ * chunk can be allocated again.
+ */
+static void test_lifecycle(void)
+{
+	long ps = getpagesize(), base, refs;
+	struct typed_arena *skel;
+	int fd;
+
+	skel = typed_arena__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_and_load"))
+		return;
+	fd = bpf_map__fd(skel->maps.arena);
+	base = map_memlock(fd);
+	refs = ref_cnt(skel);
+
+	if (!ASSERT_OK(run(skel->progs.alloc_any), "alloc_any"))
+		goto out;
+	ASSERT_EQ(map_memlock(fd), base + ps, "page_mapped");
+	skel->bss->value = 1;
+	ASSERT_OK(run(skel->progs.read_value), "read_value");
+	ASSERT_EQ(skel->bss->value, 0, "zeroed");
+	skel->bss->value = 42;
+	ASSERT_OK(run(skel->progs.write_value), "write_value");
+	skel->bss->value = 0;
+	ASSERT_OK(run(skel->progs.read_value), "read_value");
+	ASSERT_EQ(skel->bss->value, 42, "kept_between_runs");
+	ASSERT_OK(run(skel->progs.stash_ref), "stash_ref");
+	ASSERT_EQ(ref_cnt(skel), refs + 1, "ref_stashed");
+
+	/* The worker unmaps the page, then drops the kptr and frees the page. */
+	ASSERT_OK(run(skel->progs.free_at), "free_at");
+	ASSERT_TRUE(poll_until(ref_cnt(skel) == refs), "ref_dropped");
+	ASSERT_EQ(map_memlock(fd), base, "page_freed");
+	ASSERT_EQ(run(skel->progs.read_value), -ECANCELED, "freed_object_cancels");
+
+	/* Last, the worker gives the chunk back. */
+	ASSERT_TRUE(poll_until(run(skel->progs.alloc_at) == 0), "allocated_again");
+	skel->bss->value = 1;
+	ASSERT_OK(run(skel->progs.read_value), "read_value");
+	ASSERT_EQ(skel->bss->value, 0, "zeroed_again");
+out:
+	typed_arena__destroy(skel);
+}
+
+/*
+ * A program that is cancelled releases the references it holds: after its
+ * own access, after the exchange that bpf_kptr_xchg() is inlined to, and when
+ * a helper returns.
+ */
+static void test_cancel_releases_refs(void)
+{
+	struct typed_arena *skel;
+	long refs;
+
+	skel = typed_arena__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_and_load"))
+		return;
+	refs = ref_cnt(skel);
+	/* Nothing is allocated there. */
+	skel->bss->addr = (void *)(7L * getpagesize());
+
+	ASSERT_EQ(run(skel->progs.store_holding_ref), -ECANCELED, "store_cancelled");
+	ASSERT_EQ(ref_cnt(skel), refs, "store_released");
+	ASSERT_EQ(run(skel->progs.stash_ref), -ECANCELED, "xchg_cancelled");
+	ASSERT_EQ(ref_cnt(skel), refs, "xchg_released");
+	ASSERT_EQ(run(skel->progs.helper_holding_ref), -ECANCELED, "helper_cancelled");
+	ASSERT_EQ(ref_cnt(skel), refs, "helper_released");
+	typed_arena__destroy(skel);
+}
+
+/* The sizes of struct obj and struct big_obj in progs/typed_arena.c */
+#define OBJ_SIZE 32
+#define BIG_OBJ_SIZE 65536
+
+/*
+ * Kernel code that faults in a typed arena gets scratch memory there, which
+ * stays until the typed arena goes away, so its chunk is never allocated. An
+ * allocation that meets scratch memory fails. The whole chunks that it mapped
+ * in front of the scratch chunk are freed again, and the pages of the scratch
+ * chunk in front of the scratch page stay.
+ */
+static void test_alloc_meets_scratch(void)
+{
+	long ps = getpagesize(), chunk_pages, base;
+	struct typed_arena *skel;
+	int fd;
+
+	chunk_pages = BIG_OBJ_SIZE > ps ? BIG_OBJ_SIZE / ps : 1;
+	skel = typed_arena__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_and_load"))
+		return;
+	fd = bpf_map__fd(skel->maps.arena);
+	base = map_memlock(fd);
+
+	/* The last page of the second chunk */
+	skel->bss->addr = (void *)BIG_OBJ_SIZE;
+	ASSERT_EQ(run(skel->progs.big_helper_touch_tail), -ECANCELED, "helper_cancelled");
+	/* Two chunks anywhere: the first two, up to the scratch page */
+	skel->data->page_cnt = 2 * chunk_pages;
+	ASSERT_EQ(run(skel->progs.big_alloc), 1, "alloc_failed");
+	ASSERT_TRUE(poll_until(map_memlock(fd) == base + (chunk_pages - 1) * ps),
+		    "front_of_scratch_kept");
+
+	skel->data->page_cnt = 1;
+	skel->bss->addr = NULL;
+	ASSERT_TRUE(poll_until(run(skel->progs.big_alloc_at) == 0), "first_chunk_given_back");
+	if (!ASSERT_OK(run(skel->progs.big_alloc), "alloc_anywhere"))
+		goto out;
+	ASSERT_EQ((unsigned long)skel->bss->addr % (1ULL << 32), 2 * BIG_OBJ_SIZE,
+		  "scratch_chunk_skipped");
+out:
+	typed_arena__destroy(skel);
+}
+
+/*
+ * A free names a chunk by any object in it and frees whole chunks: one page
+ * from the second object of a two-chunk allocation frees the first chunk.
+ */
+static void test_free_from_second_object(void)
+{
+	struct typed_arena *skel;
+	long ps = getpagesize();
+	void *obj;
+
+	skel = typed_arena__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_and_load"))
+		return;
+	skel->data->page_cnt = 2;
+	if (!ASSERT_OK(run(skel->progs.alloc_any), "alloc_any"))
+		goto out;
+	obj = skel->bss->addr;
+
+	skel->data->page_cnt = 1;
+	skel->bss->addr = obj + OBJ_SIZE;
+	ASSERT_OK(run(skel->progs.free_at), "free_at");
+	skel->bss->addr = obj;
+	ASSERT_TRUE(poll_until(run(skel->progs.alloc_at) == 0), "first_chunk_freed");
+	skel->bss->addr = obj + ps;
+	ASSERT_EQ(run(skel->progs.alloc_at), 1, "second_chunk_allocated");
+out:
+	typed_arena__destroy(skel);
+}
+
+/*
+ * An object larger than a page has a chunk of several pages. An allocation of
+ * one page gets the whole chunk, a free of one page frees it, and a kptr in
+ * its last page is dropped then.
+ */
+static void test_multi_page_object(void)
+{
+	long ps = getpagesize(), chunk_pages, base, refs;
+	struct typed_arena *skel;
+	int fd;
+
+	chunk_pages = BIG_OBJ_SIZE > ps ? BIG_OBJ_SIZE / ps : 1;
+	skel = typed_arena__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_and_load"))
+		return;
+	fd = bpf_map__fd(skel->maps.arena);
+	base = map_memlock(fd);
+	refs = ref_cnt(skel);
+
+	if (!ASSERT_OK(run(skel->progs.big_alloc), "big_alloc"))
+		goto out;
+	ASSERT_EQ(map_memlock(fd), base + chunk_pages * ps, "whole_chunk");
+	ASSERT_OK(run(skel->progs.big_write_ends), "big_write_ends");
+	ASSERT_OK(run(skel->progs.big_stash_tail), "big_stash_tail");
+	ASSERT_EQ(ref_cnt(skel), refs + 1, "ref_stashed");
+
+	ASSERT_OK(run(skel->progs.big_free), "big_free");
+	ASSERT_TRUE(poll_until(ref_cnt(skel) == refs), "ref_dropped");
+	ASSERT_EQ(map_memlock(fd), base, "chunk_freed");
+out:
+	typed_arena__destroy(skel);
+}
+
+/*
+ * A typed arena belongs to the BTF of the program that registered it. Two
+ * loads of one object that share an arena map have two BTFs, so an address
+ * names an object of a different typed arena in each.
+ */
+static void test_typed_arena_per_btf(void)
+{
+	struct typed_arena *skel1, *skel2 = NULL;
+
+	skel1 = typed_arena__open_and_load();
+	if (!ASSERT_OK_PTR(skel1, "open_and_load1"))
+		return;
+	skel2 = typed_arena__open();
+	if (!ASSERT_OK_PTR(skel2, "open2"))
+		goto out;
+	if (!ASSERT_OK(bpf_map__reuse_fd(skel2->maps.arena, bpf_map__fd(skel1->maps.arena)),
+		       "reuse_fd") ||
+	    !ASSERT_OK(typed_arena__load(skel2), "load2"))
+		goto out;
+
+	if (!ASSERT_OK(run(skel1->progs.alloc_any), "alloc_any"))
+		goto out;
+	skel1->bss->value = 7;
+	ASSERT_OK(run(skel1->progs.write_value), "write_value");
+	skel2->bss->addr = skel1->bss->addr;
+	ASSERT_EQ(run(skel2->progs.read_value), -ECANCELED, "not_allocated_in_second");
+	ASSERT_OK(run(skel1->progs.read_value), "read_value");
+	ASSERT_EQ(skel1->bss->value, 7, "allocated_in_first");
+out:
+	typed_arena__destroy(skel2);
+	typed_arena__destroy(skel1);
+}
+
+/*
+ * When the map goes away, the kptrs in allocated objects and in scratch memory
+ * are dropped. Every unallocated page in this typed arena maps the same scratch
+ * page, so a kptr stored through a second such page replaces the first.
+ */
+static void test_teardown_drops_kptrs(void)
+{
+	long ps = getpagesize(), refs;
+	struct typed_arena *skel;
+
+	skel = typed_arena__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_and_load"))
+		return;
+	refs = ref_cnt(skel);
+	if (!ASSERT_OK(run(skel->progs.alloc_any), "alloc_any"))
+		goto out;
+	ASSERT_OK(run(skel->progs.stash_ref), "stash_in_object");
+
+	skel->bss->addr = (void *)(3 * ps);
+	ASSERT_EQ(run(skel->progs.helper_touch), -ECANCELED, "scratch_mapped");
+	ASSERT_OK(run(skel->progs.stash_ref), "stash_in_scratch");
+	skel->bss->addr = (void *)(4 * ps);
+	ASSERT_EQ(run(skel->progs.helper_touch), -ECANCELED, "scratch_mapped_again");
+	ASSERT_OK(run(skel->progs.stash_ref), "stash_in_scratch_again");
+	ASSERT_EQ(ref_cnt(skel), refs + 2, "one_ref_in_scratch");
+	typed_arena__destroy(skel);
+
+	skel = typed_arena__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_and_load"))
+		return;
+	ASSERT_TRUE(poll_until(ref_cnt(skel) == refs), "refs_dropped");
+out:
+	typed_arena__destroy(skel);
+}
+
 void serial_test_typed_arena(void)
 {
 	if (!typed_arena_setup())
 		return;
 	if (test__start_subtest("registration"))
 		test_registration();
+	if (test__start_subtest("lifecycle"))
+		test_lifecycle();
+	if (test__start_subtest("cancel_releases_refs"))
+		test_cancel_releases_refs();
+	if (test__start_subtest("alloc_meets_scratch"))
+		test_alloc_meets_scratch();
+	if (test__start_subtest("free_from_second_object"))
+		test_free_from_second_object();
+	if (test__start_subtest("multi_page_object"))
+		test_multi_page_object();
+	if (test__start_subtest("typed_arena_per_btf"))
+		test_typed_arena_per_btf();
+	if (test__start_subtest("teardown_drops_kptrs"))
+		test_teardown_drops_kptrs();
 }
