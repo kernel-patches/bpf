@@ -424,3 +424,25 @@ bool xdp_mprog_destroy(struct net_device *dev, enum bpf_xdp_mode mode)
 	xdp_mprog_remove(dev, mode, chain);
 	return true;
 }
+
+int bpf_xdp_prog_query(const union bpf_attr *attr,
+		       union bpf_attr __user *uattr)
+{
+	struct net *net = current->nsproxy->net_ns;
+	struct bpf_mprog_entry *entry = NULL;
+	struct xdp_mprog *chain;
+	struct net_device *dev;
+	int err = -ENODEV;
+
+	rtnl_lock();
+	dev = __dev_get_by_index(net, attr->query.target_ifindex);
+	if (dev) {
+		chain = dev_xdp_mprog(dev, XDP_MODE_DRV) ?:
+			dev_xdp_mprog(dev, XDP_MODE_SKB);
+		if (chain)
+			entry = rtnl_dereference(chain->entry);
+		err = bpf_mprog_query(attr, uattr, entry);
+	}
+	rtnl_unlock();
+	return err;
+}
