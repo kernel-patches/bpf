@@ -320,6 +320,7 @@ struct typed_region {
 	bool kept;			/* kept by the map until the map is freed */
 	struct btf_record **page_records;	/* fields of each page, if a chunk has several */
 	struct page **scratch_pages;		/* one chunk */
+	u64 fixed_mem;				/* bytes it holds besides its data pages */
 };
 
 /* The typed arena that @base belongs to, or NULL for the raw arena. */
@@ -621,6 +622,7 @@ static int typed_split_record(struct typed_region *r)
 	r->page_records = kvcalloc(nr, sizeof(*r->page_records), GFP_KERNEL_ACCOUNT);
 	if (!r->page_records)
 		return -ENOMEM;
+	r->fixed_mem += nr * sizeof(*r->page_records);
 	while (i < rec->cnt) {
 		u32 index = rec->fields[i].offset >> PAGE_SHIFT;
 		struct btf_record *sub;
@@ -638,6 +640,7 @@ static int typed_split_record(struct typed_region *r)
 		if (!sub)
 			return -ENOMEM;
 		r->page_records[index] = sub;
+		r->fixed_mem += size;
 		sub->spin_lock_off = typed_page_off(rec->spin_lock_off, index);
 		sub->res_spin_lock_off = typed_page_off(rec->res_spin_lock_off, index);
 		sub->timer_off = typed_page_off(rec->timer_off, index);
@@ -708,6 +711,7 @@ static int typed_alloc_scratch(struct typed_region *r)
 	r->scratch_pages = kvcalloc(nr, sizeof(*r->scratch_pages), GFP_KERNEL_ACCOUNT);
 	if (!r->scratch_pages)
 		return -ENOMEM;
+	r->fixed_mem += nr * (sizeof(*r->scratch_pages) + PAGE_SIZE);
 	for (i = 0; i < nr; i++) {
 		r->scratch_pages[i] = bpf_alloc_page(r->base.arena->map.numa_node, true);
 		if (!r->scratch_pages[i])
@@ -749,6 +753,7 @@ static int typed_init(struct typed_region *r, u32 size)
 
 	r->ta.slot_shift = order_base_2(size);
 	r->ta.chunk_shift = max_t(u8, r->ta.slot_shift, PAGE_SHIFT);
+	r->fixed_mem = sizeof(*r);
 	err = arena_base_init(base, typed_nr_chunks(r));
 	if (err)
 		return err;
@@ -771,7 +776,16 @@ static int typed_init(struct typed_region *r, u32 size)
 	 * it cannot allocate page tables. Allocate every level down to the PTE
 	 * tables before bpf_typed_arena_get() publishes the region.
 	 */
-	return populate_pgtable_except_pte(base);
+	err = populate_pgtable_except_pte(base);
+	if (err)
+		return err;
+	/*
+	 * The PTE tables of the range, 8 MiB with 4 KiB pages. They are not
+	 * charged to the map, and stay for the next user of the addresses when the
+	 * region goes away. The few tables above them are not counted.
+	 */
+	r->fixed_mem += (SZ_4G >> PMD_SHIFT) * PTRS_PER_PTE * sizeof(pte_t);
+	return 0;
 }
 
 /* The typed arena of (@btf, @btf_id), with a reference for the caller, or NULL */
@@ -950,8 +964,15 @@ static int arena_map_check_btf(struct bpf_map *map, const struct btf *btf,
 static u64 arena_map_mem_usage(const struct bpf_map *map)
 {
 	struct bpf_arena *arena = container_of(map, struct bpf_arena, map);
+	u64 pages = READ_ONCE(arena->raw.nr_pages), bytes = 0;
+	struct typed_region *r;
 
-	return (u64)READ_ONCE(arena->raw.nr_pages) << PAGE_SHIFT;
+	guard(mutex)(&arena->lock);
+	list_for_each_entry(r, &arena->typed_arenas, node) {
+		pages += READ_ONCE(r->base.nr_pages);
+		bytes += r->fixed_mem;
+	}
+	return (pages << PAGE_SHIFT) + bytes;
 }
 
 struct vma_list {
