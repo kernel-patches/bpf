@@ -191,6 +191,16 @@ static const struct latch_tree_ops arena_tree_ops = {
 	.comp = arena_tree_comp,
 };
 
+static int arena_base_init(struct arena_base *base, u32 count)
+{
+	init_llist_head(&base->free_spans);
+	init_irq_work(&base->free_irq, arena_free_irq);
+	INIT_WORK(&base->free_work, arena_free_worker);
+	raw_res_spin_lock_init(&base->spinlock);
+	range_tree_init(&base->rt);
+	return range_tree_set(&base->rt, 0, count);
+}
+
 static long arena_map_peek_elem(struct bpf_map *map, void *value)
 {
 	return -EOPNOTSUPP;
@@ -399,22 +409,17 @@ static struct bpf_map *arena_map_alloc(union bpf_attr *attr)
 		arena->user_vm_end = arena->user_vm_start + vm_range;
 
 	INIT_LIST_HEAD(&arena->vma_list);
-	init_llist_head(&arena->raw.free_spans);
-	init_irq_work(&arena->raw.free_irq, arena_free_irq);
-	INIT_WORK(&arena->raw.free_work, arena_free_worker);
 	bpf_map_init_from_attr(&arena->map, attr);
 
 	arena->raw.scratch_page = bpf_alloc_page(NUMA_NO_NODE, true);
 	if (!arena->raw.scratch_page)
 		goto err_free_arena;
 
-	range_tree_init(&arena->raw.rt);
-	err = range_tree_set(&arena->raw.rt, 0, attr->max_entries);
+	err = arena_base_init(&arena->raw, attr->max_entries);
 	if (err)
 		goto err_free_scratch;
 	mutex_init(&arena->lock);
 	mutex_init(&arena->zap_mutex);
-	raw_res_spin_lock_init(&arena->raw.spinlock);
 	err = populate_pgtable_except_pte(&arena->raw);
 	if (err)
 		goto err_destroy_rt;
