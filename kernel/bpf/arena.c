@@ -201,6 +201,36 @@ static int arena_base_init(struct arena_base *base, u32 count)
 	return range_tree_set(&base->rt, 0, count);
 }
 
+/* Let the arena page fault handler find the kernel range with arena_find(). */
+static void arena_publish(struct arena_base *base)
+{
+	guard(spinlock)(&arena_tree_lock);
+	latch_tree_insert(&base->tnode, &arena_tree, &arena_tree_ops);
+}
+
+/*
+ * Hide the range from arena_find() and wait for queued frees. The caller must
+ * wait for RCU readers before it tears the range down.
+ */
+static void arena_unpublish(struct arena_base *base)
+{
+	spin_lock(&arena_tree_lock);
+	latch_tree_erase(&base->tnode, &arena_tree, &arena_tree_ops);
+	spin_unlock(&arena_tree_lock);
+
+	irq_work_sync(&base->free_irq);
+	flush_work(&base->free_work);
+}
+
+/* Called under RCU, including from the arena page fault handler. */
+static struct arena_base *arena_find(unsigned long addr)
+{
+	struct latch_tree_node *node;
+
+	node = latch_tree_find((void *)addr, &arena_tree, &arena_tree_ops);
+	return node ? container_of(node, struct arena_base, tnode) : NULL;
+}
+
 static long arena_map_peek_elem(struct bpf_map *map, void *value)
 {
 	return -EOPNOTSUPP;
@@ -424,9 +454,7 @@ static struct bpf_map *arena_map_alloc(union bpf_attr *attr)
 	if (err)
 		goto err_destroy_rt;
 
-	spin_lock(&arena_tree_lock);
-	latch_tree_insert(&arena->raw.tnode, &arena_tree, &arena_tree_ops);
-	spin_unlock(&arena_tree_lock);
+	arena_publish(&arena->raw);
 
 	return &arena->map;
 
@@ -474,10 +502,8 @@ static void arena_map_destroy(struct work_struct *work)
 					     destroy_work);
 
 	/*
-	 * free_vm_area() calls remove_vm_area() that calls free_unmap_vmap_area().
-	 * It unmaps everything from vmalloc area and clears pgtables.
-	 * Call apply_to_existing_page_range() first to find populated ptes and
-	 * free those pages.
+	 * Fault handlers that found the arena before arena_unpublish() have
+	 * finished. Free the data pages before free_vm_area() clears their PTEs.
 	 */
 	apply_to_existing_page_range(&init_mm, arena->raw.start, arena->raw.end - arena->raw.start,
 				     existing_page_cb, &arena->raw);
@@ -501,13 +527,7 @@ static void arena_map_free(struct bpf_map *map)
 	if (WARN_ON_ONCE(!list_empty(&arena->vma_list)))
 		return;
 
-	spin_lock(&arena_tree_lock);
-	latch_tree_erase(&arena->raw.tnode, &arena_tree, &arena_tree_ops);
-	spin_unlock(&arena_tree_lock);
-
-	/* Ensure no pending deferred frees */
-	irq_work_sync(&arena->raw.free_irq);
-	flush_work(&arena->raw.free_work);
+	arena_unpublish(&arena->raw);
 
 	INIT_RCU_WORK(&arena->destroy_work, arena_map_destroy);
 	queue_rcu_work(system_dfl_wq, &arena->destroy_work);
@@ -1446,7 +1466,7 @@ bool bpf_arena_handle_page_fault(unsigned long addr, bool is_write, unsigned lon
 {
 	static DEFINE_RATELIMIT_STATE(rs, DEFAULT_RATELIMIT_INTERVAL,
 				     DEFAULT_RATELIMIT_BURST);
-	struct latch_tree_node *node;
+	struct arena_base *base;
 	struct bpf_arena *arena;
 	struct bpf_prog *prog;
 	unsigned long kbase;
@@ -1461,16 +1481,17 @@ bool bpf_arena_handle_page_fault(unsigned long addr, bool is_write, unsigned lon
 	rcu_read_lock();
 	prog = bpf_prog_find_from_stack();
 	arena = prog ? prog->aux->arena : NULL;
-	if (!arena || arena_tree_comp((void *)page_addr, &arena->raw.tnode)) {
-		node = latch_tree_find((void *)page_addr, &arena_tree, &arena_tree_ops);
-		if (!node)
+	base = arena ? &arena->raw : NULL;
+	if (!base || arena_tree_comp((void *)page_addr, &base->tnode)) {
+		base = arena_find(page_addr);
+		if (!base)
 			goto out;
-		arena = container_of(node, struct arena_base, tnode)->arena;
 	}
-	kbase = bpf_arena_get_kern_vm_start(arena);
+	arena = base->arena;
+	kbase = base->start;
 
 	apply_to_page_range(&init_mm, page_addr, PAGE_SIZE,
-			    apply_range_set_scratch_cb, arena->raw.scratch_page);
+			    apply_range_set_scratch_cb, base->scratch_page);
 	flush_vmap_cache(page_addr, PAGE_SIZE);
 
 	/*
