@@ -8,3 +8,6 @@ bpf_preload-objs += bpf_preload_kern.o
 
 obj-$(CONFIG_BPF_PRELOAD_OOMD_REACTIVE) += bpf_preload_oomd_reactive.o
 CFLAGS_bpf_preload_oomd_reactive.o += -I$(LIBBPF_INCLUDE)
+
+obj-$(CONFIG_BPF_PRELOAD_OOMD_THRESHOLD) += bpf_preload_oomd_threshold.o
+CFLAGS_bpf_preload_oomd_threshold.o += -I$(LIBBPF_INCLUDE)

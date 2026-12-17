@@ -26,4 +26,16 @@ config BPF_PRELOAD_OOMD_REACTIVE
 	  Attach the BPF OOMd reactive policy to the root cgroup at boot.
 	  bpf_preload_oomd_reactive.enabled=0 on the kernel command line
 	  turns it off.
+
+config BPF_PRELOAD_OOMD_THRESHOLD
+	bool "Built-in BPF OOMd free memory threshold trigger"
+	depends on 64BIT && NET && CGROUP_BPF && MEMCG && BPF_JIT && BPF_JIT_DEFAULT_ON && BPF_EVENTS && DEBUG_INFO_BTF && KALLSYMS_ALL
+	help
+	  Start the BPF OOMd proactive free memory threshold trigger at boot.
+	  When free memory drops below free_mem_target, it invokes
+	  bpf_out_of_memory() so attached bpf_oom_ops policies (such as
+	  CONFIG_BPF_PRELOAD_OOMD_REACTIVE) select and terminate a cgroup.
+	  free_mem_target starts at 0 (inactive until configured via bpffs or
+	  bpftool map). bpf_preload_oomd_threshold.enabled=0 on the kernel
+	  command line turns it off.
 endif
