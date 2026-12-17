@@ -21,6 +21,17 @@
 
 char _license[] SEC("license") = "GPL";
 
+/*
+ * Minimum effective cgroup priority eligible for termination on
+ * BPF-declared proactive OOMs (default 0, clamped to >= -999).
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __s32);
+} proactive_min_priority SEC(".maps");
+
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__uint(max_entries, 1);
@@ -135,22 +146,38 @@ int stop(void *ctx)
 	return 0;
 }
 
+static __always_inline int configured_proactive_min_priority(void)
+{
+	__u32 key = 0;
+	__s32 *val = bpf_map_lookup_elem(&proactive_min_priority, &key);
+	int prio = val ? *val : OOMD_PRIORITY_DEFAULT;
+
+	if (prio <= OOMD_PRIORITY_OMIT)
+		prio = OOMD_PRIORITY_OMIT + 1;
+	return prio;
+}
+
 SEC("struct_ops.s/handle_out_of_memory")
 int BPF_PROG(oomd_reactive_oom, struct oom_control *oc,
 	     struct cgroup *attached_cgrp)
 {
 	struct mem_cgroup *base_memcg = oc->memcg;
 	enum oom_constraint constraint = BPF_CORE_READ(oc, constraint);
+	bool is_proactive = BPF_CORE_READ(oc, bpf_declared);
 	struct oomd_select_opts opts = {
 		.visited_map = &visited_cgroups,
 		.pgscan_map = &oomd_pgscan_state,
 		.pgscan_max_age_ns = OOMD_PGSCAN_MAX_AGE_NS,
-		.min_priority = OOMD_PRIORITY_OMIT + 1,
+		.min_priority = is_proactive ?
+				configured_proactive_min_priority() :
+				OOMD_PRIORITY_OMIT + 1,
 		.skip_base = !oc->memcg,
 	};
 	struct oomd_select_stats sel_stats = {};
 	struct oomd_decision local = {};
+	struct cgroup *base_cgrp;
 	struct mem_cgroup *chosen;
+	bool base_populated;
 	__u32 zero = 0;
 	int ret = 0;
 
@@ -169,12 +196,17 @@ int BPF_PROG(oomd_reactive_oom, struct oom_control *oc,
 
 	/* Back off without overwriting decision while a prior target exits */
 	bpf_rcu_read_lock();
-	if (oomd_mem_cgroup_has_oom_target(base_memcg)) {
+	base_cgrp = BPF_CORE_READ(base_memcg, css.cgroup);
+	base_populated = base_cgrp && oomd_cgroup_populated(base_cgrp);
+	if (base_populated && oomd_mem_cgroup_has_oom_target(base_memcg)) {
 		bpf_rcu_read_unlock();
 		ret = 1;
 		goto out_put_base;
 	}
 	bpf_rcu_read_unlock();
+
+	if (!base_populated)
+		goto out_record;
 
 	bpf_mem_cgroup_flush_stats(base_memcg);
 	opts.now_ns = bpf_ktime_get_ns();
@@ -182,6 +214,7 @@ int BPF_PROG(oomd_reactive_oom, struct oom_control *oc,
 					  &local.target_cgid, &sel_stats);
 	local.scanned_candidates = sel_stats.scanned_candidates;
 	local.skipped_omit = sel_stats.skipped_omit;
+	local.skipped_min_priority = sel_stats.skipped_min_priority;
 	local.skipped_ineligible = sel_stats.skipped_ineligible;
 
 	if (chosen) {
@@ -191,6 +224,16 @@ int BPF_PROG(oomd_reactive_oom, struct oom_control *oc,
 					   &local.terminate_ret, NULL);
 		bpf_put_mem_cgroup(chosen);
 	}
+	if (!ret && is_proactive) {
+		/*
+		 * Never fall through to select_bad_process() on a populated
+		 * proactive OOM: kernel fallback ignores oomd xattrs and
+		 * proactive_min_priority.
+		 */
+		ret = 1;
+	}
+
+out_record:
 	bpf_map_update_elem(&oomd_decisions, &zero, &local, BPF_ANY);
 
 out_put_base:

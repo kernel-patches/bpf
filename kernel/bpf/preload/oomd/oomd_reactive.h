@@ -9,6 +9,7 @@ struct oomd_decision {
 	__u64 terminated_pid;
 	__u64 scanned_candidates;
 	__u64 skipped_omit;
+	__u64 skipped_min_priority;
 	__u64 skipped_ineligible;
 	__s32 terminate_ret;
 	__u32 _pad;

@@ -217,6 +217,7 @@ struct oomd_select_state {
 struct oomd_select_stats {
 	__u64 scanned_candidates;
 	__u64 skipped_omit;
+	__u64 skipped_min_priority;
 	__u64 skipped_ineligible;
 };
 
@@ -438,26 +439,30 @@ oomd_select_victim_memcg(struct mem_cgroup *base_memcg,
 		}
 
 		/* Terminal candidate (oom.group or leaf within depth cap): select if eligible. */
-		if ((is_oom_group ||
-		     (!is_depth_cap && !best.has_child &&
-		      !(depth == 0 && opts->skip_base))) &&
-		    cur_prio >= opts->min_priority) {
-			bool has_elig;
-
-			bpf_rcu_read_lock();
-			has_elig = oomd_mem_cgroup_has_eligible_task(cur);
-			bpf_rcu_read_unlock();
-
-			if (has_elig) {
+		if (is_oom_group ||
+		    (!is_depth_cap && !best.has_child &&
+		     !(depth == 0 && opts->skip_base))) {
+			if (cur_prio < opts->min_priority) {
 				if (stats)
-					stats->scanned_candidates++;
-				if (out_cgid)
-					*out_cgid = cur_cgid;
-				chosen = cur;
-				break;
+					stats->skipped_min_priority++;
+			} else {
+				bool has_elig;
+
+				bpf_rcu_read_lock();
+				has_elig = oomd_mem_cgroup_has_eligible_task(cur);
+				bpf_rcu_read_unlock();
+
+				if (has_elig) {
+					if (stats)
+						stats->scanned_candidates++;
+					if (out_cgid)
+						*out_cgid = cur_cgid;
+					chosen = cur;
+					break;
+				}
+				if (stats)
+					stats->skipped_ineligible++;
 			}
-			if (stats)
-				stats->skipped_ineligible++;
 		}
 
 		/* No eligible candidate here; mark visited and backtrack up a level. */
