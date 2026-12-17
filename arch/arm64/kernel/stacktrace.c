@@ -45,6 +45,8 @@ union unwind_flags {
  * @kr_cur:      When KRETPROBES is selected, holds the kretprobe instance
  *               associated with the most recently encountered replacement lr
  *               value.
+ * @regs:        The registers saved at an exception boundary, when @source is
+ *               KUNWIND_SOURCE_REGS_PC.
  */
 struct kunwind_state {
 	struct unwind_state common;
@@ -181,7 +183,6 @@ int kunwind_next_regs_pc(struct kunwind_state *state)
 	state->regs = regs;
 	state->common.pc = regs->pc;
 	state->common.fp = regs->regs[29];
-	state->regs = NULL;
 	state->source = KUNWIND_SOURCE_REGS_PC;
 	return 0;
 }
@@ -239,6 +240,7 @@ kunwind_next_frame_record(struct kunwind_state *state)
 
 	state->common.fp = new_fp;
 	state->common.pc = new_pc;
+	state->regs = NULL;
 	state->source = KUNWIND_SOURCE_FRAME;
 
 	return 0;
@@ -420,20 +422,69 @@ noinline noinstr int arch_stack_walk_reliable(stack_trace_consume_fn consume_ent
 				  task, NULL);
 }
 
+/*
+ * The pc of @state. kunwind_recover_return_address() asks each function
+ * return tracer once, so with several tracers on the function the pc of a
+ * frame record can still be a trampoline. Recover it with
+ * bpf_ret_addr_recover().
+ */
+static unsigned long bpf_unwind_pc(const struct kunwind_state *state)
+{
+	if (state->source != KUNWIND_SOURCE_FRAME)
+		return state->common.pc;
+	return bpf_ret_addr_recover(state->common.pc, state->common.fp);
+}
+
 struct bpf_unwind_consume_entry_data {
 	bool (*consume_entry)(void *cookie, u64 ip, u64 sp, u64 fp);
 	void *cookie;
+	u64 fp;			/* frame pointer of the previous state; its record holds the pc */
+	u64 lr, lr_word, lr_fp;	/* a BPF frame that x30 returns to, see below */
 };
 
+/*
+ * A function keeps its return address in x30 until it saves it in its frame
+ * record, and again once its epilogue restores it. A leaf function does not
+ * save it at all. When an exception interrupts such a function and BPF code
+ * called it, the frame records lead from the pc of the exception to the caller
+ * of the BPF code, past the BPF frame. Report that frame from x30 then, unless
+ * the next frame record holds the same address. A tracer of the function may
+ * have put its trampoline in x30.
+ */
 static bool
 arch_bpf_unwind_consume_entry(const struct kunwind_state *state, void *cookie)
 {
 	struct bpf_unwind_consume_entry_data *data = cookie;
+	u64 lr = data->lr, pc = bpf_unwind_pc(state), word = 0;
 
-	return data->consume_entry(data->cookie, state->common.pc, 0,
-				   state->common.fp);
+	data->lr = 0;
+	if (lr && lr != pc && !data->consume_entry(data->cookie, lr, data->lr_word, data->lr_fp))
+		return false;
+
+	if (state->source == KUNWIND_SOURCE_FRAME)
+		word = data->fp + 8;
+	else if (state->source == KUNWIND_SOURCE_REGS_PC)
+		word = (u64)&state->regs->pc | 1;
+	data->fp = state->common.fp;
+
+	if (state->regs && !is_bpf_text_address(pc)) {
+		lr = ptrauth_strip_kernel_insn_pac(state->regs->regs[30]);
+		lr = bpf_ret_addr_recover(lr, state->common.fp);
+		if (is_bpf_text_address(lr)) {
+			data->lr = lr;
+			data->lr_word = (u64)&state->regs->regs[30];
+			data->lr_fp = state->common.fp;
+		}
+	}
+	return data->consume_entry(data->cookie, pc, word, state->common.fp);
 }
 
+/*
+ * @sp is not the stack pointer, but the address of the word that @ip was read
+ * from: the return address in a frame record, or x30 that an exception saved.
+ * Where an exception came in, @ip is the pc that it saved, and @sp is the
+ * address of that pc with bit 0 set. It is 0 where none of these apply.
+ */
 noinline noinstr void arch_bpf_stack_walk(bool (*consume_entry)(void *cookie, u64 ip, u64 sp,
 								u64 fp), void *cookie)
 {
