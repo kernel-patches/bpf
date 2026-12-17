@@ -3710,7 +3710,7 @@ struct page_pool_bh {
 };
 DECLARE_PER_CPU(struct page_pool_bh, system_page_pool);
 
-#ifdef CONFIG_KASAN
+#if defined(CONFIG_KASAN) || THREAD_SIZE <= 8192
 #define XMIT_RECURSION_LIMIT	4
 #else
 #define XMIT_RECURSION_LIMIT	8
