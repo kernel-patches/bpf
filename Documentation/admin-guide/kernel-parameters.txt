@@ -682,6 +682,12 @@ Kernel parameters
 			to the root cgroup at boot.
 			Format: <bool> (default: 1)
 
+	bpf_preload_oomd_threshold.enabled=
+			[BPF] Control whether the built-in BPF OOMd free memory
+			threshold trigger (CONFIG_BPF_PRELOAD_OOMD_THRESHOLD) is
+			started at boot.
+			Format: <bool> (default: 1)
+
 	bttv.card=	[HW,V4L] bttv (bt848 + bt878 based grabber cards)
 	bttv.radio=	Most important insmod options are available as
 			kernel args too.

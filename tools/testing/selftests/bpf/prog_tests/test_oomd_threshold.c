@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
 #include <unistd.h>
@@ -800,6 +802,134 @@ out:
 	ctx_cleanup(&ctx);
 }
 
+static bool param_enabled(const char *path)
+{
+	char c = 0;
+	int fd = open(path, O_RDONLY);
+
+	if (fd < 0)
+		return false;
+	if (read(fd, &c, 1) != 1)
+		c = 0;
+	close(fd);
+	return c == 'Y';
+}
+
+static void test_builtin_oomd_threshold(void)
+{
+	char bpffs_dir[] = "/tmp/oomd_thresh_bpffs_XXXXXX";
+	char path_buf[PATH_MAX], limit_buf[32];
+	bool created_bpffs = false, mounted_bpffs = false;
+	int cfg_fd = -1, stats_fd = -1;
+	int min_prio_fd = -1, dec_fd = -1, test_base_fd = -1;
+	unsigned long long test_base_id;
+	struct holder avoid_h, victim_h;
+	struct oomd_threshold_config def_cfg = {
+		.free_mem_target = 1,
+		.base_cgid = 1,
+	};
+	struct oomd_decision dec;
+	__u32 key = 0;
+	__u64 base_oom;
+
+	holder_init(&avoid_h);
+	holder_init(&victim_h);
+
+	if (!param_enabled("/sys/module/bpf_preload_oomd_threshold/parameters/enabled") ||
+	    !param_enabled("/sys/module/bpf_preload_oomd_reactive/parameters/enabled")) {
+		printf("%s:SKIP: built-in threshold/reactive OOMd not enabled\n",
+		       __func__);
+		test__skip();
+		return;
+	}
+
+	if (!ASSERT_OK(setup_cgroup_environment(), "setup_cgroup_env"))
+		goto out;
+
+	test_base_fd = create_and_get_cgroup(TEST_BASE_CG);
+	if (!ASSERT_GE(test_base_fd, 0, "create_base"))
+		goto out;
+	snprintf(limit_buf, sizeof(limit_buf), "%lu", TEST_BASE_LIMIT);
+	if (!ASSERT_OK(write_cgroup_file(TEST_BASE_CG, "memory.max", limit_buf),
+		       "set_base_max") ||
+	    !ASSERT_OK(write_cgroup_file(TEST_BASE_CG, "cgroup.subtree_control",
+					 "+memory"), "enable_memory"))
+		goto out;
+	write_cgroup_file(TEST_BASE_CG, "memory.swap.max", "0");
+	test_base_id = get_cgroup_id(TEST_BASE_CG);
+	if (!ASSERT_GT(test_base_id, 0, "test_base_id"))
+		goto out;
+
+	if (!ASSERT_OK_PTR(mkdtemp(bpffs_dir), "mkdtemp_bpffs"))
+		goto out;
+	created_bpffs = true;
+	if (!ASSERT_OK(mount("bpf", bpffs_dir, "bpf", 0, NULL), "mount_bpffs"))
+		goto out;
+	mounted_bpffs = true;
+
+	snprintf(path_buf, sizeof(path_buf), "%s/oomd_threshold_config", bpffs_dir);
+	cfg_fd = bpf_obj_get(path_buf);
+	snprintf(path_buf, sizeof(path_buf), "%s/oomd_threshold_stats", bpffs_dir);
+	stats_fd = bpf_obj_get(path_buf);
+	snprintf(path_buf, sizeof(path_buf), "%s/oomd_proactive_min_priority", bpffs_dir);
+	min_prio_fd = bpf_obj_get(path_buf);
+	snprintf(path_buf, sizeof(path_buf), "%s/oomd_reactive_decisions", bpffs_dir);
+	dec_fd = bpf_obj_get(path_buf);
+	if (!ASSERT_GE(cfg_fd, 0, "open_config") ||
+	    !ASSERT_GE(stats_fd, 0, "open_stats") ||
+	    !ASSERT_GE(min_prio_fd, 0, "open_proactive_min_prio") ||
+	    !ASSERT_GE(dec_fd, 0, "open_decisions"))
+		goto out;
+
+	if (!ASSERT_OK(bpf_map_lookup_elem_flags(cfg_fd, &key, &def_cfg,
+						 BPF_F_LOCK),
+		       "read_default_config") ||
+	    !ASSERT_EQ(def_cfg.free_mem_target, 0, "default_target_zero") ||
+	    !ASSERT_EQ(def_cfg.base_cgid, 0, "default_base_zero"))
+		goto out;
+
+	if (spawn_holder(&avoid_h, "builtin_avoid", 24 * MB, 0) ||
+	    spawn_holder(&victim_h, "builtin_victim", 24 * MB, 0))
+		goto out;
+	if (!ASSERT_OK(set_cgroup_avoid(avoid_h.fd), "avoid_builtin"))
+		goto out;
+
+	base_oom = read_stat_fd(stats_fd, OOM_THRESHOLD_STAT_OOM_DECLARED);
+	if (!ASSERT_OK(set_proactive_min_priority(min_prio_fd, 0), "set_pinned_min_prio") ||
+	    create_deficit(cfg_fd, test_base_id, 8 * MB))
+		goto out;
+
+	ASSERT_OK(wait_terminated(&victim_h), "builtin_victim_killed");
+	ASSERT_TRUE(wait_stat_above(stats_fd, OOM_THRESHOLD_STAT_OOM_DECLARED,
+				    base_oom),
+		    "builtin_oom_declared");
+	assert_survived(&avoid_h, "builtin_avoid_survived");
+	if (ASSERT_OK(read_decision(dec_fd, &dec), "read_builtin_decision"))
+		ASSERT_EQ(dec.target_cgid, victim_h.id, "builtin_target_cgid");
+out:
+	if (cfg_fd >= 0) {
+		set_threshold_config(cfg_fd, 0, 0);
+		close(cfg_fd);
+	}
+	if (min_prio_fd >= 0) {
+		set_proactive_min_priority(min_prio_fd, 0);
+		close(min_prio_fd);
+	}
+	if (stats_fd >= 0)
+		close(stats_fd);
+	if (dec_fd >= 0)
+		close(dec_fd);
+	if (mounted_bpffs)
+		ASSERT_OK(umount(bpffs_dir), "umount_bpffs");
+	if (created_bpffs)
+		rmdir(bpffs_dir);
+	holder_cleanup(&victim_h);
+	holder_cleanup(&avoid_h);
+	if (test_base_fd >= 0)
+		close(test_base_fd);
+	cleanup_cgroup_environment();
+}
+
 void serial_test_oomd_threshold(void)
 {
 	if (test__start_subtest("no_reclaim_above_target"))
@@ -814,4 +944,6 @@ void serial_test_oomd_threshold(void)
 		test_oom_group_and_reactive_allocation_oom();
 	if (test__start_subtest("clean_file_cache_credited"))
 		test_clean_file_cache_credited();
+	if (test__start_subtest("builtin_oomd_threshold"))
+		test_builtin_oomd_threshold();
 }

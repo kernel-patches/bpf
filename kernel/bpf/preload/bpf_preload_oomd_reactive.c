@@ -4,6 +4,7 @@
 #include <linux/init.h>
 #include <linux/memcontrol.h>
 #include <linux/module.h>
+#include "bpf_preload.h"
 #include "oomd_preload.h"
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
 #include "oomd/oomd_reactive.lskel-little-endian.h"
@@ -15,7 +16,33 @@ static bool enabled = true;
 module_param(enabled, bool, 0444);
 MODULE_PARM_DESC(enabled, "Attach built-in BPF OOMd reactive policy at boot (default: 1)");
 
+static struct bpf_map *proactive_min_priority_map;
+static struct bpf_map *decisions_map;
 static struct bpf_map *pgscan_timer_map;
+
+static int reactive_preload_maps(struct bpf_preload_map_info *maps)
+{
+	strscpy(maps[0].map_name, "oomd_proactive_min_priority",
+		sizeof(maps[0].map_name));
+	maps[0].map = proactive_min_priority_map;
+	strscpy(maps[1].map_name, "oomd_reactive_decisions",
+		sizeof(maps[1].map_name));
+	maps[1].map = decisions_map;
+	return 0;
+}
+
+static struct bpf_preload_map_ops reactive_preload_ops = {
+	.preload = reactive_preload_maps,
+	.owner = THIS_MODULE,
+	.num_maps = 2,
+};
+
+static void free_maps(void)
+{
+	oomd_preload_put_map(&proactive_min_priority_map);
+	oomd_preload_put_map(&decisions_map);
+	oomd_preload_put_map_uref(&pgscan_timer_map);
+}
 
 static int __init bpf_preload_oomd_reactive_init(void)
 {
@@ -37,6 +64,16 @@ static int __init bpf_preload_oomd_reactive_init(void)
 	err = oomd_reactive_bpf__load(skel);
 	if (err)
 		goto out;
+
+	err = oomd_preload_take_map_ref(skel->maps.proactive_min_priority.map_fd,
+					&proactive_min_priority_map);
+	if (err)
+		goto out_close;
+
+	err = oomd_preload_take_map_ref(skel->maps.oomd_decisions.map_fd,
+					&decisions_map);
+	if (err)
+		goto out_close;
 
 	/*
 	 * Keep usercnt >= 1 on pgscan_timer so the periodic pgscan sampler's
@@ -75,6 +112,10 @@ static int __init bpf_preload_oomd_reactive_init(void)
 	}
 	err = oomd_preload_run_syscall_prog(start_prog);
 	bpf_prog_put(start_prog);
+	if (err)
+		goto out_close;
+
+	bpf_preload_maps_register(&reactive_preload_ops);
 
 out_close:
 	/*
@@ -85,6 +126,7 @@ out_close:
 	oomd_preload_close_and_clear_fd(&skel->progs.stop.prog_fd);
 	oomd_preload_close_and_clear_fd(&skel->progs.oomd_reactive_oom.prog_fd);
 	oomd_preload_close_and_clear_fd(&skel->maps.pgscan_timer.map_fd);
+	oomd_preload_close_and_clear_fd(&skel->maps.proactive_min_priority.map_fd);
 	oomd_preload_close_and_clear_fd(&skel->maps.oomd_decisions.map_fd);
 	oomd_preload_close_and_clear_fd(&skel->maps.visited_cgroups.map_fd);
 	oomd_preload_close_and_clear_fd(&skel->maps.oomd_pgscan_state.map_fd);
@@ -95,7 +137,7 @@ out:
 	oomd_reactive_bpf__destroy(skel);
 	if (err) {
 		oomd_preload_detach_and_put_link(&link);
-		oomd_preload_put_map_uref(&pgscan_timer_map);
+		free_maps();
 		pr_warn("failed to attach the reactive OOM policy: %d\n", err);
 	}
 	return err;
