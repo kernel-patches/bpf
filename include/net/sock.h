@@ -514,6 +514,9 @@ struct sock {
 	u16			sk_type;
 	struct dst_entry __rcu	*sk_dst_cache;
 	netdev_features_t	sk_route_caps;
+#ifdef CONFIG_BPF_SYSCALL
+	struct bpf_local_storage __rcu	*sk_bpf_storage;
+#endif
 #ifdef CONFIG_SOCK_VALIDATE_XMIT
 	struct sk_buff*		(*sk_validate_xmit_skb)(struct sock *sk,
 							struct net_device *dev,
@@ -586,9 +589,6 @@ struct sock {
 						  struct sk_buff *skb);
 	void                    (*sk_destruct)(struct sock *sk);
 	struct sock_reuseport __rcu	*sk_reuseport_cb;
-#ifdef CONFIG_BPF_SYSCALL
-	struct bpf_local_storage __rcu	*sk_bpf_storage;
-#endif
 	struct numa_drop_counters *sk_drop_counters;
 	/* sockets using SLAB_TYPESAFE_BY_RCU can use sk_freeptr.
 	 * By the time kfree() is called, sk_rcu can not be in
