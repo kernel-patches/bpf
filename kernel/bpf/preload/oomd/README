@@ -1,0 +1,9 @@
+BPF OOMd Built-in Policies (Preload Light Skeletons)
+====================================================
+
+If you change any `oomd_*.bpf.c` or `oomd_*.h` file in this directory, run:
+
+    make -C kernel/bpf/preload/oomd -j all big && make -C kernel/bpf/preload/oomd clean
+
+and commit the regenerated `*.lskel-{little,big}-endian.h` headers.
+See Documentation/bpf/bpf_devel_QA.rst.
