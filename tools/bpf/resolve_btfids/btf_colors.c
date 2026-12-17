@@ -45,7 +45,7 @@ static int cmp_loc(const void *a, const void *b)
 	return 0;
 }
 
-static void remap(struct btf *btf, const __u32 *id_map, __u32 src_start_id)
+static int remap(struct btf *btf, const __u32 *id_map, __u32 src_start_id)
 {
 	const struct btf *base = btf__base_btf(btf);
 	__u32 start_id = base ? btf__type_cnt(base) : 1;
@@ -59,18 +59,22 @@ static void remap(struct btf *btf, const __u32 *id_map, __u32 src_start_id)
 		btf_field_iter_init(&it, t, BTF_FIELD_ITER_IDS);
 		while ((id = btf_field_iter_next(&it))) {
 			/* Void and types in the original ancestor are unchanged. */
-			if (*id >= src_start_id)
-				*id = id_map[*id - src_start_id];
+			if (*id < src_start_id)
+				continue;
+			*id = id_map[*id - src_start_id];
+			if (!*id)
+				return -EINVAL;
 		}
 		if (btf_is_locsec(t))
 			qsort(btf_locsec_locs(t), btf_vlen(t), sizeof(struct btf_loc), cmp_loc);
 	}
+	return 0;
 }
 
 /*
- * Split the `src` into `main_out` base and `extra_out`,
- * according to `colors` array. Relative ordering remains
- * the same as in `src`.
+ * Split and filter the `src` into `main_out` base and `extra_out`,
+ * according to `colors` array. If `extra_out` is NULL, no split
+ * is done. Relative ordering remains the same as in `src`.
  */
 int btf_split_by_color(struct btf *src, const __u8 *colors,
 		       struct btf **main_out, struct btf **extra_out)
@@ -86,17 +90,18 @@ int btf_split_by_color(struct btf *src, const __u8 *colors,
 	int err = -ENOMEM;
 
 	*main_out = NULL;
-	*extra_out = NULL;
-	id_map = malloc((type_cnt - start_id ?: 1) * sizeof(*id_map));
+	if (extra_out)
+		*extra_out = NULL;
+	id_map = calloc(type_cnt - start_id ?: 1, sizeof(*id_map));
 	if (!id_map)
 		return -ENOMEM;
 	main_btf = btf__new_empty_opts(&opts);
 	if (!main_btf)
 		goto out;
 	btf__set_endianness(main_btf, btf__endianness(src));
-	/* Copy MAIN and SHARED marked types to `main_out`. */
+	/* Copy all types that belong in main BTF. */
 	for (i = start_id; i < type_cnt; i++) {
-		if (colors[i] == BTF_COLOR_LOC)
+		if (colors[i] == BTF_COLOR_LOC || colors[i] == BTF_COLOR_DROP)
 			continue;
 		err = btf__add_type(main_btf, src, btf__type_by_id(src, i));
 		if (err < 0)
@@ -107,23 +112,30 @@ int btf_split_by_color(struct btf *src, const __u8 *colors,
 	 * Copy LOC marked types to `extra_out`.
 	 * `main_btf` types count is stable at this point.
 	 */
-	extra_btf = btf__new_empty_split(main_btf);
-	if (!extra_btf) {
-		err = -ENOMEM;
-		goto out;
-	}
-	for (i = start_id; i < type_cnt; i++) {
-		if (colors[i] != BTF_COLOR_LOC)
-			continue;
-		err = btf__add_type(extra_btf, src, btf__type_by_id(src, i));
-		if (err < 0)
+	if (extra_out) {
+		extra_btf = btf__new_empty_split(main_btf);
+		if (!extra_btf) {
+			err = -ENOMEM;
 			goto out;
-		id_map[i - start_id] = err;
+		}
+		for (i = start_id; i < type_cnt; i++) {
+			if (colors[i] != BTF_COLOR_LOC)
+				continue;
+			err = btf__add_type(extra_btf, src, btf__type_by_id(src, i));
+			if (err < 0)
+				goto out;
+			id_map[i - start_id] = err;
+		}
+		err = remap(extra_btf, id_map, start_id);
+		if (err)
+			goto out;
 	}
-	remap(main_btf, id_map, start_id);
-	remap(extra_btf, id_map, start_id);
+	err = remap(main_btf, id_map, start_id);
+	if (err)
+		goto out;
 	*main_out = main_btf;
-	*extra_out = extra_btf;
+	if (extra_out)
+		*extra_out = extra_btf;
 	free(id_map);
 	return 0;
 out:

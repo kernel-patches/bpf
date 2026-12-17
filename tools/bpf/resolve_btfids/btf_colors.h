@@ -9,6 +9,7 @@ enum btf_color {
 	BTF_COLOR_MAIN = 1,
 	BTF_COLOR_LOC = 2,
 	BTF_COLOR_SHARED = BTF_COLOR_MAIN | BTF_COLOR_LOC,
+	BTF_COLOR_DROP,
 };
 
 void btf_mark_reachable(struct btf *btf, __u32 root, enum btf_color color,
