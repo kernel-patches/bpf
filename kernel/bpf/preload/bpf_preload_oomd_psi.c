@@ -12,15 +12,13 @@
 #include "oomd/oomd_psi.lskel-big-endian.h"
 #endif
 
-static bool enabled = true;
-module_param(enabled, bool, 0444);
-MODULE_PARM_DESC(enabled, "Attach built-in BPF OOMd proactive PSI trigger at boot (default: 1)");
-
+static struct bpf_link *tp_link;
 static struct bpf_map *threshold_map;
 static struct bpf_map *monitored_cgid_map;
 static struct bpf_map *cooldown_map;
 static struct bpf_map *stats_map;
 static struct bpf_map *wq_map;
+static bool maps_registered;
 
 static int psi_preload_maps(struct bpf_preload_map_info *maps)
 {
@@ -41,24 +39,35 @@ static struct bpf_preload_map_ops psi_preload_ops = {
 	.num_maps = 4,
 };
 
-static void free_maps(void)
+static void psi_teardown(void)
 {
+	if (maps_registered) {
+		bpf_preload_maps_unregister(&psi_preload_ops);
+		maps_registered = false;
+	}
+	oomd_preload_detach_and_put_link(&tp_link);
+	oomd_preload_put_map_uref(&wq_map);
 	oomd_preload_put_map(&threshold_map);
 	oomd_preload_put_map(&monitored_cgid_map);
 	oomd_preload_put_map(&cooldown_map);
 	oomd_preload_put_map(&stats_map);
-	oomd_preload_put_map_uref(&wq_map);
 }
+
+DEFINE_OOMD_PRELOAD_STATE(psi_state, psi_teardown);
+module_param_cb(enabled, &oomd_preload_enabled_ops, &psi_state, 0644);
+MODULE_PARM_DESC(enabled, "Attach built-in BPF OOMd proactive PSI trigger at boot (default: 1; write 0 to disable and detach)");
 
 static int __init bpf_preload_oomd_psi_init(void)
 {
-	struct oomd_psi_bpf *skel;
-	struct bpf_link *tp_link = NULL;
+	struct oomd_psi_bpf *skel = NULL;
 	int tp_fd = -1;
-	int err;
+	int err = 0;
 
-	if (!enabled || mem_cgroup_disabled()) {
-		enabled = false;
+	mutex_lock(&psi_state.lock);
+	if (!psi_state.enabled || mem_cgroup_disabled()) {
+		psi_state.enabled = false;
+		psi_state.initialized = true;
+		mutex_unlock(&psi_state.lock);
 		return 0;
 	}
 
@@ -89,7 +98,7 @@ static int __init bpf_preload_oomd_psi_init(void)
 
 	/*
 	 * Keep usercnt >= 1 on wq_map so bpf_wq callbacks can be initialized
-	 * and scheduled after the skeleton fds are closed.
+	 * and scheduled until runtime disable.
 	 */
 	wq_map = bpf_map_get_with_uref(skel->maps.wq_map.map_fd);
 	if (IS_ERR(wq_map)) {
@@ -112,6 +121,7 @@ static int __init bpf_preload_oomd_psi_init(void)
 	}
 
 	bpf_preload_maps_register(&psi_preload_ops);
+	maps_registered = true;
 
 out_close:
 	/*
@@ -128,10 +138,11 @@ out_close:
 out:
 	oomd_psi_bpf__destroy(skel);
 	if (err) {
-		oomd_preload_detach_and_put_link(&tp_link);
-		free_maps();
+		psi_teardown();
 		pr_warn("failed to attach PSI OOM trigger: %d\n", err);
 	}
+	psi_state.initialized = true;
+	mutex_unlock(&psi_state.lock);
 	return err;
 }
 late_initcall_sync(bpf_preload_oomd_psi_init);
