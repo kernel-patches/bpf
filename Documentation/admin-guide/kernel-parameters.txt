@@ -676,6 +676,12 @@ Kernel parameters
 
 			See Documentation/bpf/signing.rst
 
+	bpf_preload_oomd_psi.enabled=
+			[BPF] Control whether the built-in BPF OOMd proactive
+			PSI trigger (CONFIG_BPF_PRELOAD_OOMD_PSI) is attached at
+			boot.
+			Format: <bool> (default: 1)
+
 	bpf_preload_oomd_reactive.enabled=
 			[BPF] Control whether the built-in BPF OOMd reactive
 			policy (CONFIG_BPF_PRELOAD_OOMD_REACTIVE) is attached

@@ -11,3 +11,6 @@ CFLAGS_bpf_preload_oomd_reactive.o += -I$(LIBBPF_INCLUDE)
 
 obj-$(CONFIG_BPF_PRELOAD_OOMD_THRESHOLD) += bpf_preload_oomd_threshold.o
 CFLAGS_bpf_preload_oomd_threshold.o += -I$(LIBBPF_INCLUDE)
+
+obj-$(CONFIG_BPF_PRELOAD_OOMD_PSI) += bpf_preload_oomd_psi.o
+CFLAGS_bpf_preload_oomd_psi.o += -I$(LIBBPF_INCLUDE)
