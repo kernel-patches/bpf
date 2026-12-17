@@ -6,6 +6,7 @@
 
 #include "typed_arena.h"
 #include "typed_arena.skel.h"
+#include "typed_arena_async.skel.h"
 
 /*
  * bpf_arena_type_cast() in bpf_experimental.h leaves -1 - N in imm, and the
@@ -457,6 +458,177 @@ out:
 	typed_arena__destroy(skel);
 }
 
+/* Wait for the map with @map_id to go away. Opening it would add a user reference. */
+static void check_arena_released(__u32 map_id)
+{
+	__u32 id = 0;
+	int err;
+
+	ASSERT_TRUE(poll_until((err = bpf_map_get_next_id(map_id - 1, &id)) == -ENOENT ||
+			       (!err && id != map_id)), "arena_released");
+}
+
+static __u32 map_id(struct bpf_map *map)
+{
+	struct bpf_map_info info = {};
+	__u32 len = sizeof(info);
+
+	if (!ASSERT_OK(bpf_map_get_info_by_fd(bpf_map__fd(map), &info, &len), "map_info"))
+		return 0;
+	return info.id;
+}
+
+/* Timer, workqueue and task work callbacks get the arena, a NULL key and the object. */
+static void test_async_callbacks(void)
+{
+	struct typed_arena_async *skel;
+
+	skel = typed_arena_async__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_and_load"))
+		return;
+	skel->bss->timer_key = skel->bss->wq_key = skel->bss->tw_key = ~0ULL;
+	if (!ASSERT_OK(run(skel->progs.init_callbacks), "init_callbacks") ||
+	    !ASSERT_OK(run(skel->progs.start_callbacks), "start_callbacks"))
+		goto out;
+	poll_until(READ_ONCE(skel->bss->timer_fired) && READ_ONCE(skel->bss->wq_fired) &&
+		   READ_ONCE(skel->bss->tw_fired));
+	ASSERT_EQ(skel->bss->timer_fired, 1, "timer_fired");
+	ASSERT_EQ(skel->bss->wq_fired, 1, "wq_fired");
+	ASSERT_EQ(skel->bss->tw_fired, 1, "tw_fired");
+	ASSERT_EQ(skel->bss->timer_key, 0, "timer_key");
+	ASSERT_EQ(skel->bss->wq_key, 0, "wq_key");
+	ASSERT_EQ(skel->bss->tw_key, 0, "tw_key");
+out:
+	typed_arena_async__destroy(skel);
+}
+
+/*
+ * A helper that faults at an unallocated object x sets up its timer in scratch
+ * memory. The chunk of x keeps the scratch memory, even when a free covers it,
+ * so x is never allocated, and the timer never gets a callback, not even
+ * through an unallocated object y that maps the same scratch page. A callback
+ * would keep its program, and the program the arena.
+ */
+static void test_async_scratch(void)
+{
+	long ps = getpagesize();
+	void *x = (void *)ps, *z = (void *)(2 * ps), *y = (void *)(3 * ps);
+	struct typed_arena_async *skel;
+	__u32 id;
+
+	skel = typed_arena_async__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_and_load"))
+		return;
+	id = map_id(skel->maps.arena);
+	skel->bss->addr = x;
+	ASSERT_EQ(run(skel->progs.timer_init_at), -ECANCELED, "timer_in_scratch");
+	ASSERT_EQ(run(skel->progs.alloc_at), 1, "x_not_allocated");
+
+	/* Free x together with z, whose allocation shows when the free is done. */
+	skel->bss->addr = z;
+	if (!ASSERT_OK(run(skel->progs.alloc_at), "alloc_z"))
+		goto out;
+	skel->bss->addr = x;
+	skel->data->page_cnt = 2;
+	ASSERT_OK(run(skel->progs.free_at), "free_x_and_z");
+	skel->data->page_cnt = 1;
+	skel->bss->addr = z;
+	ASSERT_TRUE(poll_until(run(skel->progs.alloc_at) == 0), "z_freed");
+	skel->bss->addr = x;
+	ASSERT_EQ(run(skel->progs.alloc_at), 1, "x_still_not_allocated");
+
+	skel->bss->addr = y;
+	ASSERT_EQ(run(skel->progs.set_callback_at), -ECANCELED, "scratch_at_y");
+	ASSERT_EQ(run(skel->progs.set_callback_at), -ENOENT, "no_callback");
+out:
+	typed_arena_async__destroy(skel);
+	check_arena_released(id);
+}
+
+/*
+ * A free cancels the timer of the object. Otherwise the timer would keep its
+ * program, and the program the arena.
+ */
+static void test_async_free_cancels_timer(void)
+{
+	struct typed_arena_async *skel;
+	long base;
+	__u32 id;
+	int fd;
+
+	skel = typed_arena_async__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_and_load"))
+		return;
+	id = map_id(skel->maps.arena);
+	fd = bpf_map__fd(skel->maps.arena);
+	base = map_memlock(fd);
+	if (!ASSERT_OK(run(skel->progs.init_callbacks), "init_callbacks") ||
+	    !ASSERT_OK(run(skel->progs.free_with_pending_timer), "free_with_pending_timer"))
+		goto out;
+	/* Wait for the free: from then on, only it can cancel the timer. */
+	ASSERT_TRUE(poll_until(map_memlock(fd) == base), "freed");
+out:
+	typed_arena_async__destroy(skel);
+	check_arena_released(id);
+}
+
+/* A workqueue callback can free its own object and still read it. */
+static void test_async_free_in_callback(void)
+{
+	struct typed_arena_async *skel;
+	__u32 id;
+
+	skel = typed_arena_async__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_and_load"))
+		return;
+	id = map_id(skel->maps.arena);
+	if (!ASSERT_OK(run(skel->progs.init_callbacks), "init_callbacks") ||
+	    !ASSERT_OK(run(skel->progs.free_in_wq_callback), "free_in_wq_callback"))
+		goto out;
+	poll_until(READ_ONCE(skel->bss->wq_fired));
+	ASSERT_EQ(skel->bss->wq_fired, 1, "read_after_free");
+out:
+	typed_arena_async__destroy(skel);
+	check_arena_released(id);
+}
+
+/*
+ * A callback keeps its program, and the program keeps the arena. When the last
+ * user reference to the arena goes away, the callbacks of all objects are
+ * cancelled, as in other maps, so that the arena can go away.
+ */
+static void test_async_uref(void)
+{
+	LIBBPF_OPTS(bpf_test_run_opts, opts);
+	struct typed_arena_async *skel;
+	int prog_fd, map_fd, err;
+	__u32 id;
+
+	skel = typed_arena_async__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_and_load"))
+		return;
+	id = map_id(skel->maps.arena);
+	if (!ASSERT_OK(run(skel->progs.init_callbacks), "init_callbacks") ||
+	    !ASSERT_OK(run(skel->progs.arm_timer), "arm_timer")) {
+		typed_arena_async__destroy(skel);
+		return;
+	}
+	/* A program keeps the arena, without a user reference. */
+	prog_fd = dup(bpf_program__fd(skel->progs.timer_after_uref));
+	typed_arena_async__destroy(skel);
+	if (!ASSERT_OK_FD(prog_fd, "dup_prog"))
+		return;
+	map_fd = bpf_map_get_fd_by_id(id);
+	if (ASSERT_OK_FD(map_fd, "new_uref")) {
+		err = bpf_prog_test_run_opts(prog_fd, &opts);
+		if (ASSERT_OK(err, "timer_after_uref"))
+			ASSERT_OK((int)opts.retval, "timer_after_uref_ret");
+		close(map_fd);
+	}
+	close(prog_fd);
+	check_arena_released(id);
+}
+
 void serial_test_typed_arena(void)
 {
 	if (!typed_arena_setup())
@@ -477,4 +649,14 @@ void serial_test_typed_arena(void)
 		test_typed_arena_per_btf();
 	if (test__start_subtest("teardown_drops_kptrs"))
 		test_teardown_drops_kptrs();
+	if (test__start_subtest("async_callbacks"))
+		test_async_callbacks();
+	if (test__start_subtest("async_scratch"))
+		test_async_scratch();
+	if (test__start_subtest("async_free_cancels_timer"))
+		test_async_free_cancels_timer();
+	if (test__start_subtest("async_free_in_callback"))
+		test_async_free_in_callback();
+	if (test__start_subtest("async_uref"))
+		test_async_uref();
 }

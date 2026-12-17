@@ -778,4 +778,76 @@ int pages_alloc_one_type_per_call(void *ctx)
 	return 0;
 }
 
+/* 24 bytes, in 32-byte slots */
+struct timer_obj {
+	struct bpf_timer timer;
+	__u64 value;
+};
+
+SEC("typed_arena")
+__description("a helper that faults in an object without a page works on scratch memory, and the program is cancelled when it returns")
+__success __retval(-ECANCELED)
+__stderr("ERROR: Arena {{READ|WRITE}} access to struct timer_obj at unmapped offset 0x{{[0-9a-f]+}}. The program is unwound")
+int helper_without_page(void *ctx)
+{
+	struct timer_obj *obj = bpf_arena_type_cast(addr, struct timer_obj);
+
+	/* CLOCK_MONOTONIC */
+	return bpf_timer_init(&obj->timer, &arena, 1);
+}
+
+struct split_timer {
+	char pad[__PAGE_SIZE - 8];
+	struct bpf_timer timer;
+};
+
+SEC("typed_arena")
+__description("a timer must not cross a page boundary")
+__failure __msg("bpf_timer in struct split_timer crosses a page boundary")
+int cast_rejects_split_timer(void *ctx)
+{
+	struct split_timer *obj = bpf_arena_type_cast(addr, struct split_timer);
+
+	return obj->pad[0];
+}
+
+struct wq_obj {
+	struct bpf_wq wq;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u64);
+} not_an_arena SEC(".maps");
+
+SEC("typed_arena")
+__description("a workqueue in a typed arena object takes the arena as its map")
+__failure __msg("doesn't match map pointer")
+int wq_wrong_map(void *ctx)
+{
+	struct wq_obj *obj = bpf_arena_type_cast(addr, struct wq_obj);
+
+	return bpf_wq_init(&obj->wq, &not_an_arena, 0);
+}
+
+static int wq_write_field(void *map, int *key, void *value)
+{
+	struct wq_obj *obj = value;
+
+	*(__u64 *)&obj->wq = 0;
+	return 0;
+}
+
+SEC("typed_arena")
+__description("a workqueue callback gets the object and cannot write its special fields directly")
+__failure __msg("direct access to bpf_wq is disallowed")
+int wq_callback_writes_field(void *ctx)
+{
+	struct wq_obj *obj = bpf_arena_type_cast(addr, struct wq_obj);
+
+	return bpf_wq_set_callback(&obj->wq, wq_write_field, 0);
+}
+
 char _license[] SEC("license") = "GPL";
