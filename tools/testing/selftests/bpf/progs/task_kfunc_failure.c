@@ -149,6 +149,71 @@ int BPF_PROG(task_kfunc_xchg_unreleased, struct task_struct *task, u64 clone_fla
 	return 0;
 }
 
+/* Only the JITs that inline bpf_kptr_xchg() have the exchange insn for a kptr. */
+SEC("tp_btf/task_newtask")
+__arch_x86_64 __arch_arm64 __arch_riscv64 __arch_loongarch __load_if_JITed()
+__failure __msg("R{{[0-9]}} must be NULL or a referenced pointer for the kptr at off=0")
+int BPF_PROG(task_kfunc_xchg_insn_unowned, struct task_struct *task, u64 clone_flags)
+{
+	struct __tasks_kfunc_map_value *v;
+	struct task_struct *old;
+
+	v = insert_lookup_task(task);
+	if (!v)
+		return 0;
+
+	/* The field takes over the reference, and the program holds none to task. */
+	old = __sync_lock_test_and_set(&v->task, task);
+	if (old)
+		bpf_task_release(old);
+	return 0;
+}
+
+struct kptr_node {
+	struct task_struct __kptr *task;
+};
+
+struct kptr_node_value {
+	struct kptr_node __kptr *node;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__type(key, int);
+	__type(value, struct kptr_node_value);
+	__uint(max_entries, 1);
+} kptr_node_map SEC(".maps");
+
+/*
+ * A node loaded from the map is a pointer that the program does not own. The owner of the node can
+ * drop it at any time, which frees its fields at once, and a task exchanged into it then is never
+ * released. bpf_kptr_xchg() does not take such a node, and neither does the exchange insn.
+ */
+SEC("tp_btf/task_newtask")
+__arch_x86_64 __arch_arm64 __arch_riscv64 __arch_loongarch __load_if_JITed()
+__failure __msg("direct access to kptr is disallowed")
+int BPF_PROG(task_kfunc_xchg_insn_unowned_dest, struct task_struct *task, u64 clone_flags)
+{
+	struct kptr_node_value *v;
+	struct kptr_node *n;
+	struct task_struct *t;
+	int key = 0;
+
+	v = bpf_map_lookup_elem(&kptr_node_map, &key);
+	if (!v)
+		return 0;
+	n = v->node;
+	if (!n)
+		return 0;
+	t = bpf_task_acquire(task);
+	if (!t)
+		return 0;
+	t = __sync_lock_test_and_set(&n->task, t);
+	if (t)
+		bpf_task_release(t);
+	return 0;
+}
+
 SEC("tp_btf/task_newtask")
 __failure __msg("Possibly NULL pointer passed to trusted R1")
 int BPF_PROG(task_kfunc_acquire_release_no_null_check, struct task_struct *task, u64 clone_flags)
@@ -450,4 +515,79 @@ int BPF_PROG(task_kfunc_acquire_after_irq_restore)
 	if (acquired)
 		bpf_task_release(acquired);
 	return 0;
+}
+
+struct xchg_slot_value {
+	struct task_struct __kptr *task;
+	u64 value;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__type(key, int);
+	__type(value, struct xchg_slot_value);
+	__uint(max_entries, 1);
+} xchg_slot_map SEC(".maps");
+
+/*
+ * r9 is an owned task or the current task, as r8 says, so the landing pad of the may_goto at
+ * the end can tell only from a hidden slot whether to release it. The exchange insn releases r7
+ * while r2 holds r7 + 16. The insns that clear the slot of r7 would go in front of the exchange
+ * and use r0 as a temporary register, but r0 still points to the map value there. So the function
+ * gets no hidden slots for references, and the landing pad cannot be built.
+ */
+/* Only the JITs of x86-64 and arm64 make landing pads. */
+SEC("syscall")
+__arch_x86_64 __arch_arm64 __load_if_JITed()
+__failure __msg("landing pad of may_goto of the program at {{[0-9]+}}: conflict: a resource is held on some paths only")
+__naked void task_kfunc_xchg_insn_slots(void)
+{
+	asm volatile (
+	"call %[bpf_get_prandom_u32];"
+	"r8 = r0;"
+	"call %[bpf_get_current_task_btf];"
+	"r9 = r0;"
+	"if r8 == 0 goto 1f;"
+	"r1 = r0;"
+	"call %[bpf_task_acquire];"
+	"if r0 == 0 goto 9f;"
+	"r9 = r0;"
+"1:	call %[bpf_get_current_task_btf];"
+	"r1 = r0;"
+	"call %[bpf_task_acquire];"
+	"if r0 == 0 goto 8f;"
+	"r7 = r0;"
+	"r1 = 0;"
+	"*(u32 *)(r10 - 4) = r1;"
+	"r1 = %[xchg_slot_map] ll;"
+	"r2 = r10;"
+	"r2 += -4;"
+	"call %[bpf_map_lookup_elem];"
+	"if r0 == 0 goto 7f;"
+	"r3 = r7;"
+	"r2 = r7;"
+	"r2 += 16;"
+	"r3 = xchg_64(r0 + 0, r3);"
+	"*(u64 *)(r10 - 16) = r2;"
+	"*(u64 *)(r0 + 8) = r8;"
+	"if r3 == 0 goto 6f;"
+	"r1 = r3;"
+	"call %[bpf_task_release];"
+"6:	may_goto 5f;"
+	"r4 = 0;"
+"5:	if r8 == 0 goto 9f;"
+	"r1 = r9;"
+	"call %[bpf_task_release];"
+	"goto 9f;"
+"7:	r1 = r7;"
+	"call %[bpf_task_release];"
+"8:	if r8 == 0 goto 9f;"
+	"r1 = r9;"
+	"call %[bpf_task_release];"
+"9:	r0 = 0;"
+	"exit;"
+	:
+	: __imm(bpf_get_prandom_u32), __imm(bpf_get_current_task_btf), __imm(bpf_task_acquire),
+	  __imm(bpf_task_release), __imm(bpf_map_lookup_elem), __imm_addr(xchg_slot_map)
+	: __clobber_all);
 }

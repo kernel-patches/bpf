@@ -141,6 +141,70 @@ int BPF_PROG(test_task_acquire_leave_in_map, struct task_struct *task, u64 clone
 	return 0;
 }
 
+/*
+ * The exchange as an atomic instruction, on a map value and on an allocated
+ * object. Only some JITs have the insn, see kptr_xchg_insn_supported() in
+ * prog_tests/task_kfunc.c.
+ */
+SEC("?syscall")
+int test_task_xchg_insn(const void *ctx)
+{
+	struct task_struct *task, *kptr;
+	struct __tasks_kfunc_map_value *v, *local;
+	long status;
+
+	(void)ctx;
+
+	task = bpf_get_current_task_btf();
+	status = tasks_kfunc_map_insert(task);
+	if (status) {
+		err = 1;
+		return 0;
+	}
+
+	v = tasks_kfunc_map_value_lookup(task);
+	if (!v) {
+		err = 2;
+		return 0;
+	}
+
+	kptr = __sync_lock_test_and_set(&v->task, NULL);
+	if (!kptr) {
+		err = 3;
+		return 0;
+	}
+
+	local = bpf_obj_new(typeof(*local));
+	if (!local) {
+		err = 4;
+		bpf_task_release(kptr);
+		return 0;
+	}
+
+	kptr = __sync_lock_test_and_set(&local->task, kptr);
+	if (kptr) {
+		err = 5;
+		bpf_obj_drop(local);
+		bpf_task_release(kptr);
+		return 0;
+	}
+
+	kptr = __sync_lock_test_and_set(&local->task, NULL);
+	bpf_obj_drop(local);
+	if (!kptr) {
+		err = 6;
+		return 0;
+	}
+
+	/* back where it was, and the old pointer there is NULL */
+	kptr = __sync_lock_test_and_set(&v->task, kptr);
+	if (kptr) {
+		err = 7;
+		bpf_task_release(kptr);
+	}
+	return 0;
+}
+
 SEC("syscall")
 int test_task_xchg_release(const void *ctx)
 {

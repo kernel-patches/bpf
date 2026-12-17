@@ -884,4 +884,81 @@ int check_arena_struct_ret(void *ctx)
 
 #endif
 
+struct task_struct *bpf_task_acquire(struct task_struct *p) __ksym;
+void bpf_task_release(struct task_struct *p) __ksym;
+
+/* BTF FUNC records are not generated for kfuncs referenced from inline assembly */
+void __kfunc_btf_root(void)
+{
+	bpf_task_release(bpf_task_acquire(0));
+}
+
+struct task_slot {
+	struct task_struct __kptr *task;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct task_slot);
+} task_slot_map SEC(".maps");
+
+/*
+ * The subprog moves the task of its caller into the field, between two loads from arena. The
+ * caller still holds the task when the first load faults and no longer when the second does, so
+ * the landing pad after the call cannot know whether to release it.
+ */
+__noinline __used __naked static int move_task(void)
+{
+	asm volatile (
+	"r3 = *(u64 *)(r2 + 0);"
+	"r4 = 4096;"
+	"r4 = addr_space_cast(r4, 0, 1);"
+	"r5 = *(u64 *)(r4 + 0);"
+	"r3 = xchg_64(r1 + 0, r3);"
+	"r5 = *(u64 *)(r4 + 8);"
+	"if r3 == 0 goto 1f;"
+	"r1 = r3;"
+	"call %[bpf_task_release];"
+"1:	r0 = 0;"
+	"exit;"
+	:: __imm(bpf_task_release) : __clobber_all);
+}
+
+/* Only the JITs of x86-64 and arm64 make landing pads. */
+SEC("syscall")
+__arch_x86_64 __arch_arm64 __load_if_JITed()
+__failure __msg("landing pad of call at {{[0-9]+}}: conflict: a resource is held on some paths only")
+__naked void arena_kptr_xchg_of_caller(void)
+{
+	asm volatile (
+	"r1 = %[arena] ll;"
+	"r1 = 0;"
+	"*(u32 *)(r10 - 4) = r1;"
+	"r2 = r10;"
+	"r2 += -4;"
+	"r1 = %[task_slot_map] ll;"
+	"call %[bpf_map_lookup_elem];"
+	"if r0 == 0 goto 1f;"
+	"r6 = r0;"
+	"call %[bpf_get_current_task_btf];"
+	"r1 = r0;"
+	"call %[bpf_task_acquire];"
+	"if r0 == 0 goto 1f;"
+	"r7 = r0;"
+	"*(u64 *)(r10 - 16) = r7;"
+	"r1 = r6;"
+	"r2 = r10;"
+	"r2 += -16;"
+	"call move_task;"
+	"*(u64 *)(r10 - 24) = r7;"
+"1:	r0 = 0;"
+	"exit;"
+	:
+	: __imm(bpf_map_lookup_elem), __imm(bpf_get_current_task_btf), __imm(bpf_task_acquire),
+	  __imm_addr(arena), __imm_addr(task_slot_map)
+	: __clobber_all);
+}
+
 char _license[] SEC("license") = "GPL";

@@ -9,9 +9,11 @@
 #include "task_kfunc_failure.skel.h"
 #include "task_kfunc_success.skel.h"
 
-static struct task_kfunc_success *open_load_task_kfunc_skel(void)
+/* Load the programs of the skeleton, and @optional_prog if it is not NULL. */
+static struct task_kfunc_success *open_load_task_kfunc_skel(const char *optional_prog)
 {
 	struct task_kfunc_success *skel;
+	struct bpf_program *prog;
 	int err;
 
 	skel = task_kfunc_success__open();
@@ -19,6 +21,12 @@ static struct task_kfunc_success *open_load_task_kfunc_skel(void)
 		return NULL;
 
 	skel->bss->pid = getpid();
+	if (optional_prog) {
+		prog = bpf_object__find_program_by_name(skel->obj, optional_prog);
+		if (!ASSERT_OK_PTR(prog, "find_optional_prog"))
+			goto cleanup;
+		bpf_program__set_autoload(prog, true);
+	}
 
 	err = task_kfunc_success__load(skel);
 	if (!ASSERT_OK(err, "skel_load"))
@@ -39,7 +47,7 @@ static void run_success_test(const char *prog_name)
 	struct bpf_program *prog;
 	struct bpf_link *link = NULL;
 
-	skel = open_load_task_kfunc_skel();
+	skel = open_load_task_kfunc_skel(NULL);
 	if (!ASSERT_OK_PTR(skel, "open_load_skel"))
 		return;
 
@@ -75,7 +83,7 @@ static void run_syscall_success_test(const char *prog_name)
 	struct bpf_program *prog;
 	int err;
 
-	skel = open_load_task_kfunc_skel();
+	skel = open_load_task_kfunc_skel(prog_name);
 	if (!ASSERT_OK_PTR(skel, "open_load_skel"))
 		return;
 
@@ -107,7 +115,7 @@ static int run_vpid_test(void *prog_name)
 	if (getpid() != 1)
 		return 1;
 
-	skel = open_load_task_kfunc_skel();
+	skel = open_load_task_kfunc_skel(NULL);
 	if (!skel)
 		return 2;
 
@@ -189,7 +197,23 @@ static const char * const success_tests[] = {
 	"test_task_kfunc_flavor_relo_not_found",
 };
 
+/*
+ * Only the JITs that inline bpf_kptr_xchg() have the atomic exchange insn for
+ * a kptr, see check_kptr_xchg(). The program that uses it is loaded only for
+ * its own subtest.
+ */
+static bool kptr_xchg_insn_supported(void)
+{
+#if defined(__x86_64__) || defined(__aarch64__) || \
+	(defined(__riscv) && __riscv_xlen == 64) || defined(__loongarch64)
+	return is_jit_enabled();
+#else
+	return false;
+#endif
+}
+
 static const char * const syscall_success_tests[] = {
+	"test_task_xchg_insn",
 	"test_task_xchg_release",
 };
 
@@ -212,6 +236,11 @@ void test_task_kfunc(void)
 	for (i = 0; i < ARRAY_SIZE(syscall_success_tests); i++) {
 		if (!test__start_subtest(syscall_success_tests[i]))
 			continue;
+		if (!strcmp(syscall_success_tests[i], "test_task_xchg_insn") &&
+		    !kptr_xchg_insn_supported()) {
+			test__skip();
+			continue;
+		}
 
 		run_syscall_success_test(syscall_success_tests[i]);
 	}
