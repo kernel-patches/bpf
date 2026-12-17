@@ -107,6 +107,10 @@ $(RDIR)/test_oomd_threshold.bpf.o: ../../../../kernel/bpf/preload/oomd/oomd_thre
 				   ../../../../kernel/bpf/preload/oomd/oomd_threshold.h \
 				   ../../../../kernel/bpf/preload/oomd/oomd_common.bpf.h \
 				   ../../../../kernel/bpf/preload/oomd/oomd_priority.h
+$(RDIR)/test_oomd_psi.bpf.o: ../../../../kernel/bpf/preload/oomd/oomd_psi.bpf.c \
+			     ../../../../kernel/bpf/preload/oomd/oomd_psi.h \
+			     ../../../../kernel/bpf/preload/oomd/oomd_common.bpf.h \
+			     ../../../../kernel/bpf/preload/oomd/oomd_priority.h
 
 GEN_SKEL := ./gen_bpf_skel.sh
 

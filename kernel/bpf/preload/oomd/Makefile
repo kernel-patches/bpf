@@ -21,7 +21,7 @@ BPFOBJ := $(LIBBPF_OUTPUT)/libbpf.a
 INCLUDES := -I$(OUTPUT) -I$(LIBBPF_INCLUDE) -I$(TOOLS_PATH)/include/uapi
 CFLAGS := -g -Wall
 
-POLICIES := oomd_reactive oomd_threshold
+POLICIES := oomd_reactive oomd_threshold oomd_psi
 
 ifeq ($(V),1)
 Q =
