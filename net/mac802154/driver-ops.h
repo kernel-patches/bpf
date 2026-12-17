@@ -209,6 +209,10 @@ static inline int drv_start(struct ieee802154_local *local,
 	smp_mb();
 	ret = local->ops->start(&local->hw);
 	trace_802154_drv_return_int(local, ret);
+	/* A failed start() cleans up after itself, do not call stop() for it */
+	if (ret)
+		local->started = false;
+
 	return ret;
 }
 
