@@ -5178,7 +5178,10 @@ M:	Shakeel Butt <shakeel.butt@linux.dev>
 L:	bpf@vger.kernel.org
 L:	linux-mm@kvack.org
 S:	Maintained
+F:	Documentation/bpf/bpf_oom.rst
 F:	include/linux/bpf_oom.h
+F:	kernel/bpf/preload/bpf_preload_oomd_*.c
+F:	kernel/bpf/preload/oomd/
 F:	mm/bpf_memcontrol.c
 F:	mm/bpf_oom.c
 
