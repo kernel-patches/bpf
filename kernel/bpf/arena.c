@@ -889,25 +889,25 @@ static u64 clear_lo32(u64 val)
 	return val & ~(u64)~0U;
 }
 
-static int arena_adjust_tree(struct bpf_arena *arena, long uaddr, long page_cnt, long *pgoff)
+static int arena_adjust_tree(struct arena_base *base, bool fixed, long count, long *first)
 {
 	int ret;
 
 	/* Special case where user is requesting specific range. */
-	if (uaddr) {
-		ret = is_range_tree_set(&arena->raw.rt, *pgoff, page_cnt);
+	if (fixed) {
+		ret = is_range_tree_set(&base->rt, *first, count);
 		if (ret)
 			return ret;
-		return range_tree_clear(&arena->raw.rt, *pgoff, page_cnt);
+		return range_tree_clear(&base->rt, *first, count);
 	}
 
-	ret = range_tree_find(&arena->raw.rt, page_cnt);
+	ret = range_tree_find(&base->rt, count);
 	if (ret < 0)
 		return ret;
 
-	*pgoff = ret;
+	*first = ret;
 
-	return range_tree_clear(&arena->raw.rt, *pgoff, page_cnt);
+	return range_tree_clear(&base->rt, *first, count);
 }
 
 /*
@@ -960,7 +960,7 @@ static long arena_alloc_pages(struct bpf_arena *arena, long uaddr, long page_cnt
 	if (raw_res_spin_lock_irqsave(&arena->raw.spinlock, flags))
 		goto out_free_pages;
 
-	ret = arena_adjust_tree(arena, uaddr, page_cnt, &pgoff);
+	ret = arena_adjust_tree(&arena->raw, uaddr != 0, page_cnt, &pgoff);
 	if (ret) {
 		raw_res_spin_unlock_irqrestore(&arena->raw.spinlock, flags);
 		goto out_free_pages;
