@@ -297,6 +297,11 @@ static long compute_pgoff(struct bpf_arena *arena, long uaddr)
  * pointer into a pointer to an object, see bpf_typed_arena_mask(). Whatever
  * the value, the result points to the start of a slot, so each access through
  * it lands on the field that the verifier checked it against.
+ *
+ * The pages of a chunk are separate allocations, so an object larger than a
+ * page is contiguous only in the region, not in the direct mapping. The
+ * kernel frees the special fields of such a page through the page's direct
+ * mapping, with a btf_record for that page; see typed_split_record().
  */
 struct typed_region {
 	struct arena_base base;
@@ -305,11 +310,17 @@ struct typed_region {
 	/* Protected by arena->lock, see bpf_typed_arena_get(). */
 	refcount_t loads;
 	bool kept;			/* kept by the map until the map is freed */
+	struct btf_record **page_records;	/* fields of each page, if a chunk has several */
 };
 
 static unsigned long typed_nr_chunks(const struct typed_region *r)
 {
 	return bpf_typed_arena_size(&r->ta) >> r->ta.chunk_shift;
+}
+
+static unsigned int typed_chunk_pages(const struct typed_region *r)
+{
+	return bpf_typed_arena_chunk(&r->ta) >> PAGE_SHIFT;
 }
 
 struct apply_range_data {
@@ -541,6 +552,64 @@ err:
 	return ERR_PTR(err);
 }
 
+/* The offset in page @index of a record's *_off member, or -EINVAL if it is not there. */
+static int typed_page_off(int off, u32 index)
+{
+	return off >= 0 && off >> PAGE_SHIFT == index ? offset_in_page(off) : -EINVAL;
+}
+
+/*
+ * For a chunk of several pages, split the struct's record by page:
+ * page_records[i] gets the fields in page i of the chunk, with offsets from
+ * the start of that page. The copies share the references that r->ta.record
+ * holds.
+ */
+static int typed_split_record(struct typed_region *r)
+{
+	const struct btf_record *rec = r->ta.record;
+	unsigned int nr = typed_chunk_pages(r);
+	unsigned int i = 0;
+
+	if (nr == 1)
+		return 0;
+	r->page_records = kvcalloc(nr, sizeof(*r->page_records), GFP_KERNEL_ACCOUNT);
+	if (!r->page_records)
+		return -ENOMEM;
+	while (i < rec->cnt) {
+		u32 index = rec->fields[i].offset >> PAGE_SHIFT;
+		struct btf_record *sub;
+		unsigned int first = i;
+		size_t size;
+
+		if (index >= nr || r->page_records[index])
+			return -EINVAL;
+		do {
+			i++;
+		} while (i < rec->cnt && rec->fields[i].offset >> PAGE_SHIFT == index);
+
+		size = struct_size(sub, fields, i - first);
+		sub = kvzalloc(size, GFP_KERNEL_ACCOUNT);
+		if (!sub)
+			return -ENOMEM;
+		r->page_records[index] = sub;
+		sub->spin_lock_off = typed_page_off(rec->spin_lock_off, index);
+		sub->res_spin_lock_off = typed_page_off(rec->res_spin_lock_off, index);
+		sub->timer_off = typed_page_off(rec->timer_off, index);
+		sub->wq_off = typed_page_off(rec->wq_off, index);
+		sub->refcount_off = typed_page_off(rec->refcount_off, index);
+		sub->task_work_off = typed_page_off(rec->task_work_off, index);
+		sub->rcu_head_off = typed_page_off(rec->rcu_head_off, index);
+		for (; first < i; first++) {
+			struct btf_field *f = &sub->fields[sub->cnt++];
+
+			*f = rec->fields[first];
+			f->offset = offset_in_page(f->offset);
+			sub->field_mask |= f->type;
+		}
+	}
+	return 0;
+}
+
 static int existing_page_cb(pte_t *ptep, unsigned long addr, void *data)
 {
 	struct arena_base *base = data;
@@ -572,10 +641,16 @@ static int existing_page_cb(pte_t *ptep, unsigned long addr, void *data)
 static void typed_destroy(struct typed_region *r)
 {
 	struct arena_base *base = &r->base;
+	unsigned int i;
 
 	if (base->vm)
 		free_vm_area(base->vm);
 	range_tree_destroy(&base->rt);
+	if (r->page_records) {
+		for (i = 0; i < typed_chunk_pages(r); i++)
+			kvfree(r->page_records[i]);
+		kvfree(r->page_records);
+	}
 	btf_record_free(r->ta.record);
 	btf_put(r->ta.btf);
 	kfree(r);
@@ -589,6 +664,9 @@ static int typed_init(struct typed_region *r, u32 size)
 	r->ta.slot_shift = order_base_2(size);
 	r->ta.chunk_shift = max_t(u8, r->ta.slot_shift, PAGE_SHIFT);
 	err = arena_base_init(base, typed_nr_chunks(r));
+	if (err)
+		return err;
+	err = typed_split_record(r);
 	if (err)
 		return err;
 
