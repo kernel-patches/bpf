@@ -926,7 +926,8 @@ recursive function fails, an access to arena faults, or the program calls
 program returns a value that the kernel chooses.
 
 An insn at which the kernel can cancel the program is a *site*: one of these
-four insns, or a call whose callee can be cancelled. For each site the verifier
+four insns, a call whose callee can be cancelled, or a call that gives a helper
+or kfunc a pointer into arena, see below. For each site the verifier
 generates a landing pad after the last insn of the function. The pad releases
 what the frame holds at the site and leaves the frame::
 
@@ -945,6 +946,13 @@ When the time is up, ``may_goto`` jumps to the pad, and the program ends without
 getting to ``*p``. A ``may_goto`` of the program is a site too, where a JIT
 gives it a time limit: when the time is up, the code at its target does not
 run. Where it counts trips, it stays a plain jump.
+
+A helper or kfunc that the program gives a pointer into arena can touch a page
+that is not mapped. The kernel maps a scratch page there, so that the function
+can finish, and cancels the program when the function returns. The pad of such
+a call releases what the frame holds after the call, including a pointer that
+the call returned. Where the architecture cannot make the call return to the
+pad, the fault is only reported and the program goes on.
 
 The pad of a function that the kernel called ends in ``exit``. The main
 function returns the value that the kernel chooses for the program type, see

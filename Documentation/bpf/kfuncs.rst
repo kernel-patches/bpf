@@ -624,10 +624,12 @@ being suffixed with ``___init``.
 --------------------------------------------------
 
 A read or write at any address inside an arena does not oops the kernel.
-Unallocated arena pages are lazily backed by a scratch page and the
-access is reported through the program's BPF stream as an error. Only
-the BPF program's correctness is affected; the kernel itself remains
-intact.
+Unallocated arena pages are lazily backed by a scratch page, so that the
+kfunc can finish, and the access is reported through the program's BPF
+stream as an error. When the kfunc returns, the program is cancelled, as
+when it accesses an unallocated page itself. Where the architecture
+cannot cancel the call, the program goes on with whatever the kfunc read
+from the scratch page. The kernel itself remains intact.
 
 The arena is followed by a ``GUARD_SZ / 2`` (32 KiB) guard region that
 is also covered by this recovery. A kfunc handed an arena pointer may

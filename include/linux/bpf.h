@@ -4625,6 +4625,7 @@ void bpf_get_linfo_source(struct btf *btf, const struct bpf_line_info *linfo,
 int bpf_prog_get_file_line(struct bpf_prog *prog, unsigned long ip, const char **filep,
 			   const char **linep, int *nump);
 struct bpf_prog *bpf_prog_find_from_stack(void);
+struct bpf_prog *bpf_prog_find_arena_caller(struct bpf_arena *arena, bool *cancelled);
 struct bpf_prog *bpf_prog_find_main(const struct bpf_prog *prog);
 
 int bpf_insn_array_init(struct bpf_map *map, const struct bpf_prog *prog);

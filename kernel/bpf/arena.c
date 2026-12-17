@@ -1429,7 +1429,7 @@ bool bpf_arena_handle_page_fault(unsigned long addr, bool is_write, unsigned lon
 	struct bpf_prog *prog;
 	unsigned long kbase;
 	unsigned long page_addr = addr & PAGE_MASK;
-	bool handled = false;
+	bool handled = false, unwound;
 
 	/*
 	 * Recovery covers the 4 GiB mappable band plus the upper half-guard.
@@ -1451,9 +1451,14 @@ bool bpf_arena_handle_page_fault(unsigned long addr, bool is_write, unsigned lon
 			    apply_range_set_scratch_cb, arena->scratch_page);
 	flush_vmap_cache(page_addr, PAGE_SIZE);
 
-	if (prog && prog->aux->arena == arena)
+	/*
+	 * Kernel code now works on scratch memory. Cancel the program that it
+	 * runs for when the code returns, if the program can be cancelled there.
+	 */
+	prog = bpf_prog_find_arena_caller(arena, &unwound);
+	if (prog)
 		__bpf_prog_report_arena_violation(prog, is_write,
-						  page_addr - kbase, fault_ip, false);
+						  page_addr - kbase, fault_ip, unwound);
 	else if (__ratelimit(&rs))
 		printk_deferred(KERN_ERR "BPF arena %u: %s fault at offset 0x%lx, IP %pS\n",
 				arena->map.id, is_write ? "WRITE" : "READ",

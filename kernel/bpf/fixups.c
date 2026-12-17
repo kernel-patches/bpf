@@ -683,6 +683,7 @@ bool bpf_site_is_used(struct bpf_verifier_env *env, int i, const struct bpf_pad_
 	case BPF_SITE_FAULT:
 		return !env->insn_aux_data[i].fault_skips;
 	case BPF_SITE_MAY_GOTO:
+	case BPF_SITE_ARENA_CALL:
 		return plan->visited && !bpf_find_containing_subprog(env, i)->stuck;
 	}
 	return false;
@@ -834,7 +835,8 @@ static const struct bpf_pad_plan *goto_plan(struct bpf_verifier_env *env, int i,
  * the number of insns appended to each subprog, @stubbed the number of its unwind_gotos with a
  * stub. An access to arena that is a site gets an unwind_goto, and so does a call without one to
  * which unwind_exit of a callee comes back. A call whose callee can be cancelled gets a
- * cancel_goto, after its unwind_goto:
+ * cancel_goto, after its unwind_goto. So does a call with an arena pointer, see
+ * BPF_CANCEL_GOTO_ARENA:
  *
  *	call foo		call foo		call foo
  *	cancel_goto cancel_pad	unwind_goto pad		unwind_goto P	of the program
@@ -861,9 +863,13 @@ static int insert_unwind_gotos(struct bpf_verifier_env *env, const int *added)
 		pads = sub[1].start - added[s];
 		for (i = sub->start; added[s] && i < pads; i++) {
 			plan = goto_plan(env, i, BPF_SITE_CALL) ?: goto_plan(env, i, BPF_SITE_FAULT);
-			cancel_plan = goto_plan(env, i, BPF_SITE_CANCEL_CALL);
+			/* never both, see check_arena_call_site() */
+			cancel_plan = goto_plan(env, i, BPF_SITE_CANCEL_CALL) ?:
+				      goto_plan(env, i, BPF_SITE_ARENA_CALL);
 			if (!plan && !cancel_plan)
 				continue;
+			cancel_goto.off = cancel_plan && cancel_plan->kind == BPF_SITE_ARENA_CALL ?
+					  BPF_CANCEL_GOTO_ARENA : 0;
 			if (bpf_must_abort())
 				return -EINTR;
 			insn = &env->prog->insnsi[i + 1];

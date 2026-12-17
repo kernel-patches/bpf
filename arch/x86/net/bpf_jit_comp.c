@@ -2458,9 +2458,14 @@ static void adjust_cmp_imm(u32 *op, s32 *imm)
  * ret_addr - 1. No insn starts there either: a call that cancel_goto follows
  * is at least 3 bytes long, see emit_indirect_call(). cancel_goto never
  * follows an access to arena, whose code can end in an insn of 2 bytes.
+ *
+ * The cancel_goto after a call with an arena pointer, BPF_CANCEL_GOTO_ARENA,
+ * has its entry at ret_addr - 3, so that only bpf_arch_cancel_caller() finds
+ * it. Such a call is a direct call of 5 bytes.
  */
 #define UNWIND_EXKEY	1
 #define CANCEL_EXKEY	2
+#define ARENA_EXKEY	3
 
 /*
  * Add the extable entry of an unwind_goto or a cancel_goto with the key @key.
@@ -4085,7 +4090,8 @@ populate_extable:
 			bool cancel_goto = bpf_is_cancel_goto(insn);
 			/* 'call; unwind_goto; cancel_goto', and this is the second one */
 			bool after_unwind = cancel_goto && i > 1 && bpf_is_unwind_goto(insn - 1);
-			int key = cancel_goto ? CANCEL_EXKEY : UNWIND_EXKEY;
+			int key = !cancel_goto ? UNWIND_EXKEY :
+				  insn->off == BPF_CANCEL_GOTO_ARENA ? ARENA_EXKEY : CANCEL_EXKEY;
 			int to = i + bpf_jmp_offset(insn);
 			int target = addrs[to];
 			/* how many bytes of after_call[] the landing of this insn repeats */

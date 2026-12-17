@@ -465,6 +465,8 @@ enum bpf_site_kind {
 	/* a call without unwind_goto whose callee left with unwind_exit */
 	BPF_SITE_CALL,
 	BPF_SITE_FAULT,		/* an access to arena that faults */
+	/* a call with an arena pointer, see check_arena_call_site() */
+	BPF_SITE_ARENA_CALL,
 	BPF_SITE_THROW,		/* a call of bpf_throw() */
 	BPF_SITE_MAY_GOTO,	/* a may_goto of the program, see check_may_goto_site() */
 	/* a call whose callee was cancelled, with or without an unwind_goto of the program */
@@ -3031,6 +3033,8 @@ struct bpf_call_arg_meta {
 	struct ref_obj_desc ref_obj;
 	struct ret_mem_desc ret_mem;
 	struct arg_raw_mem_desc arg_raw_mem;
+	/* the helper or kfunc gets a pointer into arena, see check_arena_call_site() */
+	bool arena_arg;
 
 	/* Only set by subprog */
 	bool subprog_may_change_pkt;

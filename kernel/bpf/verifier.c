@@ -227,6 +227,8 @@ static inline bool in_sleepable_context(struct bpf_verifier_env *env);
 static bool in_rcu_callback(struct bpf_verifier_env *env);
 static const char *non_sleepable_context_description(struct bpf_verifier_env *env);
 static int check_arena_site(struct bpf_verifier_env *env, const struct bpf_reg_state *reg);
+static int check_arena_call_site(struct bpf_verifier_env *env, struct bpf_insn *insn,
+				 const struct bpf_call_arg_meta *meta);
 static int check_may_goto_site(struct bpf_verifier_env *env);
 static void stuck_frame_calls(struct bpf_verifier_env *env, int subprog);
 
@@ -10375,6 +10377,10 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 arg, u32 slot, u32 p
 		return 0;
 	}
 
+	/* A helper or kfunc that gets a pointer into arena can fault there. */
+	if ((is_helper(meta) || is_kfunc(meta)) && base_type(arg_type) == ARG_PTR_TO_ARENA)
+		meta->arena_arg = true;
+
 	err = resolve_func_arg_type(env, reg, arg, argno, meta, &arg_type, &arg_size);
 	if (err)
 		return err;
@@ -14429,7 +14435,7 @@ unwound:
 
 	if (changes_data)
 		clear_all_pkt_pointers(env);
-	return 0;
+	return check_arena_call_site(env, insn, &meta);
 }
 
 /*
@@ -17320,7 +17326,7 @@ unwound:
 	if (meta.func_id == special_kfunc_list[KF_bpf_session_cookie])
 		env->prog->call_session_cookie = true;
 
-	return 0;
+	return check_arena_call_site(env, insn, &meta);
 }
 
 static bool check_reg_sane_offset_scalar(struct bpf_verifier_env *env,
@@ -22702,6 +22708,36 @@ static int check_arena_site(struct bpf_verifier_env *env, const struct bpf_reg_s
 	}
 	frame->fault_edge = true;
 	return push_unwind_edge(env, BPF_SITE_FAULT);
+}
+
+/*
+ * The helper or kfunc of this call gets a pointer into arena, see check_func_arg(). If it touches
+ * a page that is not mapped, the arena page fault handler maps a scratch page there so that the
+ * function can finish, and makes the call return to its landing pad, see
+ * bpf_arena_handle_page_fault(). This is like a call of bpf_throw(), except that the call can also
+ * return normally. So the verifier also explores, from the state after the call, the path on which
+ * the frame is cancelled there.
+ *
+ * As at an access to arena, the call is not a site in a function that cannot be cancelled
+ * ('stuck'): the function works on scratch memory, and the program goes on. It is not a site
+ * either if the helper calls a callback before it returns, because the cancel_goto after such a
+ * call is for the callback.
+ */
+static int check_arena_call_site(struct bpf_verifier_env *env, struct bpf_insn *insn,
+				 const struct bpf_call_arg_meta *meta)
+{
+	struct bpf_subprog_info *sub = &env->subprog_info[cur_func(env)->subprogno];
+
+	if (!meta->arena_arg || !bpf_jit_supports_unwind() ||
+	    bpf_is_sync_callback_calling_insn(insn))
+		return 0;
+	if (sub->stuck || frame_cannot_unwind(env, env->cur_state)) {
+		env->faults_late |= (sub->soft_unwinds || sub->made_calls) && !sub->stuck;
+		bpf_subprog_set_stuck(sub, BPF_STUCK_AT_SITE, env->insn_idx);
+		return 0;
+	}
+	sub->soft_unwinds = true;
+	return push_unwind_edge(env, BPF_SITE_ARENA_CALL);
 }
 
 /*

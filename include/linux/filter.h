@@ -305,9 +305,15 @@ static inline bool insn_is_mov_percpu_addr(const struct bpf_insn *insn)
  * no landing pad of the program can catch a cancellation.
  * cancel_goto: BPF_JMP32 | BPF_JCOND with BPF_CANCEL_GOTO in src_reg, the offset in imm. It
  * follows a call, or the unwind_goto of a call.
+ *
+ * After a call with an arena pointer, which gives a helper or kfunc a pointer into arena,
+ * cancel_goto has BPF_CANCEL_GOTO_ARENA in off. No cancel_exit returns there. If the helper or
+ * kfunc faults in arena, the arena page fault handler makes the call return to the target, see
+ * bpf_arch_cancel_caller().
  */
 #define BPF_CANCEL_GOTO	2
 #define BPF_CANCEL_EXIT	2
+#define BPF_CANCEL_GOTO_ARENA	1
 
 static_assert(BPF_CANCEL_GOTO > BPF_UNWIND_GOTO);
 static_assert(BPF_CANCEL_EXIT > BPF_UNWIND_EXIT);
@@ -1539,6 +1545,7 @@ bool bpf_jit_supports_kfunc_call(void);
 bool bpf_jit_supports_callx(void);
 bool bpf_jit_supports_kfunc_ret_reg_pair(void);
 bool bpf_jit_supports_unwind(void);
+bool bpf_arch_cancel_caller(u64 ret_addr, u64 sp, u64 bp);
 bool bpf_jit_supports_hmul(void);
 u64 bpf_unwind_target(u64 ret_addr);
 u64 bpf_cancel_target(u64 ret_addr);

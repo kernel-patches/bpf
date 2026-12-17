@@ -8,6 +8,8 @@
  *     (BPF_SITE_GUARD, BPF_SITE_MAY_GOTO)
  *   - the stack check at the start of a recursive function (BPF_SITE_RECURSION)
  *   - an access to arena that faults (BPF_SITE_FAULT)
+ *   - a call with an arena pointer, when the helper or kfunc faults in arena
+ *     (BPF_SITE_ARENA_CALL). The frame is cancelled when the call returns.
  *   - a call of bpf_throw() (BPF_SITE_THROW)
  *   - a call whose callee was cancelled (BPF_SITE_CANCEL_CALL)
  * A LANDING PAD is code that the verifier generates for a site. It releases what the frame holds at
@@ -1293,7 +1295,7 @@ static int visit_refs(struct bpf_verifier_env *env, struct bpf_pad_plan *plan,
 	int i, j, arg, pass, pos, err;
 
 	/* the pad of a call runs after it: its locations are what is live at the next insn */
-	insn_idx += bpf_site_is_call(plan->kind);
+	insn_idx += bpf_site_is_call(plan->kind) || plan->kind == BPF_SITE_ARENA_CALL;
 	for (i = 0; i < plan->nr_ents; i++)
 		plan->ents[i].ref = -1;
 	/*
@@ -1444,6 +1446,7 @@ struct bpf_pad_plan *bpf_pad_visit(struct bpf_verifier_env *env,
 				   const struct bpf_verifier_state *st, int insn_idx,
 				   enum bpf_site_kind kind)
 {
+	const struct bpf_pad_note *note;
 	const struct bpf_pad_ent *ent;
 	struct bpf_pad_plan *plan;
 	int i, class, nr, out, err;
@@ -1454,6 +1457,16 @@ struct bpf_pad_plan *bpf_pad_visit(struct bpf_verifier_env *env,
 		return ERR_PTR(-ENOMEM);
 	/* the frame is cancelled before it returns to the stores after its call */
 	took_locks_no_slots(env, st, st->frame[st->curframe]->took_locks);
+	/*
+	 * After a call that returns a reference, a store keeps the pointer in a hidden slot, see
+	 * bpf_pad_insns_after(). The pad of a call with an arena pointer runs before that store, so
+	 * the function releases references through their registers and stack slots only.
+	 */
+	for (note = env->insn_aux_data[insn_idx].pad_note; kind == BPF_SITE_ARENA_CALL && note;
+	     note = note->next)
+		if (note->acquires && note->ent.class == BPF_PAD_REF)
+			sub_no_slots(&env->subprog_info[st->frame[st->curframe]->subprogno],
+				     BIT(BPF_PAD_GROUP_REFS));
 	if (plan->conflict)
 		return plan;
 	err = visit_refs(env, plan, st, insn_idx);
@@ -2531,9 +2544,10 @@ static int settle_plan(struct bpf_verifier_env *env, struct bpf_pad_plan *plan)
 /*
  * Is the pad the only way to continue at the site of @plan? It is not at an access to arena, which
  * can be skipped when it faults, nor at a may_goto of the program, which can jump where the program
- * says. That is what they do in a function whose frames cannot be cancelled, which is marked
- * 'stuck': for example the callback of a helper that has no unwind label. A call has another way
- * too if its callees were cancelled at such insns only.
+ * says, nor at a call with an arena pointer, which can return as usual. That is what they do in a
+ * function whose frames cannot be cancelled, which is marked 'stuck': for example the callback of a
+ * helper that has no unwind label. A call has another way too if its callees were cancelled at such
+ * insns only.
  */
 bool bpf_pad_must_unwind(struct bpf_verifier_env *env, const struct bpf_pad_plan *plan)
 {
@@ -2541,7 +2555,8 @@ bool bpf_pad_must_unwind(struct bpf_verifier_env *env, const struct bpf_pad_plan
 	int s;
 
 	if (!bpf_site_is_call(plan->kind))
-		return plan->kind != BPF_SITE_FAULT && plan->kind != BPF_SITE_MAY_GOTO;
+		return plan->kind != BPF_SITE_FAULT && plan->kind != BPF_SITE_MAY_GOTO &&
+		       plan->kind != BPF_SITE_ARENA_CALL;
 	/* the callees came back cancelled or with unwind_exit, by the kind of the site */
 	bpf_pad_for_each_callee(plan, s) {
 		sub = &env->subprog_info[s];
@@ -2598,6 +2613,7 @@ static const char * const site_kind[] = {
 	[BPF_SITE_RECURSION]		= "recursion check",
 	[BPF_SITE_CALL]			= "call",
 	[BPF_SITE_FAULT]		= "arena access",
+	[BPF_SITE_ARENA_CALL]		= "call with an arena pointer",
 	[BPF_SITE_THROW]		= "bpf_throw",
 	[BPF_SITE_MAY_GOTO]		= "may_goto of the program",
 	[BPF_SITE_CANCEL_CALL]		= "call",
@@ -3609,8 +3625,9 @@ static bool jump_leaves_loop(struct bpf_verifier_env *env, int h, int n)
 }
 
 /*
- * Did the pass cancel a frame at the insn of @aux, an access to arena or a may_goto of the program?
- * An access at which no frame holds anything has no record, see check_arena_site().
+ * Did the pass cancel a frame at the insn of @aux, an access to arena, a may_goto of the program or
+ * a call with an arena pointer? An access at which no frame holds anything has no record, see
+ * check_arena_site().
  */
 static bool left_at_insn(const struct bpf_insn_aux_data *aux)
 {
@@ -3622,7 +3639,8 @@ static bool left_at_insn(const struct bpf_insn_aux_data *aux)
 		return true;
 	for (plan = aux->pad_plans; plan; plan = plan->next)
 		if (plan->visited &&
-		    (plan->kind == BPF_SITE_FAULT || plan->kind == BPF_SITE_MAY_GOTO))
+		    (plan->kind == BPF_SITE_FAULT || plan->kind == BPF_SITE_MAY_GOTO ||
+		     plan->kind == BPF_SITE_ARENA_CALL))
 			return true;
 	return false;
 }

@@ -1988,9 +1988,14 @@ static bool goto_has_landing(const struct bpf_prog *prog, const struct bpf_insn 
  * cancel_goto is the same for cancel_exit, with the entry at ret_addr - 2,
  * because the unwind_goto of the same call has the one at ret_addr - 1. Both
  * keys are inside the call insn. cancel_goto never follows an access to arena.
+ *
+ * The cancel_goto after a call with an arena pointer, BPF_CANCEL_GOTO_ARENA,
+ * has its entry at ret_addr - 3, so that only bpf_arch_cancel_caller() finds
+ * it.
  */
 #define UNWIND_EXKEY	1
 #define CANCEL_EXKEY	2
+#define ARENA_EXKEY	3
 
 static int add_unwind_exentry(struct jit_ctx *ctx, int ret_addr, int target, int key)
 {
@@ -2030,13 +2035,14 @@ static int add_goto_exentry(struct jit_ctx *ctx, const struct bpf_insn *insn, in
 {
 	int i = insn - ctx->prog->insnsi;
 	int target = ctx->offset[i + 1 + bpf_jmp_offset(insn)];
+	int key = !bpf_is_cancel_goto(insn) ? UNWIND_EXKEY :
+		  insn->off == BPF_CANCEL_GOTO_ARENA ? ARENA_EXKEY : CANCEL_EXKEY;
 
 	if (goto_has_landing(ctx->prog, insn)) {
 		*landing = ctx->exentry_idx;
 		target = ret_addr;
 	}
-	return add_unwind_exentry(ctx, ret_addr, target,
-				  bpf_is_cancel_goto(insn) ? CANCEL_EXKEY : UNWIND_EXKEY);
+	return add_unwind_exentry(ctx, ret_addr, target, key);
 }
 
 /*
