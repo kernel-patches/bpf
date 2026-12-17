@@ -1,0 +1,530 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <linux/oom.h>
+#include <sys/xattr.h>
+#include <unistd.h>
+#include <test_progs.h>
+#include <bpf/bpf.h>
+#include <bpf/btf.h>
+
+#include "cgroup_helpers.h"
+#include "memory_holder.h"
+
+#define MB (1024UL * 1024UL)
+#include "../../../../kernel/bpf/preload/oomd/oomd_reactive.h"
+#include "test_oomd_reactive.skel.h"
+
+enum xattr_kind {
+	XATTR_NONE,
+	XATTR_OMIT,
+	XATTR_AVOID,
+};
+
+struct oomd_cgroup_desc {
+	const char *path;
+	int fd;
+	unsigned long long id;
+	struct memory_holder worker;
+	size_t target;
+	size_t max;
+	int oom_score_adj;
+	enum xattr_kind xattr;
+	uid_t owner_uid;
+	gid_t owner_gid;
+	mode_t mode;
+	bool trigger;
+	bool expect_terminated;
+};
+
+static int set_cgroup_oomd_xattr(int fd, enum xattr_kind kind)
+{
+	if (kind == XATTR_OMIT)
+		return fsetxattr(fd, "user.oomd_omit", "1", 1, 0);
+	if (kind == XATTR_AVOID)
+		return fsetxattr(fd, "user.oomd_avoid", "1", 1, 0);
+	return 0;
+}
+
+static void reset_cgroups(struct oomd_cgroup_desc *descs, size_t n)
+{
+	size_t i;
+
+	for (i = 0; i < n; i++) {
+		descs[i].fd = -1;
+		descs[i].id = 0;
+		memory_holder_init(&descs[i].worker);
+	}
+}
+
+static void cleanup_workers(struct oomd_cgroup_desc *descs, size_t n)
+{
+	size_t i;
+
+	for (i = 0; i < n; i++) {
+		memory_holder_cleanup(&descs[i].worker);
+		if (descs[i].fd >= 0) {
+			close(descs[i].fd);
+			descs[i].fd = -1;
+		}
+	}
+}
+
+static int setup_hierarchy(struct oomd_cgroup_desc *descs, size_t n)
+{
+	size_t i;
+	int err;
+
+	reset_cgroups(descs, n);
+
+	err = setup_cgroup_environment();
+	if (!ASSERT_OK(err, "setup_cgroup_environment"))
+		return -1;
+
+	for (i = 0; i < n; i++) {
+		char buf[64];
+
+		descs[i].fd = create_and_get_cgroup(descs[i].path);
+		if (!ASSERT_GE(descs[i].fd, 0, "create_and_get_cgroup"))
+			return -1;
+
+		descs[i].id = get_cgroup_id(descs[i].path);
+		if (!ASSERT_GT(descs[i].id, 0, "get_cgroup_id"))
+			return -1;
+
+		if (descs[i].target == 0) {
+			err = write_cgroup_file(descs[i].path,
+						"cgroup.subtree_control",
+						"+memory");
+			if (!ASSERT_OK(err, "enable memory controller"))
+				return -1;
+		}
+
+		if (descs[i].max) {
+			snprintf(buf, sizeof(buf), "%zu", descs[i].max);
+			err = write_cgroup_file(descs[i].path, "memory.max",
+						buf);
+			if (!ASSERT_OK(err, "set memory.max"))
+				return -1;
+			write_cgroup_file(descs[i].path, "memory.swap.max",
+					  "0");
+		}
+
+		if (descs[i].xattr != XATTR_NONE) {
+			err = set_cgroup_oomd_xattr(descs[i].fd,
+						    descs[i].xattr);
+			if (!ASSERT_OK(err, "set oomd xattr"))
+				return -1;
+		}
+
+		if (descs[i].owner_uid || descs[i].owner_gid) {
+			gid_t gid = descs[i].owner_gid ?: descs[i].owner_uid;
+
+			err = fchown(descs[i].fd, descs[i].owner_uid, gid);
+			if (!ASSERT_OK(err, "fchown cgroup"))
+				return -1;
+		}
+
+		if (descs[i].mode) {
+			err = fchmod(descs[i].fd, descs[i].mode);
+			if (!ASSERT_OK(err, "fchmod cgroup"))
+				return -1;
+		}
+
+		if (descs[i].target) {
+			err = memory_holder_spawn(&descs[i].worker,
+						  descs[i].target, 0,
+						  descs[i].oom_score_adj,
+						  false);
+			if (!ASSERT_OK(err, "spawn task"))
+				return -1;
+
+			snprintf(buf, sizeof(buf), "%d", descs[i].worker.pid);
+			err = write_cgroup_file(descs[i].path, "cgroup.procs",
+						buf);
+			if (!ASSERT_OK(err, "put child into cgroup"))
+				return -1;
+		}
+	}
+
+	/* Pre-allocate all baseline workers under memory.max */
+	for (i = 0; i < n; i++) {
+		if (!descs[i].target || descs[i].trigger)
+			continue;
+
+		if (!ASSERT_OK(memory_holder_start(&descs[i].worker),
+			       "start baseline task"))
+			return -1;
+		if (!ASSERT_OK(memory_holder_wait_ready(&descs[i].worker),
+			       "wait baseline task"))
+			return -1;
+	}
+
+	return 0;
+}
+
+static int wait_pid_terminated(pid_t pid, int *status)
+{
+	int i;
+
+	for (i = 0; i < 200; i++) {
+		pid_t w = waitpid(pid, status, WNOHANG);
+
+		if (w == pid)
+			return 0;
+		if (w < 0)
+			return -errno;
+		usleep(20000);
+	}
+
+	return -ETIMEDOUT;
+}
+
+static int run_and_verify_oom(struct test_oomd_reactive *skel,
+			      struct oomd_cgroup_desc *descs, size_t n,
+			      __u64 min_skipped_omit,
+			      __u64 min_skipped_ineligible)
+{
+	int map_fd = bpf_map__fd(skel->maps.oomd_decisions);
+	struct oomd_decision decision = {};
+	struct oomd_cgroup_desc *trigger = NULL, *target = NULL;
+	__u32 key = 0;
+	pid_t target_pid;
+	int status = 0;
+	size_t i;
+	int err;
+
+	for (i = 0; i < n; i++) {
+		if (descs[i].trigger)
+			trigger = &descs[i];
+		if (descs[i].expect_terminated)
+			target = &descs[i];
+	}
+	if (!ASSERT_OK_PTR(trigger, "find trigger cgroup") ||
+	    !ASSERT_OK_PTR(target, "find target cgroup"))
+		return -1;
+
+	target_pid = target->worker.pid;
+
+	if (!ASSERT_OK(memory_holder_start(&trigger->worker),
+		       "start trigger task"))
+		return -1;
+
+	if (!ASSERT_OK(wait_pid_terminated(target_pid, &status),
+		       "wait target terminated"))
+		return -1;
+	target->worker.pid = -1;
+
+	if (!ASSERT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
+			 "expected process was terminated"))
+		return -1;
+
+	/*
+	 * When trigger != target, wait for the trigger worker to finish its
+	 * allocation after OOM recovery so oomd_reactive_oom() has finished
+	 * updating oomd_decisions and no second OOM is still in flight.
+	 */
+	if (trigger != target &&
+	    !ASSERT_OK(memory_holder_wait_ready(&trigger->worker),
+		       "wait trigger task finished"))
+		return -1;
+
+	for (i = 0; i < n; i++) {
+		if (descs[i].worker.pid > 0) {
+			pid_t w = waitpid(descs[i].worker.pid, &status,
+					  WNOHANG);
+
+			if (w == descs[i].worker.pid)
+				descs[i].worker.pid = -1;
+			if (!ASSERT_EQ(w, 0, "non-target task survived"))
+				return -1;
+		}
+	}
+
+	err = bpf_map_lookup_elem(map_fd, &key, &decision);
+	if (!ASSERT_OK(err, "lookup oomd decision"))
+		return -1;
+
+	if (!ASSERT_EQ(decision.target_cgid, target->id, "selected cgroup"))
+		return -1;
+	if (!ASSERT_EQ(decision.terminated_pid, target_pid, "selected task"))
+		return -1;
+	if (!ASSERT_GE(decision.scanned_candidates, 1, "scanned candidates"))
+		return -1;
+	if (!ASSERT_GE(decision.skipped_omit, min_skipped_omit,
+		       "skipped omitted cgroup"))
+		return -1;
+	if (!ASSERT_GE(decision.skipped_ineligible, min_skipped_ineligible,
+		       "skipped exempt cgroup"))
+		return -1;
+	if (!ASSERT_OK(decision.terminate_ret, "bpf oom terminate"))
+		return -1;
+
+	return 0;
+}
+
+static void run_user_oomd_xattrs_test(void)
+{
+	/*
+	 * Baseline workers total 200 MB (critical 120 + batch-a 35 + batch-c 15
+	 * + exempt 30) under the 225 MB memory.max. Once idle, batch-b
+	 * allocates 35 MB and crosses 225 MB at ~25 MB. system.slice (120 MB)
+	 * is larger than workload.slice (~105 MB), so DFS visits system.slice
+	 * first, skips critical (user.oomd_omit=1), backtracks into
+	 * workload.slice, skips exempt (OOM_SCORE_ADJ_MIN) and deprioritized
+	 * batch-a (user.oomd_avoid=1), and picks batch-b (~25 MB) over batch-c.
+	 */
+	struct oomd_cgroup_desc descs[] = {
+		{ .path = "/oomd_test", .max = 225 * MB },
+		{ .path = "/oomd_test/system.slice" },
+		{ .path = "/oomd_test/system.slice/critical.service",
+		  .target = 120 * MB, .xattr = XATTR_OMIT },
+		{ .path = "/oomd_test/workload.slice" },
+		{ .path = "/oomd_test/workload.slice/batch-a.service",
+		  .target = 35 * MB, .xattr = XATTR_AVOID },
+		{ .path = "/oomd_test/workload.slice/batch-b.service",
+		  .target = 35 * MB, .trigger = true,
+		  .expect_terminated = true },
+		{ .path = "/oomd_test/workload.slice/batch-c.service",
+		  .target = 15 * MB },
+		{ .path = "/oomd_test/workload.slice/exempt.service",
+		  .target = 30 * MB, .oom_score_adj = OOM_SCORE_ADJ_MIN },
+	};
+	LIBBPF_OPTS(bpf_cgroup_opts, opts);
+	LIBBPF_OPTS(bpf_cgroup_opts, root_opts, .flags = BPF_F_BEFORE);
+	struct bpf_link *cgroup_link = NULL, *root_link = NULL;
+	struct test_oomd_reactive *skel = NULL;
+	int root_cg_fd = -1;
+
+	if (setup_hierarchy(descs, ARRAY_SIZE(descs)))
+		goto cleanup;
+
+	skel = test_oomd_reactive__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_and_load"))
+		goto cleanup;
+
+	cgroup_link = bpf_map__attach_cgroup_opts(skel->maps.oomd_react_ops,
+						  descs[0].fd, &opts);
+	if (!ASSERT_OK_PTR(cgroup_link, "attach_oomd_cgroup"))
+		goto cleanup;
+
+	root_cg_fd = get_root_cgroup();
+	if (!ASSERT_GE(root_cg_fd, 0, "get_root_cgroup"))
+		goto cleanup;
+
+	root_link = bpf_map__attach_cgroup_opts(skel->maps.oomd_react_ops,
+						root_cg_fd, &root_opts);
+	if (!ASSERT_OK_PTR(root_link, "attach_oomd_root"))
+		goto cleanup;
+
+	ASSERT_OK(run_and_verify_oom(skel, descs, ARRAY_SIZE(descs), 1, 1),
+		  "run_and_verify_oom");
+
+cleanup:
+	bpf_link__destroy(root_link);
+	bpf_link__destroy(cgroup_link);
+	if (root_cg_fd >= 0)
+		close(root_cg_fd);
+	cleanup_workers(descs, ARRAY_SIZE(descs));
+	cleanup_cgroup_environment();
+	test_oomd_reactive__destroy(skel);
+}
+
+static void run_user_oomd_xattr_inheritance_and_root_only_test(void)
+{
+	/*
+	 * protected.slice sets user.oomd_omit=1 (inherited by important.service
+	 * at 40 MB). grpwrite.service (root:65534, 0775, 35 MB) and
+	 * unpriv.service (UID 65534, 25 MB) also set user.oomd_omit=1, but
+	 * both are writable by non-root users so their xattrs must be ignored:
+	 * grpwrite.service must be chosen and skipped_omit must stay 1.
+	 */
+	struct oomd_cgroup_desc descs[] = {
+		{ .path = "/oomd_test", .max = 125 * MB },
+		{ .path = "/oomd_test/protected.slice",
+		  .xattr = XATTR_OMIT },
+		{ .path = "/oomd_test/protected.slice/important.service",
+		  .target = 40 * MB },
+		{ .path = "/oomd_test/workload.slice" },
+		{ .path = "/oomd_test/workload.slice/grpwrite.service",
+		  .target = 35 * MB, .xattr = XATTR_OMIT,
+		  .owner_gid = 65534, .mode = 0775,
+		  .expect_terminated = true },
+		{ .path = "/oomd_test/workload.slice/unpriv.service",
+		  .target = 25 * MB, .xattr = XATTR_OMIT,
+		  .owner_uid = 65534 },
+		{ .path = "/oomd_test/workload.slice/batch.service",
+		  .target = 35 * MB, .trigger = true },
+	};
+	LIBBPF_OPTS(bpf_cgroup_opts, root_opts, .flags = BPF_F_BEFORE);
+	struct bpf_link *root_link = NULL;
+	struct test_oomd_reactive *skel = NULL;
+	struct oomd_decision decision = {};
+	int root_cg_fd = -1;
+	__u32 key = 0;
+
+	if (setup_hierarchy(descs, ARRAY_SIZE(descs)))
+		goto cleanup;
+
+	skel = test_oomd_reactive__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_and_load"))
+		goto cleanup;
+
+	root_cg_fd = get_root_cgroup();
+	if (!ASSERT_GE(root_cg_fd, 0, "get_root_cgroup"))
+		goto cleanup;
+
+	root_link = bpf_map__attach_cgroup_opts(skel->maps.oomd_react_ops,
+						root_cg_fd, &root_opts);
+	if (!ASSERT_OK_PTR(root_link, "attach_oomd_root"))
+		goto cleanup;
+
+	if (!ASSERT_OK(run_and_verify_oom(skel, descs, ARRAY_SIZE(descs), 1, 0),
+		       "run_and_verify_oom"))
+		goto cleanup;
+
+	if (ASSERT_OK(bpf_map_lookup_elem(bpf_map__fd(skel->maps.oomd_decisions),
+					  &key, &decision), "lookup decision"))
+		ASSERT_EQ(decision.skipped_omit, 1,
+			  "unpriv and group-writable omit xattrs ignored");
+
+cleanup:
+	bpf_link__destroy(root_link);
+	if (root_cg_fd >= 0)
+		close(root_cg_fd);
+	cleanup_workers(descs, ARRAY_SIZE(descs));
+	cleanup_cgroup_environment();
+	test_oomd_reactive__destroy(skel);
+}
+
+static void run_user_oomd_kill_whole_cgroup_test(void)
+{
+	/*
+	 * Verify whole-cgroup termination even with memory.oom.group=0:
+	 * chosen.service holds two eligible tasks (30 MB and 15 MB) plus one
+	 * exempt task (20 MB, OOM_SCORE_ADJ_MIN). When trigger.service pushes
+	 * /oomd_test over 110 MB, chosen.service (~65 MB) is picked, both
+	 * eligible tasks receive SIGKILL, and the exempt task and trigger
+	 * survive.
+	 */
+	struct oomd_cgroup_desc descs[] = {
+		{ .path = "/oomd_test", .max = 110 * MB },
+		{ .path = "/oomd_test/workload.slice" },
+		{ .path = "/oomd_test/workload.slice/chosen.service",
+		  .target = 30 * MB, .oom_score_adj = 0 },
+		{ .path = "/oomd_test/workload.slice/trigger.service",
+		  .target = 55 * MB, .trigger = true },
+	};
+	LIBBPF_OPTS(bpf_cgroup_opts, root_opts, .flags = BPF_F_BEFORE);
+	struct bpf_link *root_link = NULL;
+	struct test_oomd_reactive *skel = NULL;
+	struct memory_holder peer, exempt;
+	struct oomd_decision decision = {};
+	int root_cg_fd = -1, status = 0;
+	char pbuf[32];
+	__u32 key = 0;
+	pid_t first_pid, peer_pid;
+
+	memory_holder_init(&peer);
+	memory_holder_init(&exempt);
+
+	if (setup_hierarchy(descs, ARRAY_SIZE(descs)))
+		goto cleanup;
+	first_pid = descs[2].worker.pid;
+
+	if (!ASSERT_OK(memory_holder_spawn(&peer, 15 * MB, 0, 0, false),
+		       "spawn peer"))
+		goto cleanup;
+	snprintf(pbuf, sizeof(pbuf), "%d", peer.pid);
+	if (!ASSERT_OK(write_cgroup_file(descs[2].path, "cgroup.procs", pbuf),
+		       "place peer") ||
+	    !ASSERT_OK(memory_holder_start(&peer), "start peer") ||
+	    !ASSERT_OK(memory_holder_wait_ready(&peer), "wait peer"))
+		goto cleanup;
+	peer_pid = peer.pid;
+
+	if (!ASSERT_OK(memory_holder_spawn(&exempt, 20 * MB, 0,
+					   OOM_SCORE_ADJ_MIN, false),
+		       "spawn exempt"))
+		goto cleanup;
+	snprintf(pbuf, sizeof(pbuf), "%d", exempt.pid);
+	if (!ASSERT_OK(write_cgroup_file(descs[2].path, "cgroup.procs", pbuf),
+		       "place exempt") ||
+	    !ASSERT_OK(memory_holder_start(&exempt), "start exempt") ||
+	    !ASSERT_OK(memory_holder_wait_ready(&exempt), "wait exempt"))
+		goto cleanup;
+
+	skel = test_oomd_reactive__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_and_load"))
+		goto cleanup;
+
+	root_cg_fd = get_root_cgroup();
+	if (!ASSERT_GE(root_cg_fd, 0, "get_root_cgroup"))
+		goto cleanup;
+
+	root_link = bpf_map__attach_cgroup_opts(skel->maps.oomd_react_ops,
+						root_cg_fd, &root_opts);
+	if (!ASSERT_OK_PTR(root_link, "attach_oomd_root"))
+		goto cleanup;
+
+	if (!ASSERT_OK(memory_holder_start(&descs[3].worker), "start trigger"))
+		goto cleanup;
+	if (!ASSERT_OK(wait_pid_terminated(first_pid, &status),
+		       "wait first terminated"))
+		goto cleanup;
+	descs[2].worker.pid = -1;
+	ASSERT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
+		    "first SIGKILL");
+
+	if (!ASSERT_OK(wait_pid_terminated(peer_pid, &status),
+		       "wait peer terminated"))
+		goto cleanup;
+	peer.pid = -1;
+	ASSERT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
+		    "peer SIGKILL");
+
+	ASSERT_OK(memory_holder_wait_ready(&descs[3].worker),
+		  "wait trigger finished");
+	{
+		pid_t w;
+
+		w = waitpid(exempt.pid, &status, WNOHANG);
+		if (w == exempt.pid)
+			exempt.pid = -1;
+		ASSERT_EQ(w, 0, "exempt survived");
+
+		w = waitpid(descs[3].worker.pid, &status, WNOHANG);
+		if (w == descs[3].worker.pid)
+			descs[3].worker.pid = -1;
+		ASSERT_EQ(w, 0, "trigger survived");
+	}
+
+	if (ASSERT_OK(bpf_map_lookup_elem(bpf_map__fd(skel->maps.oomd_decisions),
+					  &key, &decision), "lookup decision")) {
+		ASSERT_EQ(decision.target_cgid, descs[2].id, "chosen cgroup");
+		ASSERT_OK(decision.terminate_ret, "terminate_ret");
+		ASSERT_TRUE(decision.terminated_pid == first_pid ||
+			    decision.terminated_pid == peer_pid,
+			    "recorded terminated pid");
+	}
+
+cleanup:
+	bpf_link__destroy(root_link);
+	if (root_cg_fd >= 0)
+		close(root_cg_fd);
+	memory_holder_cleanup(&exempt);
+	memory_holder_cleanup(&peer);
+	cleanup_workers(descs, ARRAY_SIZE(descs));
+	cleanup_cgroup_environment();
+	test_oomd_reactive__destroy(skel);
+}
+
+void serial_test_oomd_reactive(void)
+{
+	if (test__start_subtest("user_oomd_xattrs"))
+		run_user_oomd_xattrs_test();
+	if (test__start_subtest("user_oomd_xattr_inheritance_and_root_only"))
+		run_user_oomd_xattr_inheritance_and_root_only_test();
+	if (test__start_subtest("user_oomd_kill_whole_cgroup"))
+		run_user_oomd_kill_whole_cgroup_test();
+}
