@@ -5407,6 +5407,13 @@ static struct bpf_insn *bpf_insn_prepare_dump(const struct bpf_prog *prog,
 		if (code != (BPF_LD | BPF_IMM | BPF_DW))
 			continue;
 
+		/* Only the verifier loads AX, with a kernel address such as a typed arena base. */
+		if (insns[i].dst_reg == BPF_REG_AX) {
+			if (!bpf_dump_raw_ok(f_cred))
+				insns[i].imm = insns[i + 1].imm = 0;
+			continue;
+		}
+
 		imm = ((u64)insns[i + 1].imm << 32) | (u32)insns[i].imm;
 		map = mtree_load(&maps, imm);
 		if (!map || imm > ULONG_MAX)

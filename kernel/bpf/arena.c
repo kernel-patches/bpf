@@ -293,10 +293,11 @@ static long compute_pgoff(struct bpf_arena *arena, long uaddr)
  * The start of the region, base (ta.base), is aligned to 4 GiB, so the low 32
  * bits of an address in the region are its offset from base. For any value,
  * base + ((u32)value & ~(slot - 1)) is thus the start of a slot, and the start
- * of a slot maps to itself. So a program can turn a scalar or a raw arena
- * pointer into a pointer to an object, see bpf_typed_arena_mask(). Whatever
- * the value, the result points to the start of a slot, so each access through
- * it lands on the field that the verifier checked it against.
+ * of a slot maps to itself. The arena_type_cast instruction turns a scalar or
+ * a raw arena pointer into a pointer to an object this way, see
+ * bpf_typed_arena_mask(). Whatever value a program casts, the result points
+ * to the start of a slot, so each access lands on the field that the verifier
+ * checked it against.
  *
  * The pages of a chunk are separate allocations, so an object larger than a
  * page is contiguous only in the region, not in the direct mapping. The

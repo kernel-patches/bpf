@@ -1313,7 +1313,10 @@ struct bpf_insn_aux_data {
 		u64 call_with_percpu_alloc_ptr;
 		u64 call_num;	/* any of these, or the offset of a refcount */
 	};
-	struct btf_struct_meta *kptr_struct_meta;
+	union {
+		struct btf_struct_meta *kptr_struct_meta;
+		struct bpf_typed_arena *typed_arena; /* arena_type_cast */
+	};
 	u64 suspect_loops; /* of the states that got here */
 	u64 map_key_state; /* constant (32 bit) key tracking for maps */
 	int ctx_field_size; /* the ctx field size for load insn, maybe 0 */
@@ -1326,6 +1329,7 @@ struct bpf_insn_aux_data {
 	u64 non_sleepable:1; /* helper/kfunc may be called from non-sleepable context */
 	u64 cast_arena:1; /* addr_space_cast of an address in arena */
 	u64 cast_mov:1; /* addr_space_cast of a pointer that is not in arena, it's a move */
+	u64 cast_mask:1; /* arena_type_cast that needs the mask on some path */
 	/* how a call passes pointers into arena, the same on all paths, see check_arena_call_site() */
 	u64 arena_call:2;
 	u64 loop_guard:1; /* may_goto is added in front of this instruction */
@@ -2811,6 +2815,11 @@ static inline bool type_is_local_obj(u32 type)
 	return type & (MEM_ALLOC | MEM_TYPED_ARENA);
 }
 
+static inline bool insn_is_arena_type_cast(const struct bpf_insn *insn)
+{
+	return insn->code == (BPF_ALU64 | BPF_MOV | BPF_X) && insn->off == BPF_ARENA_TYPE_CAST;
+}
+
 static inline bool type_is_non_owning_ref(u32 type)
 {
 	return type_is_ptr_alloc_obj(type) && type_flag(type) & NON_OWN_REF;
@@ -3260,6 +3269,7 @@ int bpf_optimize_bpf_loop(struct bpf_verifier_env *env);
 void bpf_opt_hard_wire_dead_code_branches(struct bpf_verifier_env *env);
 int bpf_opt_remove_dead_code(struct bpf_verifier_env *env);
 int bpf_opt_remove_nops(struct bpf_verifier_env *env);
+int bpf_lower_arena_type_casts(struct bpf_verifier_env *env);
 void bpf_lower_cast_mov(struct bpf_verifier_env *env);
 int bpf_insert_arena_stack(struct bpf_verifier_env *env);
 int bpf_opt_subreg_zext_lo32_rnd_hi32(struct bpf_verifier_env *env, const union bpf_attr *attr);

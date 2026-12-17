@@ -1448,6 +1448,16 @@ enum {
 
 enum bpf_addr_space_cast {
 	BPF_ADDR_SPACE_CAST = 1,
+	/*
+	 * dst = arena_type_cast(src, imm), where imm is a type ID in the
+	 * program's BTF and src is a scalar or a pointer into arena. If imm
+	 * names a struct with special fields, objects of the struct live in
+	 * its typed arena, a kernel-only part of the program's arena, and dst
+	 * points to the object there at offset (u32)src, rounded down to the
+	 * start of an object. A NULL src thus gives the first object, so test
+	 * for NULL before the cast. For any other type dst = src.
+	 */
+	BPF_ARENA_TYPE_CAST = 2,
 };
 
 /* flags for BPF_MAP_UPDATE_ELEM command */

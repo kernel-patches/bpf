@@ -1379,11 +1379,58 @@ static bool insn_is_nop(struct bpf_verifier_env *env, int i, int next)
 	       !memcmp(&insn, &MAY_GOTO_0, sizeof(MAY_GOTO_0));
 }
 
-/* Is @insn an addr_space_cast of a register into itself? bpf_lower_cast_mov() may remove it. */
+/*
+ * dst = (u32)src & mask, then dst += base. A 32-bit AND zero-extends its
+ * result, so the upper half of src is dropped. A 64-bit AND would sign-extend
+ * the mask and keep it.
+ */
+static struct bpf_insn *lower_arena_type_cast(struct bpf_verifier_env *env, int i,
+					     const struct bpf_typed_arena *ta)
+{
+	const struct bpf_insn *insn = &env->prog->insnsi[i];
+	bool in_place = insn->dst_reg == insn->src_reg;
+	struct bpf_insn buf[] = {
+		BPF_MOV64_REG(insn->dst_reg, insn->src_reg),
+		BPF_ALU32_IMM(BPF_AND, insn->dst_reg, bpf_typed_arena_mask(ta)),
+		BPF_LD_IMM64(BPF_REG_AX, (unsigned long)ta->base),
+		BPF_ALU64_REG(BPF_ADD, insn->dst_reg, BPF_REG_AX),
+	};
+
+	/* Leave out the move when dst is src. */
+	return bpf_patch_list_add(env, i, buf + in_place, ARRAY_SIZE(buf) - in_place);
+}
+
+/*
+ * Lower each arena_type_cast that some path needs to mask, see
+ * check_arena_type_cast(). On a path that brings the start of an object of
+ * the struct the sequence changes nothing. Any other arena_type_cast is a move.
+ */
+int bpf_lower_arena_type_casts(struct bpf_verifier_env *env)
+{
+	struct bpf_insn_aux_data *aux = env->insn_aux_data;
+	struct bpf_insn *patch;
+	int i;
+
+	for (i = 0; i < env->prog->len; i++) {
+		if (!insn_is_arena_type_cast(&env->prog->insnsi[i]))
+			continue;
+		if (!aux[i].cast_mask) {
+			aux[i].cast_mov = true;
+			continue;
+		}
+		patch = lower_arena_type_cast(env, i, aux[i].typed_arena);
+		if (IS_ERR(patch))
+			return PTR_ERR(patch);
+	}
+	return bpf_patch_list_commit(env);
+}
+
+/* bpf_lower_cast_mov() may remove a cast of a register into itself. */
 static bool cast_may_be_nop(const struct bpf_insn *insn)
 {
 	return insn->code == (BPF_ALU64 | BPF_MOV | BPF_X) &&
-	       insn->off == BPF_ADDR_SPACE_CAST && insn->dst_reg == insn->src_reg;
+	       (insn->off == BPF_ADDR_SPACE_CAST || insn->off == BPF_ARENA_TYPE_CAST) &&
+	       insn->dst_reg == insn->src_reg;
 }
 
 /*
@@ -1412,7 +1459,7 @@ void bpf_mark_may_goto_nops(struct bpf_verifier_env *env)
 	}
 }
 
-/* addr_space_cast of a pointer that is not in arena is a move, see is_cast_mov() */
+/* Make a cast marked cast_mov a move, see is_cast_mov() and bpf_lower_arena_type_casts(). */
 void bpf_lower_cast_mov(struct bpf_verifier_env *env)
 {
 	struct bpf_insn_aux_data *aux = env->insn_aux_data;
