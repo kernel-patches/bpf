@@ -302,6 +302,9 @@ struct typed_region {
 	struct arena_base base;
 	struct bpf_typed_arena ta;	/* what the verifier and the JITs use */
 	struct list_head node;		/* in bpf_arena.typed_arenas */
+	/* Protected by arena->lock, see bpf_typed_arena_get(). */
+	refcount_t loads;
+	bool kept;			/* kept by the map until the map is freed */
 };
 
 static unsigned long typed_nr_chunks(const struct typed_region *r)
@@ -604,28 +607,35 @@ static int typed_init(struct typed_region *r, u32 size)
 	return populate_pgtable_except_pte(base);
 }
 
-/* The typed arena of (@btf, @btf_id), or NULL */
+/* The typed arena of (@btf, @btf_id), with a reference for the caller, or NULL */
 static struct typed_region *typed_find(struct bpf_arena *arena, struct btf *btf, u32 btf_id)
 {
 	struct typed_region *r;
 
 	lockdep_assert_held(&arena->lock);
 	list_for_each_entry(r, &arena->typed_arenas, node) {
-		if (r->ta.btf == btf && r->ta.btf_id == btf_id)
+		if (r->ta.btf == btf && r->ta.btf_id == btf_id) {
+			refcount_inc(&r->loads);
 			return r;
+		}
 	}
 	return NULL;
 }
 
 /*
  * The verifier calls bpf_typed_arena_get() for each struct with special fields
- * that a program uses. A typed arena is looked up by BTF object and type ID, so
- * programs loaded with the same BTF object share it. It holds a reference to
- * the BTF.
+ * that a program uses, and bpf_typed_arena_put() for each of them when the load
+ * ends. A typed arena is looked up by BTF object and type ID, so programs
+ * loaded with the same BTF object share it. It holds a reference to the BTF.
+ *
+ * Each load holds a reference until it ends. The first load that succeeds
+ * hands its reference to the map and sets r->kept, and the typed arena then
+ * lives until the map is freed. A typed arena that only failed loads have used
+ * is destroyed when the last of them ends.
  *
  * arena_map_mmap() and arena_vm_close() take arena->lock under mmap_lock, so
  * a typed arena is created and destroyed without arena->lock, which only
- * covers the list.
+ * covers the list and the references.
  */
 struct bpf_typed_arena *bpf_typed_arena_get(struct bpf_map *map, struct btf *btf, u32 btf_id,
 					    const struct btf_record *record)
@@ -655,6 +665,7 @@ struct bpf_typed_arena *bpf_typed_arena_get(struct bpf_map *map, struct btf *btf
 		r->ta.btf = btf;
 		r->ta.btf_id = btf_id;
 		r->ta.record = btf_record_dup(record);
+		refcount_set(&r->loads, 1);
 		err = PTR_ERR_OR_ZERO(r->ta.record) ?: typed_init(r, t->size);
 	}
 	bpf_map_memcg_exit(old_memcg, new_memcg);
@@ -676,6 +687,25 @@ struct bpf_typed_arena *bpf_typed_arena_get(struct bpf_map *map, struct btf *btf
 	/* Unpublished, so nothing can reach it. */
 	typed_destroy(r);
 	return &found->ta;
+}
+
+void bpf_typed_arena_put(struct bpf_map *map, struct bpf_typed_arena *ta, bool success)
+{
+	struct typed_region *r = container_of(ta, struct typed_region, ta);
+	struct bpf_arena *arena = container_of(map, struct bpf_arena, map);
+
+	scoped_guard(mutex, &arena->lock) {
+		if (success && !r->kept) {
+			r->kept = true;
+			return;
+		}
+		if (!refcount_dec_and_test(&r->loads))
+			return;
+		list_del(&r->node);
+	}
+	arena_unpublish(&r->base);
+	synchronize_rcu();
+	typed_destroy(r);
 }
 
 static void typed_arenas_free(struct bpf_arena *arena)
