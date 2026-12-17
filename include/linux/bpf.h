@@ -806,6 +806,7 @@ static inline bool bpf_map_has_internal_structs(struct bpf_map *map)
 	return btf_record_has_field(map->record, BPF_TIMER | BPF_WORKQUEUE | BPF_TASK_WORK);
 }
 
+void bpf_obj_free_internal_structs(const struct btf_record *rec, void *obj);
 void bpf_map_free_internal_structs(struct bpf_map *map, void *obj);
 
 int bpf_dynptr_from_file_sleepable(struct file *file, u32 flags,
