@@ -412,6 +412,68 @@ struct vm_area_struct *vma_start_read_unlocked(struct mm_struct *mm,
 	return vma;
 }
 
+/**
+ * vma_read_context_trylock() - Find the VMA covering 'address' and stabilise
+ * it for reading, without waiting for the mmap lock.
+ * @context: An unlocked VMA read context initialised with
+ *           vma_read_context_init().
+ * @address: The address that the VMA should contain.
+ *
+ * Read-locks the VMA like vma_start_read_unlocked() does, except that:
+ *
+ * - If the VMA cannot be read-locked right away, the mmap read lock is only
+ *   used if it can be taken without waiting. This is for callers which must not
+ *   wait for the mmap lock, for example because they might be running in a
+ *   context which already holds it.
+ *
+ * - If the VMA cannot be read-locked at all, because VMA locks are not
+ *   available (!CONFIG_MMU) or because it has too many readers, the mmap read
+ *   lock is left held instead to keep the VMA stable.
+ *
+ * Return: The VMA spanning @address, to be released with
+ * vma_read_context_unlock(), or NULL if there is none or it could not be
+ * locked, in which case no lock is held.
+ */
+struct vm_area_struct *
+vma_read_context_trylock(struct vma_read_context *context,
+		unsigned long address)
+{
+	struct mm_struct *mm = context->mm;
+	struct vm_area_struct *vma;
+
+	VM_WARN_ON_ONCE(context->locked_vma || context->mmap_locked);
+
+	/* Fast path: the VMA read lock, without touching the mmap lock. */
+	vma = lock_vma_under_rcu(mm, address);
+	if (vma) {
+		context->locked_vma = vma;
+		return vma;
+	}
+
+	if (!mmap_read_trylock(mm))
+		return NULL;
+
+	vma = vma_lookup(mm, address);
+	if (!vma) {
+		mmap_read_unlock(mm);
+		return NULL;
+	}
+
+	/*
+	 * Trade the mmap lock for the VMA read lock if we can. This cannot be
+	 * done without VMA locks or if the VMA has too many readers, in which
+	 * case the mmap lock is what keeps the VMA stable for the caller.
+	 */
+	if (vma_start_read_locked(vma)) {
+		mmap_read_unlock(mm);
+		context->locked_vma = vma;
+	} else {
+		context->mmap_locked = true;
+	}
+
+	return vma;
+}
+
 static int lock_next_vma_under_mmap_lock(struct mm_struct *mm,
 					 struct vma_iterator *vmi,
 					 unsigned long from_addr,

@@ -686,6 +686,122 @@ static inline void mmap_read_unlock(struct mm_struct *mm)
 	up_read(&mm->mmap_lock);
 }
 
+/**
+ * struct vma_read_context - A VMA stabilised by whichever lock could be obtained.
+ * @mm: The address space the VMA belongs to. Set via vma_read_context_init().
+ * @locked_vma: The VMA which is read-locked, or NULL if no VMA read lock is
+ *              held. Mutually exclusive with @mmap_locked being true.
+ * @mmap_locked: Whether the mmap read lock is held. Mutually exclusive with
+ *               @locked_vma being non-NULL.
+ *
+ * For readers which want to use the VMA read lock, but have to be able to make
+ * do with the mmap read lock because VMA locks are not available (!CONFIG_MMU)
+ * or because the VMA could not be read-locked.
+ *
+ * A context must be initialised via vma_read_context_init() before use.
+ * vma_read_context_unlock() releases whichever lock is held.
+ */
+struct vma_read_context {
+	struct mm_struct *mm;
+	/*
+	 * @locked_vma and @mmap_locked are mutually exclusive: a context holds
+	 * either a VMA read lock (locked_vma != NULL) or the mmap read lock
+	 * (mmap_locked == true), never both.
+	 */
+	struct vm_area_struct *locked_vma;
+	bool mmap_locked;
+};
+
+/**
+ * vma_read_context_init() - Initialise a VMA read context.
+ * @context: The context to initialise.
+ * @mm: The address space the context operates on.
+ *
+ * Must only be called on an uninitialised or unlocked context.
+ */
+static inline void vma_read_context_init(struct vma_read_context *context,
+		struct mm_struct *mm)
+{
+	context->mm = mm;
+	context->locked_vma = NULL;
+	context->mmap_locked = false;
+}
+
+/**
+ * vma_read_context_is_mmap_locked() - Check if a VMA read context holds the
+ * mmap read lock.
+ * @context: The context to check.
+ *
+ * Return: true if the mmap read lock is held, false otherwise.
+ */
+static inline bool
+vma_read_context_is_mmap_locked(const struct vma_read_context *context)
+{
+	return context->mmap_locked;
+}
+
+/**
+ * vma_read_context_mmap_lock() - Acquire the mmap read lock for a VMA read
+ * context.
+ * @context: An unlocked VMA read context.
+ *
+ * Acquires the mmap read lock on @context->mm and records it in @context,
+ * to be released with vma_read_context_unlock().
+ */
+static inline void vma_read_context_mmap_lock(struct vma_read_context *context)
+{
+	VM_WARN_ON_ONCE(context->locked_vma || context->mmap_locked);
+	mmap_read_lock(context->mm);
+	context->mmap_locked = true;
+}
+
+/**
+ * vma_read_context_lock_next() - Read-lock the next VMA into a VMA read
+ * context.
+ * @context: An unlocked VMA read context.
+ * @rvmi: The RCU VMA iterator, see vma_rcu_iter_init().
+ * @from_addr: The address to continue from, normally the end of the previously
+ *             returned VMA.
+ *
+ * Wrapper around lock_next_vma() that stores the read-locked VMA in
+ * @context->locked_vma on success (or NULL if there are no more VMAs).
+ *
+ * Context: The RCU read lock must be held.
+ * Return: 0 on success, -EOPNOTSUPP on !CONFIG_MMU, -EINTR if interrupted
+ * while waiting for the mmap lock, or -EOVERFLOW if the VMA has too many
+ * readers.
+ */
+static inline int vma_read_context_lock_next(struct vma_read_context *context,
+		struct vma_rcu_iter *rvmi, unsigned long from_addr)
+{
+	VM_WARN_ON_ONCE(context->locked_vma || context->mmap_locked);
+	VM_WARN_ON_ONCE(context->mm != rvmi->mm);
+	return lock_next_vma(rvmi, from_addr, &context->locked_vma);
+}
+
+struct vm_area_struct *
+vma_read_context_trylock(struct vma_read_context *context,
+		unsigned long address);
+
+/**
+ * vma_read_context_unlock() - Release the lock held by a VMA read context,
+ * if any.
+ * @context: The context to unlock.
+ *
+ * The VMA must not be used afterwards.
+ */
+static inline void vma_read_context_unlock(struct vma_read_context *context)
+{
+	if (vma_read_context_is_mmap_locked(context)) {
+		VM_WARN_ON_ONCE(context->locked_vma);
+		mmap_read_unlock(context->mm);
+		context->mmap_locked = false;
+	} else if (context->locked_vma) {
+		vma_end_read(context->locked_vma);
+		context->locked_vma = NULL;
+	}
+}
+
 DEFINE_GUARD(mmap_read_lock, struct mm_struct *,
 	     mmap_read_lock(_T), mmap_read_unlock(_T))
 DEFINE_GUARD_COND(mmap_read_lock, _try, mmap_read_trylock(_T))

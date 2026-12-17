@@ -779,6 +779,16 @@ VMA read locks increment :c:member:`!vma.vm_refcnt` reference counter for their
 duration and the caller of :c:func:`!lock_vma_under_rcu` must drop it via
 :c:func:`!vma_end_read`.
 
+Readers which have to be able to operate under the mmap read lock instead, for
+example because VMA locks are not available on the kernel configuration at
+hand, can use a :c:struct:`!struct vma_read_context`, initialised via
+:c:func:`!vma_read_context_init`. :c:func:`!vma_read_context_trylock`
+stabilises the VMA at an address with a VMA read lock if possible and with the
+mmap read lock otherwise, never waiting for the latter;
+:c:func:`!vma_read_context_lock_next` and
+:c:func:`!vma_read_context_mmap_lock` support VMA iteration; and
+:c:func:`!vma_read_context_unlock` releases whichever lock was taken.
+
 VMA **write** locks are acquired via :c:func:`!vma_start_write` in instances where a
 VMA is about to be modified, unlike :c:func:`!vma_start_read` the lock is always
 acquired. An mmap write lock **must** be held for the duration of the VMA write
