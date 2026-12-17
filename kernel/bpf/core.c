@@ -44,6 +44,8 @@
 #include <linux/bpf_mem_alloc.h>
 #include <linux/memcontrol.h>
 #include <linux/execmem.h>
+#include <linux/ftrace.h>
+#include <linux/kprobes.h>
 #include <crypto/sha2.h>
 
 #include <asm/barrier.h>
@@ -4230,6 +4232,111 @@ bool __weak bpf_arch_cancel_caller(u64 ret_addr, u64 sp, u64 bp)
 {
 	return false;
 }
+
+#ifdef CONFIG_BPF_JIT
+/*
+ * A function return tracer replaces the return address of a function with the address of a
+ * trampoline of its own when the function is entered, and saves the address that it replaced in a
+ * tracer entry: the function graph tracer, which fprobes use too, in the shadow stack of the task,
+ * and kretprobes in a list of the task. A tracer entry is keyed by its frame: the address of the
+ * return address slot on x86, the frame pointer at the entry of the function on arm64.
+ *
+ * Several tracers can hook a function, and a function that ends in a jump to another lets the
+ * tracers of both hook the same return address. Each saves what it found. So while the function
+ * runs, its return address is in the return address slot or in one tracer entry for the frame, and
+ * every other tracer entry for the frame holds a trampoline. With a kretprobe and the function
+ * graph tracer on a function and on the function that it jumps to, from the last tracer to hook
+ * back to the first:
+ *
+ *   return address slot:              kretprobe trampoline
+ *   kretprobe, second function:       return_to_handler
+ *   function graph, second function:  kretprobe trampoline
+ *   kretprobe, first function:        return_to_handler
+ *   function graph, first function:   the return address
+ *
+ * Only the tracer entries of the current task are read and written. The tracers add and remove
+ * them in order, interrupts included, so the entries of a frame that the task is in stay where
+ * they are.
+ */
+static bool is_ret_trampoline(unsigned long addr)
+{
+#ifdef CONFIG_FUNCTION_GRAPH_TRACER
+	if (addr == (unsigned long)dereference_kernel_function_descriptor(return_to_handler))
+		return true;
+#endif
+	return is_kretprobe_trampoline(addr);
+}
+
+static unsigned long *fgraph_ret_addr_copy(unsigned long key)
+{
+#ifdef CONFIG_FUNCTION_GRAPH_TRACER
+	struct ftrace_ret_stack *ret_stack;
+	int i;
+
+	for (i = 0; (ret_stack = ftrace_graph_get_ret_stack(current, i)); i++)
+		if (ret_stack->retp == (unsigned long *)key && !is_ret_trampoline(ret_stack->ret))
+			return &ret_stack->ret;
+#endif
+	return NULL;
+}
+
+static unsigned long *kretprobe_ret_addr_copy(unsigned long key)
+{
+#if defined(CONFIG_KRETPROBE_ON_RETHOOK)
+	struct rethook_node *node;
+
+	llist_for_each_entry(node, current->rethooks.first, llist)
+		if (node->frame == key && !is_ret_trampoline(node->ret_addr))
+			return &node->ret_addr;
+#elif defined(CONFIG_KRETPROBES)
+	struct kretprobe_instance *ri;
+
+	llist_for_each_entry(ri, current->kretprobe_instances.first, llist)
+		if ((unsigned long)ri->fp == key && !is_ret_trampoline((unsigned long)ri->ret_addr))
+			return (unsigned long *)&ri->ret_addr;
+#endif
+	return NULL;
+}
+
+/* Return where the tracers keep the return address of the frame @key, or NULL */
+static unsigned long *ret_addr_copy(unsigned long key)
+{
+	return fgraph_ret_addr_copy(key) ?: kretprobe_ret_addr_copy(key);
+}
+
+/*
+ * An unwinder read @addr as the return address of the frame @key of the current task. If @addr is
+ * a tracer's trampoline, return the address from the tracer entry that is not one, or 0 if there
+ * is none. The unwinders check the function graph tracer once and then kretprobes once, so they
+ * stop at a trampoline when the tracers hooked the function in another order.
+ */
+unsigned long bpf_ret_addr_recover(unsigned long addr, unsigned long key)
+{
+	unsigned long *copy;
+
+	if (!is_ret_trampoline(addr))
+		return addr;
+	copy = ret_addr_copy(key);
+	return copy ? READ_ONCE(*copy) : 0;
+}
+
+/*
+ * @word holds the return address of the frame @key of the current task, and @val is *@word with
+ * any pointer authentication code removed. Return the place that holds @ret_addr, @word or a
+ * tracer entry, so that the caller can change where the function returns to. NULL if neither
+ * holds it.
+ */
+unsigned long *bpf_ret_addr_word(unsigned long *word, unsigned long val, unsigned long key,
+				 unsigned long ret_addr)
+{
+	unsigned long *copy;
+
+	if (val == ret_addr)
+		return word;
+	copy = ret_addr_copy(key);
+	return copy && READ_ONCE(*copy) == ret_addr ? copy : NULL;
+}
+#endif /* CONFIG_BPF_JIT */
 
 bool __weak bpf_jit_supports_may_goto_insn(void)
 {

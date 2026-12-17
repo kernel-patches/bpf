@@ -1851,6 +1851,9 @@ bool is_bpf_text_address(unsigned long addr);
 int bpf_get_kallsym(struct bpf_kallsym_cursor *cursor, loff_t pos,
 		    bool first, unsigned long *value, char *type, char *sym);
 struct bpf_prog *bpf_prog_ksym_find(unsigned long addr);
+unsigned long bpf_ret_addr_recover(unsigned long addr, unsigned long key);
+unsigned long *bpf_ret_addr_word(unsigned long *word, unsigned long val, unsigned long key,
+				 unsigned long ret_addr);
 
 void bpf_prog_kallsyms_add(struct bpf_prog *fp);
 void bpf_prog_kallsyms_del(struct bpf_prog *fp);
@@ -1911,6 +1914,11 @@ bpf_get_kallsym(struct bpf_kallsym_cursor *cursor, loff_t pos,
 static inline struct bpf_prog *bpf_prog_ksym_find(unsigned long addr)
 {
 	return NULL;
+}
+
+static inline unsigned long bpf_ret_addr_recover(unsigned long addr, unsigned long key)
+{
+	return addr;
 }
 
 static inline void bpf_prog_kallsyms_add(struct bpf_prog *fp)
