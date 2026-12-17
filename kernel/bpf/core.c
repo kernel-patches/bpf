@@ -1836,6 +1836,12 @@ static int bpf_jit_blind_insn(const struct bpf_insn *from,
 		*to++ = BPF_ALU64_REG(BPF_MOV, aux[0].dst_reg, BPF_REG_AX);
 		break;
 	case 0: /* Part 2 of BPF_LD | BPF_IMM | BPF_DW. */
+		/*
+		 * The first half of a load into AX was left alone, see above. Leave the
+		 * second half alone too, so that the pair stays whole.
+		 */
+		if (aux[0].dst_reg == BPF_REG_AX)
+			break;
 		*to++ = BPF_ALU32_IMM(BPF_MOV, BPF_REG_AX, imm_rnd ^ aux[0].imm);
 		*to++ = BPF_ALU32_IMM(BPF_XOR, BPF_REG_AX, imm_rnd);
 		if (emit_zext)
