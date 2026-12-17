@@ -17,10 +17,10 @@
 
 #include "oomd_common.bpf.h"
 #include "oomd_cgroup_priority.bpf.h"
+#include "oomd_pgscan.bpf.h"
 
 /* Kernel-internal constants not exposed in UAPI headers. */
 #define PF_KTHREAD		0x00200000
-#define CSS_ONLINE		(1U << 1)
 #define CSS_TASK_ITER_PROCS	(1U << 0)
 #define CSS_TASK_ITER_WITH_DEAD	(1U << 2)
 #define MMF_OOM_SKIP		21
@@ -218,14 +218,33 @@ struct oomd_select_stats {
 	__u64 skipped_ineligible;
 };
 
+static __always_inline bool oomd_better_candidate(int prio, __u64 delta,
+						  __u64 usage, int best_prio,
+						  __u64 best_delta,
+						  __u64 best_usage,
+						  bool have_best)
+{
+	if (!have_best)
+		return true;
+	if (prio != best_prio)
+		return prio > best_prio;
+	if (delta != best_delta)
+		return delta > best_delta;
+	return usage > best_usage;
+}
+
 struct oomd_select_opts {
 	void *visited_map;
+	void *pgscan_map;
+	__u64 now_ns;
+	__u64 pgscan_max_age_ns;
 	bool skip_base;
 	bool tiebreak_cgid;
 };
 
 struct oomd_best_child {
 	__u64 cgid;
+	__u64 delta;
 	__u64 usage;
 	int prio;
 	bool has_child;
@@ -243,6 +262,7 @@ oomd_select_best_child(struct mem_cgroup *cur, int cur_prio, __u64 gen,
 	struct cgroup_subsys_state *pos;
 
 	best->cgid = 0;
+	best->delta = 0;
 	best->usage = 0;
 	best->prio = OOMD_POLICY_OMIT;
 	best->has_child = false;
@@ -252,7 +272,7 @@ oomd_select_best_child(struct mem_cgroup *cur, int cur_prio, __u64 gen,
 	bpf_for_each(css, pos, &cur->css, BPF_CGROUP_ITER_CHILDREN) {
 		struct mem_cgroup *child;
 		struct cgroup *ccgrp;
-		__u64 ccgid, usage, *seen;
+		__u64 ccgid, usage, delta = 0, *seen;
 		int cprio = cur_prio;
 
 		if (!(BPF_CORE_READ(pos, flags) & CSS_ONLINE))
@@ -294,12 +314,20 @@ oomd_select_best_child(struct mem_cgroup *cur, int cur_prio, __u64 gen,
 			bpf_put_mem_cgroup(child);
 			continue;
 		}
+		if (opts->pgscan_map)
+			delta = oomd_pgscan_read(opts->pgscan_map, ccgrp,
+						 oomd_memcg_pgscan(child),
+						 opts->now_ns,
+						 opts->pgscan_max_age_ns);
 
-		if (!best->found || cprio > best->prio ||
-		    (cprio == best->prio && usage > best->usage) ||
-		    (opts->tiebreak_cgid && cprio == best->prio &&
+		if (oomd_better_candidate(cprio, delta, usage,
+					  best->prio, best->delta,
+					  best->usage, best->found) ||
+		    (opts->tiebreak_cgid && best->found &&
+		     cprio == best->prio && delta == best->delta &&
 		     usage == best->usage && ccgid > best->cgid)) {
 			best->prio = cprio;
+			best->delta = delta;
 			best->usage = usage;
 			best->cgid = ccgid;
 			best->found = true;

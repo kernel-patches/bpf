@@ -100,6 +100,7 @@ $(RDIR)/test_oomd_reactive.bpf.o: ../../../../kernel/bpf/preload/oomd/oomd_react
 				  ../../../../kernel/bpf/preload/oomd/oomd_reactive.h \
 				  ../../../../kernel/bpf/preload/oomd/oomd_common.bpf.h \
 				  ../../../../kernel/bpf/preload/oomd/oomd_cgroup_priority.bpf.h \
+				  ../../../../kernel/bpf/preload/oomd/oomd_pgscan.bpf.h \
 				  ../../../../kernel/bpf/preload/oomd/oomd_cgroup_selection.bpf.h
 
 GEN_SKEL := ./gen_bpf_skel.sh
