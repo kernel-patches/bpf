@@ -13,6 +13,8 @@
 #include <uapi/linux/sock_diag.h>
 #include <uapi/linux/btf.h>
 #include <linux/bpf_local_storage.h>
+#include <linux/jump_label.h>
+#include <linux/prefetch.h>
 
 struct sock;
 
@@ -29,6 +31,29 @@ struct sk_buff;
 struct nlattr;
 
 #ifdef CONFIG_BPF_SYSCALL
+DECLARE_STATIC_KEY_FALSE(bpf_sk_storage_xmit_key);
+
+/*
+ * Prefetch cache[] of the storage of sk before a TCP transmit, so that an
+ * egress program does not wait for it. There is no RCU read lock: the storage
+ * can be freed at any time, so only prefetch it and never load from it.
+ * On x86-64, clang emits no instruction for prefetch(), so use prefetchw().
+ */
+static inline void bpf_sk_storage_prefetch_cache(const struct sock *sk)
+{
+	const void *storage;
+
+	if (!static_branch_unlikely(&bpf_sk_storage_xmit_key))
+		return;
+	storage = rcu_access_pointer(sk->sk_bpf_storage);
+	if (!storage)
+		return;
+	/* cache[] is at the start of the storage: one or two cache lines */
+	prefetchw(storage);
+	if (sizeof_field(struct bpf_local_storage, cache) > SMP_CACHE_BYTES)
+		prefetchw(storage + SMP_CACHE_BYTES);
+}
+
 int bpf_sk_storage_clone(const struct sock *sk, struct sock *newsk);
 struct bpf_sk_storage_diag *
 bpf_sk_storage_diag_alloc(const struct nlattr *nla_stgs);
@@ -38,6 +63,7 @@ int bpf_sk_storage_diag_put(struct bpf_sk_storage_diag *diag,
 			    int stg_array_type,
 			    unsigned int *res_diag_size);
 #else
+static inline void bpf_sk_storage_prefetch_cache(const struct sock *sk) {}
 static inline int bpf_sk_storage_clone(const struct sock *sk,
 				       struct sock *newsk)
 {
