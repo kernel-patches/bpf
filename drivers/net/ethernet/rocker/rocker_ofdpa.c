@@ -1814,7 +1814,9 @@ static void ofdpa_port_fdb_learn_work(struct work_struct *work)
 			   SWITCHDEV_FDB_ADD_TO_BRIDGE;
 
 	rtnl_lock();
-	call_switchdev_notifiers(event, lw->ofdpa_port->dev, &info.info, NULL);
+	if (lw->ofdpa_port->dev->reg_state == NETREG_REGISTERED)
+		call_switchdev_notifiers(event, lw->ofdpa_port->dev,
+					 &info.info, NULL);
 	rtnl_unlock();
 
 	kfree(work);
@@ -1860,7 +1862,7 @@ static int ofdpa_port_fdb_learn(struct ofdpa_port *ofdpa_port,
 	ether_addr_copy(lw->addr, addr);
 	lw->vid = ofdpa_port_vlan_to_vid(ofdpa_port, vlan_id);
 
-	schedule_work(&lw->work);
+	queue_work(ofdpa_port->ofdpa->rocker->rocker_owq, &lw->work);
 	return 0;
 }
 
@@ -2372,7 +2374,7 @@ static void ofdpa_fini(struct rocker *rocker)
 	struct hlist_node *tmp;
 	int bkt;
 
-	timer_delete_sync(&ofdpa->fdb_cleanup_timer);
+	timer_shutdown_sync(&ofdpa->fdb_cleanup_timer);
 	flush_workqueue(rocker->rocker_owq);
 
 	spin_lock_irqsave(&ofdpa->flow_tbl_lock, flags);
@@ -2450,6 +2452,27 @@ static void ofdpa_port_fini(struct rocker_port *rocker_port)
 	struct ofdpa_port *ofdpa_port = rocker_port->wpriv;
 
 	ofdpa_port_ig_tbl(ofdpa_port, OFDPA_OP_FLAG_REMOVE);
+}
+
+static void ofdpa_port_post_fini(struct rocker_port *rocker_port)
+{
+	struct ofdpa_port *ofdpa_port = rocker_port->wpriv;
+	struct ofdpa *ofdpa = ofdpa_port->ofdpa;
+	struct ofdpa_fdb_tbl_entry *found;
+	unsigned long lock_flags;
+	struct hlist_node *tmp;
+	int bkt;
+
+	spin_lock_irqsave(&ofdpa->fdb_tbl_lock, lock_flags);
+	hash_for_each_safe(ofdpa->fdb_tbl, bkt, tmp, found, entry) {
+		if (found->key.ofdpa_port != ofdpa_port)
+			continue;
+		hash_del(&found->entry);
+		kfree(found);
+	}
+	spin_unlock_irqrestore(&ofdpa->fdb_tbl_lock, lock_flags);
+
+	flush_workqueue(ofdpa->rocker->rocker_owq);
 }
 
 static int ofdpa_port_open(struct rocker_port *rocker_port)
@@ -2798,6 +2821,7 @@ struct rocker_world_ops rocker_ofdpa_ops = {
 	.port_pre_init = ofdpa_port_pre_init,
 	.port_init = ofdpa_port_init,
 	.port_fini = ofdpa_port_fini,
+	.port_post_fini = ofdpa_port_post_fini,
 	.port_open = ofdpa_port_open,
 	.port_stop = ofdpa_port_stop,
 	.port_attr_stp_state_set = ofdpa_port_attr_stp_state_set,
