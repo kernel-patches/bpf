@@ -176,6 +176,18 @@ int dev_xdp_setup(struct net_device *dev, enum bpf_xdp_mode mode,
 int dev_xdp_check_upper(struct net_device *dev,
 			struct netlink_ext_ack *extack);
 
+static inline u32 dev_xdp_mode_flags(enum bpf_xdp_mode mode)
+{
+	switch (mode) {
+	case XDP_MODE_SKB:
+		return XDP_FLAGS_SKB_MODE;
+	case XDP_MODE_DRV:
+		return XDP_FLAGS_DRV_MODE;
+	default:
+		return XDP_FLAGS_HW_MODE;
+	}
+}
+
 int netif_change_tx_queue_len(struct net_device *dev, unsigned long new_len);
 int dev_change_tx_queue_len(struct net_device *dev, unsigned long new_len);
 void netif_set_group(struct net_device *dev, int new_group);
