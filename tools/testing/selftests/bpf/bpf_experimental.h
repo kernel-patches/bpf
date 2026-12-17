@@ -9,6 +9,49 @@
 
 #define __contains(name, node) __attribute__((btf_decl_tag("contains:" #name ":" #node)))
 
+/*
+ * bpf_arena_type_cast(v, type) emits arena_type_cast, see bpf_helpers.h, until
+ * clang has a builtin for it. Inline assembly cannot take the local type ID as
+ * an immediate, since clang emits bpf_core_type_id_local() as a 64-bit load
+ * with a relocation. So the instruction carries -1 - N in imm, and the
+ * typedef __ta_type_N names the type in BTF. The unused input operand makes
+ * clang emit the typedef. typed_arena_setup() in prog_tests/typed_arena.c
+ * registers the handler of SEC("typed_arena"), which replaces imm with the
+ * BTF ID of the typedef before the program is loaded. The cast uses r1 as
+ * source and destination: the two 4-bit register fields share a byte, and
+ * 0x11 reads the same in either byte order.
+ */
+#ifndef __BPF_FEATURE_ARENA_TYPE_CAST
+#define __ta_cast(v, type, n) ({						\
+	typedef type __ta_type_##n;						\
+	unsigned long __v = (unsigned long)(v);					\
+	asm volatile("r1 = %[value]; .byte 0xbf, 0x11; .short %[off]; .long %[num];"	\
+		     "%[value] = r1;"						\
+		     : [value] "+r"(__v)						\
+		     : [off] "i"(BPF_ARENA_TYPE_CAST), [num] "i"(-1 - (n)),	\
+		       "r"(bpf_core_type_id_local(__ta_type_##n))		\
+		     : "r1");							\
+	(type *)__v;								\
+})
+#define __ta_cast_expand(v, type, n) __ta_cast(v, type, n)
+#define bpf_arena_type_cast(v, type) __ta_cast_expand(v, type, __COUNTER__)
+#endif
+
+/*
+ * Allocate zeroed pages for objects of the struct with the local BTF type ID,
+ * at addr, or anywhere if addr is NULL. page_cnt is rounded up to whole chunks.
+ * Return a pointer to the first object, or NULL.
+ *
+ * Free page_cnt pages, rounded up to whole chunks, from the chunk of ptr. Like
+ * bpf_arena_free_pages(), it returns nothing and ignores an address outside the
+ * typed arenas of the map. Programs running at the time of the free can still
+ * read the objects; after that a stale pointer can refer to a new allocation
+ * or to a slot without a page. Both kfuncs can be called under a BPF spin lock.
+ */
+extern void *bpf_typed_arena_alloc_pages(void *map, __u64 type_id, void *addr, __u32 page_cnt,
+					 int node_id) __ksym;
+extern void bpf_typed_arena_free_pages(void *map, void *ptr, __u32 page_cnt) __ksym;
+
 /* Convenience macro to wrap over bpf_obj_new */
 #define bpf_obj_new(type) ((type *)bpf_obj_new(bpf_core_type_id_local(type)))
 
