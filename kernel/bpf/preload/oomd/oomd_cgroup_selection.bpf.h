@@ -2,15 +2,17 @@
 /*
  * BPF OOMd cgroup candidate selection and whole-cgroup termination.
  *
- * Candidate selection follows a systemd-oomd-style model:
- *  - Special xattrs user.oomd_omit and user.oomd_avoid can be set on cgroups owned by root
- *  - In case of an OOM, a search will be performed to select a cgroup to terminate
- *  - Cgroups with user.oomd_omit and their children are exempt
- *  - Cgroups with user.oomd_avoid will only be chosen if no unmarked candidates can be found
- *  - Ties between cgroups with the same xattr annotation will be broken by memory usage
- *  - The search will traverse the cgroup hierarchy, greedily descending into the best
- *    non-leaf candidate at each level.
- *  - If the best candidate is a leaf or has memory.oom.group set, it will be terminated.
+ * Candidate selection follows a systemd-oomd-style model mapped to a scalar
+ * priority on the oom_score_adj scale [-1000, 1000] (higher is chosen first):
+ *  - Special xattrs user.oomd_omit (-1000), user.oomd_avoid (-500), and
+ *    user.oomd_priority=<int> can be set on cgroups owned by root (if multiple
+ *    are set on a cgroup, the lowest / most protective priority wins).
+ *  - Unmarked cgroups inherit their parent's priority (default 0 at root).
+ *  - Cgroups with priority <= -1000 and their children are exempt.
+ *  - Ties within a priority tier are broken by pgscan delta, then memory usage.
+ *  - The search traverses the cgroup hierarchy, greedily descending into the
+ *    best non-leaf candidate at each level; a leaf or non-root
+ *    memory.oom.group cgroup is terminated.
  */
 #ifndef __BPF_PRELOAD_OOMD_CGROUP_SELECTION_BPF_H
 #define __BPF_PRELOAD_OOMD_CGROUP_SELECTION_BPF_H
@@ -238,6 +240,7 @@ struct oomd_select_opts {
 	void *pgscan_map;
 	__u64 now_ns;
 	__u64 pgscan_max_age_ns;
+	int min_priority;
 	bool skip_base;
 	bool tiebreak_cgid;
 };
@@ -264,7 +267,7 @@ oomd_select_best_child(struct mem_cgroup *cur, int cur_prio, __u64 gen,
 	best->cgid = 0;
 	best->delta = 0;
 	best->usage = 0;
-	best->prio = OOMD_POLICY_OMIT;
+	best->prio = OOMD_PRIORITY_OMIT;
 	best->has_child = false;
 	best->found = false;
 
@@ -300,9 +303,9 @@ oomd_select_best_child(struct mem_cgroup *cur, int cur_prio, __u64 gen,
 			continue;
 		}
 
-		oomd_cgroup_xattr_policy(ccgrp, st->xattr_buf,
-					 sizeof(st->xattr_buf), &cprio);
-		if (cprio <= OOMD_POLICY_OMIT) {
+		oomd_cgroup_priority(ccgrp, st->xattr_buf,
+				     sizeof(st->xattr_buf), &cprio);
+		if (cprio <= OOMD_PRIORITY_OMIT) {
 			if (stats)
 				stats->skipped_omit++;
 			bpf_put_mem_cgroup(child);
@@ -357,7 +360,7 @@ oomd_select_victim_memcg(struct mem_cgroup *base_memcg,
 	struct cgroup *base_cgrp;
 	struct mem_cgroup *chosen = NULL;
 	__u64 gen, base_cgid = 0;
-	int base_prio = OOMD_POLICY_NONE;
+	int base_prio = OOMD_PRIORITY_DEFAULT;
 	__u32 depth = 0;
 	int step;
 
@@ -367,8 +370,8 @@ oomd_select_victim_memcg(struct mem_cgroup *base_memcg,
 		bpf_rcu_read_unlock();
 		return NULL;
 	}
-	if (!oomd_resolve_base_policy(&base_memcg->css, st->xattr_buf,
-				      sizeof(st->xattr_buf), &base_prio)) {
+	if (!oomd_resolve_base_priority(&base_memcg->css, st->xattr_buf,
+					sizeof(st->xattr_buf), &base_prio)) {
 		bpf_rcu_read_unlock();
 		if (stats)
 			stats->skipped_omit++;
@@ -435,9 +438,10 @@ oomd_select_victim_memcg(struct mem_cgroup *base_memcg,
 		}
 
 		/* Terminal candidate (oom.group or leaf within depth cap): select if eligible. */
-		if (is_oom_group ||
-		    (!is_depth_cap && !best.has_child &&
-		     !(depth == 0 && opts->skip_base))) {
+		if ((is_oom_group ||
+		     (!is_depth_cap && !best.has_child &&
+		      !(depth == 0 && opts->skip_base))) &&
+		    cur_prio >= opts->min_priority) {
 			bool has_elig;
 
 			bpf_rcu_read_lock();

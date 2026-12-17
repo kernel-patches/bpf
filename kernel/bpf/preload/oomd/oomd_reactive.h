@@ -2,7 +2,7 @@
 #ifndef __BPF_PRELOAD_OOMD_REACTIVE_H
 #define __BPF_PRELOAD_OOMD_REACTIVE_H
 
-#include <linux/types.h>
+#include "oomd_priority.h"
 
 struct oomd_decision {
 	__u64 target_cgid;
