@@ -477,6 +477,12 @@ struct bpf_link_create_opts {
 		struct {
 			__u32 relative_fd;
 			__u32 relative_id;
+			__u32 mode;
+			__u64 expected_revision;
+		} xdp;
+		struct {
+			__u32 relative_fd;
+			__u32 relative_id;
 			__u64 expected_revision;
 		} netkit;
 		struct {
