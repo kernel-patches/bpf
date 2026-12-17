@@ -129,6 +129,7 @@ static bool bpf_oom_ops_is_valid_access(int off, int size,
 BTF_SET_START(bpf_oom_sleepable_kfuncs)
 BTF_ID(func, bpf_mem_cgroup_flush_stats)
 BTF_ID(func, bpf_oom_kill_process)
+BTF_ID(func, bpf_mem_cgroup_raise_max)
 BTF_SET_END(bpf_oom_sleepable_kfuncs)
 
 static bool bpf_oom_is_kfunc_allowed(const struct bpf_prog *prog,
