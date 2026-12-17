@@ -9,10 +9,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#include "cgroup_helpers.h"
 
 
 struct memory_holder {
@@ -159,6 +163,132 @@ static inline int memory_holder_wait_ready(struct memory_holder *w)
 	char c;
 
 	return read(w->done_fd, &c, 1) == 1 ? 0 : -EIO;
+}
+
+static inline unsigned long long
+memory_holder_read_cg_pgscan(const char *cg_path)
+{
+	char stat_buf[8192] = {};
+	char *p;
+
+	if (read_cgroup_file(cg_path, "memory.stat", stat_buf,
+			     sizeof(stat_buf) - 1))
+		return 0;
+
+	p = strstr(stat_buf, "\npgscan ");
+	if (p)
+		return strtoull(p + strlen("\npgscan "), NULL, 10);
+	if (!strncmp(stat_buf, "pgscan ", strlen("pgscan ")))
+		return strtoull(stat_buf + strlen("pgscan "), NULL, 10);
+	return 0;
+}
+
+/*
+ * Fault clean file page cache from /proc/self/exe into @cg_path via mmap()
+ * (which populates the page cache even on filesystems where read() bypasses
+ * it, such as 9p cache=none), then reclaim part of it via memory.reclaim so
+ * @cg_path records a deterministic PGSCAN_PROACTIVE spike before evicting any
+ * remaining file cache. Returns -EOPNOTSUPP if the environment cannot reclaim
+ * clean file cache (e.g. tmpfs-only initramfs without swap).
+ */
+static inline int memory_holder_trigger_pgscan(const char *cg_path)
+{
+	int ready_pipe[2] = { -1, -1 };
+	int done_pipe[2] = { -1, -1 };
+	unsigned long long before, after;
+	char pbuf[32], c;
+	pid_t pid;
+	int fd;
+
+	before = memory_holder_read_cg_pgscan(cg_path);
+
+	if (pipe(ready_pipe) < 0)
+		return -errno;
+	if (pipe(done_pipe) < 0) {
+		int err = -errno;
+
+		close(ready_pipe[0]);
+		close(ready_pipe[1]);
+		return err;
+	}
+
+	pid = fork();
+	if (pid < 0) {
+		int err = -errno;
+
+		close(ready_pipe[0]);
+		close(ready_pipe[1]);
+		close(done_pipe[0]);
+		close(done_pipe[1]);
+		return err;
+	}
+
+	if (pid == 0) {
+		struct stat st;
+		size_t page_sz = (size_t)getpagesize();
+		size_t len, off;
+		void *map;
+
+		close(ready_pipe[0]);
+		close(done_pipe[1]);
+		if (read(done_pipe[0], &c, 1) != 1)
+			_exit(1);
+
+		fd = open("/proc/self/exe", O_RDONLY);
+		if (fd >= 0 && !fstat(fd, &st) && st.st_size > 0) {
+			len = (size_t)st.st_size;
+			if (len > 16UL * 1024 * 1024)
+				len = 16UL * 1024 * 1024;
+			len &= ~(page_sz - 1);
+			if (len > 0) {
+				posix_fadvise(fd, 0, len, POSIX_FADV_DONTNEED);
+				map = mmap(NULL, len, PROT_READ, MAP_PRIVATE,
+					   fd, 0);
+				if (map != MAP_FAILED) {
+					volatile unsigned char *p = map;
+					unsigned char sum = 0;
+
+					for (off = 0; off < len; off += page_sz)
+						sum += p[off];
+					asm volatile("" : : "r"(sum) : "memory");
+					munmap(map, len);
+				}
+			}
+			close(fd);
+		}
+
+		if (write(ready_pipe[1], "r", 1) != 1)
+			_exit(1);
+		_exit(0);
+	}
+
+	close(ready_pipe[1]);
+	close(done_pipe[0]);
+	snprintf(pbuf, sizeof(pbuf), "%d", pid);
+	if (write_cgroup_file(cg_path, "cgroup.procs", pbuf) ||
+	    write(done_pipe[1], "g", 1) != 1 ||
+	    read(ready_pipe[0], &c, 1) != 1) {
+		kill(pid, SIGKILL);
+		waitpid(pid, NULL, 0);
+		close(ready_pipe[0]);
+		close(done_pipe[1]);
+		return -EIO;
+	}
+	waitpid(pid, NULL, 0);
+	close(ready_pipe[0]);
+	close(done_pipe[1]);
+
+	write_cgroup_file(cg_path, "memory.reclaim", "4194304");
+
+	/* Evict leftover clean cache so memory.current reflects anon usage. */
+	fd = open("/proc/self/exe", O_RDONLY);
+	if (fd >= 0) {
+		posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+		close(fd);
+	}
+
+	after = memory_holder_read_cg_pgscan(cg_path);
+	return after > before ? 0 : -EOPNOTSUPP;
 }
 
 #endif /* __MEMORY_HOLDER_H */

@@ -519,6 +519,118 @@ cleanup:
 	test_oomd_reactive__destroy(skel);
 }
 
+static int run_syscall_prog(struct bpf_program *prog)
+{
+	LIBBPF_OPTS(bpf_test_run_opts, topts);
+	int err = bpf_prog_test_run_opts(bpf_program__fd(prog), &topts);
+
+	return err ? err : topts.retval;
+}
+
+static bool wait_pgscan_samples(struct test_oomd_reactive *skel, __u64 target)
+{
+	int i;
+
+	for (i = 0; i < 300; i++) {
+		if (__atomic_load_n(&skel->bss->pgscan_samples,
+				    __ATOMIC_ACQUIRE) >= target)
+			return true;
+		usleep(20000);
+	}
+	return false;
+}
+
+static void run_user_oomd_pgscan_delta_test(bool wait_stale)
+{
+	/*
+	 * large-idle.service holds 45 MB with zero reclaim activity.
+	 * reclaiming.service holds 15 MB of anon memory, then incurs page
+	 * scanning via memory.reclaim after the 1-second async sampler records
+	 * a baseline. When triggered immediately after the next sample,
+	 * reclaiming.service wins; after two quiet samples (wait_stale=true),
+	 * the delta expires and large-idle.service wins instead.
+	 */
+	struct oomd_cgroup_desc descs[] = {
+		{ .path = "/oomd_test", .max = 95 * MB },
+		{ .path = "/oomd_test/workload.slice" },
+		{ .path = "/oomd_test/workload.slice/large-idle.service",
+		  .target = 45 * MB, .expect_terminated = wait_stale },
+		{ .path = "/oomd_test/workload.slice/reclaiming.service",
+		  .target = 15 * MB, .expect_terminated = !wait_stale },
+		{ .path = "/oomd_test/workload.slice/trigger.service",
+		  .target = 40 * MB, .trigger = true },
+	};
+	LIBBPF_OPTS(bpf_cgroup_opts, root_opts, .flags = BPF_F_BEFORE);
+	struct bpf_link *root_link = NULL;
+	struct test_oomd_reactive *skel = NULL;
+	int root_cg_fd = -1, err;
+	bool started = false;
+
+	if (setup_hierarchy(descs, ARRAY_SIZE(descs)))
+		goto cleanup;
+
+	skel = test_oomd_reactive__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_and_load"))
+		goto cleanup;
+
+	root_cg_fd = get_root_cgroup();
+	if (!ASSERT_GE(root_cg_fd, 0, "get_root_cgroup"))
+		goto cleanup;
+
+	root_link = bpf_map__attach_cgroup_opts(skel->maps.oomd_react_ops,
+						root_cg_fd, &root_opts);
+	if (!ASSERT_OK_PTR(root_link, "attach_oomd_root"))
+		goto cleanup;
+
+	if (!ASSERT_OK(run_syscall_prog(skel->progs.start), "start_sampler"))
+		goto cleanup;
+	started = true;
+	if (!ASSERT_TRUE(wait_pgscan_samples(skel, 1), "baseline_sample"))
+		goto cleanup;
+
+	/*
+	 * Pause the sampler while triggering reclaim so sample 2 cannot race
+	 * with memory_holder_trigger_pgscan() and get skipped or zeroed.
+	 */
+	if (!ASSERT_OK(run_syscall_prog(skel->progs.stop), "pause_sampler"))
+		goto cleanup;
+	started = false;
+
+	err = memory_holder_trigger_pgscan(descs[3].path);
+	if (err == -EOPNOTSUPP) {
+		printf("%s:SKIP: clean file-cache reclaim unsupported\n",
+		       __func__);
+		test__skip();
+		goto cleanup;
+	}
+	if (!ASSERT_OK(err, "trigger_pgscan_on_reclaiming"))
+		goto cleanup;
+
+	if (!ASSERT_OK(run_syscall_prog(skel->progs.start), "resume_sampler"))
+		goto cleanup;
+	started = true;
+	if (!ASSERT_TRUE(wait_pgscan_samples(skel, wait_stale ? 3 : 2),
+			 "post_trigger_sample"))
+		goto cleanup;
+
+	if (!ASSERT_OK(run_syscall_prog(skel->progs.stop), "freeze_sampler"))
+		goto cleanup;
+	started = false;
+
+	ASSERT_OK(run_and_verify_oom(skel, descs, ARRAY_SIZE(descs), 0, 0),
+		  "run_and_verify_oom");
+
+cleanup:
+	if (started)
+		run_syscall_prog(skel->progs.stop);
+	bpf_link__destroy(root_link);
+	if (root_cg_fd >= 0)
+		close(root_cg_fd);
+	cleanup_workers(descs, ARRAY_SIZE(descs));
+	cleanup_cgroup_environment();
+	test_oomd_reactive__destroy(skel);
+}
+
 void serial_test_oomd_reactive(void)
 {
 	if (test__start_subtest("user_oomd_xattrs"))
@@ -527,4 +639,8 @@ void serial_test_oomd_reactive(void)
 		run_user_oomd_xattr_inheritance_and_root_only_test();
 	if (test__start_subtest("user_oomd_kill_whole_cgroup"))
 		run_user_oomd_kill_whole_cgroup_test();
+	if (test__start_subtest("user_oomd_pgscan_delta"))
+		run_user_oomd_pgscan_delta_test(false);
+	if (test__start_subtest("user_oomd_pgscan_stale"))
+		run_user_oomd_pgscan_delta_test(true);
 }

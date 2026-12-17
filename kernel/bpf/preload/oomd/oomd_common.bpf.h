@@ -19,12 +19,19 @@
 #include <bpf/bpf_tracing.h>
 #include <bpf/bpf_core_read.h>
 
+#ifndef CLOCK_MONOTONIC
+#define CLOCK_MONOTONIC		1
+#endif
 #ifndef OOM_SCORE_ADJ_MIN
 #define OOM_SCORE_ADJ_MIN	(-1000)
 #endif
 #ifndef OOM_SCORE_ADJ_MAX
 #define OOM_SCORE_ADJ_MAX	1000
 #endif
+
+#define CSS_ONLINE		(1U << 1)
+#define OOMD_NSEC_PER_MSEC	1000000ULL
+#define OOMD_NSEC_PER_SEC	1000000000ULL
 
 typedef struct {
 	__u32 val;
@@ -83,6 +90,11 @@ struct mem_cgroup *bpf_get_root_mem_cgroup(void) __ksym;
 struct mem_cgroup *bpf_get_mem_cgroup(struct cgroup_subsys_state *css) __ksym;
 void bpf_put_mem_cgroup(struct mem_cgroup *memcg) __ksym;
 unsigned long bpf_mem_cgroup_usage(struct mem_cgroup *memcg) __ksym;
+int bpf_wq_init(struct bpf_wq *wq, void *p__const_map, unsigned int flags) __ksym;
+int bpf_wq_start(struct bpf_wq *wq, unsigned int flags) __ksym;
+int bpf_wq_set_callback(struct bpf_wq *wq,
+			int (callback_fn)(void *map, int *key, void *value),
+			unsigned int flags) __ksym;
 
 static __always_inline __u64 oomd_cgroup_id(struct cgroup *cgrp)
 {

@@ -8,6 +8,7 @@
  * - honors root-owned cgroup xattrs inherited from ancestors:
  *   user.oomd_omit=1 (ignored) and user.oomd_avoid=1 (deprioritized);
  * - non-avoided cgroups are selected ahead of avoided ones, breaking ties by
+ *   memory.stat pgscan delta (sampled asynchronously every second) and then
  *   memory.current;
  * - terminates all eligible tasks in the chosen cgroup (and descendants for
  *   memory.oom.group) via bpf_oom_kill_process().
@@ -31,8 +32,105 @@ struct {
 	__type(value, __u64);
 } visited_cgroups SEC(".maps");
 
+struct {
+	__uint(type, BPF_MAP_TYPE_CGRP_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
+	__type(value, struct oomd_pgscan_entry);
+} oomd_pgscan_state SEC(".maps");
+
+struct pgscan_timer_elem {
+	struct bpf_timer timer;
+	struct bpf_wq wq;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct pgscan_timer_elem);
+} pgscan_timer SEC(".maps");
+
 /* Scratch state; handle_out_of_memory() runs serialized under oom_lock. */
 static struct oomd_select_state select_state;
+static __u32 sampler_running;
+__u64 pgscan_samples;
+
+static int pgscan_wq_cb(void *map, int *key, void *value)
+{
+	struct pgscan_timer_elem *elem = value;
+	struct mem_cgroup *root_memcg;
+
+	if (!sampler_running)
+		return 0;
+
+	root_memcg = bpf_get_root_mem_cgroup();
+	if (root_memcg) {
+		oomd_pgscan_sample_tree(&oomd_pgscan_state, root_memcg,
+					OOMD_PGSCAN_MAX_AGE_NS);
+		bpf_put_mem_cgroup(root_memcg);
+		__sync_fetch_and_add(&pgscan_samples, 1);
+	}
+
+	if (sampler_running)
+		bpf_timer_start(&elem->timer, OOMD_PGSCAN_INTERVAL_NS, 0);
+	return 0;
+}
+
+static int pgscan_timer_cb(void *map, int *key, struct pgscan_timer_elem *elem)
+{
+	if (!sampler_running)
+		return 0;
+
+	if (bpf_wq_start(&elem->wq, 0) && sampler_running)
+		bpf_timer_start(&elem->timer, OOMD_PGSCAN_INTERVAL_NS, 0);
+	return 0;
+}
+
+/* Start asynchronous 1-second pgscan sampling with an immediate baseline. */
+SEC("syscall")
+int start(void *ctx)
+{
+	struct pgscan_timer_elem *elem;
+	__u32 key = 0;
+	int err;
+
+	elem = bpf_map_lookup_elem(&pgscan_timer, &key);
+	if (!elem)
+		return -EINVAL;
+
+	err = bpf_timer_init(&elem->timer, &pgscan_timer, CLOCK_MONOTONIC);
+	if (err && err != -EBUSY)
+		return err;
+	err = bpf_timer_set_callback(&elem->timer, pgscan_timer_cb);
+	if (err)
+		return err;
+
+	err = bpf_wq_init(&elem->wq, &pgscan_timer, 0);
+	if (err && err != -EBUSY)
+		return err;
+	err = bpf_wq_set_callback(&elem->wq, pgscan_wq_cb, 0);
+	if (err)
+		return err;
+
+	sampler_running = 1;
+	return bpf_timer_start(&elem->timer, 0, 0);
+}
+
+/* Stop asynchronous pgscan sampling. */
+SEC("syscall")
+int stop(void *ctx)
+{
+	struct pgscan_timer_elem *elem;
+	__u32 key = 0;
+
+	sampler_running = 0;
+	elem = bpf_map_lookup_elem(&pgscan_timer, &key);
+	if (!elem)
+		return 0;
+	bpf_timer_cancel(&elem->timer);
+	return 0;
+}
 
 SEC("struct_ops.s/handle_out_of_memory")
 int BPF_PROG(oomd_reactive_oom, struct oom_control *oc,
@@ -42,6 +140,8 @@ int BPF_PROG(oomd_reactive_oom, struct oom_control *oc,
 	enum oom_constraint constraint = BPF_CORE_READ(oc, constraint);
 	struct oomd_select_opts opts = {
 		.visited_map = &visited_cgroups,
+		.pgscan_map = &oomd_pgscan_state,
+		.pgscan_max_age_ns = OOMD_PGSCAN_MAX_AGE_NS,
 		.skip_base = !oc->memcg,
 	};
 	struct oomd_select_stats sel_stats = {};
@@ -72,6 +172,8 @@ int BPF_PROG(oomd_reactive_oom, struct oom_control *oc,
 	}
 	bpf_rcu_read_unlock();
 
+	bpf_mem_cgroup_flush_stats(base_memcg);
+	opts.now_ns = bpf_ktime_get_ns();
 	chosen = oomd_select_victim_memcg(base_memcg, &select_state, &opts,
 					  &local.target_cgid, &sel_stats);
 	local.scanned_candidates = sel_stats.scanned_candidates;
