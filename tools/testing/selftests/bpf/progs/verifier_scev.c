@@ -4118,4 +4118,42 @@ __naked void widen_pkt_pointer_beyond_pkt_end(void)
 	:: PKT_IMMS : __clobber_all);
 }
 
+/*
+ * A loop counter added to a packet pointer that was compared with data_end in front of the loop.
+ * This is the loop of aya-ebpf's memcpy() for a 6-byte copy from pkt+70 to pkt+0. Without
+ * widening, each iteration adds a constant and r4 keeps the range of 76. Widened, r3 is 0..5 and
+ * 'r4 += r3' adds an unknown value to a packet pointer: r4 has no range and the read is rejected,
+ * though every iteration stays within the 76 bytes. v7.3 accepts this program.
+ */
+SEC("xdp")
+__success
+__naked void widen_counter_added_to_pkt_pointer(void)
+{
+	asm volatile (
+	"r2 = *(u32 *)(r1 + %[data]);"
+	"r3 = *(u32 *)(r1 + %[data_end]);"
+	"r4 = r2;"
+	"r4 += 76;"
+	"if r4 > r3 goto 9f;"
+	"r1 = r2;"
+	"r2 += 70;"
+	"r3 = 0;"
+"1:"
+	"r4 = r2;"
+	"r4 += r3;"
+	"r5 = *(u8 *)(r4 + 0);"
+	"r4 = r1;"
+	"r4 += r3;"
+	"*(u8 *)(r4 + 0) = r5;"
+	"r3 += 1;"
+	"if r3 < 6 goto 1b;"
+"9:"
+	"r0 = 0;"
+	"exit;"
+	:
+	: __imm_const(data, offsetof(struct xdp_md, data)),
+	  __imm_const(data_end, offsetof(struct xdp_md, data_end))
+	: __clobber_all);
+}
+
 char _license[] SEC("license") = "GPL";
