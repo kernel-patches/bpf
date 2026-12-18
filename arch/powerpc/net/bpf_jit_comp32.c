@@ -621,7 +621,7 @@ int bpf_jit_build_body(struct bpf_prog *fp, u32 *image, u32 *fimage, struct code
 				EMIT(PPC_RAW_ANDI(dst_reg, src2_reg, IMM_L(imm)));
 			} else if (!IMM_L(imm)) {
 				EMIT(PPC_RAW_ANDIS(dst_reg, src2_reg, IMM_H(imm)));
-			} else if (imm == (((1 << fls(imm)) - 1) ^ ((1 << (ffs(i) - 1)) - 1))) {
+			} else if ((u32)imm == GENMASK(fls(imm) - 1, ffs(imm) - 1)) {
 				EMIT(PPC_RAW_RLWINM(dst_reg, src2_reg, 0,
 						    32 - fls(imm), 32 - ffs(imm)));
 			} else {
