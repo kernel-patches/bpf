@@ -1497,13 +1497,14 @@ netdev_tx_t usbnet_start_xmit(struct sk_buff *skb, struct net_device *net)
 	}
 
 	spin_lock_irqsave(&dev->txq.lock, flags);
-	retval = usb_autopm_get_interface_async(dev->intf);
-	if (retval < 0) {
+	if (netif_queue_stopped(net) ||
+	    !test_bit(EVENT_DEV_OPEN, &dev->flags) ||
+	    usbnet_going_away(dev)) {
 		spin_unlock_irqrestore(&dev->txq.lock, flags);
 		goto drop;
 	}
-	if (netif_queue_stopped(net)) {
-		usb_autopm_put_interface_async(dev->intf);
+	retval = usb_autopm_get_interface_async(dev->intf);
+	if (retval < 0) {
 		spin_unlock_irqrestore(&dev->txq.lock, flags);
 		goto drop;
 	}
