@@ -85,6 +85,7 @@ struct mlx5e_tls_debugfs {
 struct mlx5e_tls {
 	struct mlx5_core_dev *mdev;
 	struct mlx5e_tls_sw_stats sw_stats;
+	atomic_t num_rx_ctx;
 	struct workqueue_struct *rx_wq;
 	struct mlx5e_tls_tx_pool *tx_pool;
 	struct mlx5_crypto_dek_pool *dek_pool;
@@ -93,6 +94,11 @@ struct mlx5e_tls {
 
 int mlx5e_ktls_init(struct mlx5e_priv *priv);
 void mlx5e_ktls_cleanup(struct mlx5e_priv *priv);
+
+static inline bool mlx5e_ktls_rx_has_ctx(struct mlx5e_priv *priv)
+{
+	return priv->tls && atomic_read(&priv->tls->num_rx_ctx);
+}
 
 int mlx5e_ktls_get_count(struct mlx5e_priv *priv);
 void mlx5e_ktls_get_strings(struct mlx5e_priv *priv, u8 **data);
@@ -137,6 +143,11 @@ static inline void
 mlx5e_ktls_rx_resync_destroy_resp_list(struct mlx5e_ktls_resync_resp *resp_list) {}
 
 static inline bool mlx5e_is_ktls_rx(struct mlx5_core_dev *mdev)
+{
+	return false;
+}
+
+static inline bool mlx5e_ktls_rx_has_ctx(struct mlx5e_priv *priv)
 {
 	return false;
 }

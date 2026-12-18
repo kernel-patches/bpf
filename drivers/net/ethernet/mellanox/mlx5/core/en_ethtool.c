@@ -42,6 +42,7 @@
 #include "en/ptp.h"
 #include "lib/clock.h"
 #include "en/fs_ethtool.h"
+#include "en_accel/ktls.h"
 
 #define LANES_UNKNOWN		 0
 
@@ -512,6 +513,36 @@ static void mlx5e_get_channels(struct net_device *dev,
 	mlx5e_ethtool_get_channels(priv, ch);
 }
 
+/* kTLS RX offload contexts keep using the channel of their queue. */
+static int mlx5e_ktls_rx_check_channels(struct mlx5e_priv *priv,
+					unsigned int old_count,
+					unsigned int new_count)
+{
+	if (new_count >= old_count || !mlx5e_ktls_rx_has_ctx(priv))
+		return 0;
+
+	netdev_err(priv->netdev, "%s: kTLS RX offloaded connections exist, cannot reduce the number of channels\n",
+		   __func__);
+	return -EBUSY;
+}
+
+static int mlx5e_set_channels_preactivate(struct mlx5e_priv *priv,
+					  void *context)
+{
+	u16 old_count = *(u16 *)context;
+	int err;
+
+	/* The old channels are deactivated and synchronized with RCU, so no
+	 * kTLS RX offload context that uses them is being added.
+	 */
+	err = mlx5e_ktls_rx_check_channels(priv, old_count,
+					   priv->channels.params.num_channels);
+	if (err)
+		return err;
+
+	return mlx5e_num_channels_changed_ctx(priv, NULL);
+}
+
 int mlx5e_ethtool_set_channels(struct mlx5e_priv *priv,
 			       struct ethtool_channels *ch)
 {
@@ -522,6 +553,7 @@ int mlx5e_ethtool_set_channels(struct mlx5e_priv *priv,
 	struct mlx5e_rss *rss0;
 	bool arfs_enabled;
 	bool has_rss_ctxs;
+	u16 old_count;
 	bool opened;
 	int err = 0;
 
@@ -590,6 +622,15 @@ int mlx5e_ethtool_set_channels(struct mlx5e_priv *priv,
 		goto out;
 	}
 
+	/* Contexts can still be added until the channels are deactivated, so
+	 * this is checked again in mlx5e_set_channels_preactivate().
+	 */
+	err = mlx5e_ktls_rx_check_channels(priv, cur_params->num_channels,
+					   count);
+	if (err)
+		goto out;
+
+	old_count = cur_params->num_channels;
 	new_params = *cur_params;
 	new_params.num_channels = count;
 
@@ -601,7 +642,8 @@ int mlx5e_ethtool_set_channels(struct mlx5e_priv *priv,
 
 	/* Switch to new channels, set new parameters and close old ones */
 	err = mlx5e_safe_switch_params(priv, &new_params,
-				       mlx5e_num_channels_changed_ctx, NULL, true);
+				       mlx5e_set_channels_preactivate,
+				       &old_count, true);
 
 	if (arfs_enabled) {
 		int err2 = mlx5e_arfs_enable(priv->fs);
