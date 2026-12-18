@@ -14,7 +14,9 @@
 #include <linux/rhashtable.h>
 #include <linux/slab.h>
 #include <linux/sort.h>
+#include <linux/workqueue.h>
 
+#include "ftrace_internal.h"
 #include "trace.h"
 
 #define FPROBE_IP_HASH_BITS 8
@@ -257,6 +259,32 @@ static int nr_fgraph_fprobes;
 /* Is fprobe_graph_ops registered? */
 static bool fprobe_graph_registered;
 
+static void fprobe_graph_cleanup_workfn(struct work_struct *work)
+{
+	unregister_ftrace_graph_finish(&fprobe_graph_ops);
+	ftrace_free_filter(&fprobe_graph_ops.ops);
+}
+
+static DECLARE_WORK(fprobe_graph_cleanup_work, fprobe_graph_cleanup_workfn);
+static bool fprobe_graph_cleanup_pending;
+static unsigned int fprobe_graph_cleanup_seq;
+
+/* May release and retake fprobe_mutex. */
+static void fprobe_graph_wait_cleanup(void)
+{
+	lockdep_assert_held(&fprobe_mutex);
+
+	while (fprobe_graph_cleanup_pending) {
+		unsigned int seq = fprobe_graph_cleanup_seq;
+
+		mutex_unlock(&fprobe_mutex);
+		flush_work(&fprobe_graph_cleanup_work);
+		mutex_lock(&fprobe_mutex);
+		if (seq == fprobe_graph_cleanup_seq)
+			fprobe_graph_cleanup_pending = false;
+	}
+}
+
 /* Add @addrs to the ftrace filter and register fgraph if needed. */
 static int fprobe_graph_add_ips(unsigned long *addrs, int num)
 {
@@ -282,8 +310,11 @@ static int fprobe_graph_add_ips(unsigned long *addrs, int num)
 static void __fprobe_graph_unregister(void)
 {
 	if (fprobe_graph_registered) {
-		unregister_ftrace_graph(&fprobe_graph_ops);
-		ftrace_free_filter(&fprobe_graph_ops.ops);
+		if (unregister_ftrace_graph_start(&fprobe_graph_ops)) {
+			fprobe_graph_cleanup_seq++;
+			fprobe_graph_cleanup_pending = true;
+			queue_work(system_dfl_wq, &fprobe_graph_cleanup_work);
+		}
 		fprobe_graph_registered = false;
 	}
 }
@@ -985,6 +1016,11 @@ int register_fprobe_ips(struct fprobe *fp, unsigned long *addrs, int num)
 	int ret, i;
 
 	guard(mutex)(&fprobe_mutex);
+
+	/* fprobe_graph_wait_cleanup() may release fprobe_mutex. */
+	if (fp && !fprobe_is_ftrace(fp) && !fprobe_registered(fp))
+		fprobe_graph_wait_cleanup();
+
 	if (fprobe_registered(fp))
 		return -EEXIST;
 
