@@ -635,7 +635,7 @@ static int handle_gso_encap(struct sk_buff *skb, bool ipv4, int encap_len)
 					       encap_len);
 		return handle_gso_type(skb, SKB_GSO_UDP_TUNNEL, encap_len);
 
-	case IPPROTO_IP:
+	case IPPROTO_IPIP:
 	case IPPROTO_IPV6:
 		if (ipv4)
 			return handle_gso_type(skb, SKB_GSO_IPXIP4, encap_len);
