@@ -685,11 +685,18 @@ int bpf_lwt_push_ip_encap(struct sk_buff *skb, void *hdr, u32 len, bool ingress)
 	if (unlikely(err))
 		return err;
 
-	/* push the encap headers and fix pointers */
-	skb_reset_inner_headers(skb);
+	/* push the encap headers and fix pointers; a packet that is
+	 * encapsulated already keeps the transport header of its innermost
+	 * packet as inner transport header
+	 */
+	if (skb->encapsulation) {
+		skb_set_inner_network_header(skb, skb_network_offset(skb));
+	} else {
+		skb_reset_inner_headers(skb);
+		skb->encapsulation = 1;
+	}
 	skb_reset_inner_mac_header(skb);  /* mac header is not yet set */
 	skb_set_inner_protocol(skb, skb->protocol);
-	skb->encapsulation = 1;
 	skb_push(skb, len);
 	if (ingress)
 		skb_postpush_rcsum(skb, iph, len);
