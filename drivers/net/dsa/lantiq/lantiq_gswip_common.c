@@ -524,10 +524,11 @@ static void gswip_port_commit_pvid(struct gswip_priv *priv, int port)
 		return;
 
 	if (br) {
+		bool vlan_aware = br_vlan_enabled(br);
 		u16 pvid = GSWIP_VLAN_UNAWARE_PVID;
 
-		if (br_vlan_enabled(br))
-			br_vlan_get_pvid(br, &pvid);
+		if (vlan_aware)
+			pvid = priv->port_pvid[port];
 
 		/* VLAN-aware bridge ports with no PVID will use Active VLAN
 		 * index 0. The expectation is that this drops all untagged and
@@ -536,6 +537,9 @@ static void gswip_port_commit_pvid(struct gswip_priv *priv, int port)
 		idx = 0;
 		for (int i = priv->hw_info->max_ports;
 		     i < ARRAY_SIZE(priv->vlans); i++) {
+			if (vlan_aware && !pvid)
+				break;
+
 			if (priv->vlans[i].bridge == br &&
 			    priv->vlans[i].vid == pvid) {
 				idx = i;
@@ -1042,6 +1046,7 @@ static int gswip_port_vlan_add(struct dsa_switch *ds, int port,
 	struct gswip_priv *priv = ds->priv;
 	bool untagged = vlan->flags & BRIDGE_VLAN_INFO_UNTAGGED;
 	bool pvid = vlan->flags & BRIDGE_VLAN_INFO_PVID;
+	u16 old_pvid = priv->port_pvid[port];
 	int err;
 
 	if (vlan->vid == GSWIP_VLAN_UNAWARE_PVID)
@@ -1059,8 +1064,20 @@ static int gswip_port_vlan_add(struct dsa_switch *ds, int port,
 	if (dsa_is_cpu_port(ds, port))
 		return 0;
 
-	return gswip_vlan_add(priv, bridge, port, vlan->vid, untagged, pvid,
-			      true);
+	/* The bridge updates the PVID of the port only after this call
+	 * returns, so keep track of it here.
+	 */
+	if (pvid)
+		priv->port_pvid[port] = vlan->vid;
+	else if (old_pvid == vlan->vid)
+		priv->port_pvid[port] = 0;
+
+	err = gswip_vlan_add(priv, bridge, port, vlan->vid, untagged, pvid,
+			     true);
+	if (err)
+		priv->port_pvid[port] = old_pvid;
+
+	return err;
 }
 
 static int gswip_port_vlan_del(struct dsa_switch *ds, int port,
@@ -1079,6 +1096,17 @@ static int gswip_port_vlan_del(struct dsa_switch *ds, int port,
 	 */
 	if (dsa_is_cpu_port(ds, port))
 		return 0;
+
+	/* This is also called when the bridge rolls back a VLAN it failed to
+	 * add. The PVID of the bridge port has not changed then, so take it
+	 * from the bridge instead of clearing it.
+	 */
+	if (priv->port_pvid[port] == vlan->vid) {
+		u16 pvid = 0;
+
+		br_vlan_get_pvid(dsa_to_port(ds, port)->user, &pvid);
+		priv->port_pvid[port] = pvid != vlan->vid ? pvid : 0;
+	}
 
 	return gswip_vlan_remove(priv, bridge, port, vlan->vid);
 }

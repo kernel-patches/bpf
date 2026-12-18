@@ -293,6 +293,8 @@ struct gswip_priv {
 	struct device *dev;
 	struct regmap *rcu_regmap;
 	struct gswip_vlan vlans[64];
+	/* PVID of each port while VLAN-aware, 0 if it has none */
+	u16 port_pvid[GSWIP_MAX_PORTS];
 	int num_gphy_fw;
 	struct gswip_gphy_fw *gphy_fw;
 	struct mutex pce_table_lock;
