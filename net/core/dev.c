@@ -6140,6 +6140,15 @@ static __latent_entropy void net_tx_action(void)
 			}
 
 			clear_bit(__QDISC_STATE_SCHED, &q->state);
+			if (root_lock) {
+				/* Pairs with test_and_set_bit() in
+				 * __netif_schedule(): order the SCHED clear
+				 * before the stopped-queue check in dequeue,
+				 * or a concurrent netif_tx_wake_queue() can
+				 * be lost.
+				 */
+				smp_mb__after_atomic();
+			}
 			to_free = qdisc_run(q);
 			if (root_lock)
 				spin_unlock(root_lock);
