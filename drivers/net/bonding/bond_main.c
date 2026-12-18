@@ -2476,6 +2476,7 @@ err_restore_mtu:
 	dev_set_mtu(slave_dev, new_slave->original_mtu);
 
 err_free:
+	cancel_delayed_work_sync(&new_slave->notify_work);
 	kobject_put(&new_slave->kobj);
 
 err_undo_flags:
@@ -2679,6 +2680,7 @@ static int __bond_release_one(struct net_device *bond_dev,
 		slave_dev->priv_flags &= ~IFF_BONDING;
 
 	bond_xdp_set_features(bond_dev);
+	cancel_delayed_work_sync(&slave->notify_work);
 	kobject_put(&slave->kobj);
 
 	return 0;
