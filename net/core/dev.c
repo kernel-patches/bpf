@@ -12133,6 +12133,7 @@ void netdev_run_todo(void)
 {
 	struct net_device *dev, *tmp;
 	struct list_head list;
+	LIST_HEAD(done);
 	int cnt;
 #ifdef CONFIG_LOCKDEP
 	struct list_head unlink_list;
@@ -12176,10 +12177,26 @@ void netdev_run_todo(void)
 	}
 
 	cnt = 0;
-	while (!list_empty(&list)) {
+	while (!list_empty(&list) || !list_empty(&done)) {
 		struct net *net;
 
-		dev = netdev_wait_allrefs_any(&list);
+		if (list_empty(&done)) {
+			dev = netdev_wait_allrefs_any(&list);
+			list_for_each_entry_safe(dev, tmp, &list, todo_list)
+				if (netdev_refcnt_read(dev) == 1)
+					list_move_tail(&dev->todo_list, &done);
+
+			/* dst_dev_put(), rt_flush_dev(NULL) and
+			 * rt6_uncached_list_flush_dev(NULL) can replace dst->dev_rcu
+			 * and release the device reference without a grace period.
+			 * Wait for dst_dev_rcu() users before freeing this group.
+			 * Free the group before waiting again because upper-device
+			 * destructors can release references to devices left in @list.
+			 */
+			synchronize_net();
+		}
+
+		dev = list_first_entry(&done, struct net_device, todo_list);
 		list_del(&dev->todo_list);
 		net = dev_net(dev);
 
