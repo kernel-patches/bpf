@@ -687,6 +687,14 @@ enum rtl_tx_desc_bit_1 {
 	TD1_UDP_CS	= (1 << 31),		/* Calculate UDP/IP checksum */
 };
 
+/* 8127a with new Tx descriptor layout, checksum offload bits as above. */
+enum rtl_tx_desc_bit_2 {
+	/* Second doubleword. */
+	TD2_LSO		= (1 << 16),		/* Large Send Offload */
+	TD2_GTSENV4	= (1 << 29),		/* Giant Send for IPv4 */
+	TD2_GTSTCP	= (1 << 30),		/* Giant Send for TCP */
+};
+
 enum rtl_rx_desc_bit {
 	/* Rx private */
 	PID1		= (1 << 18), /* Protocol ID bit 1/2 */
@@ -4365,6 +4373,9 @@ static void rtl_hw_start_8127a(struct rtl8169_private *tp)
 {
 	rtl_set_def_aspm_entry_latency(tp);
 	rtl_hw_start_8125_common(tp);
+
+	/* select RTL8127a new TX desc format */
+	r8168_mac_ocp_modify(tp, 0xeb58, 0x0003, 0x0002);
 }
 
 static void rtl_hw_config(struct rtl8169_private *tp)
@@ -5049,6 +5060,38 @@ static bool rtl8169_tso_csum_v2(struct rtl8169_private *tp,
 	return true;
 }
 
+static bool rtl8169_tso_csum_v3(struct rtl8169_private *tp,
+				struct sk_buff *skb, u32 *opts)
+{
+	struct skb_shared_info *shinfo = skb_shinfo(skb);
+	u32 mss = shinfo->gso_size;
+
+	/* Only the TSO bits differ from v2 */
+	if (!mss)
+		return rtl8169_tso_csum_v2(tp, skb, opts);
+
+	if (unlikely(mss > TD_MSS_MAX))
+		return false;
+
+	if (shinfo->gso_type & SKB_GSO_TCPV4) {
+		opts[1] |= TD2_GTSENV4;
+	} else if (shinfo->gso_type & SKB_GSO_TCPV6) {
+		/* Hardware treats TD2_GTSENV4 == 0 as IPv6 */
+		if (skb_cow_head(skb, 0))
+			return false;
+
+		tcp_v6_gso_csum_prep(skb);
+	} else {
+		WARN_ON_ONCE(1);
+		return false;
+	}
+
+	opts[0] |= skb_transport_offset(skb) << GTTCPHO_SHIFT;
+	opts[1] |= TD2_LSO | TD2_GTSTCP | mss << TD1_MSS_SHIFT;
+
+	return true;
+}
+
 static unsigned int rtl_tx_slots_avail(struct rtl8169_private *tp)
 {
 	return READ_ONCE(tp->dirty_tx) + NUM_TX_DESC - READ_ONCE(tp->cur_tx);
@@ -5094,10 +5137,14 @@ static netdev_tx_t rtl8169_start_xmit(struct sk_buff *skb,
 	opts[1] = rtl8169_tx_vlan_tag(skb);
 	opts[0] = 0;
 
-	if (!rtl_chip_supports_csum_v2(tp))
+	if (!rtl_chip_supports_csum_v2(tp)) {
 		rtl8169_tso_csum_v1(skb, opts);
-	else if (!rtl8169_tso_csum_v2(tp, skb, opts))
+	} else if (tp->mac_version == RTL_GIGA_MAC_VER_80) {
+		if (!rtl8169_tso_csum_v3(tp, skb, opts))
+			goto err_dma_0;
+	} else if (!rtl8169_tso_csum_v2(tp, skb, opts)) {
 		goto err_dma_0;
+	}
 
 	if (unlikely(rtl8169_tx_map(tp, opts, skb_headlen(skb), skb->data,
 				    entry, false)))
@@ -5186,6 +5233,9 @@ static netdev_features_t rtl8169_features_check(struct sk_buff *skb,
 	if (skb_is_gso(skb)) {
 		if (tp->mac_version == RTL_GIGA_MAC_VER_34)
 			features = rtl8168evl_fix_tso(skb, features);
+
+		if (skb_shinfo(skb)->gso_size > TD_MSS_MAX)
+			features &= ~NETIF_F_ALL_TSO;
 
 		if (skb_transport_offset(skb) > GTTCPHO_MAX &&
 		    rtl_chip_supports_csum_v2(tp))
