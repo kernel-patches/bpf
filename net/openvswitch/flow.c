@@ -201,7 +201,9 @@ static int check_iphdr(struct sk_buff *skb)
 		     skb->len < nh_ofs + ip_len))
 		return -EINVAL;
 
-	skb_set_transport_header(skb, nh_ofs + ip_len);
+	if (unlikely(!skb_set_transport_header_careful(skb, nh_ofs + ip_len)))
+		return -EPROTO;
+
 	return 0;
 }
 
