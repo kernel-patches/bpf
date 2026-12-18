@@ -1130,6 +1130,7 @@ static const struct usb_device_id products[] = {
 	{QMI_FIXED_INTF(0x05c6, 0x9022, 2)},
 	{QMI_QUIRK_SET_DTR(0x05c6, 0x9025, 4)},	/* Alcatel-sbell ASB TL131 TDD LTE (China Mobile) */
 	{QMI_FIXED_INTF(0x05c6, 0x9026, 3)},
+	{QMI_QUIRK_SET_DTR(0x05c6, 0x9026, 6)},	/* ASKEY WWHC050 (Qualcomm ID) */
 	{QMI_FIXED_INTF(0x05c6, 0x902e, 5)},
 	{QMI_FIXED_INTF(0x05c6, 0x9031, 5)},
 	{QMI_FIXED_INTF(0x05c6, 0x9032, 4)},
