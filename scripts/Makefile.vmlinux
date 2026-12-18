@@ -72,6 +72,7 @@ vmlinux.unstripped: scripts/link-vmlinux.sh vmlinux.o .vmlinux.export.o $(KBUILD
 	+$(call if_changed_dep,link_vmlinux)
 ifdef CONFIG_DEBUG_INFO_BTF
 vmlinux.unstripped: $(RESOLVE_BTFIDS) $(srctree)/scripts/gen-btf.sh
+vmlinux.unstripped: $(wildcard include/config/DEBUG_INFO_BTF_GLOBAL)
 endif
 
 ifdef CONFIG_BUILDTIME_TABLE_SORT

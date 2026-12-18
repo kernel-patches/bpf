@@ -152,10 +152,10 @@ struct object {
 
 	struct btf *btf;
 	struct btf *base_btf;
-	struct btf *inline_btf;
+	struct btf *extra_btf;
 	struct btf *orig_btf;
 	bool distill_base;
-	bool extract_inline;
+	bool extract_extra;
 
 	struct {
 		int		 fd;
@@ -1795,14 +1795,14 @@ static bool keep_in_base_btf(struct object *obj, const struct btf_type *t)
 		return false;
 	default:
 		/*
-		 * Ordinary types stay in base btf even if only inline records use them.
+		 * Ordinary types stay in base btf even if only extra records use them.
 		 * Should we relax this?
 		 */
 		return true;
 	}
 }
 
-/* Mark which types should go to .BTF.inline */
+/* Mark which types should go to .BTF.extra */
 static int color_btf(struct object *obj, __u8 *colors)
 {
 	struct btf *btf = obj->btf;
@@ -1834,23 +1834,54 @@ static int color_btf(struct object *obj, __u8 *colors)
 	return 0;
 }
 
-static int extract_inline_btf(struct object *obj)
+static bool filter_btf(struct object *obj, __u8 *colors)
 {
-	struct btf *btf = obj->btf, *main_btf, *inline_btf;
+	struct btf *btf = obj->btf;
+	const struct btf *base = btf__base_btf(btf);
+	__u32 start_id = base ? btf__type_cnt(base) : 1;
+	__u32 type_cnt = btf__type_cnt(btf), i;
+	bool types_filtered = false;
+
+	for (i = start_id; i < type_cnt; i++) {
+		const struct btf_type *t = btf__type_by_id(btf, i);
+
+		/* Only keep the DATASEC used to identify per-CPU variables. */
+		if (btf_is_datasec(t) &&
+		    strcmp(btf__name_by_offset(btf, t->name_off), ".data..percpu")) {
+			colors[i] = BTF_COLOR_DROP;
+			types_filtered = true;
+		}
+	}
+	return types_filtered;
+}
+
+static int filter_and_extract_extra_btf(struct object *obj)
+{
+	struct btf *btf = obj->btf, *main_btf, *extra_btf = NULL;
 	__u8 *colors;
-	int err;
+	bool types_filtered;
+	int err = 0;
 
 	colors = calloc(btf__type_cnt(btf), sizeof(*colors));
 	if (!colors)
 		return -ENOMEM;
-	err = color_btf(obj, colors);
-	if (err)
+	if (obj->extract_extra) {
+		err = color_btf(obj, colors);
+		if (err)
+			goto out;
+	}
+	types_filtered = filter_btf(obj, colors);
+
+	/* Skip splitting and remapping if it will be a no-op */
+	if (!types_filtered && !obj->extract_extra)
 		goto out;
-	err = btf_split_by_color(btf, colors, &main_btf, &inline_btf);
+
+	err = btf_split_by_color(btf, colors, &main_btf,
+				 obj->extract_extra ? &extra_btf : NULL);
 	if (!err) {
 		obj->orig_btf = btf;
 		obj->btf = main_btf;
-		obj->inline_btf = inline_btf;
+		obj->extra_btf = extra_btf;
 	}
 out:
 	free(colors);
@@ -2020,15 +2051,10 @@ static int finalize_btf(struct object *obj)
 		return err;
 	}
 
-	if (obj->extract_inline) {
-		err = extract_inline_btf(obj);
-		if (err) {
-			pr_err("FAILED to extract inline BTF: %s\n", strerror(-err));
-			return err;
-		}
-	}
-
-	return 0;
+	err = filter_and_extract_extra_btf(obj);
+	if (err)
+		pr_err("FAILED to filter BTF: %s\n", strerror(-err));
+	return err;
 }
 
 static inline int make_out_path(char *buf, u32 buf_sz, const char *in_path, const char *suffix)
@@ -2191,8 +2217,8 @@ int main(int argc, const char **argv)
 			    "turn warnings into errors"),
 		OPT_BOOLEAN(0, "distill_base", &obj.distill_base,
 			    "distill --btf_base and emit .BTF.base section data"),
-		OPT_BOOLEAN(0, "inline", &obj.extract_inline,
-			    "extract location BTF into a .BTF.inline file"),
+		OPT_BOOLEAN(0, "extra", &obj.extract_extra,
+			    "extract location BTF into a .BTF.extra file"),
 		OPT_BOOLEAN(0, "fmodret_scan", &fmodret_scan,
 			    "tag the functions which return errors as fmod_ret targets"),
 		OPT_STRING(0, "fmodret_deny", &fmodret_deny, "file",
@@ -2235,7 +2261,7 @@ int main(int argc, const char **argv)
 	}
 	if (elf_collect(&obj))
 		goto out;
-	if (obj.extract_inline && collect_func_symbols(&obj))
+	if (obj.extract_extra && collect_func_symbols(&obj))
 		goto out;
 
 	/*
@@ -2290,9 +2316,9 @@ dump_btf:
 		if (err)
 			goto out;
 	}
-	if (obj.inline_btf) {
-		err = make_out_path(out_path, sizeof(out_path), obj.path, BTF_ELF_SEC ".inline");
-		err = err ?: dump_raw_btf(obj.inline_btf, out_path);
+	if (obj.extra_btf) {
+		err = make_out_path(out_path, sizeof(out_path), obj.path, BTF_ELF_SEC ".extra");
+		err = err ?: dump_raw_btf(obj.extra_btf, out_path);
 		if (err)
 			goto out;
 	}
@@ -2301,11 +2327,11 @@ dump_btf:
 out:
 	free_btf_links(&btf_links);
 	/*
-	 * Free BTFs in reverse dependency order.  inline_btf borrows obj.btf;
+	 * Free BTFs in reverse dependency order.  extra_btf borrows obj.btf;
 	 * obj.btf can borrow a base owned by orig_btf or obj.base_btf, and
 	 * orig_btf can also borrow obj.base_btf.
 	 */
-	btf__free(obj.inline_btf);
+	btf__free(obj.extra_btf);
 	btf__free(obj.btf);
 	btf__free(obj.orig_btf);
 	btf__free(obj.base_btf);
