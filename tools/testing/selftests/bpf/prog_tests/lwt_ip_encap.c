@@ -36,6 +36,8 @@
 #define IP6_ADDR_GRE "fb10::1"
 
 #define IP4_ADDR_VXLAN  "172.16.17.100"
+#define IP4_ADDR_TUN_1 "10.20.0.1"
+#define IP4_ADDR_TUN_4 "10.20.0.4"
 #define IP6_ADDR_VXLAN  "fb11::1"
 
 #define IP6_ADDR_SRC IP6_ADDR_1
@@ -318,6 +320,16 @@ static int configure_ns3(const char *ns3)
 	SYS(fail, "ip link set gre6_dev up");
 	SYS(fail, "ip a add %s dev gre6_dev", IP6_ADDR_GRE);
 
+	/* Configure IPIP and SIT devices for the IPv4 and IPv6 packets that
+	 * encap_ipip sends to IP4_ADDR_GRE
+	 */
+	SYS(fail, "ip tunnel add ipip_dev mode ipip remote %s local %s ttl 255",
+	    IP4_ADDR_1, IP4_ADDR_GRE);
+	SYS(fail, "ip link set ipip_dev up");
+	SYS(fail, "ip tunnel add sit_dev mode sit remote %s local %s ttl 255",
+	    IP4_ADDR_1, IP4_ADDR_GRE);
+	SYS(fail, "ip link set sit_dev up");
+
 	close_netns(nstoken);
 	return 0;
 fail:
@@ -399,9 +411,9 @@ fail:
 #define GSO_SIZE 5000
 #define GSO_TCP_PORT 9000
 /* This tests the fix from commit ea0371f78799 ("net: fix GSO in bpf_lwt_push_ip_encap") */
-static int test_gso_fix(const char *ns1, const char *ns3, int family)
+static int test_gso_fix(const char *ns1, const char *ns3, int family,
+			const char *ip_addr)
 {
-	const char *ip_addr = family == AF_INET ? IP4_ADDR_DST : IP6_ADDR_DST;
 	char gso_packet[GSO_SIZE] = {};
 	struct nstoken *nstoken = NULL;
 	int sfd, cfd, afd;
@@ -490,12 +502,11 @@ static int check_ping_fails(const char *ns1)
 #define INGRESS false
 #define IPV4_ENCAP true
 #define IPV6_ENCAP false
-static void lwt_ip_encap(bool ipv4_encap, bool egress, const char *vrf)
+static void lwt_ip_encap(const char *sec, bool egress, const char *vrf)
 {
 	char ns1[NETNS_NAME_SIZE] = NETNS_BASE "-1-";
 	char ns2[NETNS_NAME_SIZE] = NETNS_BASE "-2-";
 	char ns3[NETNS_NAME_SIZE] = NETNS_BASE "-3-";
-	char *sec = ipv4_encap ?  "encap_gre" : "encap_gre6";
 
 	if (!vrf)
 		return;
@@ -540,7 +551,8 @@ static void lwt_ip_encap(bool ipv4_encap, bool egress, const char *vrf)
 	 * source IP/device, which is easy to do with ping but hard with TCP.
 	 */
 	if (egress && !vrf[0]) {
-		if (!ASSERT_OK(test_gso_fix(ns1, ns3, AF_INET), "test GSO"))
+		if (!ASSERT_OK(test_gso_fix(ns1, ns3, AF_INET, IP4_ADDR_DST),
+			       "test GSO"))
 			goto out;
 	}
 
@@ -565,37 +577,100 @@ out:
 void test_lwt_ip_encap_vrf_ipv6(void)
 {
 	if (test__start_subtest("egress"))
-		lwt_ip_encap(IPV6_ENCAP, EGRESS, "vrf red");
+		lwt_ip_encap("encap_gre6", EGRESS, "vrf red");
 
 	if (test__start_subtest("ingress"))
-		lwt_ip_encap(IPV6_ENCAP, INGRESS, "vrf red");
+		lwt_ip_encap("encap_gre6", INGRESS, "vrf red");
 }
 
 void test_lwt_ip_encap_vrf_ipv4(void)
 {
 	if (test__start_subtest("egress"))
-		lwt_ip_encap(IPV4_ENCAP, EGRESS, "vrf red");
+		lwt_ip_encap("encap_gre", EGRESS, "vrf red");
 
 	if (test__start_subtest("ingress"))
-		lwt_ip_encap(IPV4_ENCAP, INGRESS, "vrf red");
+		lwt_ip_encap("encap_gre", INGRESS, "vrf red");
 }
 
 void test_lwt_ip_encap_ipv6(void)
 {
 	if (test__start_subtest("egress"))
-		lwt_ip_encap(IPV6_ENCAP, EGRESS, "");
+		lwt_ip_encap("encap_gre6", EGRESS, "");
 
 	if (test__start_subtest("ingress"))
-		lwt_ip_encap(IPV6_ENCAP, INGRESS, "");
+		lwt_ip_encap("encap_gre6", INGRESS, "");
 }
 
 void test_lwt_ip_encap_ipv4(void)
 {
 	if (test__start_subtest("egress"))
-		lwt_ip_encap(IPV4_ENCAP, EGRESS, "");
+		lwt_ip_encap("encap_gre", EGRESS, "");
 
 	if (test__start_subtest("ingress"))
-		lwt_ip_encap(IPV4_ENCAP, INGRESS, "");
+		lwt_ip_encap("encap_gre", INGRESS, "");
+}
+
+void test_lwt_ip_encap_ipip(void)
+{
+	if (test__start_subtest("egress"))
+		lwt_ip_encap("encap_ipip", EGRESS, "");
+
+	if (test__start_subtest("ingress"))
+		lwt_ip_encap("encap_ipip", INGRESS, "");
+}
+
+/*
+ * An IPIP tunnel from NS1 (IP4_ADDR_1) to NS3 (IP4_ADDR_4) over the top
+ * route. NS2 forwards the TCP GSO packets of the tunnel through a LWT_XMIT
+ * program that encaps them with an IP/GRE header to IP4_ADDR_GRE.
+ *
+ *   TCP: TUN_1->[IPIP at NS1]->[GRE encap at NS2 xmit]->GRE:decap->
+ *        IPIP:decap->TUN_4
+ *   replies go TUN_4->[IPIP at NS3]->IPIP:decap at NS1->TUN_1
+ *
+ * TUN_1 is in 10.0.0.0/8: read as a TCP header, the inner IPv4 header has
+ * a data offset below 5 at the byte of its source address.
+ */
+void test_lwt_ip_encap_tunnel(void)
+{
+	char ns1[NETNS_NAME_SIZE] = NETNS_BASE "-1-";
+	char ns2[NETNS_NAME_SIZE] = NETNS_BASE "-2-";
+	char ns3[NETNS_NAME_SIZE] = NETNS_BASE "-3-";
+
+	if (!ASSERT_OK(create_ns(ns1, NETNS_NAME_SIZE), "create ns1"))
+		goto out;
+	if (!ASSERT_OK(create_ns(ns2, NETNS_NAME_SIZE), "create ns2"))
+		goto out;
+	if (!ASSERT_OK(create_ns(ns3, NETNS_NAME_SIZE), "create ns3"))
+		goto out;
+
+	if (!ASSERT_OK(setup_network(ns1, ns2, ns3, ""), "setup network"))
+		goto out;
+
+	SYS(out, "ip -n %s tunnel add ipip_out mode ipip local %s remote %s",
+	    ns1, IP4_ADDR_1, IP4_ADDR_4);
+	SYS(out, "ip -n %s link set ipip_out up", ns1);
+	SYS(out, "ip -n %s a add %s/32 dev ipip_out", ns1, IP4_ADDR_TUN_1);
+	SYS(out, "ip -n %s route add %s/32 dev ipip_out", ns1, IP4_ADDR_TUN_4);
+	SYS(out, "ip -n %s tunnel add ipip_in mode ipip local %s remote %s",
+	    ns3, IP4_ADDR_4, IP4_ADDR_1);
+	SYS(out, "ip -n %s link set ipip_in up", ns3);
+	SYS(out, "ip -n %s a add %s/32 dev ipip_in", ns3, IP4_ADDR_TUN_4);
+	SYS(out, "ip -n %s route add %s/32 dev ipip_in", ns3, IP4_ADDR_TUN_1);
+
+	/* NS2 reaches the tunnel end in NS3 only through the GRE encap */
+	SYS(out, "ip netns exec %s ethtool -K %s tx-gre-segmentation off",
+	    ns2, "veth3");
+	SYS(out, "ip -n %s route del %s/32 dev veth3", ns2, IP4_ADDR_DST);
+	SYS(out, "ip -n %s route add %s encap bpf xmit obj %s sec %s dev veth3",
+	    ns2, IP4_ADDR_DST, BPF_FILE, "encap_gre");
+
+	ASSERT_OK(test_gso_fix(ns1, ns3, AF_INET, IP4_ADDR_TUN_4), "test GSO");
+
+out:
+	SYS_NOFAIL("ip netns del %s", ns1);
+	SYS_NOFAIL("ip netns del %s", ns2);
+	SYS_NOFAIL("ip netns del %s", ns3);
 }
 
 /*
@@ -687,6 +762,7 @@ static void lwt_ip_encap_vxlan(bool ipv4_encap)
 	bpf_program__set_autoload(skel->progs.bpf_lwt_encap_gre6, false);
 	bpf_program__set_autoload(skel->progs.bpf_lwt_encap_vxlan, false);
 	bpf_program__set_autoload(skel->progs.bpf_lwt_encap_vxlan6, false);
+	bpf_program__set_autoload(skel->progs.bpf_lwt_encap_ipip, false);
 	bpf_program__set_autoload(skel->progs.fexit_lwt_push_ip_encap, true);
 	skel->rodata->tgt_ip_version = ipv4_encap ? 4 : 6;
 

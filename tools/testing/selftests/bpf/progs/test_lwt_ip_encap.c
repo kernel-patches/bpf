@@ -189,6 +189,39 @@ int bpf_lwt_encap_vxlan6(struct __sk_buff *skb)
 	return BPF_LWT_REROUTE;
 }
 
+SEC("encap_ipip")
+int bpf_lwt_encap_ipip(struct __sk_buff *skb)
+{
+	struct iphdr iph;
+	int err;
+
+	memset(&iph, 0, sizeof(iph));
+
+	iph.ihl = 5;
+	iph.version = 4;
+	iph.ttl = 0x40;
+	if (skb->protocol == bpf_htons(ETH_P_IP))
+		iph.protocol = 4;  /* IPPROTO_IPIP */
+	else
+		iph.protocol = 41;  /* IPPROTO_IPV6 */
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+	iph.saddr = 0x640110ac;  /* 172.16.1.100 */
+	iph.daddr = 0x641010ac;  /* 172.16.16.100 */
+#elif __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+	iph.saddr = 0xac100164;  /* 172.16.1.100 */
+	iph.daddr = 0xac101064;  /* 172.16.16.100 */
+#else
+#error "Fix your compiler's __BYTE_ORDER__?!"
+#endif
+	iph.tot_len = bpf_htons(skb->len + sizeof(iph));
+
+	err = bpf_lwt_push_encap(skb, BPF_LWT_ENCAP_IP, &iph, sizeof(iph));
+	if (err)
+		return BPF_DROP;
+
+	return BPF_LWT_REROUTE;
+}
+
 volatile const int tgt_ip_version;
 
 __u16 transport_hdr = 0;
