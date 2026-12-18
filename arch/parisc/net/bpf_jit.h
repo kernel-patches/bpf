@@ -78,7 +78,6 @@ struct hppa_jit_context {
 #define REG_SET_SEEN_ALL(ctx)	{ if (ctx->reg_seen_collect) ctx->reg_seen = -1; }
 #define REG_FORCE_SEEN(ctx, nr)	{ ctx->reg_seen |= BIT(nr); }
 #define REG_WAS_SEEN(ctx, nr)	(ctx->reg_seen & BIT(nr))
-#define REG_ALL_SEEN(ctx)	(ctx->reg_seen == -1)
 
 #define HPPA_INSN_SIZE		4	/* bytes per HPPA asm instruction */
 #define REG_SIZE		REG_SZ	/* bytes per native "long" word */

@@ -1121,13 +1121,10 @@ void bpf_jit_build_prologue(struct hppa_jit_context *ctx)
 	s8 reg;
 
 	/*
-	 * stack on hppa grows up, so if tail calls are used we need to
-	 * allocate the maximum stack size
+	 * A tail call target runs in this frame. The core sizes stack_depth
+	 * to fit it when the program makes tail calls.
 	 */
-	if (REG_ALL_SEEN(ctx))
-		bpf_stack_adjust = MAX_BPF_STACK;
-	else
-		bpf_stack_adjust = ctx->prog->aux->stack_depth;
+	bpf_stack_adjust = ctx->prog->aux->stack_depth;
 	bpf_stack_adjust = round_up(bpf_stack_adjust, STACK_ALIGN);
 
 	stack_adjust = FRAME_SIZE + bpf_stack_adjust;
