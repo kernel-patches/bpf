@@ -7110,6 +7110,9 @@ int skb_mpls_push(struct sk_buff *skb, __be32 mpls_lse, __be16 mpls_proto,
 	if (unlikely(!eth_p_mpls(mpls_proto)))
 		return -EINVAL;
 
+	if (unlikely((unsigned int)mac_len > skb_headlen(skb)))
+		return -EINVAL;
+
 	/* Networking stack does not allow simultaneous Tunnel and MPLS GSO. */
 	if (skb->encapsulation)
 		return -EINVAL;
