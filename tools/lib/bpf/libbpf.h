@@ -648,10 +648,14 @@ struct bpf_kprobe_multi_opts {
 	bool session;
 	/* enforce unique match */
 	bool unique_match;
+	/* skip addresses that kernel refuses to attach */
+	bool skip;
+	/* attach also inlined instances of matching functions */
+	bool inlined;
 	size_t :0;
 };
 
-#define bpf_kprobe_multi_opts__last_field unique_match
+#define bpf_kprobe_multi_opts__last_field inlined
 
 LIBBPF_API struct bpf_link *
 bpf_program__attach_kprobe_multi_opts(const struct bpf_program *prog,
