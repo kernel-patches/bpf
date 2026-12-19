@@ -2315,6 +2315,15 @@ static int taprio_init(struct Qdisc *sch, struct nlattr *opt,
 
 	taprio_detect_broken_mqprio(q);
 
+	/* Start deactivated so advance_sched() cannot schedule a
+	 * never-activated root via __netif_schedule(). In software and
+	 * txtime-assist modes, dev_activate() -> transition_one_qdisc()
+	 * clears the bit when publishing the root on the TX queues; in
+	 * full-offload mode the root is bypassed and advance_timer is
+	 * never armed, so leaving the bit set on the root is harmless.
+	 */
+	set_bit(__QDISC_STATE_DEACTIVATED, &sch->state);
+
 	return taprio_change(sch, opt, extack);
 }
 
