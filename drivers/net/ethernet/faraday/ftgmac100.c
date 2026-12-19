@@ -109,7 +109,7 @@ struct ftgmac100 {
 	struct device *dev;
 	struct ncsi_dev *ndev;
 	struct napi_struct napi;
-	struct work_struct reset_task;
+	struct delayed_work reset_task;
 	/* Serializes reset, open/stop, link updates, and config changes */
 	struct mutex reset_lock;
 	struct mii_bus *mii_bus;
@@ -138,6 +138,10 @@ struct ftgmac100 {
 	bool opened;
 	bool need_mac_restart;
 	bool resetting;
+	bool scu_reset_failed;
+	bool hw_quiesced;
+	unsigned int reset_retries;
+	atomic_t reset_pending;
 	bool rx_vlan;
 	bool new_rx_vlan;
 	bool is_aspeed;
@@ -166,25 +170,52 @@ static int ftgmac100_reset_mac(struct ftgmac100 *priv, u32 maccr)
 	return -EIO;
 }
 
+static void ftgmac100_schedule_reset(struct ftgmac100 *priv,
+				     unsigned long delay)
+{
+	atomic_set(&priv->reset_pending, 1);
+	mod_delayed_work(system_wq, &priv->reset_task, delay);
+}
+
+static int ftgmac100_pulse_scu_reset(struct ftgmac100 *priv)
+{
+	int err;
+
+	/* Skip SCU reset when no reset line exists or when this MAC hosts
+	 * an embedded MDIO bus sharing the MAC reset domain.
+	 */
+	if (!priv->rst || priv->mii_bus)
+		return 0;
+
+	err = reset_control_assert(priv->rst);
+	if (err) {
+		dev_err(priv->dev, "Failed to assert mac reset (%d)\n", err);
+		return err;
+	}
+	usleep_range(10000, 20000);
+	err = reset_control_deassert(priv->rst);
+	if (err) {
+		priv->scu_reset_failed = true;
+		dev_err(priv->dev, "Failed to deassert mac reset (%d)\n", err);
+		return err;
+	}
+
+	priv->scu_reset_failed = false;
+	return 0;
+}
+
 static int ftgmac100_reset_and_config_mac(struct ftgmac100 *priv)
 {
 	u32 maccr = 0;
 
 	/* Aspeed RMII needs SCU reset to clear status */
-	if (priv->is_aspeed && priv->netdev->phydev->interface == PHY_INTERFACE_MODE_RMII) {
-		int err;
+	if (priv->scu_reset_failed ||
+	    (priv->is_aspeed && priv->netdev->phydev &&
+	     priv->netdev->phydev->interface == PHY_INTERFACE_MODE_RMII)) {
+		int err = ftgmac100_pulse_scu_reset(priv);
 
-		err = reset_control_assert(priv->rst);
-		if (err) {
-			dev_err(priv->dev, "Failed to reset mac (%d)\n", err);
+		if (err)
 			return err;
-		}
-		usleep_range(10000, 20000);
-		err = reset_control_deassert(priv->rst);
-		if (err) {
-			dev_err(priv->dev, "Failed to deassert mac reset (%d)\n", err);
-			return err;
-		}
 	}
 
 	switch (priv->cur_speed) {
@@ -270,7 +301,8 @@ static int ftgmac100_set_mac_addr(struct net_device *dev, void *p)
 
 	mutex_lock(&priv->reset_lock);
 	eth_commit_mac_addr_change(dev, p);
-	ftgmac100_write_mac_addr(priv, dev->dev_addr);
+	if (!priv->hw_quiesced && !priv->scu_reset_failed)
+		ftgmac100_write_mac_addr(priv, dev->dev_addr);
 	mutex_unlock(&priv->reset_lock);
 
 	return 0;
@@ -776,6 +808,10 @@ static netdev_tx_t ftgmac100_hard_start_xmit(struct sk_buff *skb,
 	u32 f_ctl_stat, ctl_stat, csum_vlan;
 	dma_addr_t map;
 
+	/* Drop packets while hardware is quiesced after a failed MAC reset */
+	if (unlikely(priv->hw_quiesced))
+		goto drop;
+
 	/* Reject oversize packets */
 	if (unlikely(skb->len > MAX_PKT_SIZE)) {
 		if (net_ratelimit())
@@ -1166,7 +1202,7 @@ static int ftgmac100_mdiobus_write(struct mii_bus *bus, int phy_addr,
 	return -EIO;
 }
 
-static void __ftgmac100_reset(struct ftgmac100 *priv);
+static int __ftgmac100_reset(struct ftgmac100 *priv);
 
 static void ftgmac100_get_drvinfo(struct net_device *netdev,
 				  struct ethtool_drvinfo *info)
@@ -1199,6 +1235,8 @@ ftgmac100_set_ringparam(struct net_device *netdev,
 			struct netlink_ext_ack *extack)
 {
 	struct ftgmac100 *priv = netdev_priv(netdev);
+	unsigned int old_rx, old_tx;
+	int err = 0;
 
 	if (ering->rx_pending > MAX_RX_QUEUE_ENTRIES ||
 	    ering->tx_pending > MAX_TX_QUEUE_ENTRIES ||
@@ -1210,13 +1248,20 @@ ftgmac100_set_ringparam(struct net_device *netdev,
 		return -EINVAL;
 
 	mutex_lock(&priv->reset_lock);
+	old_rx = priv->new_rx_q_entries;
+	old_tx = priv->new_tx_q_entries;
 	priv->new_rx_q_entries = ering->rx_pending;
 	priv->new_tx_q_entries = ering->tx_pending;
-	if (priv->opened)
-		__ftgmac100_reset(priv);
+	if (priv->opened) {
+		err = __ftgmac100_reset(priv);
+		if (err) {
+			priv->new_rx_q_entries = old_rx;
+			priv->new_tx_q_entries = old_tx;
+		}
+	}
 	mutex_unlock(&priv->reset_lock);
 
-	return 0;
+	return err;
 }
 
 static void ftgmac100_get_pauseparam(struct net_device *netdev,
@@ -1247,7 +1292,8 @@ static int ftgmac100_set_pauseparam(struct net_device *netdev,
 		phy_set_asym_pause(phydev, pause->rx_pause, pause->tx_pause);
 
 	mutex_lock(&priv->reset_lock);
-	if (priv->opened && !(phydev && priv->aneg_pause))
+	if (priv->opened && !priv->hw_quiesced && !priv->scu_reset_failed &&
+	    !(phydev && priv->aneg_pause))
 		ftgmac100_config_pause(priv);
 	mutex_unlock(&priv->reset_lock);
 
@@ -1295,7 +1341,7 @@ static irqreturn_t ftgmac100_interrupt(int irq, void *dev_id)
 				netdev_warn(netdev,
 					   "AHB bus error ! Resetting chip.\n");
 			iowrite32(0, priv->base + FTGMAC100_OFFSET_IER);
-			schedule_work(&priv->reset_task);
+			ftgmac100_schedule_reset(priv, 0);
 			return IRQ_HANDLED;
 		}
 
@@ -1433,66 +1479,113 @@ static int ftgmac100_init_all(struct ftgmac100 *priv, bool ignore_alloc_err)
 	return err;
 }
 
-static void __ftgmac100_reset(struct ftgmac100 *priv)
+static int __ftgmac100_reset(struct ftgmac100 *priv)
 {
 	struct net_device *netdev = priv->netdev;
+	struct netdev_queue *txq = netdev_get_tx_queue(netdev, 0);
+	bool was_quiesced;
 	int err;
 
 	lockdep_assert_held(&priv->reset_lock);
 
 	/* Check if the interface is still up */
 	if (!priv->opened)
-		return;
+		return 0;
 
 	netdev_dbg(netdev, "Resetting NIC...\n");
 
 	if (priv->mii_bus)
 		mutex_lock(&priv->mii_bus->mdio_lock);
 
+	was_quiesced = priv->hw_quiesced;
+
 	/* Block concurrent set_rx_mode() during reset */
 	netif_addr_lock_bh(netdev);
 	priv->resetting = true;
 	netif_addr_unlock_bh(netdev);
 
-	/* Quiesce hardirqs first, then NAPI and TX */
-	disable_irq(netdev->irq);
 	netif_trans_update(netdev);
-	napi_disable(&priv->napi);
-	synchronize_net();
-	netif_tx_disable(netdev);
+	if (!was_quiesced) {
+		/* Quiesce hardirqs first, then NAPI and TX */
+		disable_irq(netdev->irq);
+		napi_disable(&priv->napi);
+		synchronize_net();
+		netif_tx_disable(netdev);
 
-	/* Mask and flush IER and clear any latched restart */
-	iowrite32(0, priv->base + FTGMAC100_OFFSET_IER);
-	ioread32(priv->base + FTGMAC100_OFFSET_IER);
-	priv->need_mac_restart = false;
-
-	/* Stop and reset the MAC */
-	ftgmac100_stop_hw(priv);
-	err = ftgmac100_reset_and_config_mac(priv);
-	if (err) {
-		/* Not much we can do ... it might come back... */
-		netdev_err(netdev, "attempting to continue...\n");
+		/* Mask and flush IER and stop MAC before reset */
+		iowrite32(0, priv->base + FTGMAC100_OFFSET_IER);
+		ioread32(priv->base + FTGMAC100_OFFSET_IER);
+		priv->need_mac_restart = false;
+		ftgmac100_stop_hw(priv);
+	} else {
+		/* Drain any in-flight hard_start_xmit() drop path */
+		netif_tx_disable(netdev);
 	}
 
-	/* Free all rx and tx buffers */
+	err = ftgmac100_reset_and_config_mac(priv);
+
+	/* Free all rx and tx buffers (host memory only) */
 	ftgmac100_free_buffers(priv);
+
+	if (err) {
+		unsigned long delay = HZ << min_t(unsigned int,
+						  priv->reset_retries, 5);
+
+		/* Keep IRQ, NAPI, and data-path MMIO disabled; drop TX in
+		 * hard_start_xmit() while quiesced so dev_watchdog() does not
+		 * fire continuously, and retry with capped exponential backoff.
+		 */
+		if (net_ratelimit())
+			netdev_err(netdev,
+				   "MAC reset failed (%d), quiescing device\n",
+				   err);
+		__netif_tx_lock_bh(txq);
+		priv->hw_quiesced = true;
+		netif_wake_queue(netdev);
+		__netif_tx_unlock_bh(txq);
+		/* Only driver-owned (PHY-less) links mutate carrier here;
+		 * phylib owns carrier whenever netdev->phydev is attached.
+		 */
+		if (!netdev->phydev)
+			netif_carrier_off(netdev);
+		if (priv->reset_retries < 5)
+			priv->reset_retries++;
+		ftgmac100_schedule_reset(priv, min(delay, 30UL * HZ));
+		goto bail;
+	}
+
+	priv->reset_retries = 0;
+	atomic_set(&priv->reset_pending, 0);
+	cancel_delayed_work(&priv->reset_task);
+	__netif_tx_lock_bh(txq);
+	priv->hw_quiesced = false;
+	__netif_tx_unlock_bh(txq);
 
 	/* Setup everything again and restart chip */
 	ftgmac100_init_all(priv, true);
 	enable_irq(netdev->irq);
+	if (was_quiesced && !netdev->phydev) {
+		netif_tx_lock_bh(netdev);
+		netif_carrier_on(netdev);
+		netif_tx_unlock_bh(netdev);
+	}
 
 	netdev_dbg(netdev, "Reset done !\n");
+bail:
 	if (priv->mii_bus)
 		mutex_unlock(&priv->mii_bus->mdio_lock);
+
+	return err;
 }
 
 static void ftgmac100_reset_task(struct work_struct *work)
 {
 	struct ftgmac100 *priv = container_of(work, struct ftgmac100,
-					      reset_task);
+					      reset_task.work);
 
 	mutex_lock(&priv->reset_lock);
-	__ftgmac100_reset(priv);
+	if (atomic_xchg(&priv->reset_pending, 0))
+		__ftgmac100_reset(priv);
 	mutex_unlock(&priv->reset_lock);
 }
 
@@ -1502,6 +1595,13 @@ static void ftgmac100_adjust_link(struct net_device *netdev)
 	struct phy_device *phydev = netdev->phydev;
 	bool tx_pause, rx_pause;
 	int new_speed;
+
+	/* If phylib turned carrier off while phydev->link is still set
+	 * (e.g. phy_start_cable_test() -> phy_link_down()), leave cached
+	 * link state untouched and avoid resetting the MAC.
+	 */
+	if (phydev->link && !netif_carrier_ok(netdev))
+		return;
 
 	/* We store "no link" as speed 0 */
 	if (!phydev->link)
@@ -1522,7 +1622,8 @@ static void ftgmac100_adjust_link(struct net_device *netdev)
 	}
 
 	/* Link hasn't changed, do nothing */
-	if (phydev->speed == priv->cur_speed &&
+	if (!priv->hw_quiesced &&
+	    new_speed == priv->cur_speed &&
 	    phydev->duplex == priv->cur_duplex &&
 	    rx_pause == priv->rx_pause &&
 	    tx_pause == priv->tx_pause) {
@@ -1627,27 +1728,33 @@ static void ftgmac100_teardown(struct ftgmac100 *priv)
 	netif_addr_unlock_bh(netdev);
 
 	free_irq(netdev->irq, netdev);
-	napi_disable(&priv->napi);
+	if (!priv->hw_quiesced)
+		napi_disable(&priv->napi);
 	netif_napi_del(&priv->napi);
 	netif_tx_disable(netdev);
 	priv->need_mac_restart = false;
 
 	/* disable and flush all interrupts before stopping MAC */
-	iowrite32(0, priv->base + FTGMAC100_OFFSET_IER);
-	ioread32(priv->base + FTGMAC100_OFFSET_IER);
-	if (priv->mii_bus)
-		mutex_lock(&priv->mii_bus->mdio_lock);
-	ftgmac100_stop_hw(priv);
-	ftgmac100_reset_mac(priv, 0);
-	if (netdev->addr_assign_type != NET_ADDR_RANDOM)
-		ftgmac100_write_mac_addr(priv, netdev->dev_addr);
-	if (priv->mii_bus)
-		mutex_unlock(&priv->mii_bus->mdio_lock);
+	if (!priv->hw_quiesced && !priv->scu_reset_failed) {
+		iowrite32(0, priv->base + FTGMAC100_OFFSET_IER);
+		ioread32(priv->base + FTGMAC100_OFFSET_IER);
+		if (priv->mii_bus)
+			mutex_lock(&priv->mii_bus->mdio_lock);
+		ftgmac100_stop_hw(priv);
+		ftgmac100_reset_mac(priv, 0);
+		if (netdev->addr_assign_type != NET_ADDR_RANDOM)
+			ftgmac100_write_mac_addr(priv, netdev->dev_addr);
+		if (priv->mii_bus)
+			mutex_unlock(&priv->mii_bus->mdio_lock);
+	}
+	priv->hw_quiesced = false;
+	priv->reset_retries = 0;
+	atomic_set(&priv->reset_pending, 0);
 	ftgmac100_free_buffers(priv);
 	ftgmac100_free_rings(priv);
 	mutex_unlock(&priv->reset_lock);
 
-	cancel_work_sync(&priv->reset_task);
+	cancel_delayed_work_sync(&priv->reset_task);
 }
 
 static int ftgmac100_open(struct net_device *netdev)
@@ -1684,9 +1791,16 @@ static int ftgmac100_open(struct net_device *netdev)
 	}
 
 	/* Reset the hardware */
+	if (priv->mii_bus)
+		mutex_lock(&priv->mii_bus->mdio_lock);
 	err = ftgmac100_reset_and_config_mac(priv);
+	if (priv->mii_bus)
+		mutex_unlock(&priv->mii_bus->mdio_lock);
 	if (err)
 		goto err_hw;
+	priv->hw_quiesced = false;
+	priv->reset_retries = 0;
+	atomic_set(&priv->reset_pending, 0);
 
 	/* Initialize NAPI */
 	netif_napi_add(netdev, &priv->napi, ftgmac100_poll);
@@ -1762,7 +1876,7 @@ static void ftgmac100_tx_timeout(struct net_device *netdev, unsigned int txqueue
 	struct ftgmac100 *priv = netdev_priv(netdev);
 
 	/* Do the reset outside of interrupt context */
-	schedule_work(&priv->reset_task);
+	ftgmac100_schedule_reset(priv, 0);
 }
 
 static int ftgmac100_set_features(struct net_device *netdev,
@@ -1770,12 +1884,18 @@ static int ftgmac100_set_features(struct net_device *netdev,
 {
 	struct ftgmac100 *priv = netdev_priv(netdev);
 	netdev_features_t changed = netdev->features ^ features;
+	int err = 0;
 
 	if (changed & NETIF_F_HW_VLAN_CTAG_RX) {
+		bool old_rx_vlan;
+
 		mutex_lock(&priv->reset_lock);
+		old_rx_vlan = priv->new_rx_vlan;
 		priv->new_rx_vlan = !!(features & NETIF_F_HW_VLAN_CTAG_RX);
 		if (priv->opened) {
-			__ftgmac100_reset(priv);
+			err = __ftgmac100_reset(priv);
+			if (err)
+				priv->new_rx_vlan = old_rx_vlan;
 		} else {
 			netif_addr_lock_bh(netdev);
 			priv->rx_vlan = priv->new_rx_vlan;
@@ -1784,7 +1904,7 @@ static int ftgmac100_set_features(struct net_device *netdev,
 		mutex_unlock(&priv->reset_lock);
 	}
 
-	return 0;
+	return err;
 }
 
 static const struct net_device_ops ftgmac100_netdev_ops = {
@@ -2058,7 +2178,7 @@ static int ftgmac100_probe(struct platform_device *pdev)
 	priv->netdev = netdev;
 	priv->dev = &pdev->dev;
 	priv->mac_id = mac_id;
-	INIT_WORK(&priv->reset_task, ftgmac100_reset_task);
+	INIT_DELAYED_WORK(&priv->reset_task, ftgmac100_reset_task);
 	mutex_init(&priv->reset_lock);
 
 	/* map io memory */
@@ -2186,7 +2306,7 @@ static void ftgmac100_remove(struct platform_device *pdev)
 	/* There's a small chance the reset task will have been re-queued,
 	 * during stop, make sure it's gone before we free the structure.
 	 */
-	cancel_work_sync(&priv->reset_task);
+	cancel_delayed_work_sync(&priv->reset_task);
 
 	ftgmac100_phy_disconnect(netdev);
 }
