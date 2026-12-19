@@ -545,6 +545,16 @@ static inline bool mem_cgroup_is_root(const struct mem_cgroup *memcg)
 	return (memcg == root_mem_cgroup);
 }
 
+static inline bool
+mem_cgroup_oom_kill_disabled(const struct mem_cgroup *memcg)
+{
+#ifdef CONFIG_MEMCG_V1
+	return READ_ONCE(memcg->oom_kill_disable);
+#else
+	return false;
+#endif
+}
+
 /**
  * mem_cgroup_shrink_is_root - is this a global or root-memcg shrink invocation?
  * @sc: shrink_control describing the current shrinker call
@@ -892,6 +902,20 @@ static inline bool mem_cgroup_is_descendant(const struct mem_cgroup *memcg,
 	return cgroup_is_descendant(memcg->css.cgroup, root->css.cgroup);
 }
 
+static inline bool mem_cgroup_task_in_hierarchy(struct task_struct *task,
+						const struct mem_cgroup *origin)
+{
+	struct mem_cgroup *memcg;
+	bool ret = false;
+
+	rcu_read_lock();
+	memcg = mem_cgroup_from_task(task);
+	if (memcg)
+		ret = mem_cgroup_is_descendant(memcg, origin);
+	rcu_read_unlock();
+	return ret;
+}
+
 static inline bool mm_match_cgroup(struct mm_struct *mm,
 				   const struct mem_cgroup *memcg)
 {
@@ -988,6 +1012,7 @@ void mod_memcg_lruvec_state(struct lruvec *lruvec,
 			    enum node_stat_item idx, int val);
 
 void mem_cgroup_flush_stats(struct mem_cgroup *memcg);
+int mem_cgroup_raise_max(struct mem_cgroup *memcg, unsigned long max_pages);
 void mem_cgroup_flush_stats_ratelimited(struct mem_cgroup *memcg);
 
 void mod_lruvec_kmem_state(void *p, enum node_stat_item idx, int val);
@@ -1127,6 +1152,12 @@ static inline bool PageMemcgKmem(const struct page *page)
 static inline bool mem_cgroup_is_root(const struct mem_cgroup *memcg)
 {
 	return true;
+}
+
+static inline bool
+mem_cgroup_oom_kill_disabled(const struct mem_cgroup *memcg)
+{
+	return false;
 }
 
 static inline bool mem_cgroup_shrink_is_root(const struct shrink_control *sc)
@@ -1512,6 +1543,18 @@ static inline u64 cgroup_id_from_mm(struct mm_struct *mm)
 }
 
 static inline void mem_cgroup_flush_workqueue(void) { }
+
+static inline bool mem_cgroup_task_in_hierarchy(struct task_struct *task,
+						const struct mem_cgroup *origin)
+{
+	return true;
+}
+
+static inline int mem_cgroup_raise_max(struct mem_cgroup *memcg,
+				       unsigned long max_pages)
+{
+	return -EOPNOTSUPP;
+}
 
 static inline int mem_cgroup_init(void) { return 0; }
 #endif /* CONFIG_MEMCG */

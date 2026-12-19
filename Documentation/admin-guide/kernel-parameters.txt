@@ -676,6 +676,24 @@ Kernel parameters
 
 			See Documentation/bpf/signing.rst
 
+	bpf_preload_oomd_psi.enabled=
+			[BPF] Control whether the built-in BPF OOMd proactive
+			PSI trigger (CONFIG_BPF_PRELOAD_OOMD_PSI) is attached at
+			boot.
+			Format: <bool> (default: 1)
+
+	bpf_preload_oomd_reactive.enabled=
+			[BPF] Control whether the built-in BPF OOMd reactive
+			policy (CONFIG_BPF_PRELOAD_OOMD_REACTIVE) is attached
+			to the root cgroup at boot.
+			Format: <bool> (default: 1)
+
+	bpf_preload_oomd_threshold.enabled=
+			[BPF] Control whether the built-in BPF OOMd free memory
+			threshold trigger (CONFIG_BPF_PRELOAD_OOMD_THRESHOLD) is
+			started at boot.
+			Format: <bool> (default: 1)
+
 	bttv.card=	[HW,V4L] bttv (bt848 + bt878 based grabber cards)
 	bttv.radio=	Most important insmod options are available as
 			kernel args too.

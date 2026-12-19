@@ -96,6 +96,22 @@ $(BPF_OBJS): $(RDIR)/%.bpf.o: progs/%.c progs/*.h			\
 	$(call msg,$(BPF_CC_MSG),$(BINARY),$@)
 	$(Q)$(cmd_bpf_compile)
 
+$(RDIR)/test_oomd_reactive.bpf.o: ../../../../kernel/bpf/preload/oomd/oomd_reactive.bpf.c \
+				  ../../../../kernel/bpf/preload/oomd/oomd_reactive.h \
+				  ../../../../kernel/bpf/preload/oomd/oomd_common.bpf.h \
+				  ../../../../kernel/bpf/preload/oomd/oomd_cgroup_priority.bpf.h \
+				  ../../../../kernel/bpf/preload/oomd/oomd_pgscan.bpf.h \
+				  ../../../../kernel/bpf/preload/oomd/oomd_cgroup_selection.bpf.h \
+				  ../../../../kernel/bpf/preload/oomd/oomd_priority.h
+$(RDIR)/test_oomd_threshold.bpf.o: ../../../../kernel/bpf/preload/oomd/oomd_threshold.bpf.c \
+				   ../../../../kernel/bpf/preload/oomd/oomd_threshold.h \
+				   ../../../../kernel/bpf/preload/oomd/oomd_common.bpf.h \
+				   ../../../../kernel/bpf/preload/oomd/oomd_priority.h
+$(RDIR)/test_oomd_psi.bpf.o: ../../../../kernel/bpf/preload/oomd/oomd_psi.bpf.c \
+			     ../../../../kernel/bpf/preload/oomd/oomd_psi.h \
+			     ../../../../kernel/bpf/preload/oomd/oomd_common.bpf.h \
+			     ../../../../kernel/bpf/preload/oomd/oomd_priority.h
+
 GEN_SKEL := ./gen_bpf_skel.sh
 
 cmd_bpf_gen_skel = $(call skip_if_missing,SKEL,$<,$(@:.skel.h=.subskel.h))printf \

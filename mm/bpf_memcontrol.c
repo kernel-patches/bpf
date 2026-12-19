@@ -206,6 +206,29 @@ __bpf_kfunc long bpf_proactive_reclaim(struct mem_cgroup *memcg,
 	return nr_reclaimed * PAGE_SIZE;
 }
 
+/**
+ * bpf_mem_cgroup_raise_max() - Increase a memory cgroup's memory.max limit
+ * @memcg: target non-root memory cgroup
+ * @max_bytes: new limit in bytes (truncated to PAGE_SIZE; clamped to
+ *             PAGE_COUNTER_MAX, which represents unlimited/"max" -- callers
+ *             may pass U64_MAX)
+ *
+ * Allows a BPF OOM policy (or proactive program) to resolve a memcg OOM
+ * non-destructively by raising memory.max instead of terminating a task.
+ * Only strictly higher limits are accepted so no reclaim is needed while
+ * holding oom_lock. On cgroup v1, enforces memory.max <= memsw.max.
+ *
+ * Return: 0 on success, or a negative errno on failure.
+ */
+__bpf_kfunc int bpf_mem_cgroup_raise_max(struct mem_cgroup *memcg,
+					 u64 max_bytes)
+{
+	unsigned long max_pages = min_t(u64, max_bytes >> PAGE_SHIFT,
+					PAGE_COUNTER_MAX);
+
+	return mem_cgroup_raise_max(memcg, max_pages);
+}
+
 __bpf_kfunc_end_defs();
 
 BTF_KFUNCS_START(bpf_memcontrol_kfuncs)
@@ -225,6 +248,10 @@ BTF_KFUNCS_START(bpf_memcontrol_reclaim_kfuncs)
 BTF_ID_FLAGS(func, bpf_proactive_reclaim, KF_SLEEPABLE)
 BTF_KFUNCS_END(bpf_memcontrol_reclaim_kfuncs)
 
+BTF_KFUNCS_START(bpf_memcontrol_raise_max_kfuncs)
+BTF_ID_FLAGS(func, bpf_mem_cgroup_raise_max, KF_SLEEPABLE)
+BTF_KFUNCS_END(bpf_memcontrol_raise_max_kfuncs)
+
 static const struct btf_kfunc_id_set bpf_memcontrol_kfunc_set = {
 	.owner          = THIS_MODULE,
 	.set            = &bpf_memcontrol_kfuncs,
@@ -234,6 +261,80 @@ static const struct btf_kfunc_id_set bpf_memcontrol_reclaim_kfunc_set = {
 	.owner          = THIS_MODULE,
 	.set            = &bpf_memcontrol_reclaim_kfuncs,
 };
+
+static int bpf_memcg_raise_max_syscall_filter(const struct bpf_prog *prog,
+					      u32 kfunc_id)
+{
+	if (!btf_id_set8_contains(&bpf_memcontrol_raise_max_kfuncs, kfunc_id))
+		return 0;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+
+	return 0;
+}
+
+static const struct btf_kfunc_id_set bpf_memcontrol_raise_max_syscall_set = {
+	.owner          = THIS_MODULE,
+	.set            = &bpf_memcontrol_raise_max_kfuncs,
+	.filter         = bpf_memcg_raise_max_syscall_filter,
+};
+
+#ifdef CONFIG_CGROUP_BPF
+BTF_ID_LIST_SINGLE(bpf_memcg_oom_ops_ids, struct, bpf_oom_ops)
+
+static int bpf_memcg_raise_max_ops_filter(const struct bpf_prog *prog,
+					  u32 kfunc_id)
+{
+	if (!btf_id_set8_contains(&bpf_memcontrol_raise_max_kfuncs, kfunc_id))
+		return 0;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+
+	if (prog->type == BPF_PROG_TYPE_STRUCT_OPS &&
+	    bpf_memcg_oom_ops_ids[0] &&
+	    prog->aux->attach_btf_id == bpf_memcg_oom_ops_ids[0])
+		return 0;
+
+	return -EACCES;
+}
+
+static const struct btf_kfunc_id_set bpf_memcontrol_raise_max_ops_set = {
+	.owner          = THIS_MODULE,
+	.set            = &bpf_memcontrol_raise_max_kfuncs,
+	.filter         = bpf_memcg_raise_max_ops_filter,
+};
+#endif /* CONFIG_CGROUP_BPF */
+
+#if defined(CONFIG_PSI) && defined(CONFIG_BPF_EVENTS)
+BTF_ID_LIST_SINGLE(bpf_memcg_psi_tp_ids, typedef, btf_trace_psi_avgs_work_tp)
+
+static int bpf_memcg_raise_max_tp_filter(const struct bpf_prog *prog,
+					 u32 kfunc_id)
+{
+	if (!btf_id_set8_contains(&bpf_memcontrol_raise_max_kfuncs, kfunc_id))
+		return 0;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+
+	if (prog->type == BPF_PROG_TYPE_TRACING &&
+	    prog->expected_attach_type == BPF_TRACE_RAW_TP &&
+	    !prog->aux->dst_prog &&
+	    bpf_memcg_psi_tp_ids[0] &&
+	    prog->aux->attach_btf_id == bpf_memcg_psi_tp_ids[0])
+		return 0;
+
+	return -EACCES;
+}
+
+static const struct btf_kfunc_id_set bpf_memcontrol_raise_max_tp_set = {
+	.owner          = THIS_MODULE,
+	.set            = &bpf_memcontrol_raise_max_kfuncs,
+	.filter         = bpf_memcg_raise_max_tp_filter,
+};
+#endif /* CONFIG_PSI && CONFIG_BPF_EVENTS */
 
 static int __init bpf_memcontrol_init(void)
 {
@@ -248,8 +349,33 @@ static int __init bpf_memcontrol_init(void)
 
 	err = register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL,
 					&bpf_memcontrol_reclaim_kfunc_set);
-	if (err)
+	if (err) {
 		pr_warn("error registering bpf reclaim kfuncs: %d\n", err);
+		return err;
+	}
+
+	err = register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL,
+					&bpf_memcontrol_raise_max_syscall_set);
+	if (err) {
+		pr_warn("error registering bpf raise_max syscall kfuncs: %d\n", err);
+		return err;
+	}
+
+#ifdef CONFIG_CGROUP_BPF
+	err = register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS,
+					&bpf_memcontrol_raise_max_ops_set);
+	if (err) {
+		pr_warn("error registering bpf raise_max struct_ops kfuncs: %d\n", err);
+		return err;
+	}
+#endif
+
+#if defined(CONFIG_PSI) && defined(CONFIG_BPF_EVENTS)
+	err = register_btf_kfunc_id_set(BPF_PROG_TYPE_TRACING,
+					&bpf_memcontrol_raise_max_tp_set);
+	if (err)
+		pr_warn("error registering bpf raise_max tracing kfuncs: %d\n", err);
+#endif
 
 	return err;
 }

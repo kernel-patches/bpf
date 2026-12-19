@@ -572,6 +572,7 @@ static void prog_list_init_item(struct bpf_prog_list *pl, struct bpf_prog_array_
 {
 	if (prog_list_is_struct_ops(pl)) {
 		item->kdata = bpf_struct_ops_map_kdata(pl->link->map);
+		item->cgroup = pl->link->cgroup;
 		return;
 	}
 
@@ -3277,7 +3278,15 @@ int cgroup_bpf_struct_ops_attach(struct bpf_map *map, const union bpf_attr *attr
 		return err;
 	}
 
-	cgrp = cgroup_get_from_fd(attr->link_create.target_fd);
+	/* If no target_fd is given, use the root of the caller's cgroup namespace */
+	if (attr->link_create.target_fd) {
+		cgrp = cgroup_get_from_fd(attr->link_create.target_fd);
+	} else if (!capable(CAP_SYS_ADMIN)) {
+		err = -EPERM;
+		goto cleanup;
+	} else {
+		cgrp = cgroup_get_from_path("/");
+	}
 	if (IS_ERR(cgrp)) {
 		err = PTR_ERR(cgrp);
 		goto cleanup;

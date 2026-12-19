@@ -7109,6 +7109,10 @@ BTF_TYPE_SAFE_TRUSTED_OR_NULL(struct vm_area_struct) {
 	struct file *vm_file;
 };
 
+BTF_TYPE_SAFE_TRUSTED_OR_NULL(struct oom_control) {
+	struct mem_cgroup *memcg;
+};
+
 static bool type_is_rcu(struct bpf_verifier_env *env,
 			struct bpf_reg_state *reg,
 			const char *field_name, u32 btf_id)
@@ -7156,6 +7160,7 @@ static bool type_is_trusted_or_null(struct bpf_verifier_env *env,
 	BTF_TYPE_EMIT(BTF_TYPE_SAFE_TRUSTED_OR_NULL(struct dentry));
 	BTF_TYPE_EMIT(BTF_TYPE_SAFE_TRUSTED_OR_NULL(struct linux_binprm));
 	BTF_TYPE_EMIT(BTF_TYPE_SAFE_TRUSTED_OR_NULL(struct vm_area_struct));
+	BTF_TYPE_EMIT(BTF_TYPE_SAFE_TRUSTED_OR_NULL(struct oom_control));
 
 	return btf_nested_type_is_trusted(&env->log, reg, field_name, btf_id,
 					  "__safe_trusted_or_null");
@@ -16074,6 +16079,35 @@ static bool check_css_task_iter_allowlist(struct bpf_verifier_env *env)
 	}
 }
 
+static bool is_kfunc_dual_mode_sleepable(const struct btf *btf, u32 kfunc_id)
+{
+	if (btf_is_module(btf))
+		return false;
+
+	return kfunc_id == special_kfunc_list[KF_bpf_dynptr_from_file] ||
+	       kfunc_id == special_kfunc_list[KF_bpf_arena_alloc_pages] ||
+	       kfunc_id == special_kfunc_list[KF_bpf_arena_free_pages];
+}
+
+static bool ops_kfunc_is_allowed(struct bpf_verifier_env *env,
+				 struct btf *btf, u32 kfunc_id, u32 flags)
+{
+	if (!env->ops->is_kfunc_allowed)
+		return true;
+
+	/*
+	 * Dual-mode kfuncs omit KF_SLEEPABLE because they may run in
+	 * non-sleepable programs, but can sleep in sleepable context;
+	 * tag them here so kfunc allowlists are not bypassed.
+	 */
+	if ((env->prog->sleepable ||
+	     (env->cur_state && in_sleepable(env))) &&
+	    is_kfunc_dual_mode_sleepable(btf, kfunc_id))
+		flags |= KF_SLEEPABLE;
+
+	return env->ops->is_kfunc_allowed(env->prog, btf, kfunc_id, flags);
+}
+
 int bpf_fetch_kfunc_arg_meta(struct bpf_verifier_env *env,
 			     s32 func_id,
 			     s16 offset,
@@ -16095,7 +16129,9 @@ int bpf_fetch_kfunc_arg_meta(struct bpf_verifier_env *env,
 
 	/* The analyses of the code are for all main progs. check_kfunc_call() asks for each. */
 	if (!kfunc.flags ||
-	    (env->main_cnt == 1 && !btf_kfunc_is_allowed(kfunc.btf, kfunc.id, env->prog)))
+	    (env->main_cnt == 1 &&
+	     (!btf_kfunc_is_allowed(kfunc.btf, kfunc.id, env->prog) ||
+	      !ops_kfunc_is_allowed(env, kfunc.btf, kfunc.id, *kfunc.flags))))
 		return -EACCES;
 
 	meta->kfunc_flags = *kfunc.flags;
@@ -16644,7 +16680,9 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	}
 
 	err = bpf_fetch_kfunc_arg_meta(env, insn->imm, insn->off, &meta);
-	if (!err && env->main_cnt > 1 && !btf_kfunc_is_allowed(meta.btf, meta.func_id, env->prog))
+	if (!err && env->main_cnt > 1 &&
+	    (!btf_kfunc_is_allowed(meta.btf, meta.func_id, env->prog) ||
+	     !ops_kfunc_is_allowed(env, meta.btf, meta.func_id, meta.kfunc_flags)))
 		err = -EACCES;
 	if (err == -EACCES && meta.func_name) {
 		verbose(env, "calling kernel function %s is not allowed\n", meta.func_name);
@@ -25653,9 +25691,26 @@ static bool valid_for_main(struct bpf_verifier_env *env, int idx)
 	/* the value is the result of the main prog */
 	if (env->has_throw && (bpf_is_throw_kfunc(insn) || bpf_is_unwind_exit(insn)))
 		return false;
-	if (bpf_pseudo_kfunc_call(insn))
-		return btf_kfunc_is_allowed(find_kfunc_desc_btf_cached(env, insn->off), insn->imm,
-					    env->prog);
+	if (bpf_pseudo_kfunc_call(insn)) {
+		struct btf *btf = find_kfunc_desc_btf_cached(env, insn->off);
+
+		if (IS_ERR_OR_NULL(btf) ||
+		    !btf_kfunc_is_allowed(btf, insn->imm, env->prog))
+			return false;
+		if (env->ops->is_kfunc_allowed) {
+			u32 *flags;
+
+			/* Re-check dual-mode kfuncs with full sleepable state. */
+			if (is_kfunc_dual_mode_sleepable(btf, insn->imm))
+				return false;
+			flags = btf_kfunc_flags(btf, insn->imm, env->prog);
+			if (!flags ||
+			    !env->ops->is_kfunc_allowed(env->prog, btf,
+							insn->imm, *flags))
+				return false;
+		}
+		return true;
+	}
 	if (bpf_helper_call(insn))
 		return !bpf_get_helper_proto(env, insn->imm, &fn) &&
 		       fn == env->ops->get_func_proto(insn->imm, env->prog) &&
