@@ -356,6 +356,11 @@ extern int bpf_iter_kmem_cache_new(struct bpf_iter_kmem_cache *it) __weak __ksym
 extern struct kmem_cache *bpf_iter_kmem_cache_next(struct bpf_iter_kmem_cache *it) __weak __ksym;
 extern void bpf_iter_kmem_cache_destroy(struct bpf_iter_kmem_cache *it) __weak __ksym;
 
+struct bpf_iter_bpf_prog;
+extern int bpf_iter_bpf_prog_new(struct bpf_iter_bpf_prog *it) __weak __ksym;
+extern struct bpf_prog *bpf_iter_bpf_prog_next(struct bpf_iter_bpf_prog *it) __weak __ksym;
+extern void bpf_iter_bpf_prog_destroy(struct bpf_iter_bpf_prog *it) __weak __ksym;
+
 struct bpf_iter_dmabuf;
 extern int bpf_iter_dmabuf_new(struct bpf_iter_dmabuf *it) __weak __ksym;
 extern struct dma_buf *bpf_iter_dmabuf_next(struct bpf_iter_dmabuf *it) __weak __ksym;
