@@ -195,6 +195,10 @@ void bpf_prog_jit_attempt_done(struct bpf_prog *prog)
 
 	bpf_free_kfunc_tab(prog->aux->kfunc_tab);
 	prog->aux->kfunc_tab = NULL;
+
+	/* Once for the images of all subprogs */
+	if (prog->jited)
+		bpf_arch_text_synchronize();
 }
 
 /* The jit engine is responsible to provide an array
@@ -4172,6 +4176,10 @@ int __weak bpf_arch_text_poke(void *ip, enum bpf_text_poke_type old_t,
 void * __weak bpf_arch_text_copy(void *dst, void *src, size_t len)
 {
 	return ERR_PTR(-ENOTSUPP);
+}
+
+void __weak bpf_arch_text_synchronize(void)
+{
 }
 
 int __weak bpf_arch_text_invalidate(void *dst, size_t len)
