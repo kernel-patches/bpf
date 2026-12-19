@@ -148,6 +148,12 @@ static void rx(struct net_device *dev, int bufnum,
 	else
 		ofs = 256 - length;
 
+	if (length < sizeof(pkt->soft)) {
+		dev->stats.rx_errors++;
+		dev->stats.rx_length_errors++;
+		return;
+	}
+
 	if (soft->split_flag == 0xFF) {		/* Exception Packet */
 		if (length >= 4 + RFC1201_HDR_SIZE) {
 			arc_printk(D_DURING, dev, "compensating for exception packet\n");
