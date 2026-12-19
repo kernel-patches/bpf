@@ -3323,6 +3323,7 @@ struct bpf_link *bpf_link_inc_not_zero(struct bpf_link *link);
 void bpf_link_put(struct bpf_link *link);
 int bpf_link_new_fd(struct bpf_link *link);
 struct bpf_link *bpf_link_get_from_fd(u32 ufd);
+bool is_bpf_link_file(const struct file *file);
 struct bpf_link *bpf_link_get_curr_or_next(u32 *id);
 
 void bpf_token_inc(struct bpf_token *token);
@@ -3752,6 +3753,11 @@ static inline void bpf_link_init_sleepable(struct bpf_link *link, enum bpf_link_
 					   const struct bpf_link_ops *ops, struct bpf_prog *prog,
 					   enum bpf_attach_type attach_type, bool sleepable)
 {
+}
+
+static inline bool is_bpf_link_file(const struct file *file)
+{
+	return false;
 }
 
 static inline void bpf_tramp_link_init(struct bpf_tramp_link *link, enum bpf_link_type type,

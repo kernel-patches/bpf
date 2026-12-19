@@ -3711,6 +3711,17 @@ static const struct file_operations bpf_link_fops_poll = {
 	.poll		= bpf_link_poll,
 };
 
+/*
+ * Only for classifying a file (e.g. choosing sync vs. deferred fput).
+ * Do not use this to gate dereferencing file->private_data as a struct
+ * bpf_link, as it has no speculation barrier.
+ */
+bool is_bpf_link_file(const struct file *file)
+{
+	return file->f_op == &bpf_link_fops ||
+	       file->f_op == &bpf_link_fops_poll;
+}
+
 static int bpf_link_alloc_id(struct bpf_link *link)
 {
 	int id;
