@@ -302,35 +302,56 @@ static bool is_x86_ibt_enabled(void)
 #endif
 }
 
-static bool
-symbol_matches_target(__u64 sym_addr, __u64 target_addr, bool is_ibt_enabled)
+/*
+ * Find the symbol covering @addr and store the offset of @addr within
+ * the symbol in @offset. The address does not have to be the function
+ * entry, kprobe multi link can be attached inside of the function
+ * (inlined instances).
+ */
+static struct kernel_sym *
+find_kernel_sym_by_range(__u64 addr, bool is_ibt_enabled, __u64 *offset)
 {
-	if (sym_addr == target_addr)
-		return true;
+	__u32 lo = 0, hi = dd.sym_count, mid;
+	struct kernel_sym *sym;
 
+	while (lo < hi) {
+		mid = lo + (hi - lo) / 2;
+		if (dd.sym_mapping[mid].address <= addr)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	if (!lo)
+		return NULL;
+
+	/* Take the first one of the symbols with the same address. */
+	sym = &dd.sym_mapping[lo - 1];
+	while (sym > dd.sym_mapping && (sym - 1)->address == sym->address)
+		sym--;
+
+	*offset = addr - sym->address;
 	/*
-	 * On x86_64 architectures with CET (Control-flow Enforcement Technology),
-	 * function entry points have a 4-byte 'endbr' instruction prefix.
-	 * This causes kprobe hooks to target the address *after* 'endbr'
-	 * (symbol address + 4), preserving the CET instruction.
-	 * Here we check if the symbol address matches the hook target address
-	 * minus 4, indicating a CET-enabled function entry point.
+	 * On x86_64 with IBT the function entry is attached behind the
+	 * 4-byte 'endbr' instruction, it's still the function entry.
 	 */
-	if (is_ibt_enabled && sym_addr == target_addr - 4)
-		return true;
-
-	return false;
+	if (is_ibt_enabled && *offset == 4)
+		*offset = 0;
+	return sym;
 }
 
 static void
 show_kprobe_multi_json(struct bpf_link_info *info, json_writer_t *wtr)
 {
 	struct addr_cookie *data;
-	__u32 i, j = 0;
+	struct kernel_sym *sym;
 	bool is_ibt_enabled;
+	__u64 offset;
+	__u32 j;
 
 	jsonw_bool_field(json_wtr, "retprobe",
 			 info->kprobe_multi.flags & BPF_F_KPROBE_MULTI_RETURN);
+	jsonw_bool_field(json_wtr, "skip",
+			 info->kprobe_multi.flags & BPF_F_KPROBE_MULTI_SKIP);
 	jsonw_uint_field(json_wtr, "func_cnt", info->kprobe_multi.count);
 	jsonw_uint_field(json_wtr, "missed", info->kprobe_multi.missed);
 	jsonw_name(json_wtr, "funcs");
@@ -348,24 +369,24 @@ show_kprobe_multi_json(struct bpf_link_info *info, json_writer_t *wtr)
 		goto error;
 
 	is_ibt_enabled = is_x86_ibt_enabled();
-	for (i = 0; i < dd.sym_count; i++) {
-		if (!symbol_matches_target(dd.sym_mapping[i].address,
-					   data[j].addr, is_ibt_enabled))
+	for (j = 0; j < info->kprobe_multi.count; j++) {
+		sym = find_kernel_sym_by_range(data[j].addr, is_ibt_enabled, &offset);
+		if (!sym)
 			continue;
 		jsonw_start_object(json_wtr);
 		jsonw_uint_field(json_wtr, "addr", (unsigned long)data[j].addr);
-		jsonw_string_field(json_wtr, "func", dd.sym_mapping[i].name);
+		jsonw_string_field(json_wtr, "func", sym->name);
+		if (offset)
+			jsonw_uint_field(json_wtr, "offset", offset);
 		/* Print null if it is vmlinux */
-		if (dd.sym_mapping[i].module[0] == '\0') {
+		if (sym->module[0] == '\0') {
 			jsonw_name(json_wtr, "module");
 			jsonw_null(json_wtr);
 		} else {
-			jsonw_string_field(json_wtr, "module", dd.sym_mapping[i].module);
+			jsonw_string_field(json_wtr, "module", sym->module);
 		}
 		jsonw_uint_field(json_wtr, "cookie", data[j].cookie);
 		jsonw_end_object(json_wtr);
-		if (++j == info->kprobe_multi.count)
-			break;
 	}
 	jsonw_end_array(json_wtr);
 error:
@@ -829,8 +850,10 @@ void netfilter_dump_plain(const struct bpf_link_info *info)
 static void show_kprobe_multi_plain(struct bpf_link_info *info)
 {
 	struct addr_cookie *data;
-	__u32 i, j = 0;
+	struct kernel_sym *sym;
 	bool is_ibt_enabled;
+	__u64 offset;
+	__u32 j;
 
 	if (!info->kprobe_multi.count)
 		return;
@@ -840,6 +863,8 @@ static void show_kprobe_multi_plain(struct bpf_link_info *info)
 	else
 		printf("\n\tkprobe.multi  ");
 	printf("func_cnt %u  ", info->kprobe_multi.count);
+	if (info->kprobe_multi.flags & BPF_F_KPROBE_MULTI_SKIP)
+		printf("skip  ");
 	if (info->kprobe_multi.missed)
 		printf("missed %llu  ", info->kprobe_multi.missed);
 	data = get_addr_cookie_array(u64_to_ptr(info->kprobe_multi.addrs),
@@ -856,19 +881,18 @@ static void show_kprobe_multi_plain(struct bpf_link_info *info)
 
 	is_ibt_enabled = is_x86_ibt_enabled();
 	printf("\n\t%-16s %-16s %s", "addr", "cookie", "func [module]");
-	for (i = 0; i < dd.sym_count; i++) {
-		if (!symbol_matches_target(dd.sym_mapping[i].address,
-					   data[j].addr, is_ibt_enabled))
+	for (j = 0; j < info->kprobe_multi.count; j++) {
+		sym = find_kernel_sym_by_range(data[j].addr, is_ibt_enabled, &offset);
+		if (!sym)
 			continue;
 		printf("\n\t%016lx %-16llx %s",
-		       (unsigned long)data[j].addr, data[j].cookie, dd.sym_mapping[i].name);
-		if (dd.sym_mapping[i].module[0] != '\0')
-			printf(" [%s]  ", dd.sym_mapping[i].module);
+		       (unsigned long)data[j].addr, data[j].cookie, sym->name);
+		if (offset)
+			printf("+0x%llx", offset);
+		if (sym->module[0] != '\0')
+			printf(" [%s]  ", sym->module);
 		else
 			printf("  ");
-
-		if (++j == info->kprobe_multi.count)
-			break;
 	}
 error:
 	free(data);
