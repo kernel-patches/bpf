@@ -110,6 +110,8 @@ struct ftgmac100 {
 	struct ncsi_dev *ndev;
 	struct napi_struct napi;
 	struct work_struct reset_task;
+	/* Serializes reset, open/stop, link updates, and config changes */
+	struct mutex reset_lock;
 	struct mii_bus *mii_bus;
 	struct clk *clk;
 
@@ -133,7 +135,11 @@ struct ftgmac100 {
 	bool aneg_pause;
 
 	/* Misc */
+	bool opened;
 	bool need_mac_restart;
+	bool resetting;
+	bool rx_vlan;
+	bool new_rx_vlan;
 	bool is_aspeed;
 };
 
@@ -255,14 +261,17 @@ static int ftgmac100_initial_mac(struct ftgmac100 *priv)
 
 static int ftgmac100_set_mac_addr(struct net_device *dev, void *p)
 {
+	struct ftgmac100 *priv = netdev_priv(dev);
 	int ret;
 
 	ret = eth_prepare_mac_addr_change(dev, p);
 	if (ret < 0)
 		return ret;
 
+	mutex_lock(&priv->reset_lock);
 	eth_commit_mac_addr_change(dev, p);
-	ftgmac100_write_mac_addr(netdev_priv(dev), dev->dev_addr);
+	ftgmac100_write_mac_addr(priv, dev->dev_addr);
+	mutex_unlock(&priv->reset_lock);
 
 	return 0;
 }
@@ -308,10 +317,6 @@ static void ftgmac100_init_hw(struct ftgmac100 *priv)
 
 	/* Write MAC address */
 	ftgmac100_write_mac_addr(priv, priv->netdev->dev_addr);
-
-	/* Write multicast filter */
-	iowrite32(priv->maht0, priv->base + FTGMAC100_OFFSET_MAHT0);
-	iowrite32(priv->maht1, priv->base + FTGMAC100_OFFSET_MAHT1);
 
 	/* Configure descriptor sizes and increase burst sizes according
 	 * to values in Aspeed SDK. The FIFO arbitration is enabled and
@@ -379,7 +384,7 @@ static void ftgmac100_start_hw(struct ftgmac100 *priv)
 		maccr |= FTGMAC100_MACCR_HT_MULTI_EN;
 
 	/* Vlan filtering enabled */
-	if (priv->netdev->features & NETIF_F_HW_VLAN_CTAG_RX)
+	if (priv->rx_vlan)
 		maccr |= FTGMAC100_MACCR_RM_VLAN;
 
 	/* Hit the HW */
@@ -413,14 +418,15 @@ static void ftgmac100_set_rx_mode(struct net_device *netdev)
 {
 	struct ftgmac100 *priv = netdev_priv(netdev);
 
-	/* Setup the hash filter */
-	ftgmac100_calc_mc_hash(priv);
-
-	/* Interface down ? that's all there is to do */
-	if (!netif_running(netdev))
+	/* Interface down or resetting? ftgmac100_init_all() will
+	 * recompute and program MAHT0/MAHT1 and MACCR before clearing
+	 * priv->resetting.
+	 */
+	if (priv->resetting || !netif_running(netdev))
 		return;
 
-	/* Update the HW */
+	/* Setup and update the hash filter */
+	ftgmac100_calc_mc_hash(priv);
 	iowrite32(priv->maht0, priv->base + FTGMAC100_OFFSET_MAHT0);
 	iowrite32(priv->maht1, priv->base + FTGMAC100_OFFSET_MAHT1);
 
@@ -579,8 +585,7 @@ static bool ftgmac100_rx_packet(struct ftgmac100 *priv, int *processed)
 	skb_put(skb, size);
 
 	/* Extract vlan tag */
-	if ((netdev->features & NETIF_F_HW_VLAN_CTAG_RX) &&
-	    (csum_vlan & FTGMAC100_RXDES1_VLANTAG_AVAIL))
+	if (priv->rx_vlan && (csum_vlan & FTGMAC100_RXDES1_VLANTAG_AVAIL))
 		__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q),
 				       csum_vlan & 0xffff);
 
@@ -1161,6 +1166,8 @@ static int ftgmac100_mdiobus_write(struct mii_bus *bus, int phy_addr,
 	return -EIO;
 }
 
+static void __ftgmac100_reset(struct ftgmac100 *priv);
+
 static void ftgmac100_get_drvinfo(struct net_device *netdev,
 				  struct ethtool_drvinfo *info)
 {
@@ -1179,8 +1186,10 @@ ftgmac100_get_ringparam(struct net_device *netdev,
 	memset(ering, 0, sizeof(*ering));
 	ering->rx_max_pending = MAX_RX_QUEUE_ENTRIES;
 	ering->tx_max_pending = MAX_TX_QUEUE_ENTRIES;
+	mutex_lock(&priv->reset_lock);
 	ering->rx_pending = priv->rx_q_entries;
 	ering->tx_pending = priv->tx_q_entries;
+	mutex_unlock(&priv->reset_lock);
 }
 
 static int
@@ -1200,10 +1209,12 @@ ftgmac100_set_ringparam(struct net_device *netdev,
 	    !is_power_of_2(ering->tx_pending))
 		return -EINVAL;
 
+	mutex_lock(&priv->reset_lock);
 	priv->new_rx_q_entries = ering->rx_pending;
 	priv->new_tx_q_entries = ering->tx_pending;
-	if (netif_running(netdev))
-		schedule_work(&priv->reset_task);
+	if (priv->opened)
+		__ftgmac100_reset(priv);
+	mutex_unlock(&priv->reset_lock);
 
 	return 0;
 }
@@ -1213,9 +1224,11 @@ static void ftgmac100_get_pauseparam(struct net_device *netdev,
 {
 	struct ftgmac100 *priv = netdev_priv(netdev);
 
+	mutex_lock(&priv->reset_lock);
 	pause->autoneg = priv->aneg_pause;
 	pause->tx_pause = priv->tx_pause;
 	pause->rx_pause = priv->rx_pause;
+	mutex_unlock(&priv->reset_lock);
 }
 
 static int ftgmac100_set_pauseparam(struct net_device *netdev,
@@ -1224,17 +1237,19 @@ static int ftgmac100_set_pauseparam(struct net_device *netdev,
 	struct ftgmac100 *priv = netdev_priv(netdev);
 	struct phy_device *phydev = netdev->phydev;
 
+	mutex_lock(&priv->reset_lock);
 	priv->aneg_pause = pause->autoneg;
 	priv->tx_pause = pause->tx_pause;
 	priv->rx_pause = pause->rx_pause;
+	mutex_unlock(&priv->reset_lock);
 
 	if (phydev)
 		phy_set_asym_pause(phydev, pause->rx_pause, pause->tx_pause);
 
-	if (netif_running(netdev)) {
-		if (!(phydev && priv->aneg_pause))
-			ftgmac100_config_pause(priv);
-	}
+	mutex_lock(&priv->reset_lock);
+	if (priv->opened && !(phydev && priv->aneg_pause))
+		ftgmac100_config_pause(priv);
+	mutex_unlock(&priv->reset_lock);
 
 	return 0;
 }
@@ -1332,12 +1347,20 @@ static int ftgmac100_poll(struct napi_struct *napi, int budget)
 	 * after an RX overflow
 	 */
 	if (budget && unlikely(priv->need_mac_restart)) {
-		ftgmac100_start_hw(priv);
+		bool restarted = false;
+
+		netif_addr_lock_bh(priv->netdev);
 		priv->need_mac_restart = false;
+		if (likely(!priv->resetting)) {
+			ftgmac100_start_hw(priv);
+			restarted = true;
+		}
+		netif_addr_unlock_bh(priv->netdev);
 
 		/* Re-enable "bad" interrupts */
-		iowrite32(FTGMAC100_INT_BAD,
-			  priv->base + FTGMAC100_OFFSET_IER);
+		if (restarted)
+			iowrite32(FTGMAC100_INT_BAD,
+				  priv->base + FTGMAC100_OFFSET_IER);
 	}
 
 	/* As long as we are waiting for transmit packets to be
@@ -1390,7 +1413,15 @@ static int ftgmac100_init_all(struct ftgmac100 *priv, bool ignore_alloc_err)
 	/* Reinit and restart HW */
 	ftgmac100_init_hw(priv);
 	ftgmac100_config_pause(priv);
+
+	netif_addr_lock_bh(priv->netdev);
+	priv->rx_vlan = priv->new_rx_vlan;
+	ftgmac100_calc_mc_hash(priv);
+	iowrite32(priv->maht0, priv->base + FTGMAC100_OFFSET_MAHT0);
+	iowrite32(priv->maht1, priv->base + FTGMAC100_OFFSET_MAHT1);
 	ftgmac100_start_hw(priv);
+	priv->resetting = false;
+	netif_addr_unlock_bh(priv->netdev);
 
 	/* Re-enable the device */
 	napi_enable(&priv->napi);
@@ -1402,24 +1433,26 @@ static int ftgmac100_init_all(struct ftgmac100 *priv, bool ignore_alloc_err)
 	return err;
 }
 
-static void ftgmac100_reset(struct ftgmac100 *priv)
+static void __ftgmac100_reset(struct ftgmac100 *priv)
 {
 	struct net_device *netdev = priv->netdev;
 	int err;
 
+	lockdep_assert_held(&priv->reset_lock);
+
+	/* Check if the interface is still up */
+	if (!priv->opened)
+		return;
+
 	netdev_dbg(netdev, "Resetting NIC...\n");
 
-	/* Lock the world */
-	rtnl_lock();
-	if (netdev->phydev)
-		mutex_lock(&netdev->phydev->lock);
 	if (priv->mii_bus)
 		mutex_lock(&priv->mii_bus->mdio_lock);
 
-
-	/* Check if the interface is still up */
-	if (!netif_running(netdev))
-		goto bail;
+	/* Block concurrent set_rx_mode() during reset */
+	netif_addr_lock_bh(netdev);
+	priv->resetting = true;
+	netif_addr_unlock_bh(netdev);
 
 	/* Quiesce hardirqs first, then NAPI and TX */
 	disable_irq(netdev->irq);
@@ -1449,12 +1482,8 @@ static void ftgmac100_reset(struct ftgmac100 *priv)
 	enable_irq(netdev->irq);
 
 	netdev_dbg(netdev, "Reset done !\n");
-bail:
 	if (priv->mii_bus)
 		mutex_unlock(&priv->mii_bus->mdio_lock);
-	if (netdev->phydev)
-		mutex_unlock(&netdev->phydev->lock);
-	rtnl_unlock();
 }
 
 static void ftgmac100_reset_task(struct work_struct *work)
@@ -1462,7 +1491,9 @@ static void ftgmac100_reset_task(struct work_struct *work)
 	struct ftgmac100 *priv = container_of(work, struct ftgmac100,
 					      reset_task);
 
-	ftgmac100_reset(priv);
+	mutex_lock(&priv->reset_lock);
+	__ftgmac100_reset(priv);
+	mutex_unlock(&priv->reset_lock);
 }
 
 static void ftgmac100_adjust_link(struct net_device *netdev)
@@ -1478,6 +1509,8 @@ static void ftgmac100_adjust_link(struct net_device *netdev)
 	else
 		new_speed = phydev->speed;
 
+	mutex_lock(&priv->reset_lock);
+
 	/* Grab pause settings from PHY if configured to do so */
 	if (priv->aneg_pause) {
 		rx_pause = tx_pause = phydev->pause;
@@ -1492,8 +1525,10 @@ static void ftgmac100_adjust_link(struct net_device *netdev)
 	if (phydev->speed == priv->cur_speed &&
 	    phydev->duplex == priv->cur_duplex &&
 	    rx_pause == priv->rx_pause &&
-	    tx_pause == priv->tx_pause)
+	    tx_pause == priv->tx_pause) {
+		mutex_unlock(&priv->reset_lock);
 		return;
+	}
 
 	/* Print status if we have a link or we had one and just lost it,
 	 * don't print otherwise.
@@ -1507,20 +1542,13 @@ static void ftgmac100_adjust_link(struct net_device *netdev)
 	priv->tx_pause = tx_pause;
 
 	/* Link is down, do nothing else */
-	if (!new_speed)
+	if (!new_speed) {
+		mutex_unlock(&priv->reset_lock);
 		return;
+	}
 
-	/* Release phy lock to allow ftgmac100_reset to acquire it, keeping lock
-	 * order consistent to prevent dead lock.
-	 */
-	if (netdev->phydev)
-		mutex_unlock(&netdev->phydev->lock);
-
-	ftgmac100_reset(priv);
-
-	if (netdev->phydev)
-		mutex_lock(&netdev->phydev->lock);
-
+	__ftgmac100_reset(priv);
+	mutex_unlock(&priv->reset_lock);
 }
 
 static int ftgmac100_mii_probe(struct net_device *netdev)
@@ -1587,15 +1615,57 @@ static int ftgmac100_mii_probe(struct net_device *netdev)
 	return 0;
 }
 
+static void ftgmac100_teardown(struct ftgmac100 *priv)
+{
+	struct net_device *netdev = priv->netdev;
+
+	mutex_lock(&priv->reset_lock);
+	priv->opened = false;
+
+	netif_addr_lock_bh(netdev);
+	priv->resetting = true;
+	netif_addr_unlock_bh(netdev);
+
+	free_irq(netdev->irq, netdev);
+	napi_disable(&priv->napi);
+	netif_napi_del(&priv->napi);
+	netif_tx_disable(netdev);
+	priv->need_mac_restart = false;
+
+	/* disable and flush all interrupts before stopping MAC */
+	iowrite32(0, priv->base + FTGMAC100_OFFSET_IER);
+	ioread32(priv->base + FTGMAC100_OFFSET_IER);
+	if (priv->mii_bus)
+		mutex_lock(&priv->mii_bus->mdio_lock);
+	ftgmac100_stop_hw(priv);
+	ftgmac100_reset_mac(priv, 0);
+	if (netdev->addr_assign_type != NET_ADDR_RANDOM)
+		ftgmac100_write_mac_addr(priv, netdev->dev_addr);
+	if (priv->mii_bus)
+		mutex_unlock(&priv->mii_bus->mdio_lock);
+	ftgmac100_free_buffers(priv);
+	ftgmac100_free_rings(priv);
+	mutex_unlock(&priv->reset_lock);
+
+	cancel_work_sync(&priv->reset_task);
+}
+
 static int ftgmac100_open(struct net_device *netdev)
 {
 	struct ftgmac100 *priv = netdev_priv(netdev);
 	int err;
 
+	mutex_lock(&priv->reset_lock);
+
+	netif_addr_lock_bh(netdev);
+	priv->resetting = true;
+	netif_addr_unlock_bh(netdev);
+
 	/* Allocate ring buffers  */
 	err = ftgmac100_alloc_rings(priv);
 	if (err) {
 		netdev_err(netdev, "Failed to allocate descriptors\n");
+		mutex_unlock(&priv->reset_lock);
 		return err;
 	}
 
@@ -1634,15 +1704,16 @@ static int ftgmac100_open(struct net_device *netdev)
 		netdev_err(netdev, "Failed to allocate packet buffers\n");
 		goto err_alloc;
 	}
+	priv->opened = true;
+	if (!netdev->phydev || priv->use_ncsi)
+		netif_carrier_on(netdev);
+	mutex_unlock(&priv->reset_lock);
 
 	if (netdev->phydev) {
 		/* If we have a PHY, start polling */
 		phy_start(netdev->phydev);
 	}
 	if (priv->use_ncsi) {
-		/* If using NC-SI, set our carrier on and start the stack */
-		netif_carrier_on(netdev);
-
 		/* Start the NCSI device */
 		err = ncsi_start_dev(priv->ndev);
 		if (err)
@@ -1654,24 +1725,8 @@ static int ftgmac100_open(struct net_device *netdev)
 err_ncsi:
 	if (netdev->phydev)
 		phy_stop(netdev->phydev);
+	ftgmac100_teardown(priv);
 	netif_carrier_off(netdev);
-	free_irq(netdev->irq, netdev);
-	napi_disable(&priv->napi);
-	netif_napi_del(&priv->napi);
-	netif_tx_disable(netdev);
-	priv->need_mac_restart = false;
-	iowrite32(0, priv->base + FTGMAC100_OFFSET_IER);
-	ioread32(priv->base + FTGMAC100_OFFSET_IER);
-	if (priv->mii_bus)
-		mutex_lock(&priv->mii_bus->mdio_lock);
-	ftgmac100_stop_hw(priv);
-	ftgmac100_reset_mac(priv, 0);
-	if (netdev->addr_assign_type != NET_ADDR_RANDOM)
-		ftgmac100_write_mac_addr(priv, netdev->dev_addr);
-	if (priv->mii_bus)
-		mutex_unlock(&priv->mii_bus->mdio_lock);
-	ftgmac100_free_buffers(priv);
-	ftgmac100_free_rings(priv);
 	return err;
 
 err_alloc:
@@ -1681,6 +1736,7 @@ err_irq:
 	netif_napi_del(&priv->napi);
 err_hw:
 	ftgmac100_free_rings(priv);
+	mutex_unlock(&priv->reset_lock);
 	return err;
 }
 
@@ -1688,40 +1744,15 @@ static int ftgmac100_stop(struct net_device *netdev)
 {
 	struct ftgmac100 *priv = netdev_priv(netdev);
 
-	/* Note about the reset task: We are called with the rtnl lock
-	 * held, so we are synchronized against the core of the reset
-	 * task. We must not try to synchronously cancel it otherwise
-	 * we can deadlock. But since it will test for netif_running()
-	 * which has already been cleared by the net core, we don't
-	 * anything special to do.
-	 */
-
-	free_irq(netdev->irq, netdev);
-	napi_disable(&priv->napi);
-	netif_napi_del(&priv->napi);
-	netif_tx_disable(netdev);
-	priv->need_mac_restart = false;
-
-	/* disable and flush all interrupts before stopping MAC */
-	iowrite32(0, priv->base + FTGMAC100_OFFSET_IER);
-	ioread32(priv->base + FTGMAC100_OFFSET_IER);
-	if (priv->mii_bus)
-		mutex_lock(&priv->mii_bus->mdio_lock);
-	ftgmac100_stop_hw(priv);
-	ftgmac100_reset_mac(priv, 0);
-	if (netdev->addr_assign_type != NET_ADDR_RANDOM)
-		ftgmac100_write_mac_addr(priv, netdev->dev_addr);
-	if (priv->mii_bus)
-		mutex_unlock(&priv->mii_bus->mdio_lock);
-
 	if (netdev->phydev)
 		phy_stop(netdev->phydev);
-	if (priv->use_ncsi) {
+
+	ftgmac100_teardown(priv);
+
+	if (!netdev->phydev || priv->use_ncsi)
 		netif_carrier_off(netdev);
+	if (priv->use_ncsi)
 		ncsi_stop_dev(priv->ndev);
-	}
-	ftgmac100_free_buffers(priv);
-	ftgmac100_free_rings(priv);
 
 	return 0;
 }
@@ -1740,19 +1771,17 @@ static int ftgmac100_set_features(struct net_device *netdev,
 	struct ftgmac100 *priv = netdev_priv(netdev);
 	netdev_features_t changed = netdev->features ^ features;
 
-	if (!netif_running(netdev))
-		return 0;
-
-	/* Update the vlan filtering bit */
 	if (changed & NETIF_F_HW_VLAN_CTAG_RX) {
-		u32 maccr;
-
-		maccr = ioread32(priv->base + FTGMAC100_OFFSET_MACCR);
-		if (priv->netdev->features & NETIF_F_HW_VLAN_CTAG_RX)
-			maccr |= FTGMAC100_MACCR_RM_VLAN;
-		else
-			maccr &= ~FTGMAC100_MACCR_RM_VLAN;
-		iowrite32(maccr, priv->base + FTGMAC100_OFFSET_MACCR);
+		mutex_lock(&priv->reset_lock);
+		priv->new_rx_vlan = !!(features & NETIF_F_HW_VLAN_CTAG_RX);
+		if (priv->opened) {
+			__ftgmac100_reset(priv);
+		} else {
+			netif_addr_lock_bh(netdev);
+			priv->rx_vlan = priv->new_rx_vlan;
+			netif_addr_unlock_bh(netdev);
+		}
+		mutex_unlock(&priv->reset_lock);
 	}
 
 	return 0;
@@ -2028,6 +2057,7 @@ static int ftgmac100_probe(struct platform_device *pdev)
 	priv->dev = &pdev->dev;
 	priv->mac_id = mac_id;
 	INIT_WORK(&priv->reset_task, ftgmac100_reset_task);
+	mutex_init(&priv->reset_lock);
 
 	/* map io memory */
 	priv->res = devm_request_mem_region(&pdev->dev,
@@ -2093,6 +2123,8 @@ static int ftgmac100_probe(struct platform_device *pdev)
 			goto err;
 	}
 
+	priv->resetting = true;
+
 	/* Default ring sizes */
 	priv->rx_q_entries = priv->new_rx_q_entries = DEF_RX_QUEUE_ENTRIES;
 	priv->tx_q_entries = priv->new_tx_q_entries = DEF_TX_QUEUE_ENTRIES;
@@ -2116,6 +2148,8 @@ static int ftgmac100_probe(struct platform_device *pdev)
 	if (np && of_get_property(np, "no-hw-checksum", NULL))
 		netdev->hw_features &= ~(NETIF_F_HW_CSUM | NETIF_F_RXCSUM);
 	netdev->features |= netdev->hw_features;
+	priv->rx_vlan = !!(netdev->features & NETIF_F_HW_VLAN_CTAG_RX);
+	priv->new_rx_vlan = priv->rx_vlan;
 
 	/* register network device */
 	err = register_netdev(netdev);
