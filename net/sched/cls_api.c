@@ -565,7 +565,8 @@ static bool tcf_chain_detach(struct tcf_chain *chain)
 		block->chain0.chain = NULL;
 
 	if (list_empty(&block->chain_list) &&
-	    refcount_read(&block->refcnt) == 0)
+	    refcount_read(&block->refcnt) == 0 &&
+	    !block->putting)
 		return true;
 
 	return false;
@@ -1336,6 +1337,11 @@ static void __tcf_block_put(struct tcf_block *block, struct Qdisc *q,
 		 */
 		bool free_block = list_empty(&block->chain_list);
 
+		/* Keep a concurrent tcf_chain_detach() from freeing the block
+		 * while __tcf_block_put() is still tearing it down.
+		 */
+		if (!free_block)
+			block->putting = true;
 		mutex_unlock(&block->lock);
 		if (tcf_block_shared(block))
 			tcf_block_remove(block, block->net);
@@ -1343,10 +1349,16 @@ static void __tcf_block_put(struct tcf_block *block, struct Qdisc *q,
 		if (q)
 			tcf_block_offload_unbind(block, q, ei);
 
+		if (!free_block) {
+			tcf_block_flush_all_chains(block, rtnl_held);
+			mutex_lock(&block->lock);
+			block->putting = false;
+			free_block = list_empty(&block->chain_list);
+			mutex_unlock(&block->lock);
+		}
+
 		if (free_block)
 			tcf_block_destroy(block);
-		else
-			tcf_block_flush_all_chains(block, rtnl_held);
 	} else if (q) {
 		tcf_block_offload_unbind(block, q, ei);
 	}
