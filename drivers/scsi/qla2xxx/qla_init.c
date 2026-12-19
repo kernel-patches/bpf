@@ -1158,13 +1158,17 @@ int qla24xx_async_gnl(struct scsi_qla_host *vha, fc_port_t *fcport)
 	unsigned long flags;
 	u16 *mb;
 
-	if (!vha->flags.online || (fcport->flags & FCF_ASYNC_SENT))
+	if (!vha->flags.online)
 		goto done;
 
 	ql_dbg(ql_dbg_disc, vha, 0x20d9,
 	    "Async-gnlist WWPN %8phC \n", fcport->port_name);
 
 	spin_lock_irqsave(&vha->hw->tgt.sess_lock, flags);
+	if (fcport->flags & FCF_ASYNC_SENT) {
+		spin_unlock_irqrestore(&vha->hw->tgt.sess_lock, flags);
+		return QLA_SUCCESS;
+	}
 	fcport->flags |= FCF_ASYNC_SENT;
 	qla2x00_set_fcport_disc_state(fcport, DSC_GNL);
 	fcport->last_rscn_gen = fcport->rscn_gen;
@@ -4089,26 +4093,17 @@ qla2x00_alloc_outstanding_cmds(struct qla_hw_data *ha, struct req_que *req)
 	return QLA_SUCCESS;
 }
 
-#define PRINT_FIELD(_field, _flag, _str) {		\
-	if (a0->_field & _flag) {\
-		if (p) {\
-			strcat(ptr, "|");\
-			ptr++;\
-			leftover--;\
-		} \
-		len = snprintf(ptr, leftover, "%s", _str);	\
-		p = 1;\
-		leftover -= len;\
-		ptr += len; \
-	} \
-}
+#define PRINT_FIELD(_field, _flag, _str) do {			\
+	if (a0->_field & (_flag))				\
+		pos += scnprintf(str + pos, sizeof(str) - pos,	\
+				 "%s%s", pos ? "|" : "", _str);	\
+} while (0)
 
 static void qla2xxx_print_sfp_info(struct scsi_qla_host *vha)
 {
-#define STR_LEN 64
 	struct sff_8247_a0 *a0 = (struct sff_8247_a0 *)vha->hw->sfp_data;
-	u8 str[STR_LEN], *ptr, p;
-	int leftover, len;
+	char str[128];
+	size_t pos;
 
 	ql_dbg(ql_dbg_init, vha, 0x015a,
 	    "SFP: %.*s -> %.*s ->%s%s%s%s%s%s%s\n",
@@ -4126,21 +4121,17 @@ static void qla2xxx_print_sfp_info(struct scsi_qla_host *vha)
 	if (!(ql2xextended_error_logging & ql_dbg_verbose))
 		return;
 
-	memset(str, 0, STR_LEN);
-	snprintf(str, SFF_VEN_NAME_LEN+1, a0->vendor_name);
 	ql_dbg(ql_dbg_init, vha, 0x015a,
-	    "SFP MFG Name: %s\n", str);
+	    "SFP MFG Name: %.*s\n",
+	    (int)sizeof(a0->vendor_name), a0->vendor_name);
 
-	memset(str, 0, STR_LEN);
-	snprintf(str, SFF_PART_NAME_LEN+1, a0->vendor_pn);
 	ql_dbg(ql_dbg_init, vha, 0x015c,
-	    "SFP Part Name: %s\n", str);
+	    "SFP Part Name: %.*s\n",
+	    (int)sizeof(a0->vendor_pn), a0->vendor_pn);
 
 	/* media */
-	memset(str, 0, STR_LEN);
-	ptr = str;
-	leftover = STR_LEN;
-	p = len = 0;
+	str[0] = '\0';
+	pos = 0;
 	PRINT_FIELD(fc_med_cc9, FC_MED_TW, "Twin AX");
 	PRINT_FIELD(fc_med_cc9, FC_MED_TP, "Twisted Pair");
 	PRINT_FIELD(fc_med_cc9, FC_MED_MI, "Min Coax");
@@ -4152,10 +4143,8 @@ static void qla2xxx_print_sfp_info(struct scsi_qla_host *vha)
 	    "SFP Media: %s\n", str);
 
 	/* link length */
-	memset(str, 0, STR_LEN);
-	ptr = str;
-	leftover = STR_LEN;
-	p = len = 0;
+	str[0] = '\0';
+	pos = 0;
 	PRINT_FIELD(fc_ll_cc7, FC_LL_VL, "Very Long");
 	PRINT_FIELD(fc_ll_cc7, FC_LL_S, "Short");
 	PRINT_FIELD(fc_ll_cc7, FC_LL_I, "Intermediate");
@@ -4164,10 +4153,8 @@ static void qla2xxx_print_sfp_info(struct scsi_qla_host *vha)
 	ql_dbg(ql_dbg_init, vha, 0x0196,
 	    "SFP Link Length: %s\n", str);
 
-	memset(str, 0, STR_LEN);
-	ptr = str;
-	leftover = STR_LEN;
-	p = len = 0;
+	str[0] = '\0';
+	pos = 0;
 	PRINT_FIELD(fc_ll_cc7, FC_LL_SA, "Short Wave (SA)");
 	PRINT_FIELD(fc_ll_cc7, FC_LL_LC, "Long Wave(LC)");
 	PRINT_FIELD(fc_tec_cc8, FC_TEC_SN, "Short Wave (SN)");
@@ -4195,6 +4182,8 @@ static void qla2xxx_print_sfp_info(struct scsi_qla_host *vha)
 		ql_dbg(ql_dbg_init, vha, 0x0195,
 		    "SFP Distant (OM3): %d m\n", a0->length_om3_10m * 10);
 }
+
+#undef PRINT_FIELD
 
 
 /**
@@ -7569,13 +7558,17 @@ qla2x00_abort_isp_cleanup(scsi_qla_host_t *vha)
 
 		spin_lock_irqsave(&ha->vport_slock, flags);
 		list_for_each_entry_safe(vp, tvp, &ha->vp_list, list) {
-			atomic_inc(&vp->vref_count);
-			spin_unlock_irqrestore(&ha->vport_slock, flags);
+			if (vp->vp_idx && !vp->flags.delete_progress) {
+				atomic_inc(&vp->vref_count);
+				spin_unlock_irqrestore(&ha->vport_slock, flags);
 
-			qla2x00_mark_all_devices_lost(vp);
+				qla2x00_mark_all_devices_lost(vp);
 
-			spin_lock_irqsave(&ha->vport_slock, flags);
-			atomic_dec(&vp->vref_count);
+				spin_lock_irqsave(&ha->vport_slock, flags);
+				/* Reference held under vport_slock keeps vp valid. */
+				atomic_dec(&vp->vref_count);
+				wake_up(&vp->vref_waitq);
+			}
 		}
 		spin_unlock_irqrestore(&ha->vport_slock, flags);
 	} else {
@@ -7591,14 +7584,18 @@ qla2x00_abort_isp_cleanup(scsi_qla_host_t *vha)
 	}
 	spin_lock_irqsave(&ha->vport_slock, flags);
 	list_for_each_entry_safe(vp, tvp, &ha->vp_list, list) {
-		atomic_inc(&vp->vref_count);
-		spin_unlock_irqrestore(&ha->vport_slock, flags);
+		if (vp->vp_idx && !vp->flags.delete_progress) {
+			atomic_inc(&vp->vref_count);
+			spin_unlock_irqrestore(&ha->vport_slock, flags);
 
-		list_for_each_entry(fcport, &vp->vp_fcports, list)
-			fcport->flags &= ~(FCF_LOGIN_NEEDED | FCF_ASYNC_SENT);
+			list_for_each_entry(fcport, &vp->vp_fcports, list)
+				fcport->flags &= ~(FCF_LOGIN_NEEDED | FCF_ASYNC_SENT);
 
-		spin_lock_irqsave(&ha->vport_slock, flags);
-		atomic_dec(&vp->vref_count);
+			spin_lock_irqsave(&ha->vport_slock, flags);
+			/* Reference held under vport_slock keeps vp valid. */
+			atomic_dec(&vp->vref_count);
+			wake_up(&vp->vref_waitq);
+		}
 	}
 	spin_unlock_irqrestore(&ha->vport_slock, flags);
 
@@ -7780,7 +7777,7 @@ qla2x00_abort_isp(scsi_qla_host_t *vha)
 		qla2x00_configure_hba(vha);
 		spin_lock_irqsave(&ha->vport_slock, flags);
 		list_for_each_entry_safe(vp, tvp, &ha->vp_list, list) {
-			if (vp->vp_idx) {
+			if (vp->vp_idx && !vp->flags.delete_progress) {
 				atomic_inc(&vp->vref_count);
 				spin_unlock_irqrestore(&ha->vport_slock, flags);
 
@@ -7795,7 +7792,9 @@ qla2x00_abort_isp(scsi_qla_host_t *vha)
 				qla2x00_vp_abort_isp(vp);
 
 				spin_lock_irqsave(&ha->vport_slock, flags);
+				/* Reference held under vport_slock keeps vp valid. */
 				atomic_dec(&vp->vref_count);
+				wake_up(&vp->vref_waitq);
 			}
 		}
 		spin_unlock_irqrestore(&ha->vport_slock, flags);

@@ -14,7 +14,7 @@
 #include <drm/intel/display_parent_interface.h>
 
 #include "intel_display.h"
-#include "intel_display_core.h"
+#include "intel_display_power.h"
 #include "intel_display_device.h"
 #include "intel_display_driver.h"
 #include "intel_display_irq.h"
@@ -84,9 +84,6 @@ int xe_display_init_early(struct xe_device *xe)
 
 	if (!xe->info.probe_display)
 		return 0;
-
-	/* Fake uncore lock */
-	spin_lock_init(&xe->uncore.lock);
 
 	intel_display_driver_early_probe(display);
 
@@ -170,8 +167,6 @@ void xe_display_shutdown(struct xe_device *xe)
 	intel_display_driver_shutdown(display);
 
 	intel_opregion_suspend(display, PCI_D3cold);
-
-	intel_dmc_suspend(display);
 }
 
 void xe_display_shutdown_late(struct xe_device *xe)
@@ -197,7 +192,24 @@ void xe_display_irq_handler(struct xe_device *xe, u32 master_ctl)
 		intel_display_irq_handler(display, NULL);
 }
 
-void xe_display_irq_enable(struct xe_device *xe, u32 gu_misc_iir)
+u32 xe_display_gse_irq_bit(struct xe_device *xe)
+{
+	struct intel_display *display = xe->display;
+
+	if (!xe->info.probe_display)
+		return 0;
+
+	if (!intel_display_device_present(display))
+		return 0;
+
+	/*
+	 * ASLE backlight operations are reported via GUnit GSE interrupts
+	 * on the root tile.
+	 */
+	return GU_MISC_GSE;
+}
+
+void xe_display_gse_irq_handler(struct xe_device *xe, u32 gu_misc_iir)
 {
 	struct intel_display *display = xe->display;
 
@@ -205,7 +217,7 @@ void xe_display_irq_enable(struct xe_device *xe, u32 gu_misc_iir)
 		return;
 
 	if (gu_misc_iir & GU_MISC_GSE)
-		intel_opregion_asle_intr(display);
+		intel_display_gse_irq_handler(display);
 }
 
 void xe_display_irq_reset(struct xe_device *xe)
@@ -248,8 +260,6 @@ void xe_display_pm_suspend(struct xe_device *xe)
 	intel_display_driver_pm_suspend(display);
 
 	intel_opregion_suspend(display, s2idle ? PCI_D1 : PCI_D3cold);
-
-	intel_dmc_suspend(display);
 }
 
 void xe_display_pm_suspend_late(struct xe_device *xe)
@@ -261,6 +271,7 @@ void xe_display_pm_suspend_late(struct xe_device *xe)
 		return;
 
 	intel_display_driver_pm_suspend_late(display, s2idle);
+	intel_display_driver_mmio_suspend_late(display);
 }
 
 void xe_display_pm_resume_early(struct xe_device *xe)
@@ -270,6 +281,7 @@ void xe_display_pm_resume_early(struct xe_device *xe)
 	if (!xe->info.probe_display)
 		return;
 
+	intel_display_driver_mmio_resume_early(display);
 	intel_display_driver_pm_resume_early(display);
 }
 
@@ -369,6 +381,7 @@ void xe_display_pm_runtime_suspend_late(struct xe_device *xe)
 	}
 
 	intel_display_driver_pm_runtime_suspend_late(display);
+	intel_display_driver_mmio_suspend_late(display);
 }
 
 /* before irq resume */
@@ -382,6 +395,7 @@ void xe_display_pm_runtime_resume_early(struct xe_device *xe)
 	if (xe->d3cold.allowed)
 		return;
 
+	intel_display_driver_mmio_resume_early(display);
 	intel_display_driver_pm_runtime_resume_early(display);
 }
 
@@ -434,6 +448,13 @@ static bool has_auxccs(struct drm_device *drm)
 	return xe->info.platform == XE_ALDERLAKE_P;
 }
 
+static void __iomem *mmio_regs(struct drm_device *drm)
+{
+	struct xe_device *xe = to_xe_device(drm);
+
+	return xe->mmio.regs;
+}
+
 /*
  * TDF (Transient-Data-Flush) is needed for Xe2+ where special L3:XD caching can
  * be enabled through various PAT index modes. Idea is to use this caching mode
@@ -462,6 +483,7 @@ static const struct intel_display_parent_interface parent = {
 	.stolen = &xe_display_stolen_interface,
 	.wa = &xe_display_wa_interface,
 	.has_auxccs = has_auxccs,
+	.mmio_regs = mmio_regs,
 	.transient_data_flush = transient_data_flush,
 };
 

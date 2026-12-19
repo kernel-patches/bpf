@@ -83,6 +83,10 @@ enum iwl_mac_conf_subcmd_ids {
 	 */
 	NAN_PEER_CMD = 0x14,
 	/**
+	 * @UHR_OMP_STATUS_NOTIF: &struct iwl_uhr_omp_status_notif
+	 */
+	UHR_OMP_STATUS_NOTIF = 0xf1,
+	/**
 	 * @NAN_ULW_ATTR_NOTIF: &struct iwl_nan_ulw_attr_notif
 	 */
 	NAN_ULW_ATTR_NOTIF = 0xf2,
@@ -1144,6 +1148,38 @@ struct iwl_esr_trans_fail_notif {
 	__le32 err_code;
 } __packed; /* ESR_TRANSITION_FAILED_NTFY_API_S_VER_1 */
 
+/**
+ * enum iwl_uhr_omp_status - UHR OMP status
+ *
+ * @IWL_UHR_OMP_STATUS_SUCCESS: the mode was enabled/disabled
+ * @IWL_UHR_OMP_STATUS_ERR_TX_FAILED: failed to TX the OMP request frame
+ * @IWL_UHR_OMP_STATUS_ERR_TX_TIMEOUT: timeout on the OMP request frame
+ * @IWL_UHR_OMP_STATUS_ERR_BEACONS_NOT_HEARD: beacons were not heard
+ */
+enum iwl_uhr_omp_status {
+	IWL_UHR_OMP_STATUS_SUCCESS,
+	IWL_UHR_OMP_STATUS_ERR_TX_FAILED,
+	IWL_UHR_OMP_STATUS_ERR_TX_TIMEOUT,
+	IWL_UHR_OMP_STATUS_ERR_BEACONS_NOT_HEARD,
+};
+
+/**
+ * struct iwl_uhr_omp_status_notif - UHR OMP status
+ *
+ * @link_id: FW link ID of the affected link
+ *	(Note for EMLSR: on activation the pre-existing link,
+ *	on deactivation the remaining link)
+ * @mode_id: the mode, see &enum ieee80211_uhr_mode_change_mode_id
+ * @enable: whether the mode was enabled or disabled
+ * @status: see &enum iwl_uhr_omp_status
+ */
+struct iwl_uhr_omp_status_notif {
+	__le32 link_id;
+	__le32 mode_id;
+	__le32 enable;
+	__le32 status;
+} __packed; /* UHR_OMP_STATUS_NTFY_API_S_VER_1 */
+
 /*
  * enum iwl_twt_operation_type: TWT operation in a TWT action frame
  *
@@ -1251,13 +1287,16 @@ struct iwl_nan_band_config {
  *
  * @IWL_NAN_FLAG_DW_END_NOTIF_ENABLED: indicates that the host wants to receive
  *	notifications when a DW ends.
+ * @IWL_NAN_FLAG_INSTANT_COMM_ENABLED: enable Instant Communication (IC) mode.
+ *	Supported starting from version 3 of the NAN config command.
  */
 enum iwl_nan_flags {
 	IWL_NAN_FLAG_DW_END_NOTIF_ENABLED = BIT(0),
+	IWL_NAN_FLAG_INSTANT_COMM_ENABLED = BIT(1),
 };
 
 /**
- * struct iwl_nan_config_cmd - NAN configuration command
+ * struct iwl_nan_config_cmd_v2 - NAN configuration command
  *
  * @action: action to perform, see &enum iwl_ctxt_action
  * @nmi_addr: NAN Management Interface (NMI) address
@@ -1284,7 +1323,7 @@ enum iwl_nan_flags {
  *	(&nan_attr_len) followed by the NAN vendor elements
  *	(&nan_vendor_elems_len).
  */
-struct iwl_nan_config_cmd {
+struct iwl_nan_config_cmd_v2 {
 	__le32 action;
 	u8 nmi_addr[6];
 	__le16 reserved_for_nmi_addr;
@@ -1304,26 +1343,52 @@ struct iwl_nan_config_cmd {
 	__le32 nan_attr_len;
 	__le32 nan_vendor_elems_len;
 	u8 beacon_data[];
-} __packed; /*  NAN_CONFIG_CMD_API_S_VER_1, NAN_CONFIG_CMD_API_S_VER_2 */
+} __packed; /* NAN_CONFIG_CMD_API_S_VER_1, NAN_CONFIG_CMD_API_S_VER_2 */
 
 /**
- * struct iwl_nan_schedule_cmd_v1 - NAN schedule command
- * @channels: per channel information
- * @channels.availability_map: bitmap of slots this channel is advertising
- *	availability on, will be ULW'ed out if no link/inactive link is
- *	referenced by the link ID below
- * @channels.channel_entry: NAN channel entry descriptor
- * @channels.link_id: FW link ID, or %0xFF for unset
- * @channels.reserved: (reserved)
+ * struct iwl_nan_config_cmd - NAN configuration command
+ *
+ * @action: action to perform, see &enum iwl_ctxt_action
+ * @nmi_addr: NAN Management Interface (NMI) address
+ * @reserved_for_nmi_addr: reserved
+ * @discovery_beacon_interval: discovery beacon interval in TUs
+ * @cluster_id: lower last two bytes of the cluster ID, in case the local
+ *	device starts a cluster
+ * @reserved: reserved
+ * @hb_channel: channel for 5 GHz if the device supports operation on 5 GHz.
+ *	Valid values are 44 and 149, which correspond to the 5 GHz channel, and
+ *	0 which means that NAN operation on the 5 GHz band is disabled.
+ * @master_pref: master preference
+ * @dwell_time: dwell time on the discovery channel during scan (milliseconds).
+ *	If set to 0, the dwell time is determined by the firmware.
+ * @scan_period: scan period in seconds. If set to 0, the scan period is
+ *	determined by the firmware.
+ * @flags: flags for NAN configuration, see &enum iwl_nan_flags
+ * @band_config: band configuration for NAN, one for each band
+ * @nan_attr_len: length of the NAN attributes to be added to the beacon (bytes)
+ * @beacon_data: variable length data that contains the NAN attributes
+ *	(&nan_attr_len)
  */
-struct iwl_nan_schedule_cmd_v1 {
-	struct {
-		__le32 availability_map;
-		u8 channel_entry[6];
-		u8 link_id;
-		u8 reserved;
-	} __packed channels[NUM_PHY_CTX];
-} __packed; /* NAN_SCHEDULE_CMD_API_S_VER_1 */
+struct iwl_nan_config_cmd {
+	__le32 action;
+	u8 nmi_addr[6];
+	__le16 reserved_for_nmi_addr;
+	__le32 discovery_beacon_interval;
+
+	u8 cluster_id[2];
+	u8 reserved;
+	u8 hb_channel;
+
+	u8 master_pref;
+	u8 dwell_time;
+	u8 scan_period;
+	u8 flags;
+
+	struct iwl_nan_band_config band_config[IWL_NUM_NAN_BANDS];
+
+	__le32 nan_attr_len;
+	u8 beacon_data[];
+} __packed; /* NAN_CONFIG_CMD_API_S_VER_3 */
 
 #define IWL_MAX_AVAILABILITY_ATTR_LEN 54
 

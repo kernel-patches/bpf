@@ -9,6 +9,7 @@
 #define _TRACE_NFS_H
 
 #include <linux/tracepoint.h>
+#include <linux/pagemap.h>
 #include <linux/iversion.h>
 
 #include <trace/misc/fs.h>
@@ -543,7 +544,7 @@ TRACE_EVENT(nfs_atomic_open_enter,
 			"flags=0x%lx (%s) fmode=%s name=%02x:%02x:%llu/%s",
 			__entry->flags,
 			show_fs_fcntl_open_flags(__entry->flags),
-			show_fs_fmode_flags(__entry->fmode),
+			show_nfs_fmode_flags(__entry->fmode),
 			MAJOR(__entry->dev), MINOR(__entry->dev),
 			(unsigned long long)__entry->dir,
 			__get_str(name)
@@ -584,7 +585,7 @@ TRACE_EVENT(nfs_atomic_open_exit,
 			-__entry->error, show_nfs_status(__entry->error),
 			__entry->flags,
 			show_fs_fcntl_open_flags(__entry->flags),
-			show_fs_fmode_flags(__entry->fmode),
+			show_nfs_fmode_flags(__entry->fmode),
 			MAJOR(__entry->dev), MINOR(__entry->dev),
 			(unsigned long long)__entry->dir,
 			__get_str(name)

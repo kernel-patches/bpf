@@ -10,6 +10,7 @@
 #include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
+#include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -977,6 +978,60 @@ static u32 ufs_mtk_get_ufs_hci_version(struct ufs_hba *hba)
 	return hba->ufs_version;
 }
 
+static long ufs_mtk_round_clk_rate_stable(struct clk *clk, unsigned long rate)
+{
+	long rounded = clk_round_rate(clk, rate);
+	int i;
+
+	for (i = 0; i < 4 && rounded > 0; i++) {
+		long next = clk_round_rate(clk, rounded);
+
+		if (next == rounded)
+			return rounded;
+		rounded = next;
+	}
+
+	return -ERANGE;
+}
+
+static void ufs_mtk_round_clk_freq(struct ufs_hba *hba,
+				   struct ufs_clk_info *clki)
+{
+	long max_rounded, min_rounded;
+	u32 orig_max, orig_min, orig_curr;
+
+	if (hba->use_pm_opp || IS_ERR_OR_NULL(clki->clk) ||
+	    !clki->max_freq || !clki->min_freq)
+		return;
+
+	orig_max = clki->max_freq;
+	orig_min = clki->min_freq;
+	orig_curr = clki->curr_freq;
+
+	max_rounded = ufs_mtk_round_clk_rate_stable(clki->clk, orig_max);
+	min_rounded = ufs_mtk_round_clk_rate_stable(clki->clk, orig_min);
+	if (max_rounded <= 0 || min_rounded <= 0 ||
+	    min_rounded >= max_rounded || (u64)max_rounded > U32_MAX)
+		return;
+
+	if (max_rounded != orig_max) {
+		dev_dbg(hba->dev, "%s: max_freq %u rounds to %ld\n",
+			clki->name, orig_max, max_rounded);
+		clki->max_freq = max_rounded;
+	}
+
+	if (min_rounded != orig_min) {
+		dev_dbg(hba->dev, "%s: min_freq %u rounds to %ld\n",
+			clki->name, orig_min, min_rounded);
+		clki->min_freq = min_rounded;
+	}
+
+	if (orig_curr == orig_max)
+		clki->curr_freq = clki->max_freq;
+	else if (orig_curr == orig_min)
+		clki->curr_freq = clki->min_freq;
+}
+
 /**
  * ufs_mtk_init_clocks - Init mtk driver private clocks
  *
@@ -1031,6 +1086,10 @@ static void ufs_mtk_init_clocks(struct ufs_hba *hba)
 			 __func__);
 		return;
 	}
+
+	ufs_mtk_round_clk_freq(hba, host->mclk.ufs_sel_clki);
+	if (host->mclk.ufs_fde_clki)
+		ufs_mtk_round_clk_freq(hba, host->mclk.ufs_fde_clki);
 
 	/*
 	 * Default get vcore if dts have these settings.
@@ -1141,7 +1200,7 @@ static void ufs_mtk_setup_clk_gating(struct ufs_hba *hba)
 					  hba->ahit);
 			ah_timer = FIELD_GET(UFSHCI_AHIBERN8_TIMER_MASK,
 					  hba->ahit);
-			if (ah_scale <= 5)
+			if (ah_scale < ARRAY_SIZE(scale_us))
 				ah_ms = ah_timer * scale_us[ah_scale] / 1000;
 		}
 
@@ -1393,7 +1452,7 @@ static void ufs_mtk_adjust_sync_length(struct ufs_hba *hba)
 {
 	int i;
 	u32 value;
-	u32 cnt, att, min;
+	u32 att, min;
 	struct attr_min {
 		u32 attr;
 		u32 min_value;
@@ -1405,8 +1464,7 @@ static void ufs_mtk_adjust_sync_length(struct ufs_hba *hba)
 		{PA_TXHSG5SYNCLENGTH, 0x48}
 	};
 
-	cnt = sizeof(pa_min_sync_length) / sizeof(struct attr_min);
-	for (i = 0; i < cnt; i++) {
+	for (i = 0; i < ARRAY_SIZE(pa_min_sync_length); i++) {
 		att = pa_min_sync_length[i].attr;
 		min = pa_min_sync_length[i].min_value;
 		ufshcd_dme_get(hba, UIC_ARG_MIB(att), &value);
@@ -1486,21 +1544,18 @@ static int ufs_mtk_pre_pwr_change(struct ufs_hba *hba,
 		return ret;
 	}
 
+	if (host->hw_ver.major < 3)
+		return ret;
+
 	if (dev_req_params->pwr_rx == FAST_MODE ||
 	    dev_req_params->pwr_rx == FASTAUTO_MODE) {
-		if (host->hw_ver.major >= 3) {
-			ret = ufshcd_dme_configure_adapt(hba,
-						   dev_req_params->gear_tx,
-						   PA_INITIAL_ADAPT);
-		} else {
-			ret = ufshcd_dme_configure_adapt(hba,
-				   dev_req_params->gear_tx,
-				   PA_NO_ADAPT);
-		}
+		ret = ufshcd_dme_configure_adapt(hba,
+						 dev_req_params->gear_tx,
+						 PA_INITIAL_ADAPT);
 	} else {
 		ret = ufshcd_dme_configure_adapt(hba,
-			   dev_req_params->gear_tx,
-			   PA_NO_ADAPT);
+						 dev_req_params->gear_tx,
+						 PA_NO_ADAPT);
 	}
 
 	return ret;
@@ -2080,7 +2135,7 @@ static void _ufs_mtk_clk_scale(struct ufs_hba *hba, bool scale_up)
 	if (!hba->clk_scaling.is_initialized)
 		return;
 
-	if (!clki || !fde_clki)
+	if (!clki)
 		return;
 
 	reg = host->mclk.reg_vcore;
@@ -2088,7 +2143,7 @@ static void _ufs_mtk_clk_scale(struct ufs_hba *hba, bool scale_up)
 	if (reg && volt != 0)
 		clk_bind_vcore = true;
 
-	if (mclk->ufs_fde_max_clki && mclk->ufs_fde_min_clki)
+	if (fde_clki && mclk->ufs_fde_max_clki && mclk->ufs_fde_min_clki)
 		clk_fde_scale = true;
 
 	ret = clk_prepare_enable(clki->clk);

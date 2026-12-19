@@ -1276,6 +1276,7 @@ class Family(SpecFamily):
         self.kernel_policy = None
         self.global_policy = None
         self.global_policy_set = None
+        self.op_policy_names = None
 
         super().__init__(file_name, exclude_ops=exclude_ops)
 
@@ -2208,7 +2209,7 @@ def _multi_parse(ri, struct, init_lines, local_vars):
             var_set |= set(l_vars) if l_vars else set()
         except Exception:
             pass  # _attr_get() not implemented by simple types, ignore
-    local_vars += list(var_set)
+
     if indexed_arrays or multi_attrs:
         local_vars.append('int i;')
     if needs_parg:
@@ -2219,6 +2220,13 @@ def _multi_parse(ri, struct, init_lines, local_vars):
 
     for arg in sorted(all_multi):
         local_vars.append(f"unsigned int n_{struct[arg].c_name} = 0;")
+        aspec = struct[arg]
+        if aspec.type == 'binary' and 'struct' in aspec:
+            var_set.add('size_t size;')
+        elif aspec.type == 'string':
+            var_set.add('unsigned int len;')
+
+    local_vars += sorted(var_set)
 
     ri.cw.block_start()
     ri.cw.write_func_lvar(local_vars)
@@ -2304,14 +2312,12 @@ def _multi_parse(ri, struct, init_lines, local_vars):
         elif aspec.type in scalars:
             ri.cw.p(f"dst->{aspec.c_name}[i] = ynl_attr_get_{aspec.type}(attr);")
         elif aspec.type == 'binary' and 'struct' in aspec:
-            ri.cw.p('size_t len = ynl_attr_data_len(attr);')
+            ri.cw.p('size = ynl_attr_data_len(attr);')
             ri.cw.nl()
-            ri.cw.p(f'if (len > sizeof(dst->{aspec.c_name}[0]))')
-            ri.cw.p(f'len = sizeof(dst->{aspec.c_name}[0]);')
-            ri.cw.p(f"memcpy(&dst->{aspec.c_name}[i], ynl_attr_data(attr), len);")
+            ri.cw.p(f'if (size > sizeof(dst->{aspec.c_name}[0]))')
+            ri.cw.p(f'size = sizeof(dst->{aspec.c_name}[0]);')
+            ri.cw.p(f"memcpy(&dst->{aspec.c_name}[i], ynl_attr_data(attr), size);")
         elif aspec.type == 'string':
-            ri.cw.p('unsigned int len;')
-            ri.cw.nl()
             ri.cw.p('len = strnlen(ynl_attr_get_str(attr), ynl_attr_data_len(attr));')
             ri.cw.p(f'dst->{aspec.c_name}[i] = malloc(sizeof(struct ynl_string) + len + 1);')
             ri.cw.p(f"if (!dst->{aspec.c_name}[i])")
@@ -2816,6 +2822,48 @@ def print_ntf_type_free(ri):
     ri.cw.nl()
 
 
+def kernel_op_policy_name(family, op, op_mode):
+    """Name of the request policy of @op in @op_mode, without _nl_policy.
+
+    With split policies, ops whose requests take the same attributes of
+    the same set share the policy of the first such op: a policy is an
+    array up to the highest attribute it takes, so a family whose ops all
+    take a late attribute would otherwise repeat a large, mostly empty
+    array for every op.
+    """
+    name = op.render_name
+    if op.dual_policy:
+        name += '_' + op_mode
+    if family.kernel_policy != 'split':
+        return name
+
+    if family.op_policy_names is None:
+        family.op_policy_names = {}
+        owners = {}
+        for other in family.ops.values():
+            for mode in ['do', 'dump']:
+                if other.is_async or mode not in other or \
+                   'request' not in other[mode]:
+                    continue
+                key = (other['attribute-set'],
+                       tuple(sorted(other[mode]['request']['attributes'])),
+                       other.get('config-cond', None))
+                own = other.render_name
+                if other.dual_policy:
+                    own += '_' + mode
+                family.op_policy_names[(other.name, mode)] = \
+                    owners.setdefault(key, own)
+
+    return family.op_policy_names[(op.name, op_mode)]
+
+
+def kernel_op_policy_is_shared(family, op, op_mode):
+    own = op.render_name
+    if op.dual_policy:
+        own += '_' + op_mode
+    return kernel_op_policy_name(family, op, op_mode) != own
+
+
 def print_req_policy_fwd(cw, struct, ri=None, terminate=True):
     if terminate and ri and policy_should_be_static(struct.family):
         return
@@ -2832,9 +2880,7 @@ def print_req_policy_fwd(cw, struct, ri=None, terminate=True):
 
     max_attr = struct.attr_max_val
     if ri:
-        name = ri.op.render_name
-        if ri.op.dual_policy:
-            name += '_' + ri.op_mode
+        name = kernel_op_policy_name(struct.family, ri.op, ri.op_mode)
     else:
         name = struct.render_name
     cw.p(f"{prefix}const struct nla_policy {name}_nl_policy[{max_attr.enum_name} + 1]{suffix}")
@@ -3061,11 +3107,8 @@ def print_kernel_op_table(family, cw):
                     struct = Struct(family, op['attribute-set'],
                                     type_list=op[op_mode]['request']['attributes'])
 
-                    if op.dual_policy:
-                        name = c_lower(f"{family.ident_name}-{op_name}-{op_mode}-nl-policy")
-                    else:
-                        name = c_lower(f"{family.ident_name}-{op_name}-nl-policy")
-                    members.append(('policy', name))
+                    name = kernel_op_policy_name(family, op, op_mode)
+                    members.append(('policy', name + '_nl_policy'))
                     members.append(('maxattr', struct.attr_max_val.enum_name))
                 flags = (op['flags'] if 'flags' in op else []) + ['cmd-cap-' + op_mode]
                 members.append(('flags', ' | '.join([c_upper('genl-' + x) for x in flags])))
@@ -3652,6 +3695,8 @@ def main():
                 if parsed.kernel_policy in {'per-op', 'split'}:
                     for op_mode in ['do', 'dump']:
                         if op_mode in op and 'request' in op[op_mode]:
+                            if kernel_op_policy_is_shared(parsed, op, op_mode):
+                                continue
                             cw.p(f"/* {op.enum_name} - {op_mode} */")
                             ri = RenderInfo(cw, parsed, args.mode, op, op_mode)
                             print_req_policy(cw, ri.struct['request'], ri=ri)

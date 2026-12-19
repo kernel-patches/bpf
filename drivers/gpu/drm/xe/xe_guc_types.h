@@ -27,10 +27,12 @@
  * to protect its members.
  */
 struct xe_guc_db_mgr {
-	/** @count: number of doorbells to manage */
-	unsigned int count;
 	/** @bitmap: bitmap to track allocated doorbells */
 	unsigned long *bitmap;
+	/** @usable: number of doorbells available for the native or PF driver */
+	unsigned int usable;
+	/** @shareable: number of doorbells that can be shared with VFs */
+	unsigned int shareable;
 };
 
 /**
@@ -42,10 +44,10 @@ struct xe_guc_db_mgr {
 struct xe_guc_id_mgr {
 	/** @bitmap: bitmap to track allocated IDs */
 	unsigned long *bitmap;
-	/** @total: total number of IDs being managed */
-	unsigned int total;
-	/** @used: number of IDs currently in use */
-	unsigned int used;
+	/** @usable: number of IDs being managed for GuC submission */
+	unsigned int usable;
+	/** @shareable: number of IDs that can be shared with VFs */
+	unsigned int shareable;
 };
 
 /**

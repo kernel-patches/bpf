@@ -6,9 +6,14 @@
 #ifndef __INTEL_DISPLAY_REG_DEFS_H__
 #define __INTEL_DISPLAY_REG_DEFS_H__
 
-#include "i915_reg_defs.h"
+#include <drm/intel/pick.h>
+#include <drm/intel/reg_bits.h>
+#include <drm/intel/reg_type.h>
 
-typedef i915_reg_t intel_reg_t;
+/* FIXME: drop the dependency on reg_type.h */
+typedef __intel_reg_t intel_reg_t;
+
+#define INTEL_REG_INVALID _MMIO(0)
 
 static inline u32 intel_reg_offset(intel_reg_t r)
 {
@@ -22,7 +27,7 @@ static inline bool intel_reg_equal(intel_reg_t a, intel_reg_t b)
 
 static inline bool intel_reg_valid(intel_reg_t r)
 {
-	return !intel_reg_equal(r, INVALID_MMIO_REG);
+	return !intel_reg_equal(r, INTEL_REG_INVALID);
 }
 
 /* A triplet for IMR/IER/IIR registers. */
