@@ -60,6 +60,7 @@
 #include <linux/security.h>
 #include <linux/jump_label.h>
 #include <linux/kcov.h>
+#include <linux/bpf.h>
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/io_uring.h>
@@ -990,8 +991,12 @@ static void io_req_put_file(struct io_kiocb *req, bool sync)
 		return;
 
 	WRITE_ONCE(req->file, NULL);
-	/* releasing a ring may wait on other rings, keep that deferred */
-	if (sync && !io_is_uring_fops(file))
+	/*
+	 * Releasing a ring or a bpf link may acquire uring_lock on this or
+	 * another ring, keep that deferred.
+	 */
+	if (sync && !io_is_uring_fops(file) &&
+	    !(IS_ENABLED(CONFIG_IO_URING_BPF_OPS) && is_bpf_link_file(file)))
 		__fput_sync(file);
 	else
 		fput(file);
