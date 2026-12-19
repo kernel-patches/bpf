@@ -3677,7 +3677,7 @@ static void bpf_prog_free_images(struct work_struct *work)
 	struct bpf_prog_aux *aux;
 	int i;
 
-	aux = container_of(to_rcu_work(work), struct bpf_prog_aux, rwork);
+	aux = container_of(work, struct bpf_prog_aux, work);
 	for (i = 0; i < aux->func_cnt; i++) {
 		/* We can just unlink the subprog poke descriptor table as
 		 * it was originally linked to the main program and is also
@@ -3696,6 +3696,14 @@ static void bpf_prog_free_images(struct work_struct *work)
 	} else {
 		bpf_jit_free(aux->prog);
 	}
+}
+
+static void bpf_prog_free_images_rcu(struct rcu_head *rcu)
+{
+	struct bpf_prog_aux *aux = container_of(rcu, struct bpf_prog_aux, rcu);
+
+	INIT_WORK(&aux->work, bpf_prog_free_images);
+	queue_work(bpf_prog_free_wq, &aux->work);
 }
 
 /* Nobody calls the function any more. The image goes with the owner */
@@ -3745,11 +3753,10 @@ static void bpf_prog_free_deferred(struct work_struct *work)
 	if (aux->dst_trampoline)
 		bpf_trampoline_put(aux->dst_trampoline);
 	/* The symbols are looked up under rcu_read_lock() */
-	INIT_RCU_WORK(&aux->rwork, bpf_prog_free_images);
 	if (ksyms)
-		queue_rcu_work(bpf_prog_free_wq, &aux->rwork);
+		call_rcu(&aux->rcu, bpf_prog_free_images_rcu);
 	else
-		bpf_prog_free_images(&aux->rwork.work);
+		bpf_prog_free_images(work);
 }
 
 void bpf_prog_free(struct bpf_prog *fp)
