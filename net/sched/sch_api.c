@@ -1217,14 +1217,17 @@ static int qdisc_graft(struct net_device *dev, struct Qdisc *parent,
 		} else {
 			old = dev_graft_qdisc(dev_queue, NULL);
 
-			/* {ingress,clsact}_destroy() @old before grafting @new to avoid
-			 * unprotected concurrent accesses to net_device::miniq_{in,e}gress
-			 * pointer(s) in mini_qdisc_pair_swap().
+			/* {ingress,clsact}_destroy() @old before grafting and
+			 * attaching @new so @old clears tcx_entry->miniq and
+			 * unregisters its chain0 callbacks before @new takes
+			 * ownership of the slot via ->attach().
 			 */
 			qdisc_notify(net, skb, n, classid, old, new, extack);
 			qdisc_destroy(old);
 
 			dev_graft_qdisc(dev_queue, new);
+			if (new && new->ops->attach)
+				new->ops->attach(new);
 		}
 
 skip:

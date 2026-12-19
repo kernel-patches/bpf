@@ -1627,8 +1627,10 @@ EXPORT_SYMBOL(psched_ppscfg_precompute);
 void mini_qdisc_pair_swap(struct mini_Qdisc_pair *miniqp,
 			  struct tcf_proto *tp_head)
 {
-	/* Protected with chain0->filter_chain_lock.
-	 * Can't access chain directly because tp_head can be NULL.
+	/* Initial cb_add runs under chain0->filter_chain_lock before attach;
+	 * subsequent swaps and cb_del hold block->lock, which also serializes
+	 * mini_qdisc_pair_attach().  Can't access chain directly because
+	 * tp_head can be NULL.
 	 */
 	struct mini_Qdisc *miniq_old =
 		rcu_dereference_protected(*miniqp->p_miniq, 1);
@@ -1680,6 +1682,27 @@ void mini_qdisc_pair_init(struct mini_Qdisc_pair *miniqp, struct Qdisc *qdisc,
 	miniqp->miniq2.cpu_qstats = qdisc->cpu_qstats;
 	miniqp->miniq1.rcu_state = get_state_synchronize_rcu();
 	miniqp->miniq2.rcu_state = miniqp->miniq1.rcu_state;
-	miniqp->p_miniq = p_miniq;
+	RCU_INIT_POINTER(miniqp->miniq_staging, NULL);
+	miniqp->p_miniq = &miniqp->miniq_staging;
+	miniqp->p_miniq_live = p_miniq;
 }
 EXPORT_SYMBOL(mini_qdisc_pair_init);
+
+/* Redirect an initialized mini_Qdisc_pair from its private staging slot to the
+ * live destination slot once the caller exclusively owns *p_miniq_live.
+ */
+void mini_qdisc_pair_attach(struct mini_Qdisc_pair *miniqp,
+			    struct tcf_block *block)
+{
+	struct mini_Qdisc *miniq;
+
+	mutex_lock(&block->lock);
+	miniq = rcu_dereference_protected(miniqp->miniq_staging,
+					  lockdep_is_held(&block->lock));
+	RCU_INIT_POINTER(miniqp->miniq_staging, NULL);
+	miniqp->p_miniq = miniqp->p_miniq_live;
+	if (miniq)
+		rcu_assign_pointer(*miniqp->p_miniq, miniq);
+	mutex_unlock(&block->lock);
+}
+EXPORT_SYMBOL(mini_qdisc_pair_attach);

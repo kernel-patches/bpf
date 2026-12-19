@@ -1524,13 +1524,18 @@ static inline void mini_qdisc_qstats_cpu_drop(struct mini_Qdisc *miniq)
 struct mini_Qdisc_pair {
 	struct mini_Qdisc miniq1;
 	struct mini_Qdisc miniq2;
+	/* Private staging slot before attach; __rcu only matches p_miniq. */
+	struct mini_Qdisc __rcu *miniq_staging;
 	struct mini_Qdisc __rcu **p_miniq;
+	struct mini_Qdisc __rcu **p_miniq_live;
 };
 
 void mini_qdisc_pair_swap(struct mini_Qdisc_pair *miniqp,
 			  struct tcf_proto *tp_head);
 void mini_qdisc_pair_init(struct mini_Qdisc_pair *miniqp, struct Qdisc *qdisc,
 			  struct mini_Qdisc __rcu **p_miniq);
+void mini_qdisc_pair_attach(struct mini_Qdisc_pair *miniqp,
+			    struct tcf_block *block);
 void mini_qdisc_pair_block_init(struct mini_Qdisc_pair *miniqp,
 				struct tcf_block *block);
 
