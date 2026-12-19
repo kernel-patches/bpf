@@ -68,7 +68,7 @@ static struct fixed_phy_status ncsi_phy_status = {
 	.link = 1,
 	.speed = SPEED_100,
 	.duplex = DUPLEX_FULL,
-	.pause = 0,
+	.pause = 1,
 	.asym_pause = 0
 };
 
@@ -1946,6 +1946,8 @@ static int ftgmac100_probe_ncsi(struct net_device *netdev,
 		dev_err(&pdev->dev, "Connecting PHY failed\n");
 		goto err_register_phy;
 	}
+
+	phy_support_sym_pause(phydev);
 
 	return 0;
 err_register_phy:
