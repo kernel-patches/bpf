@@ -1327,6 +1327,81 @@ cleanup:
 	kprobe_multi_inline__destroy(skel);
 }
 
+/*
+ * Attach functions and their inlined instances resolved by libbpf from
+ * the wildcard pattern, it matches also instances that kprobes refuse.
+ */
+static void test_inline_wildcard(void)
+{
+	LIBBPF_OPTS(bpf_kprobe_multi_opts, opts, .inlined = true);
+	unsigned long inner[INLINE_MAX], outer[INLINE_MAX];
+	unsigned long partial[INLINE_MAX], nosites[INLINE_MAX];
+	struct kprobe_multi_inline *skel = NULL;
+	int inner_cnt, outer_cnt, partial_cnt, nocnt, cnt, i;
+	const char *pattern = "bpf_kprobe_multi_inline_*";
+	struct bpf_link *link;
+
+	inner_cnt = get_inline_sites("bpf_kprobe_multi_inline_inner", inner, INLINE_MAX);
+	outer_cnt = get_inline_sites("bpf_kprobe_multi_inline_outer", outer, INLINE_MAX);
+	partial_cnt = get_inline_sites("bpf_kprobe_multi_inline_partial", partial, INLINE_MAX);
+	nocnt = get_inline_sites("bpf_kprobe_multi_inline_nokprobe", nosites, INLINE_MAX);
+	if (inner_cnt == -ENOENT || outer_cnt == -ENOENT ||
+	    partial_cnt == -ENOENT || nocnt == -ENOENT) {
+		test__skip();
+		return;
+	}
+	if (!ASSERT_EQ(inner_cnt, 2, "inner_cnt") || !ASSERT_EQ(outer_cnt, 1, "outer_cnt") ||
+	    !ASSERT_EQ(partial_cnt, 2, "partial_cnt") || !ASSERT_EQ(nocnt, 1, "nocnt"))
+		return;
+
+	skel = kprobe_multi_inline__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "kprobe_multi_inline__open_and_load"))
+		return;
+
+	skel->bss->pid = getpid();
+
+	/* It's all or none without the skip option. */
+	link = bpf_program__attach_kprobe_multi_opts(skel->progs.test_kprobe_inline,
+						     pattern, &opts);
+	if (!ASSERT_ERR_PTR(link, "attach_noskip")) {
+		bpf_link__destroy(link);
+		goto cleanup;
+	}
+
+	opts.skip = true;
+	skel->links.test_kprobe_inline =
+		bpf_program__attach_kprobe_multi_opts(skel->progs.test_kprobe_inline,
+						      pattern, &opts);
+	if (!ASSERT_OK_PTR(skel->links.test_kprobe_inline, "attach_skip"))
+		goto cleanup;
+
+	/*
+	 * The entries of 4 test functions plus their inlined instances
+	 * without the 2 in bpf_kprobe_multi_inline_test4 function.
+	 */
+	cnt = 4 + inner_cnt + outer_cnt + partial_cnt + nocnt - 2;
+	ASSERT_EQ(inline_link_count(bpf_link__fd(skel->links.test_kprobe_inline)),
+		  cnt, "link_count");
+
+	inline_trigger(skel);
+
+	ASSERT_EQ(skel->bss->hits_cnt, cnt, "hits_cnt");
+
+	/*
+	 * The outer function starts with the inlined inner one, so they have
+	 * instance at the same address and there are two hits for it.
+	 */
+	ASSERT_EQ(inline_hits(skel, outer[0], 0), 2, "shared_site_hit");
+	for (i = 0; i < inner_cnt; i++) {
+		ASSERT_EQ(inline_hits(skel, inner[i], 0), inner[i] == outer[0] ? 2 : 1,
+			  "inline_site_hit");
+	}
+	ASSERT_EQ(inline_hits(skel, nosites[0], 0), 0, "nokprobe_site_hit");
+
+cleanup:
+	kprobe_multi_inline__destroy(skel);
+}
+
 void serial_test_kprobe_multi_bench_attach(void)
 {
 	if (test__start_subtest("kernel"))
@@ -1356,6 +1431,8 @@ static void test_inline_subtests(void)
 		test_inline_fails();
 	if (test__start_subtest("inline_pattern"))
 		test_inline_pattern();
+	if (test__start_subtest("inline_wildcard"))
+		test_inline_wildcard();
 
 	free_inline_btf();
 }
