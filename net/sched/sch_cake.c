@@ -428,6 +428,7 @@ static void cobalt_invsqrt(struct cobalt_vars *vars, u32 count)
 static void cobalt_vars_init(struct cobalt_vars *vars)
 {
 	memset(vars, 0, sizeof(*vars));
+	vars->rec_inv_sqrt = inv_sqrt_cache[0];
 }
 
 /* CoDel control_law is t + interval/sqrt(count)
@@ -546,6 +547,7 @@ static enum qdisc_drop_reason cobalt_should_drop(struct cobalt_vars *vars,
 			WRITE_ONCE(vars->drop_next,
 				   cobalt_control(now, p->interval,
 						  vars->rec_inv_sqrt));
+			schedule = ktime_sub(now, vars->drop_next);
 		}
 		if (!count)
 			count = 1;
