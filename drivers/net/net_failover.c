@@ -265,14 +265,14 @@ static int net_failover_vlan_rx_add_vid(struct net_device *dev, __be16 proto,
 	struct net_device *primary_dev, *standby_dev;
 	int ret = 0;
 
-	primary_dev = rcu_dereference(nfo_info->primary_dev);
+	primary_dev = rtnl_dereference(nfo_info->primary_dev);
 	if (primary_dev) {
 		ret = vlan_vid_add(primary_dev, proto, vid);
 		if (ret)
 			return ret;
 	}
 
-	standby_dev = rcu_dereference(nfo_info->standby_dev);
+	standby_dev = rtnl_dereference(nfo_info->standby_dev);
 	if (standby_dev) {
 		ret = vlan_vid_add(standby_dev, proto, vid);
 		if (ret)
@@ -289,11 +289,11 @@ static int net_failover_vlan_rx_kill_vid(struct net_device *dev, __be16 proto,
 	struct net_failover_info *nfo_info = netdev_priv(dev);
 	struct net_device *slave_dev;
 
-	slave_dev = rcu_dereference(nfo_info->primary_dev);
+	slave_dev = rtnl_dereference(nfo_info->primary_dev);
 	if (slave_dev)
 		vlan_vid_del(slave_dev, proto, vid);
 
-	slave_dev = rcu_dereference(nfo_info->standby_dev);
+	slave_dev = rtnl_dereference(nfo_info->standby_dev);
 	if (slave_dev)
 		vlan_vid_del(slave_dev, proto, vid);
 
@@ -384,7 +384,7 @@ static void net_failover_compute_features(struct net_device *dev)
 	struct net_failover_info *nfo_info = netdev_priv(dev);
 	struct net_device *primary_dev, *standby_dev;
 
-	primary_dev = rcu_dereference(nfo_info->primary_dev);
+	primary_dev = rtnl_dereference(nfo_info->primary_dev);
 	if (primary_dev) {
 		vlan_features =
 			netdev_increment_features(vlan_features,
@@ -400,7 +400,7 @@ static void net_failover_compute_features(struct net_device *dev)
 			max_hard_header_len = primary_dev->hard_header_len;
 	}
 
-	standby_dev = rcu_dereference(nfo_info->standby_dev);
+	standby_dev = rtnl_dereference(nfo_info->standby_dev);
 	if (standby_dev) {
 		vlan_features =
 			netdev_increment_features(vlan_features,
@@ -799,12 +799,12 @@ void net_failover_destroy(struct failover *failover)
 	if (!failover)
 		return;
 
-	failover_dev = rcu_dereference(failover->failover_dev);
+	rtnl_lock();
+
+	failover_dev = rtnl_dereference(failover->failover_dev);
 	nfo_info = netdev_priv(failover_dev);
 
 	netif_device_detach(failover_dev);
-
-	rtnl_lock();
 
 	slave_dev = rtnl_dereference(nfo_info->primary_dev);
 	if (slave_dev)
