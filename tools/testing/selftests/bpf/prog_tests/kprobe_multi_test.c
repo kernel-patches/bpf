@@ -1402,6 +1402,43 @@ cleanup:
 	kprobe_multi_inline__destroy(skel);
 }
 
+/* The inlined option is allowed only for pattern and entry probe. */
+static void test_inline_opts_fails(void)
+{
+	struct kprobe_multi_inline *skel = NULL;
+	const char *pattern = "bpf_kprobe_multi_inline_inner";
+	unsigned long addr = 1;
+	struct bpf_link *link;
+	int i, err;
+	struct {
+		const char *name;
+		const char *pattern;
+		struct bpf_kprobe_multi_opts opts;
+	} tests[] = {
+		{ "retprobe", pattern, { .inlined = true, .retprobe = true } },
+		{ "session", pattern, { .inlined = true, .session = true } },
+		{ "unique_match", pattern, { .inlined = true, .unique_match = true } },
+		{ "addrs", NULL, { .inlined = true, .addrs = &addr, .cnt = 1 } },
+	};
+
+	skel = kprobe_multi_inline__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "kprobe_multi_inline__open_and_load"))
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(tests); i++) {
+		tests[i].opts.sz = sizeof(tests[i].opts);
+		link = bpf_program__attach_kprobe_multi_opts(skel->progs.test_kprobe_inline,
+							     tests[i].pattern, &tests[i].opts);
+		err = -errno;
+		if (!ASSERT_ERR_PTR(link, tests[i].name))
+			bpf_link__destroy(link);
+		else
+			ASSERT_EQ(err, -EINVAL, tests[i].name);
+	}
+
+	kprobe_multi_inline__destroy(skel);
+}
+
 void serial_test_kprobe_multi_bench_attach(void)
 {
 	if (test__start_subtest("kernel"))
@@ -1433,6 +1470,8 @@ static void test_inline_subtests(void)
 		test_inline_pattern();
 	if (test__start_subtest("inline_wildcard"))
 		test_inline_wildcard();
+	if (test__start_subtest("inline_opts_fails"))
+		test_inline_opts_fails();
 
 	free_inline_btf();
 }
