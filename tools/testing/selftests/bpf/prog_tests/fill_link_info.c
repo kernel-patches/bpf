@@ -830,6 +830,159 @@ out:
 	free(offsets);
 }
 
+#define KMULTI_INLINE_FUNC "bpf_kprobe_multi_inline_inner"
+#define KMULTI_INLINE_CNT 2
+
+/*
+ * Get addresses of inlined instances of @func from vmlinux inline BTF.
+ * Returns number of instances or -ENOENT if there's no inline BTF.
+ */
+static int kmulti_inline_sites(const char *func, unsigned long *addrs, int max)
+{
+	const char *path = "/sys/kernel/btf/vmlinux.extra";
+	struct btf *vmlinux_btf, *btf = NULL;
+	const struct btf_type *t, *ft;
+	struct btf_loc *loc;
+	int id, i, n, cnt = 0;
+	unsigned long base;
+
+	/* pahole may not have inline BTF feature support. */
+	if (access(path, F_OK))
+		return -ENOENT;
+
+	vmlinux_btf = btf__load_vmlinux_btf();
+	if (!ASSERT_OK_PTR(vmlinux_btf, "vmlinux_btf"))
+		return -EINVAL;
+
+	btf = btf__parse_split(path, vmlinux_btf);
+	if (!ASSERT_OK_PTR(btf, "vmlinux_inline_btf")) {
+		btf = NULL;
+		cnt = -EINVAL;
+		goto out;
+	}
+
+	id = btf__find_by_name_kind(btf, "inline.text", BTF_KIND_LOCSEC);
+	if (id < 0) {
+		cnt = -ENOENT;
+		goto out;
+	}
+
+	/* LOCSEC offsets are relative to the .text section base. */
+	base = ksym_get_addr("_stext");
+
+	t = btf__type_by_id(btf, id);
+	n = btf_vlen(t);
+	for (i = 0, loc = btf_locsec_locs(t); i < n; i++, loc++) {
+		ft = btf__type_by_id(btf, loc->func);
+		if (!ft || strcmp(btf__name_by_offset(btf, ft->name_off), func))
+			continue;
+		if (!ASSERT_LT(cnt, max, "inline_sites_max")) {
+			cnt = -EINVAL;
+			goto out;
+		}
+		addrs[cnt++] = base + loc->offset;
+	}
+
+out:
+	btf__free(btf);
+	btf__free(vmlinux_btf);
+	return cnt;
+}
+
+/* Link info and fdinfo of link with function entry and inlined instances. */
+static void test_kprobe_multi_inline_fill_link_info(struct test_fill_link_info *skel)
+{
+	__u64 cookies[3] = { 5, 6, 7 }, info_addrs[3] = {}, info_cookies[3] = {};
+	unsigned long sites[KMULTI_INLINE_CNT], addrs[3];
+	LIBBPF_OPTS(bpf_kprobe_multi_opts, opts);
+	bool found_cnt = false, found_site = false;
+	char path[64], line[256], site[128];
+	struct bpf_link_info info = {};
+	__u32 len = sizeof(info);
+	int cnt, link_fd, i, j, found;
+	struct bpf_link *link;
+	struct ksym *ksym;
+	FILE *f;
+
+	/* Attaching to inlined functions is supported only on x86_64. */
+#ifndef __x86_64__
+	test__skip();
+	return;
+#endif
+
+	cnt = kmulti_inline_sites(KMULTI_INLINE_FUNC, sites, KMULTI_INLINE_CNT);
+	if (cnt == -ENOENT) {
+		test__skip();
+		return;
+	}
+	if (!ASSERT_EQ(cnt, KMULTI_INLINE_CNT, "inline_sites_cnt"))
+		return;
+
+	addrs[0] = ksym_get_addr("bpf_fentry_test1");
+	if (!ASSERT_NEQ(addrs[0], 0, "bpf_fentry_test1_addr"))
+		return;
+	addrs[1] = sites[0];
+	addrs[2] = sites[1];
+
+	opts.addrs = addrs;
+	opts.cookies = cookies;
+	opts.cnt = ARRAY_SIZE(addrs);
+	opts.skip = true;
+	link = bpf_program__attach_kprobe_multi_opts(skel->progs.kmulti_run, NULL, &opts);
+	if (!ASSERT_OK_PTR(link, "attach_kprobe_multi"))
+		return;
+
+	link_fd = bpf_link__fd(link);
+
+	info.kprobe_multi.addrs = ptr_to_u64(info_addrs);
+	info.kprobe_multi.cookies = ptr_to_u64(info_cookies);
+	info.kprobe_multi.count = ARRAY_SIZE(info_addrs);
+	if (!ASSERT_OK(bpf_link_get_info_by_fd(link_fd, &info, &len), "get_link_info"))
+		goto cleanup;
+
+	ASSERT_EQ(info.type, BPF_LINK_TYPE_KPROBE_MULTI, "kmulti_type");
+	ASSERT_EQ(info.kprobe_multi.count, ARRAY_SIZE(addrs), "kmulti_cnt");
+	ASSERT_EQ(info.kprobe_multi.flags, BPF_F_KPROBE_MULTI_SKIP, "kmulti_flags");
+
+	/*
+	 * The link stores function entries first and the inlined instances
+	 * behind them, find each address with its cookie.
+	 */
+	for (i = 0; i < ARRAY_SIZE(addrs); i++) {
+		for (j = 0, found = 0; j < ARRAY_SIZE(info_addrs); j++) {
+			if (info_addrs[j] == addrs[i] && info_cookies[j] == cookies[i])
+				found++;
+		}
+		ASSERT_EQ(found, 1, "kmulti_addr_cookie");
+	}
+
+	/* fdinfo displays the inlined instance as address inside of its caller. */
+	ksym = ksym_search(sites[0]);
+	if (!ASSERT_OK_PTR(ksym, "ksym_search"))
+		goto cleanup;
+	if (!ASSERT_GT(sites[0], ksym->addr, "inline_site_offset"))
+		goto cleanup;
+	snprintf(site, sizeof(site), "%s+0x%lx/", ksym->name, sites[0] - ksym->addr);
+
+	snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", link_fd);
+	f = fopen(path, "r");
+	if (!ASSERT_OK_PTR(f, "fdinfo_open"))
+		goto cleanup;
+	while (fgets(line, sizeof(line), f)) {
+		if (!strcmp(line, "kprobe_cnt:\t3\n"))
+			found_cnt = true;
+		if (strstr(line, site))
+			found_site = true;
+	}
+	fclose(f);
+
+	ASSERT_TRUE(found_cnt, "fdinfo_kprobe_cnt");
+	ASSERT_TRUE(found_site, "fdinfo_inline_site");
+
+cleanup:
+	bpf_link__destroy(link);
+}
+
 void test_fill_link_info(void)
 {
 	struct test_fill_link_info *skel;
@@ -874,6 +1027,8 @@ void test_fill_link_info(void)
 	}
 	if (test__start_subtest("kprobe_multi_invalid_ubuff"))
 		test_kprobe_multi_fill_link_info(skel, true, true, true);
+	if (test__start_subtest("kprobe_multi_inline_link_info"))
+		test_kprobe_multi_inline_fill_link_info(skel);
 
 	if (test__start_subtest("tracing_multi_link_info")) {
 		test_tracing_multi_fill_link_info(skel, false, false);
