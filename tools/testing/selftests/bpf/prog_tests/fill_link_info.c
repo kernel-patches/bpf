@@ -830,6 +830,206 @@ out:
 	free(offsets);
 }
 
+#define KMULTI_INLINE_FUNC "bpf_kprobe_multi_inline_inner"
+#define KMULTI_INLINE_SITES 2
+/* Entry of bpf_fentry_test1 and inlined instances of KMULTI_INLINE_FUNC. */
+#define KMULTI_INLINE_CNT (1 + KMULTI_INLINE_SITES)
+static unsigned long kmulti_inline_addrs[KMULTI_INLINE_CNT];
+static __u64 kmulti_inline_cookies[] = { 5, 6, 7 };
+
+/*
+ * Get addresses of inlined instances of @func from vmlinux inline BTF.
+ * Returns number of instances or -ENOENT if there's no inline BTF.
+ */
+static int kmulti_inline_sites(const char *func, unsigned long *addrs, int max)
+{
+	const char *path = "/sys/kernel/btf/vmlinux.extra";
+	struct btf *vmlinux_btf, *btf = NULL;
+	const struct btf_type *t, *ft;
+	struct btf_loc *loc;
+	int id, i, n, cnt = 0;
+	unsigned long base;
+
+	/* pahole may not have inline BTF feature support. */
+	if (access(path, F_OK))
+		return -ENOENT;
+
+	vmlinux_btf = btf__load_vmlinux_btf();
+	if (!ASSERT_OK_PTR(vmlinux_btf, "vmlinux_btf"))
+		return -EINVAL;
+
+	btf = btf__parse_split(path, vmlinux_btf);
+	if (!ASSERT_OK_PTR(btf, "vmlinux_inline_btf")) {
+		btf = NULL;
+		cnt = -EINVAL;
+		goto out;
+	}
+
+	id = btf__find_by_name_kind(btf, "inline.text", BTF_KIND_LOCSEC);
+	if (id < 0) {
+		cnt = -ENOENT;
+		goto out;
+	}
+
+	/* LOCSEC offsets are relative to the .text section base. */
+	base = ksym_get_addr("_stext");
+
+	t = btf__type_by_id(btf, id);
+	n = btf_vlen(t);
+	for (i = 0, loc = btf_locsec_locs(t); i < n; i++, loc++) {
+		ft = btf__type_by_id(btf, loc->func);
+		if (!ft || strcmp(btf__name_by_offset(btf, ft->name_off), func))
+			continue;
+		if (!ASSERT_LT(cnt, max, "inline_sites_max")) {
+			cnt = -EINVAL;
+			goto out;
+		}
+		addrs[cnt++] = base + loc->offset;
+	}
+
+out:
+	btf__free(btf);
+	btf__free(vmlinux_btf);
+	return cnt;
+}
+
+static int verify_kmulti_inline_link_info(int fd)
+{
+	__u64 addrs[KMULTI_INLINE_CNT], cookies[KMULTI_INLINE_CNT];
+	struct bpf_link_info info;
+	__u32 len = sizeof(info);
+	int i, err;
+
+	memset(&info, 0, sizeof(info));
+
+again:
+	err = bpf_link_get_info_by_fd(fd, &info, &len);
+	if (!ASSERT_OK(err, "get_link_info"))
+		return -1;
+
+	if (!ASSERT_EQ(info.type, BPF_LINK_TYPE_KPROBE_MULTI, "kmulti_type"))
+		return -1;
+
+	if (!ASSERT_EQ(info.kprobe_multi.count, KMULTI_INLINE_CNT, "func_cnt"))
+		return -1;
+	ASSERT_EQ(info.kprobe_multi.flags, BPF_F_KPROBE_MULTI_SKIP, "kmulti_flags");
+
+	if (!info.kprobe_multi.addrs) {
+		info.kprobe_multi.addrs = ptr_to_u64(addrs);
+		info.kprobe_multi.cookies = ptr_to_u64(cookies);
+		goto again;
+	}
+
+	/*
+	 * The link stores function entries first and the inlined instances
+	 * behind them, which is the order of kmulti_inline_addrs.
+	 */
+	for (i = 0; i < KMULTI_INLINE_CNT; i++) {
+		ASSERT_EQ(addrs[i], kmulti_inline_addrs[i], "kmulti_addrs");
+		ASSERT_EQ(cookies[i], kmulti_inline_cookies[i], "kmulti_cookies_value");
+	}
+	return 0;
+}
+
+static void verify_kmulti_inline_invalid_user_buffer(int fd)
+{
+	__u64 addrs[KMULTI_INLINE_CNT + 1], cookies[KMULTI_INLINE_CNT];
+	struct bpf_link_info info;
+	__u32 len = sizeof(info);
+	int err, i;
+
+	memset(&info, 0, sizeof(info));
+
+	info.kprobe_multi.count = KMULTI_INLINE_CNT;
+	err = bpf_link_get_info_by_fd(fd, &info, &len);
+	ASSERT_EQ(err, -EINVAL, "no_addr");
+
+	info.kprobe_multi.addrs = ptr_to_u64(addrs);
+	info.kprobe_multi.count = 0;
+	err = bpf_link_get_info_by_fd(fd, &info, &len);
+	ASSERT_EQ(err, -EINVAL, "no_cnt");
+
+	memset(addrs, 0, sizeof(addrs));
+	info.kprobe_multi.count = KMULTI_INLINE_CNT - 1;
+	err = bpf_link_get_info_by_fd(fd, &info, &len);
+	ASSERT_EQ(err, -ENOSPC, "smaller_cnt");
+	for (i = 0; i < KMULTI_INLINE_CNT - 1; i++)
+		ASSERT_EQ(addrs[i], kmulti_inline_addrs[i], "kmulti_addrs");
+	ASSERT_EQ(addrs[i], 0, "kmulti_addrs");
+
+	memset(addrs, 0, sizeof(addrs));
+	info.kprobe_multi.count = KMULTI_INLINE_CNT + 1;
+	err = bpf_link_get_info_by_fd(fd, &info, &len);
+	ASSERT_EQ(err, 0, "bigger_cnt");
+	ASSERT_EQ(info.kprobe_multi.count, KMULTI_INLINE_CNT, "bigger_cnt_cnt");
+	for (i = 0; i < KMULTI_INLINE_CNT; i++)
+		ASSERT_EQ(addrs[i], kmulti_inline_addrs[i], "kmulti_addrs");
+	ASSERT_EQ(addrs[i], 0, "kmulti_addrs");
+
+	info.kprobe_multi.count = KMULTI_INLINE_CNT;
+	info.kprobe_multi.addrs = 0x1; /* invalid addr */
+	err = bpf_link_get_info_by_fd(fd, &info, &len);
+	ASSERT_EQ(err, -EFAULT, "invalid_buff_addrs");
+
+	info.kprobe_multi.count = KMULTI_INLINE_CNT;
+	info.kprobe_multi.addrs = ptr_to_u64(addrs);
+	info.kprobe_multi.cookies = 0x1; /* invalid addr */
+	err = bpf_link_get_info_by_fd(fd, &info, &len);
+	ASSERT_EQ(err, -EFAULT, "invalid_buff_cookies");
+
+	/* cookies && !count */
+	info.kprobe_multi.count = 0;
+	info.kprobe_multi.addrs = ptr_to_u64(NULL);
+	info.kprobe_multi.cookies = ptr_to_u64(cookies);
+	err = bpf_link_get_info_by_fd(fd, &info, &len);
+	ASSERT_EQ(err, -EINVAL, "invalid_cookies_count");
+}
+
+/* Link info of link with function entry and inlined instances. */
+static void test_kprobe_multi_inline_fill_link_info(struct test_fill_link_info *skel,
+						    bool invalid)
+{
+	LIBBPF_OPTS(bpf_kprobe_multi_opts, opts);
+	struct bpf_link *link;
+	int cnt, link_fd, err;
+
+	/* Attaching to inlined functions is supported only on x86_64. */
+#ifndef __x86_64__
+	test__skip();
+	return;
+#endif
+
+	kmulti_inline_addrs[0] = ksym_get_addr("bpf_fentry_test1");
+	if (!ASSERT_NEQ(kmulti_inline_addrs[0], 0, "bpf_fentry_test1_addr"))
+		return;
+
+	cnt = kmulti_inline_sites(KMULTI_INLINE_FUNC, &kmulti_inline_addrs[1],
+				  KMULTI_INLINE_SITES);
+	if (cnt == -ENOENT) {
+		test__skip();
+		return;
+	}
+	if (!ASSERT_EQ(cnt, KMULTI_INLINE_SITES, "inline_sites_cnt"))
+		return;
+
+	opts.addrs = kmulti_inline_addrs;
+	opts.cookies = kmulti_inline_cookies;
+	opts.cnt = KMULTI_INLINE_CNT;
+	opts.skip = true;
+	link = bpf_program__attach_kprobe_multi_opts(skel->progs.kmulti_run, NULL, &opts);
+	if (!ASSERT_OK_PTR(link, "attach_kprobe_multi"))
+		return;
+
+	link_fd = bpf_link__fd(link);
+	if (!invalid) {
+		err = verify_kmulti_inline_link_info(link_fd);
+		ASSERT_OK(err, "verify_kmulti_inline_link_info");
+	} else {
+		verify_kmulti_inline_invalid_user_buffer(link_fd);
+	}
+	bpf_link__destroy(link);
+}
+
 void test_fill_link_info(void)
 {
 	struct test_fill_link_info *skel;
@@ -874,6 +1074,10 @@ void test_fill_link_info(void)
 	}
 	if (test__start_subtest("kprobe_multi_invalid_ubuff"))
 		test_kprobe_multi_fill_link_info(skel, true, true, true);
+	if (test__start_subtest("kprobe_multi_inline_link_info"))
+		test_kprobe_multi_inline_fill_link_info(skel, false);
+	if (test__start_subtest("kprobe_multi_inline_invalid_ubuff"))
+		test_kprobe_multi_inline_fill_link_info(skel, true);
 
 	if (test__start_subtest("tracing_multi_link_info")) {
 		test_tracing_multi_fill_link_info(skel, false, false);
