@@ -5201,7 +5201,9 @@ int tcp_abort(struct sock *sk, int err)
 
 	if (sk->sk_state == TCP_LISTEN) {
 		tcp_set_state(sk, TCP_CLOSE);
-		inet_csk_listen_stop(sk);
+		/* bpf_iter_tcp_seq_show() does it after the prog */
+		if (!has_current_bpf_ctx())
+			inet_csk_listen_stop(sk);
 		listener = true;
 	}
 
