@@ -707,6 +707,7 @@ static struct failover_ops net_failover_ops = {
 struct failover *net_failover_create(struct net_device *standby_dev)
 {
 	struct device *dev = standby_dev->dev.parent;
+	struct net_failover_info *nfo_info;
 	struct net_device *failover_dev;
 	struct failover *failover;
 	int err;
@@ -719,6 +720,9 @@ struct failover *net_failover_create(struct net_device *standby_dev)
 		dev_err(dev, "Unable to allocate failover_netdev!\n");
 		return ERR_PTR(-ENOMEM);
 	}
+
+	nfo_info = netdev_priv(failover_dev);
+	spin_lock_init(&nfo_info->stats_lock);
 
 	dev_net_set(failover_dev, dev_net(standby_dev));
 	SET_NETDEV_DEV(failover_dev, dev);
