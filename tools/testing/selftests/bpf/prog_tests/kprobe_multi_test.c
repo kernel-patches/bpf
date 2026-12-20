@@ -1286,6 +1286,47 @@ cleanup:
 	kprobe_multi_inline__destroy(skel);
 }
 
+/* Attach inlined instances resolved by libbpf from the function name. */
+static void test_inline_pattern(void)
+{
+	LIBBPF_OPTS(bpf_kprobe_multi_opts, opts, .inlined = true);
+	struct kprobe_multi_inline *skel = NULL;
+	unsigned long inner[INLINE_MAX];
+	int inner_cnt;
+
+	inner_cnt = get_inline_sites("bpf_kprobe_multi_inline_inner", inner, INLINE_MAX);
+	if (inner_cnt == -ENOENT) {
+		test__skip();
+		return;
+	}
+	if (!ASSERT_EQ(inner_cnt, 2, "inner_cnt"))
+		return;
+
+	skel = kprobe_multi_inline__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "kprobe_multi_inline__open_and_load"))
+		return;
+
+	skel->bss->pid = getpid();
+
+	/* The function has only inlined instances, there's no entry to attach. */
+	skel->links.test_kprobe_inline =
+		bpf_program__attach_kprobe_multi_opts(skel->progs.test_kprobe_inline,
+						      "bpf_kprobe_multi_inline_inner", &opts);
+	if (!ASSERT_OK_PTR(skel->links.test_kprobe_inline, "attach_kprobe_multi_opts"))
+		goto cleanup;
+
+	ASSERT_EQ(inline_link_count(bpf_link__fd(skel->links.test_kprobe_inline)),
+		  inner_cnt, "link_count");
+
+	inline_trigger(skel);
+
+	ASSERT_EQ(skel->bss->hits_cnt, inner_cnt, "hits_cnt");
+	inline_check_sites(skel, inner, NULL, inner_cnt);
+
+cleanup:
+	kprobe_multi_inline__destroy(skel);
+}
+
 void serial_test_kprobe_multi_bench_attach(void)
 {
 	if (test__start_subtest("kernel"))
@@ -1313,6 +1354,8 @@ static void test_inline_subtests(void)
 		test_inline_module();
 	if (test__start_subtest("inline_fails"))
 		test_inline_fails();
+	if (test__start_subtest("inline_pattern"))
+		test_inline_pattern();
 
 	free_inline_btf();
 }
