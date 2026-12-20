@@ -855,6 +855,46 @@ static void inline_check_sites(struct kprobe_multi_inline *skel, unsigned long *
 }
 
 /*
+ * Create kprobe multi link for @prog_fd on @addrs, the kernel log is
+ * stored in @log_buf if it's provided. Returns link fd or negative error.
+ */
+static int inline_link_create(int prog_fd, enum bpf_attach_type type,
+			      unsigned long *addrs, __u64 *cookies, int cnt,
+			      __u32 flags, char *log_buf, size_t log_size)
+{
+	LIBBPF_OPTS(bpf_link_create_opts, lopts);
+	LIBBPF_OPTS(bpf_log_opts, log_opts);
+	int link_fd;
+
+	lopts.kprobe_multi.addrs = addrs;
+	lopts.kprobe_multi.cookies = cookies;
+	lopts.kprobe_multi.cnt = cnt;
+	lopts.kprobe_multi.flags = flags;
+
+	if (log_buf) {
+		log_buf[0] = '\0';
+		log_opts.buf = log_buf;
+		log_opts.size = log_size;
+		log_opts.level = 1;
+		lopts.log_opts = &log_opts;
+	}
+
+	link_fd = bpf_link_create(prog_fd, 0, type, &lopts);
+	return link_fd < 0 ? -errno : link_fd;
+}
+
+/* Get number of addresses the kprobe multi link is attached to. */
+static int inline_link_count(int link_fd)
+{
+	struct bpf_link_info info = {};
+	__u32 len = sizeof(info);
+
+	if (!ASSERT_OK(bpf_link_get_info_by_fd(link_fd, &info, &len), "link_info"))
+		return -1;
+	return info.kprobe_multi.count;
+}
+
+/*
  * Attach inlined instances of two functions, the outer function starts
  * with the inner one, so their instances share the address and need to
  * get their own cookie.
@@ -961,6 +1001,100 @@ cleanup:
 	kprobe_multi_inline__destroy(skel);
 }
 
+/*
+ * Addresses refused by kprobes fail the attach, unless there's
+ * BPF_F_KPROBE_MULTI_SKIP flag, which skips them.
+ */
+static void test_inline_skip(void)
+{
+	struct kprobe_multi_inline *skel = NULL;
+	unsigned long sites[INLINE_MAX], nosites[INLINE_MAX], addrs[3];
+	__u64 cookies[3] = { 8, 9, 10 };
+	int cnt, nocnt, i, prog_fd, link_fd;
+	char log_buf[1024];
+	struct ksym *ksym;
+	bool attached;
+
+	cnt = get_inline_sites("bpf_kprobe_multi_inline_partial", sites, INLINE_MAX);
+	nocnt = get_inline_sites("bpf_kprobe_multi_inline_nokprobe", nosites, INLINE_MAX);
+	if (cnt == -ENOENT || nocnt == -ENOENT) {
+		test__skip();
+		return;
+	}
+
+	/* One instance in function that kprobes can attach and one that can't. */
+	if (!ASSERT_EQ(cnt, 2, "inline_sites_cnt") || !ASSERT_EQ(nocnt, 1, "inline_nosites_cnt"))
+		return;
+
+	/* Plus function entry with its own cookie, it's attached through fprobe. */
+	addrs[0] = sites[0];
+	addrs[1] = sites[1];
+	addrs[2] = ksym_get_addr("bpf_fentry_test1");
+	if (!ASSERT_NEQ(addrs[2], 0, "bpf_fentry_test1_addr"))
+		return;
+
+	skel = kprobe_multi_inline__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "kprobe_multi_inline__open_and_load"))
+		return;
+
+	skel->bss->pid = getpid();
+	prog_fd = bpf_program__fd(skel->progs.test_kprobe_inline);
+
+	/* It's all or none without the flag. */
+	link_fd = inline_link_create(prog_fd, BPF_TRACE_KPROBE_MULTI, addrs, cookies,
+				     ARRAY_SIZE(addrs), 0, log_buf, sizeof(log_buf));
+	if (!ASSERT_EQ(link_fd, -EINVAL, "link_create_noskip")) {
+		if (link_fd >= 0)
+			close(link_fd);
+		goto cleanup;
+	}
+	ASSERT_HAS_SUBSTR(log_buf, "Failed to attach kprobe to", "link_create_noskip_log");
+
+	inline_trigger(skel);
+	ASSERT_EQ(skel->bss->hits_cnt, 0, "hits_cnt_noskip");
+
+	link_fd = inline_link_create(prog_fd, BPF_TRACE_KPROBE_MULTI, addrs, cookies,
+				     ARRAY_SIZE(addrs), BPF_F_KPROBE_MULTI_SKIP, NULL, 0);
+	if (!ASSERT_GE(link_fd, 0, "link_create_skip"))
+		goto cleanup;
+
+	/* The skipped address is not part of the link. */
+	ASSERT_EQ(inline_link_count(link_fd), 2, "link_count");
+
+	inline_trigger(skel);
+
+	/*
+	 * Only the instance outside of the nokprobe function is hit, and
+	 * the function entry, which still has its cookie.
+	 */
+	ASSERT_EQ(skel->bss->hits_cnt, 2, "hits_cnt");
+	ASSERT_EQ(inline_hits(skel, addrs[2], cookies[2]), 1, "entry_hit");
+
+	for (i = 0; i < cnt; i++) {
+		ksym = ksym_search(sites[i]);
+		if (!ASSERT_OK_PTR(ksym, "ksym_search"))
+			continue;
+		attached = !strcmp(ksym->name, "bpf_kprobe_multi_inline_test3");
+		ASSERT_EQ(inline_hits(skel, sites[i], cookies[i]), attached ? 1 : 0,
+			  "inline_site_hit");
+	}
+
+	close(link_fd);
+
+	/* The attach fails if all the addresses are skipped. */
+	link_fd = inline_link_create(prog_fd, BPF_TRACE_KPROBE_MULTI, nosites, NULL, nocnt,
+				     BPF_F_KPROBE_MULTI_SKIP, log_buf, sizeof(log_buf));
+	if (!ASSERT_EQ(link_fd, -ENOENT, "link_create_skip_all")) {
+		if (link_fd >= 0)
+			close(link_fd);
+		goto cleanup;
+	}
+	ASSERT_HAS_SUBSTR(log_buf, "All addresses were skipped", "link_create_skip_all_log");
+
+cleanup:
+	kprobe_multi_inline__destroy(skel);
+}
+
 void serial_test_kprobe_multi_bench_attach(void)
 {
 	if (test__start_subtest("kernel"))
@@ -982,6 +1116,8 @@ static void test_inline_subtests(void)
 		test_inline_attach();
 	if (test__start_subtest("inline_mixed"))
 		test_inline_mixed();
+	if (test__start_subtest("inline_skip"))
+		test_inline_skip();
 
 	free_inline_btf();
 }
