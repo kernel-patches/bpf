@@ -1512,6 +1512,77 @@ __naked void fill_32_bits_spill_16_bits_bad(void)
 }
 #endif
 
+/* struct { u32 off, len; } c = { 7, 1 }; c.off is dead after the jump */
+SEC("raw_tp")
+__success
+__naked void fill_2nd_u32_of_const(void)
+{
+	asm volatile (
+	"call %[bpf_ktime_get_ns];"
+	"r0 = 0x100000007 ll;"
+	"r0 = le64 r0;"
+	"*(u64 *)(r10 - 8) = r0;"
+	"goto +0;"
+	"r7 = *(u32 *)(r10 - 4);"
+	"r7 = le32 r7;"
+	/* r7 is an offset into two bytes */
+	"r1 = %[two_byte_buf] ll;"
+	"r1 += r7;"
+	"r0 = *(u8 *)(r1 + 0);"
+	"r0 = 0;"
+	"exit;"
+	:
+	: __imm(bpf_ktime_get_ns),
+	  __imm_addr(two_byte_buf)
+	: __clobber_all);
+}
+
+/* The third byte of a spill of 0 .. 0x1ffff is 0 or 1 */
+SEC("raw_tp")
+__success
+__naked void fill_3rd_byte_of_range(void)
+{
+	asm volatile (
+	"call %[bpf_ktime_get_ns];"
+	"r0 &= 0x1ffff;"
+	"r0 = le64 r0;"
+	"*(u64 *)(r10 - 8) = r0;"
+	"r7 = *(u8 *)(r10 - 6);"
+	/* r7 is an offset into two bytes */
+	"r1 = %[two_byte_buf] ll;"
+	"r1 += r7;"
+	"r0 = *(u8 *)(r1 + 0);"
+	"r0 = 0;"
+	"exit;"
+	:
+	: __imm(bpf_ktime_get_ns),
+	  __imm_addr(two_byte_buf)
+	: __clobber_all);
+}
+
+/* The third byte of a spill of 0 .. 0x2ffff can be 2 */
+SEC("raw_tp")
+__failure __msg("access may be outside object bounds")
+__naked void fill_3rd_byte_of_range_bad(void)
+{
+	asm volatile (
+	"call %[bpf_ktime_get_ns];"
+	"r0 &= 0x2ffff;"
+	"r0 = le64 r0;"
+	"*(u64 *)(r10 - 8) = r0;"
+	"r7 = *(u8 *)(r10 - 6);"
+	/* r7 is an offset into two bytes */
+	"r1 = %[two_byte_buf] ll;"
+	"r1 += r7;"
+	"r0 = *(u8 *)(r1 + 0);"
+	"r0 = 0;"
+	"exit;"
+	:
+	: __imm(bpf_ktime_get_ns),
+	  __imm_addr(two_byte_buf)
+	: __clobber_all);
+}
+
 /* check valid spill/fill, ptr to tp buffer */
 SEC("raw_tracepoint.w")
 __success
