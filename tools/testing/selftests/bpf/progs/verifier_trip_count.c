@@ -3597,8 +3597,11 @@ LINKED(spill_32_bits_on_two_paths_fill_64_take_low_half, FIRST_BYTES_ARE_LOW,
 	"r3 = r8; r3 >>= 1; *(u32 *)(r10 - 16) = r3;"
 	"l_%=: r2 = *(u64 *)(r10 - 16); w2 = w2; if r2 > 63 goto out_%=;"
 	"r3 = *(u32 *)(r10 - 16); r1 = r6; r1 += r3;")
-/* The half-slot at r10 - 12 is dead: at the second jump the state has a 32-bit spill */
-LINKED(spill_64_bits_fill_32, FIRST_BYTES_ARE_LOW,
+/*
+ * The half-slot at r10 - 12 is dead: at the second jump the state has a 32-bit spill.
+ * On big endian r2 is the high half of r8, which is 0.
+ */
+LINKED(spill_64_bits_fill_32, VALID,
 	"*(u64 *)(r10 - 16) = r8; if r8 s> 63 goto out_%=; if r8 s< 0 goto out_%=;"
 	"r2 = *(u32 *)(r10 - 16); r1 = r6; r1 += r2;")
 
