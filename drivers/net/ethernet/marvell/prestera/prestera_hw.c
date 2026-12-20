@@ -920,7 +920,8 @@ __find_event_handler(const struct prestera_switch *sw,
 {
 	struct prestera_fw_event_handler *eh;
 
-	list_for_each_entry_rcu(eh, &sw->event_handlers, list) {
+	list_for_each_entry_rcu(eh, &sw->event_handlers, list,
+				lockdep_is_held(&sw->event_handlers_lock)) {
 		if (eh->type == type)
 			return eh;
 	}
@@ -1060,6 +1061,7 @@ int prestera_hw_switch_init(struct prestera_switch *sw)
 	int err;
 
 	INIT_LIST_HEAD(&sw->event_handlers);
+	mutex_init(&sw->event_handlers_lock);
 
 	prestera_hw_build_tests();
 
@@ -1087,6 +1089,7 @@ int prestera_hw_switch_init(struct prestera_switch *sw)
 void prestera_hw_switch_fini(struct prestera_switch *sw)
 {
 	WARN_ON(!list_empty(&sw->event_handlers));
+	mutex_destroy(&sw->event_handlers_lock);
 }
 
 int prestera_hw_switch_ageing_set(struct prestera_switch *sw, u32 ageing_ms)
@@ -2251,14 +2254,21 @@ int prestera_hw_event_handler_register(struct prestera_switch *sw,
 				       void *arg)
 {
 	struct prestera_fw_event_handler *eh;
+	int err = 0;
+
+	mutex_lock(&sw->event_handlers_lock);
 
 	eh = __find_event_handler(sw, type);
-	if (eh)
-		return -EEXIST;
+	if (eh) {
+		err = -EEXIST;
+		goto out;
+	}
 
 	eh = kmalloc_obj(*eh);
-	if (!eh)
-		return -ENOMEM;
+	if (!eh) {
+		err = -ENOMEM;
+		goto out;
+	}
 
 	eh->type = type;
 	eh->func = fn;
@@ -2268,7 +2278,10 @@ int prestera_hw_event_handler_register(struct prestera_switch *sw,
 
 	list_add_rcu(&eh->list, &sw->event_handlers);
 
-	return 0;
+out:
+	mutex_unlock(&sw->event_handlers_lock);
+
+	return err;
 }
 
 void prestera_hw_event_handler_unregister(struct prestera_switch *sw,
@@ -2277,12 +2290,17 @@ void prestera_hw_event_handler_unregister(struct prestera_switch *sw,
 {
 	struct prestera_fw_event_handler *eh;
 
+	mutex_lock(&sw->event_handlers_lock);
+
 	eh = __find_event_handler(sw, type);
 	if (!eh)
-		return;
+		goto out;
 
 	list_del_rcu(&eh->list);
 	kfree_rcu(eh, rcu);
+
+out:
+	mutex_unlock(&sw->event_handlers_lock);
 }
 
 int prestera_hw_counter_trigger(struct prestera_switch *sw, u32 block_id)
