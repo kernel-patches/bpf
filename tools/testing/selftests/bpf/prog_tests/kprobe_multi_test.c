@@ -1439,6 +1439,187 @@ static void test_inline_opts_fails(void)
 	kprobe_multi_inline__destroy(skel);
 }
 
+static int inline_addr_cmp(const void *p1, const void *p2)
+{
+	unsigned long a1 = *(const unsigned long *)p1, a2 = *(const unsigned long *)p2;
+
+	return a1 < a2 ? -1 : a1 > a2;
+}
+
+/*
+ * Returns true if @addr is in function that has ftrace location in sorted
+ * @faddrs array, which has addresses of functions that are safe to trace
+ * (bpf_get_addrs).
+ */
+static bool inline_site_in_safe_func(unsigned long addr, unsigned long *faddrs, size_t fcnt)
+{
+	struct ksym *sym = ksym_search(addr);
+	size_t start = 0, end = fcnt, mid;
+
+	if (!sym)
+		return false;
+
+	/* Find the last ftrace location that's not above @addr. */
+	while (start < end) {
+		mid = start + (end - start) / 2;
+		if (faddrs[mid] <= addr)
+			start = mid + 1;
+		else
+			end = mid;
+	}
+	return start && faddrs[start - 1] >= sym->addr;
+}
+
+static size_t inline_name_hash(long key, void *ctx __maybe_unused)
+{
+	return str_hash((const char *)key);
+}
+
+static bool inline_name_equal(long key1, long key2, void *ctx __maybe_unused)
+{
+	return !strcmp((const char *)key1, (const char *)key2);
+}
+
+/*
+ * Attach all attachable functions in kernel together with their inlined
+ * instances, skip the instances that kprobes refuse.
+ *
+ * The inlined instance is used only if it's instance of attachable
+ * function (it has also the out-of-line version that is safe to trace)
+ * and it is inlined in function that is safe to trace.
+ */
+static void test_kprobe_multi_bench_attach_inline(void)
+{
+	long attach_start_ns, attach_end_ns, detach_start_ns, detach_end_ns;
+	struct kprobe_multi_empty *skel = NULL;
+	unsigned long *addrs = NULL, *faddrs = NULL, *sites, base, addr;
+	const struct btf_type *t, *ft;
+	struct ksyms *ksyms = NULL;
+	struct hashmap *map = NULL;
+	struct btf_loc *l;
+	int id, i, n, cnt = 0, icnt = 0, link_fd, attached, err;
+	const char *name;
+	size_t fcnt = 0;
+
+	if (!inline_attach_supported()) {
+		test__skip();
+		return;
+	}
+
+	err = bpf_get_addrs(&faddrs, &fcnt, true);
+	if (err == -ENOENT) {
+		test__skip();
+		return;
+	}
+	if (!ASSERT_OK(err, "bpf_get_addrs"))
+		return;
+	qsort(faddrs, fcnt, sizeof(*faddrs), inline_addr_cmp);
+
+	/* Names of attachable functions. */
+	if (!ASSERT_OK(bpf_get_ksyms(&ksyms, true), "bpf_get_ksyms"))
+		goto cleanup;
+
+	map = hashmap__new(inline_name_hash, inline_name_equal, NULL);
+	if (!ASSERT_OK_PTR(map, "hashmap__new")) {
+		map = NULL;
+		goto cleanup;
+	}
+	for (i = 0; i < ksyms->filtered_cnt; i++) {
+		err = hashmap__add(map, ksyms->filtered_syms[i], 0);
+		if (!ASSERT_OK(err, "hashmap__add"))
+			goto cleanup;
+	}
+
+	if (!ASSERT_OK(load_kallsyms(), "load_kallsyms"))
+		goto cleanup;
+
+	err = load_vmlinux_inline_btf();
+	if (err) {
+		if (err == -ENOENT)
+			test__skip();
+		goto cleanup;
+	}
+
+	id = btf__find_by_name_kind(vmlinux_inline_btf, "inline.text", BTF_KIND_LOCSEC);
+	if (!ASSERT_GT(id, 0, "inline_text_locsec"))
+		goto cleanup;
+
+	/* LOCSEC offsets are relative to the .text section base. */
+	base = ksym_get_addr("_stext");
+	if (!ASSERT_NEQ(base, 0, "stext_addr"))
+		goto cleanup;
+	t = btf__type_by_id(vmlinux_inline_btf, id);
+	n = btf_vlen(t);
+
+	/* Functions first, their inlined instances follow. */
+	addrs = calloc(fcnt + n, sizeof(*addrs));
+	if (!ASSERT_OK_PTR(addrs, "calloc"))
+		goto cleanup;
+
+	memcpy(addrs, faddrs, fcnt * sizeof(*addrs));
+	sites = addrs + fcnt;
+
+	for (i = 0, l = btf_locsec_locs(t); i < n; i++, l++) {
+		addr = base + l->offset;
+		ft = btf__type_by_id(vmlinux_inline_btf, l->func);
+		if (!ft)
+			continue;
+		name = btf__name_by_offset(vmlinux_inline_btf, ft->name_off);
+		if (!hashmap__find(map, name, NULL))
+			continue;
+		if (!inline_site_in_safe_func(addr, faddrs, fcnt))
+			continue;
+		sites[icnt++] = addr;
+	}
+
+	if (!ASSERT_GT(icnt, 0, "inline_sites_cnt"))
+		goto cleanup;
+
+	/* Instances of two functions can share the address. */
+	qsort(sites, icnt, sizeof(*sites), inline_addr_cmp);
+	for (i = 1, id = 1; i < icnt; i++) {
+		if (sites[i] != sites[i - 1])
+			sites[id++] = sites[i];
+	}
+	icnt = id;
+	cnt = fcnt + icnt;
+
+	skel = kprobe_multi_empty__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "kprobe_multi_empty__open_and_load"))
+		goto cleanup;
+
+	attach_start_ns = get_time_ns();
+	link_fd = inline_link_create(bpf_program__fd(skel->progs.test_kprobe_empty),
+				     BPF_TRACE_KPROBE_MULTI, addrs, NULL, cnt,
+				     BPF_F_KPROBE_MULTI_SKIP, NULL, 0);
+	attach_end_ns = get_time_ns();
+
+	if (!ASSERT_GE(link_fd, 0, "link_create"))
+		goto cleanup;
+
+	attached = inline_link_count(link_fd);
+
+	detach_start_ns = get_time_ns();
+	close(link_fd);
+	detach_end_ns = get_time_ns();
+
+	printf("%s: found %zu functions, %d inlined instances (out of %d)\n",
+	       __func__, fcnt, icnt, n);
+	printf("%s: attached %d, skipped %d\n", __func__, attached, cnt - attached);
+	printf("%s: attached in %7.3lfs\n", __func__,
+	       (attach_end_ns - attach_start_ns) / 1000000000.0);
+	printf("%s: detached in %7.3lfs\n", __func__,
+	       (detach_end_ns - detach_start_ns) / 1000000000.0);
+
+cleanup:
+	kprobe_multi_empty__destroy(skel);
+	free(addrs);
+	free(faddrs);
+	hashmap__free(map);
+	free_kallsyms_local(ksyms);
+	free_inline_btf();
+}
+
 void serial_test_kprobe_multi_bench_attach(void)
 {
 	if (test__start_subtest("kernel"))
@@ -1449,6 +1630,8 @@ void serial_test_kprobe_multi_bench_attach(void)
 		test_kprobe_multi_bench_attach_addr(true);
 	if (test__start_subtest("modules"))
 		test_kprobe_multi_bench_attach_addr(false);
+	if (test__start_subtest("inline"))
+		test_kprobe_multi_bench_attach_inline();
 }
 
 static void test_inline_subtests(void)
