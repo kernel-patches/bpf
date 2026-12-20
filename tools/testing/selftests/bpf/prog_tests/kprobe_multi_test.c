@@ -1204,6 +1204,88 @@ cleanup:
 	kprobe_multi_inline__destroy(skel);
 }
 
+/*
+ * Return and session programs can be attached only to function entry
+ * and address that is not kernel text can't be attached.
+ */
+static void test_inline_fails(void)
+{
+	struct kprobe_multi_inline *skel = NULL;
+	unsigned long inner[INLINE_MAX], bogus = 1;
+	char log_buf[1024];
+	int cnt, link_fd;
+
+	cnt = get_inline_sites("bpf_kprobe_multi_inline_inner", inner, INLINE_MAX);
+	if (cnt == -ENOENT) {
+		test__skip();
+		return;
+	}
+	if (!ASSERT_EQ(cnt, 2, "inner_cnt"))
+		return;
+
+	skel = kprobe_multi_inline__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "kprobe_multi_inline__open_and_load"))
+		return;
+
+	/* return probe */
+	link_fd = inline_link_create(bpf_program__fd(skel->progs.test_kprobe_inline),
+				     BPF_TRACE_KPROBE_MULTI, inner, NULL, cnt,
+				     BPF_F_KPROBE_MULTI_RETURN, log_buf, sizeof(log_buf));
+	if (!ASSERT_EQ(link_fd, -ENOENT, "link_create_return")) {
+		if (link_fd >= 0)
+			close(link_fd);
+		goto cleanup;
+	}
+	ASSERT_HAS_SUBSTR(log_buf, "is not function entry", "link_create_return_log");
+
+	/* return probe, the skip flag is only for addresses refused by kprobes */
+	link_fd = inline_link_create(bpf_program__fd(skel->progs.test_kprobe_inline),
+				     BPF_TRACE_KPROBE_MULTI, inner, NULL, cnt,
+				     BPF_F_KPROBE_MULTI_RETURN | BPF_F_KPROBE_MULTI_SKIP,
+				     NULL, 0);
+	if (!ASSERT_EQ(link_fd, -ENOENT, "link_create_return_skip")) {
+		if (link_fd >= 0)
+			close(link_fd);
+		goto cleanup;
+	}
+
+	/* session */
+	link_fd = inline_link_create(bpf_program__fd(skel->progs.test_session_inline),
+				     BPF_TRACE_KPROBE_SESSION, inner, NULL, cnt,
+				     0, log_buf, sizeof(log_buf));
+	if (!ASSERT_EQ(link_fd, -ENOENT, "link_create_session")) {
+		if (link_fd >= 0)
+			close(link_fd);
+		goto cleanup;
+	}
+	ASSERT_HAS_SUBSTR(log_buf, "is not function entry", "link_create_session_log");
+
+	/* bogus address */
+	link_fd = inline_link_create(bpf_program__fd(skel->progs.test_kprobe_inline),
+				     BPF_TRACE_KPROBE_MULTI, &bogus, NULL, 1,
+				     0, log_buf, sizeof(log_buf));
+	if (!ASSERT_EQ(link_fd, -ENOENT, "link_create_bogus")) {
+		if (link_fd >= 0)
+			close(link_fd);
+		goto cleanup;
+	}
+	ASSERT_HAS_SUBSTR(log_buf, "Failed to attach kprobe to", "link_create_bogus_log");
+
+	/* bogus address, there's nothing left to attach with the skip flag */
+	link_fd = inline_link_create(bpf_program__fd(skel->progs.test_kprobe_inline),
+				     BPF_TRACE_KPROBE_MULTI, &bogus, NULL, 1,
+				     BPF_F_KPROBE_MULTI_SKIP, log_buf, sizeof(log_buf));
+	if (!ASSERT_EQ(link_fd, -ENOENT, "link_create_bogus_skip")) {
+		if (link_fd >= 0)
+			close(link_fd);
+		goto cleanup;
+	}
+	ASSERT_HAS_SUBSTR(log_buf, "All addresses were skipped", "link_create_bogus_skip_log");
+
+cleanup:
+	kprobe_multi_inline__destroy(skel);
+}
+
 void serial_test_kprobe_multi_bench_attach(void)
 {
 	if (test__start_subtest("kernel"))
@@ -1229,6 +1311,8 @@ static void test_inline_subtests(void)
 		test_inline_skip();
 	if (test__start_subtest("inline_module"))
 		test_inline_module();
+	if (test__start_subtest("inline_fails"))
+		test_inline_fails();
 
 	free_inline_btf();
 }
