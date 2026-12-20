@@ -11,6 +11,7 @@
 #include "kprobe_multi_verifier.skel.h"
 #include "kprobe_write_ctx.skel.h"
 #include "kprobe_multi_sleepable.skel.h"
+#include "kprobe_multi_inline.skel.h"
 #include "bpf/libbpf_internal.h"
 #include "bpf/hashmap.h"
 
@@ -703,6 +704,215 @@ cleanup:
 	kprobe_multi__destroy(skel);
 }
 
+/* Attaching to inlined functions is supported only on x86_64. */
+static bool inline_attach_supported(void)
+{
+#ifdef __x86_64__
+	return true;
+#else
+	return false;
+#endif
+}
+
+#define INLINE_MAX	8
+
+/*
+ * Get addresses of inlined instances of @func from inline.text LOCSEC
+ * of @inline_btf, the offsets are relative to @base. Returns number of
+ * instances or -ENOENT if there's no such LOCSEC.
+ */
+static int find_inline_sites(struct btf *inline_btf, unsigned long base, const char *func,
+			     unsigned long *addrs, int max)
+{
+	const struct btf_type *t, *ft;
+	struct btf_loc *l;
+	int id, i, n, cnt = 0;
+
+	id = btf__find_by_name_kind(inline_btf, "inline.text", BTF_KIND_LOCSEC);
+	if (id < 0)
+		return -ENOENT;
+
+	t = btf__type_by_id(inline_btf, id);
+	n = btf_vlen(t);
+	for (i = 0, l = btf_locsec_locs(t); i < n; i++, l++) {
+		ft = btf__type_by_id(inline_btf, l->func);
+		if (!ft || strcmp(btf__name_by_offset(inline_btf, ft->name_off), func))
+			continue;
+		if (!ASSERT_LT(cnt, max, "inline_sites_max"))
+			return -EINVAL;
+		addrs[cnt++] = base + l->offset;
+	}
+	return cnt;
+}
+
+/* BTF used to find inlined instances, loaded once on first use. */
+static struct btf *vmlinux_btf;
+static struct btf *vmlinux_inline_btf;
+
+static struct btf *get_vmlinux_btf(void)
+{
+	if (!vmlinux_btf)
+		vmlinux_btf = btf__load_vmlinux_btf();
+	return vmlinux_btf;
+}
+
+/*
+ * Get split BTF from @path on top of @base, it's parsed just once and
+ * stored in @cache. Returns 0 on success or negative error.
+ */
+static int get_split_btf(struct btf **cache, const char *path, struct btf *base)
+{
+	struct btf *btf;
+	int err;
+
+	if (*cache)
+		return 0;
+
+	btf = btf__parse_split(path, base);
+	err = libbpf_get_error(btf);
+	if (err)
+		return err;
+	*cache = btf;
+	return 0;
+}
+
+static void free_inline_btf(void)
+{
+	btf__free(vmlinux_inline_btf);
+	btf__free(vmlinux_btf);
+	vmlinux_inline_btf = vmlinux_btf = NULL;
+}
+
+/* Load vmlinux inline BTF, returns -ENOENT if there's no inline BTF. */
+static int load_vmlinux_inline_btf(void)
+{
+	int err;
+
+	if (!ASSERT_OK_PTR(get_vmlinux_btf(), "vmlinux_btf"))
+		return -EINVAL;
+
+	err = get_split_btf(&vmlinux_inline_btf, "/sys/kernel/btf/vmlinux.extra", vmlinux_btf);
+	/* pahole may not have inline BTF feature support. */
+	if (err && err != -ENOENT)
+		ASSERT_OK(err, "parse_inline_btf");
+	return err;
+}
+
+/*
+ * Get addresses of inlined instances of @func from vmlinux inline BTF.
+ * Returns number of instances or -ENOENT if there's no inline BTF.
+ */
+static int get_inline_sites(const char *func, unsigned long *addrs, int max)
+{
+	static unsigned long base;
+	int err;
+
+	/* LOCSEC offsets are relative to the .text section base. */
+	if (!base)
+		base = ksym_get_addr("_stext");
+	if (!ASSERT_NEQ(base, 0, "stext_addr"))
+		return -EINVAL;
+
+	err = load_vmlinux_inline_btf();
+	if (err)
+		return err;
+
+	return find_inline_sites(vmlinux_inline_btf, base, func, addrs, max);
+}
+
+static int inline_hits(struct kprobe_multi_inline *skel, unsigned long ip, __u64 cookie)
+{
+	int i, cnt = 0;
+
+	for (i = 0; i < skel->bss->hits_cnt; i++) {
+		if (skel->bss->hits_ip[i] == ip && skel->bss->hits_cookie[i] == cookie)
+			cnt++;
+	}
+	return cnt;
+}
+
+static void inline_trigger(struct kprobe_multi_inline *skel)
+{
+	LIBBPF_OPTS(bpf_test_run_opts, topts);
+	int err;
+
+	skel->bss->hits_cnt = 0;
+	err = bpf_prog_test_run_opts(bpf_program__fd(skel->progs.trigger), &topts);
+	ASSERT_OK(err, "test_run");
+	ASSERT_EQ(topts.retval, 0, "test_run");
+}
+
+/* Each inlined instance must be hit just once with its cookie. */
+static void inline_check_sites(struct kprobe_multi_inline *skel, unsigned long *addrs,
+			       __u64 *cookies, int cnt)
+{
+	int i;
+
+	for (i = 0; i < cnt; i++) {
+		ASSERT_EQ(inline_hits(skel, addrs[i], cookies ? cookies[i] : 0), 1,
+			  "inline_site_hit");
+	}
+}
+
+/*
+ * Attach inlined instances of two functions, the outer function starts
+ * with the inner one, so their instances share the address and need to
+ * get their own cookie.
+ */
+static void test_inline_attach(void)
+{
+	unsigned long inner[INLINE_MAX], outer[INLINE_MAX], addrs[3];
+	LIBBPF_OPTS(bpf_kprobe_multi_opts, opts);
+	struct kprobe_multi_inline *skel = NULL;
+	__u64 cookies[3] = { 1, 2, 3 };
+	int inner_cnt, outer_cnt;
+
+	inner_cnt = get_inline_sites("bpf_kprobe_multi_inline_inner", inner, INLINE_MAX);
+	outer_cnt = get_inline_sites("bpf_kprobe_multi_inline_outer", outer, INLINE_MAX);
+	if (inner_cnt == -ENOENT || outer_cnt == -ENOENT) {
+		test__skip();
+		return;
+	}
+
+	/* inner is inlined in both callers, outer just in the first one */
+	if (!ASSERT_EQ(inner_cnt, 2, "inner_cnt") || !ASSERT_EQ(outer_cnt, 1, "outer_cnt"))
+		return;
+
+	skel = kprobe_multi_inline__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "kprobe_multi_inline__open_and_load"))
+		return;
+
+	skel->bss->pid = getpid();
+
+	addrs[0] = inner[0];
+	addrs[1] = inner[1];
+	addrs[2] = outer[0];
+
+	opts.addrs = addrs;
+	opts.cookies = cookies;
+	opts.cnt = ARRAY_SIZE(addrs);
+
+	skel->links.test_kprobe_inline =
+		bpf_program__attach_kprobe_multi_opts(skel->progs.test_kprobe_inline, NULL, &opts);
+	if (!ASSERT_OK_PTR(skel->links.test_kprobe_inline, "attach_kprobe_multi_opts"))
+		goto cleanup;
+
+	inline_trigger(skel);
+
+	ASSERT_EQ(skel->bss->hits_cnt, inner_cnt + outer_cnt, "hits_cnt");
+	inline_check_sites(skel, inner, &cookies[0], inner_cnt);
+	inline_check_sites(skel, outer, &cookies[2], outer_cnt);
+
+	/* Make sure the probes are gone after detach. */
+	kprobe_multi_inline__detach(skel);
+
+	inline_trigger(skel);
+	ASSERT_EQ(skel->bss->hits_cnt, 0, "hits_cnt_detached");
+
+cleanup:
+	kprobe_multi_inline__destroy(skel);
+}
+
 void serial_test_kprobe_multi_bench_attach(void)
 {
 	if (test__start_subtest("kernel"))
@@ -713,6 +923,17 @@ void serial_test_kprobe_multi_bench_attach(void)
 		test_kprobe_multi_bench_attach_addr(true);
 	if (test__start_subtest("modules"))
 		test_kprobe_multi_bench_attach_addr(false);
+}
+
+static void test_inline_subtests(void)
+{
+	if (!inline_attach_supported())
+		return;
+
+	if (test__start_subtest("inline_attach"))
+		test_inline_attach();
+
+	free_inline_btf();
 }
 
 void test_kprobe_multi_test(void)
@@ -748,5 +969,6 @@ void test_kprobe_multi_test(void)
 		test_attach_write_ctx();
 	if (test__start_subtest("dup_sym"))
 		test_attach_probe_dup_sym();
+	test_inline_subtests();
 	RUN_TESTS(kprobe_multi_verifier);
 }
