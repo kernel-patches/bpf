@@ -913,6 +913,54 @@ cleanup:
 	kprobe_multi_inline__destroy(skel);
 }
 
+/* Attach function entry (fprobe) and inlined instances (kprobes) in single link. */
+static void test_inline_mixed(void)
+{
+	LIBBPF_OPTS(bpf_kprobe_multi_opts, opts);
+	struct kprobe_multi_inline *skel = NULL;
+	unsigned long inner[INLINE_MAX], addrs[3];
+	__u64 cookies[3] = { 5, 6, 7 };
+	int inner_cnt;
+
+	inner_cnt = get_inline_sites("bpf_kprobe_multi_inline_inner", inner, INLINE_MAX);
+	if (inner_cnt == -ENOENT) {
+		test__skip();
+		return;
+	}
+	if (!ASSERT_EQ(inner_cnt, 2, "inner_cnt"))
+		return;
+
+	addrs[0] = ksym_get_addr("bpf_fentry_test1");
+	if (!ASSERT_NEQ(addrs[0], 0, "bpf_fentry_test1_addr"))
+		return;
+	addrs[1] = inner[0];
+	addrs[2] = inner[1];
+
+	skel = kprobe_multi_inline__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "kprobe_multi_inline__open_and_load"))
+		return;
+
+	skel->bss->pid = getpid();
+
+	opts.addrs = addrs;
+	opts.cookies = cookies;
+	opts.cnt = ARRAY_SIZE(addrs);
+
+	skel->links.test_kprobe_inline =
+		bpf_program__attach_kprobe_multi_opts(skel->progs.test_kprobe_inline, NULL, &opts);
+	if (!ASSERT_OK_PTR(skel->links.test_kprobe_inline, "attach_kprobe_multi_opts"))
+		goto cleanup;
+
+	inline_trigger(skel);
+
+	ASSERT_EQ(skel->bss->hits_cnt, inner_cnt + 1, "hits_cnt");
+	ASSERT_EQ(inline_hits(skel, addrs[0], cookies[0]), 1, "entry_hit");
+	inline_check_sites(skel, inner, &cookies[1], inner_cnt);
+
+cleanup:
+	kprobe_multi_inline__destroy(skel);
+}
+
 void serial_test_kprobe_multi_bench_attach(void)
 {
 	if (test__start_subtest("kernel"))
@@ -932,6 +980,8 @@ static void test_inline_subtests(void)
 
 	if (test__start_subtest("inline_attach"))
 		test_inline_attach();
+	if (test__start_subtest("inline_mixed"))
+		test_inline_mixed();
 
 	free_inline_btf();
 }
