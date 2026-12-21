@@ -99,7 +99,7 @@ int mq_init_common(struct Qdisc *sch, struct nlattr *opt,
 		qdisc->flags |= TCQ_F_ONETXQUEUE | TCQ_F_NOPARENT;
 	}
 
-	sch->flags |= TCQ_F_MQROOT;
+	sch->flags |= TCQ_F_MQROOT | TCQ_F_NO_BACKLOG;
 	return 0;
 }
 EXPORT_SYMBOL_NS_GPL(mq_init_common, "NET_SCHED_INTERNAL");

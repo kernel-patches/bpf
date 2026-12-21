@@ -92,6 +92,7 @@ struct Qdisc {
 #define TCQ_F_NOLOCK		0x100 /* qdisc does not require locking */
 #define TCQ_F_OFFLOADED		0x200 /* qdisc is offloaded to HW */
 #define TCQ_F_DEQUEUE_DROPS	0x400 /* ->dequeue() can drop packets in q->to_free */
+#define TCQ_F_NO_BACKLOG	0x800 /* does not book qstats.backlog */
 
 	u32			limit;
 	const struct Qdisc_ops	*ops;
@@ -141,6 +142,27 @@ struct Qdisc {
 	/* private data */
 	long privdata[] ____cacheline_aligned;
 };
+
+/* Concurrent flag updates can lose a bit; use cmpxchg. */
+static inline void qdisc_flag_set(struct Qdisc *q, unsigned int flag)
+{
+	unsigned int old, new;
+
+	do {
+		old = READ_ONCE(q->flags);
+		new = old | flag;
+	} while (cmpxchg(&q->flags, old, new) != old);
+}
+
+static inline void qdisc_flag_clear(struct Qdisc *q, unsigned int flag)
+{
+	unsigned int old, new;
+
+	do {
+		old = READ_ONCE(q->flags);
+		new = old & ~flag;
+	} while (cmpxchg(&q->flags, old, new) != old);
+}
 
 static inline void qdisc_refcount_inc(struct Qdisc *qdisc)
 {
@@ -735,7 +757,9 @@ void qdisc_reset(struct Qdisc *qdisc);
 void qdisc_destroy(struct Qdisc *qdisc);
 void qdisc_put(struct Qdisc *qdisc);
 void qdisc_put_unlocked(struct Qdisc *qdisc);
-void qdisc_tree_reduce_backlog(struct Qdisc *qdisc, int n, int len);
+void qdisc_tree_reduce_backlog(struct Qdisc *qdisc, int n, s64 len);
+/* Is there room for @extra more bytes on every ancestor of @sch? */
+bool qdisc_ancestors_backlog_room(struct Qdisc *sch, u64 extra);
 
 static inline void dev_reset_queue(struct net_device *dev,
 				   struct netdev_queue *dev_queue,
@@ -776,7 +800,7 @@ static inline int
 qdisc_offload_dump_helper(struct Qdisc *q, enum tc_setup_type type,
 			  void *type_data)
 {
-	q->flags &= ~TCQ_F_OFFLOADED;
+	qdisc_flag_clear(q, TCQ_F_OFFLOADED);
 	return 0;
 }
 
@@ -916,6 +940,44 @@ static inline unsigned int qdisc_pkt_len(const struct sk_buff *skb)
 	return qdisc_skb_cb(skb)->pkt_len;
 }
 
+#define QDISC_PKT_LEN_MAX	BIT(20)	/* 1 MiB */
+
+/* Keep the unguarded bulk requeue chain out of the room below U32_MAX. */
+#define QDISC_BULK_MAX		(2 * QDISC_PKT_LEN_MAX)
+
+/* Headroom below U32_MAX for a bulk chain plus the largest packet twice
+ * over (a netem child books its clone before the original).
+ */
+#define QDISC_MAX_BACKLOG	(U32_MAX - 2 * QDISC_PKT_LEN_MAX - \
+				 QDISC_BULK_MAX)
+
+/* Would this packet wrap sch->qstats.backlog?  GSO can exceed
+ * QDISC_PKT_LEN_MAX; an offloaded counter is not core-owned.
+ */
+static inline bool qdisc_backlog_overflow(const struct Qdisc *sch,
+					  const struct sk_buff *skb)
+{
+	u32 len = qdisc_pkt_len(skb);
+	u32 backlog;
+
+	/* Offloaded and per-CPU-stats qdiscs do not book this counter. */
+	if (unlikely(READ_ONCE(sch->flags) &
+		     (TCQ_F_OFFLOADED | TCQ_F_CPUSTATS)))
+		return false;
+
+	/* An unguarded requeue can add one chain back; keep every admitted
+	 * packet within the requeue-chain reserve.
+	 */
+	if (unlikely(len > QDISC_BULK_MAX))
+		return true;
+
+	backlog = READ_ONCE(sch->qstats.backlog);
+	if (likely(len <= QDISC_PKT_LEN_MAX))
+		return backlog >= QDISC_MAX_BACKLOG;
+	/* Account for a netem clone booked in the same enqueue. */
+	return (u64)backlog + 2 * (u64)len > U32_MAX - QDISC_BULK_MAX;
+}
+
 static inline unsigned int qdisc_pkt_segs(const struct sk_buff *skb)
 {
 	u32 pkt_segs = qdisc_skb_cb(skb)->pkt_segs;
@@ -992,13 +1054,30 @@ static inline void qdisc_bstats_update(struct Qdisc *sch,
 
 static inline void qstats_backlog_sub(struct Qdisc *sch, u32 val)
 {
-	WRITE_ONCE(sch->qstats.backlog, sch->qstats.backlog - val);
+	u32 backlog = READ_ONCE(sch->qstats.backlog);
+
+	/* Saturate: an offload update can leave the counter short. */
+	WRITE_ONCE(sch->qstats.backlog, backlog > val ? backlog - val : 0);
+}
+
+/* Apply a signed net change: positive removes, negative grows.  Do not
+ * clamp a split's debt: the child may compensate before the parent books.
+ */
+static inline void qdisc_qstats_backlog_apply(struct Qdisc *sch, s64 delta)
+{
+	u32 backlog = READ_ONCE(sch->qstats.backlog);
+
+	WRITE_ONCE(sch->qstats.backlog, (u32)(backlog - delta));
 }
 
 static inline void qdisc_qstats_backlog_dec(struct Qdisc *sch,
 					    const struct sk_buff *skb)
 {
-	qstats_backlog_sub(sch, qdisc_pkt_len(skb));
+	u32 backlog = READ_ONCE(sch->qstats.backlog);
+	u32 len = qdisc_pkt_len(skb);
+
+	/* An offload update can leave the counter short; saturate. */
+	WRITE_ONCE(sch->qstats.backlog, backlog > len ? backlog - len : 0);
 }
 
 static inline void qdisc_qstats_cpu_backlog_dec(struct Qdisc *sch,
@@ -1431,6 +1510,14 @@ static inline int qdisc_drop_reason(struct sk_buff *skb, struct Qdisc *sch,
 {
 	tcf_set_qdisc_drop_reason(skb, reason);
 	return qdisc_drop(skb, sch, to_free);
+}
+
+/* Refuse a packet the backlog ceiling cannot hold. */
+static inline int qdisc_drop_overlimit(struct sk_buff *skb, struct Qdisc *sch,
+				       struct sk_buff **to_free)
+{
+	qdisc_qstats_overlimit(sch);
+	return qdisc_drop_reason(skb, sch, to_free, QDISC_DROP_OVERLIMIT);
 }
 
 static inline int qdisc_drop_all(struct sk_buff *skb, struct Qdisc *sch,

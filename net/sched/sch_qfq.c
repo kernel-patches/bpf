@@ -1244,6 +1244,10 @@ static int qfq_enqueue(struct sk_buff *skb, struct Qdisc *sch,
 		__qdisc_drop(skb, to_free);
 		return err;
 	}
+
+	if (unlikely(qdisc_backlog_overflow(sch, skb)))
+		return qdisc_drop_overlimit(skb, sch, to_free);
+
 	pr_debug("qfq_enqueue: cl = %x\n", cl->common.classid);
 
 	if (unlikely(cl->agg->lmax < len)) {

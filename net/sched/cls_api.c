@@ -2486,7 +2486,7 @@ replay:
 		tcf_proto_count_usesw(tp, true);
 		/* q pointer is NULL for shared blocks */
 		if (q)
-			q->flags &= ~TCQ_F_CAN_BYPASS;
+			qdisc_flag_clear(q, TCQ_F_CAN_BYPASS);
 	}
 
 errout:

@@ -4288,11 +4288,36 @@ out_null:
 	return NULL;
 }
 
+/* __copy_skb_header() copied the parent's accounted length onto every
+ * segment; split it back so a requeue books each segment once.
+ */
+static void qdisc_split_pkt_len(struct sk_buff *list, unsigned int pkt_len)
+{
+	unsigned int nseg = 0, each, last;
+	struct sk_buff *skb = list;
+
+	for (; skb; skb = skb->next)
+		nseg++;
+	if (nseg < 2)
+		return;
+
+	each = pkt_len / nseg;
+	last = pkt_len - each * (nseg - 1);
+	for (skb = list; --nseg; skb = skb->next) {
+		qdisc_skb_cb(skb)->pkt_len = each;
+		qdisc_skb_cb(skb)->pkt_segs = 1;
+	}
+	qdisc_skb_cb(skb)->pkt_len = last;
+	qdisc_skb_cb(skb)->pkt_segs = 1;
+}
+
 struct sk_buff *validate_xmit_skb_list(struct sk_buff *skb, struct net_device *dev, bool *again)
 {
 	struct sk_buff *next, *head = NULL, *tail;
 
 	for (; skb != NULL; skb = next) {
+		unsigned int pkt_len = qdisc_pkt_len(skb);
+
 		next = skb->next;
 		skb_mark_not_on_list(skb);
 
@@ -4302,6 +4327,12 @@ struct sk_buff *validate_xmit_skb_list(struct sk_buff *skb, struct net_device *d
 		skb = validate_xmit_skb(skb, dev, again);
 		if (IS_ERR_OR_NULL(skb))
 			continue;
+
+		/* skb_segment_list() reuses the original skb, so test skb->prev
+		 * rather than the input pointer.
+		 */
+		if (skb->prev != skb)
+			qdisc_split_pkt_len(skb, pkt_len);
 
 		if (!head)
 			head = skb;
