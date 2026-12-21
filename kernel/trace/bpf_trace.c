@@ -2879,7 +2879,7 @@ static void kprobe_multi_split(struct bpf_kprobe_multi_link *link)
 }
 
 /*
- * Register kprobes for link's addresses that are not ftrace
+ * Register (disabled) kprobes for link's addresses that are not ftrace
  * locations, returns the number of registered kprobes or error.
  *
  * It's all or none, unless there's BPF_F_KPROBE_MULTI_SKIP flag, which
@@ -2925,6 +2925,8 @@ static int kprobe_multi_register_kprobes(struct bpf_kprobe_multi_link *link,
 		mkp->cookie = link->cookies ? link->cookies[idx] : 0;
 		mkp->kp.addr = (kprobe_opcode_t *)mkp->addr;
 		mkp->kp.pre_handler = kprobe_multi_kprobe_handler;
+		/* Enabled all at once in kprobe_multi_register(). */
+		mkp->kp.flags = KPROBE_FLAG_DISABLED;
 
 		/*
 		 * The program can't run in function that ftrace can't
@@ -2988,6 +2990,16 @@ static int kprobe_multi_register(struct bpf_kprobe_multi_link *link,
 	if (!kps_cnt && !link->fp_cnt) {
 		bpf_log(log, "All addresses were skipped, nothing to attach.\n");
 		return -ENOENT;
+	}
+
+	/*
+	 * Install all the breakpoints and sync other CPUs just
+	 * once, instead of once per kprobe.
+	 */
+	if (kps_cnt) {
+		err = enable_kprobes(link->kps, kps_cnt);
+		if (err)
+			goto out_unregister;
 	}
 
 	if (link->fp_cnt) {
