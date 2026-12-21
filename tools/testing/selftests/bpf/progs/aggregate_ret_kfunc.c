@@ -28,7 +28,7 @@ void __kfunc_btf_root(void)
 }
 
 SEC("tc")
-__arch_x86_64 __arch_arm64
+__arch_x86_64 __arch_arm64 __arch_loongarch
 __load_if_JITed()
 __success __retval(0)
 __naked int aggregate_ret_kfunc_precise(void)
