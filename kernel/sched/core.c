@@ -4974,17 +4974,10 @@ int sched_fork(u64 clone_flags, struct task_struct *p)
 	if (dl_prio(p->prio))
 		return -EAGAIN;
 
-	scx_pre_fork(p);
-
-	if (rt_prio(p->prio)) {
+	if (rt_prio(p->prio))
 		p->sched_class = &rt_sched_class;
-#ifdef CONFIG_SCHED_CLASS_EXT
-	} else if (task_should_scx(p->policy)) {
-		p->sched_class = &ext_sched_class;
-#endif
-	} else {
+	else
 		p->sched_class = &fair_sched_class;
-	}
 
 	init_entity_runnable_average(&p->se);
 
@@ -5004,12 +4997,22 @@ int sched_fork(u64 clone_flags, struct task_struct *p)
 int sched_cgroup_fork(struct task_struct *p, struct kernel_clone_args *kargs)
 {
 	unsigned long flags;
+	int ret;
+
+	scx_pre_fork(p);
 
 	/*
 	 * Because we're not yet on the pid-hash, p->pi_lock isn't strictly
 	 * required yet, but lockdep gets upset if rules are violated.
 	 */
 	raw_spin_lock_irqsave(&p->pi_lock, flags);
+#ifdef CONFIG_SCHED_CLASS_EXT
+	/*
+	 * Now that scx_fork_rwsem is held, re-evaluate p->sched_class under
+	 * p->pi_lock before __set_task_cpu() and task_fork() run.
+	 */
+	p->sched_class = __setscheduler_class(p->policy, p->prio);
+#endif
 #ifdef CONFIG_CGROUP_SCHED
 	if (1) {
 		struct task_group *tg;
@@ -5028,7 +5031,11 @@ int sched_cgroup_fork(struct task_struct *p, struct kernel_clone_args *kargs)
 		p->sched_class->task_fork(p);
 	raw_spin_unlock_irqrestore(&p->pi_lock, flags);
 
-	return scx_fork(p, kargs);
+	ret = scx_fork(p, kargs);
+	if (ret)
+		scx_cancel_fork(p);
+
+	return ret;
 }
 
 void sched_cancel_fork(struct task_struct *p)
