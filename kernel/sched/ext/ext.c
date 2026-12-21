@@ -4901,7 +4901,7 @@ static u64 scx_alloc_tid(void)
 	return ta->next++;
 }
 
-static void scx_tid_hash_insert(struct task_struct *p)
+static void scx_tid_hash_insert(struct task_struct *p, bool allow_exist)
 {
 	int ret;
 
@@ -4910,7 +4910,7 @@ static void scx_tid_hash_insert(struct task_struct *p)
 	ret = rhashtable_lookup_insert_fast(&scx_tid_hash,
 					    &p->scx.tid_hash_node,
 					    scx_tid_hash_params);
-	WARN_ON_ONCE(ret);
+	WARN_ON_ONCE(ret && !(allow_exist && ret == -EEXIST));
 }
 
 void scx_pre_fork(struct task_struct *p)
@@ -4976,7 +4976,7 @@ void scx_post_fork(struct task_struct *p)
 	scoped_guard(raw_spinlock_irq, &scx_tasks_lock) {
 		list_add_tail(&p->scx.tasks_node, &scx_tasks);
 		if (scx_tid_to_task_enabled())
-			scx_tid_hash_insert(p);
+			scx_tid_hash_insert(p, false);
 	}
 
 	percpu_up_read(&scx_fork_rwsem);
@@ -8952,6 +8952,16 @@ static void scx_root_enable_workfn(struct kthread_work *work)
 		sch->ops.flags |= SCX_OPS_HAS_CPU_PREEMPT;
 
 	/*
+	 * Enable the tid hash static key before taking scx_fork_rwsem so
+	 * static_branch_enable() -> cpus_read_lock() cannot deadlock against
+	 * CPU hotplug creating kthreads via kthreadd -> scx_pre_fork().
+	 * Concurrent scx_post_fork() inserts before scx_fork_rwsem are handled
+	 * by tolerating -EEXIST in the enable task walk below.
+	 */
+	if (ops->flags & SCX_OPS_TID_TO_TASK)
+		static_branch_enable(&__scx_tid_to_task_enabled);
+
+	/*
 	 * Lock out forks, cgroup on/offlining and moves before opening the
 	 * floodgate so that they don't wander into the operations prematurely.
 	 */
@@ -8959,10 +8969,6 @@ static void scx_root_enable_workfn(struct kthread_work *work)
 
 	WARN_ON_ONCE(scx_init_task_enabled);
 	scx_init_task_enabled = true;
-
-	/* flip under fork_rwsem; the iter below covers existing tasks */
-	if (ops->flags & SCX_OPS_TID_TO_TASK)
-		static_branch_enable(&__scx_tid_to_task_enabled);
 
 	/*
 	 * Enable ops for every task. Fork is excluded by scx_fork_rwsem
@@ -9039,10 +9045,12 @@ static void scx_root_enable_workfn(struct kthread_work *work)
 		/*
 		 * Insert into the tid hash. scx_tasks_lock is held by the iter;
 		 * list_empty() guards against sched_ext_dead() having taken @p
-		 * off the list while init ran unlocked.
+		 * off the list while init ran unlocked. A concurrent
+		 * scx_post_fork() may already have inserted @p before
+		 * scx_fork_rwsem was acquired, so allow -EEXIST here.
 		 */
 		if (scx_tid_to_task_enabled() && !list_empty(&p->scx.tasks_node))
-			scx_tid_hash_insert(p);
+			scx_tid_hash_insert(p, true);
 
 		put_task_struct(p);
 	}
