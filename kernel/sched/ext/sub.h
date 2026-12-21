@@ -61,7 +61,7 @@ static inline bool scx_rescue_enabled(void)
 
 /*
  * cgrp->scx_sched is written by root/sub enable/disable under all of
- * scx_enable_mutex, scx_fork_rwsem and cgroup_mutex. A new cgroup inherits the
+ * scx_enable_mutex, cgroup_mutex and scx_fork_rwsem. A new cgroup inherits the
  * parent's sched under just cgroup_mutex but is not yet reachable by the other
  * two lock holders. Any one of the three locks stabilizes the association.
  */
