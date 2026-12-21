@@ -4,6 +4,7 @@
 #include <linux/hash.h>
 #include <linux/bpf.h>
 #include <linux/filter.h>
+#include <linux/netdevice.h>
 #include <linux/static_call.h>
 
 /* The BPF dispatcher is a multiway branch code generator. The
@@ -128,7 +129,7 @@ static void bpf_dispatcher_update(struct bpf_dispatcher *d, int prev_num_progs)
 	/* Make sure all the callers executing the previous/old half of the
 	 * image leave it, so following update call can modify it safely.
 	 */
-	synchronize_rcu();
+	synchronize_net();
 
 	if (new)
 		d->image_off = noff;
