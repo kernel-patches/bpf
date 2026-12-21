@@ -3644,19 +3644,30 @@ static int tcp_repair_options_est(struct sock *sk, sockptr_t optbuf,
 
 DEFINE_STATIC_KEY_FALSE(tcp_tx_delay_enabled);
 
-static void tcp_enable_tx_delay(struct sock *sk, int val)
+/* static_branch_enable() takes cpus_read_lock(), so this must not be
+ * called with the socket lock held. Otherwise sk_lock -> cpu_hotplug_lock
+ * gets recorded, and for sockets that sit in a block device's I/O path
+ * (nbd, iSCSI, NVMe/TCP, ...) this closes a lock cycle through
+ * cgroup_attach_lock().
+ */
+static void tcp_enable_tx_delay_key(void)
+{
+	static int __tcp_tx_delay_enabled;
+
+	if (static_branch_unlikely(&tcp_tx_delay_enabled))
+		return;
+
+	if (cmpxchg(&__tcp_tx_delay_enabled, 0, 1) == 0) {
+		static_branch_enable(&tcp_tx_delay_enabled);
+		pr_info("TCP_TX_DELAY enabled\n");
+	}
+}
+
+static void tcp_set_tx_delay(struct sock *sk, int val)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
 	s32 delta = (val - tp->tcp_tx_delay) << 3;
 
-	if (val && !static_branch_unlikely(&tcp_tx_delay_enabled)) {
-		static int __tcp_tx_delay_enabled = 0;
-
-		if (cmpxchg(&__tcp_tx_delay_enabled, 0, 1) == 0) {
-			static_branch_enable(&tcp_tx_delay_enabled);
-			pr_info("TCP_TX_DELAY enabled\n");
-		}
-	}
 	/* If we change tcp_tx_delay on a live flow, adjust tp->srtt_us,
 	 * tp->rtt_min, icsk_rto and sk->sk_pacing_rate.
 	 * This is best effort.
@@ -4007,6 +4018,11 @@ int do_tcp_setsockopt(struct sock *sk, int level, int optname,
 	}
 	case TCP_MAXSEG:
 		return tcp_sock_set_maxseg(sk, val);
+	case TCP_TX_DELAY:
+		/* Flip the static key before taking the socket lock. */
+		if (val > 0 && val < (1U << (31 - 3)))
+			tcp_enable_tx_delay_key();
+		break;
 	}
 
 	sockopt_lock_sock(sk);
@@ -4205,7 +4221,7 @@ ao_parse:
 			err = -EINVAL;
 			break;
 		}
-		tcp_enable_tx_delay(sk, val);
+		tcp_set_tx_delay(sk, val);
 		WRITE_ONCE(tp->tcp_tx_delay, val);
 		break;
 	default:
