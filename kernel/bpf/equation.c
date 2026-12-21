@@ -931,27 +931,78 @@ static void skip_truncation(struct bpf_verifier_env *env, const struct bpf_equat
 			*expr = expr_scale(rhs_expr(sym_eq, 0), expr->coef, expr->off);
 }
 
-/* "@a - @b @op 0" holds */
-static void refine_diff(struct bpf_verifier_env *env, struct bpf_verifier_state *st,
+/* "@a - @b @op 0" holds. False if no sym is @a - @b. */
+static bool refine_diff(struct bpf_verifier_env *env, struct bpf_verifier_state *st,
 			const struct expr *a, const struct expr *b, u8 op, bool jmp32)
 {
 	struct equation_pos pos = {};
 	struct scalar bounds, zero;
 	struct expr diff;
+	bool found = false;
 
 	while (bpf_find_next_diff(env, &st->equations, a, b, &pos, &diff)) {
+		found = true;
 		bpf_eval_expr(env, st, &diff, &bounds);
 		scalar_set_const(&zero, 0);
 		scalars_refine_cond_op(&bounds, &zero, op, jmp32);
 		if (!scalar_intersect(&bounds, &bounds, 64)) {
 			st->equations.infeasible = true;
-			return;
+			return true;
 		}
 		if (!var_is_sym(diff.var))
 			continue;
 		refine_sym(env, &st->equations, diff, bounds, 1);
 		propagate_bounds(env, st, false);
 	}
+	return found;
+}
+
+/* Like assign_sym(), in @st: give @xreg a sym if its expr is @xreg itself */
+static bool jump_operand_sym(struct bpf_verifier_env *env, struct bpf_verifier_state *st, u64 xreg,
+			     struct expr *expr, bool is_ptr)
+{
+	if (!expr->coef || var_is_sym(expr->var))
+		return true;
+	if (expr->var != xreg)
+		return false;
+	expr->var = bpf_new_sym(env, &st->equations, bpf_find_var_bounds(env, st, xreg, &is_ptr));
+	if (!var_is_sym(expr->var))
+		return false;
+	bpf_set_xreg_equation(env, &st->equations, xreg, expr, is_ptr);
+	return true;
+}
+
+/*
+ * "@a - @b @op 0" holds and no sym is @a - @b: make one, in the range the jump gives, so that a
+ * bound found later for one of @a and @b reaches the other.
+ *	if (x < y) goto l; if (y > 64) goto l; ... x		d = x - y < 0, so x < 64
+ */
+static void add_diff(struct bpf_verifier_env *env, struct bpf_verifier_state *st, int idx,
+		     const struct expr *a, const struct expr *b, u8 op)
+{
+	struct scalar bounds, zero, sa, sb;
+	u64 d;
+
+	if (op == BPF_JNE || !var_is_sym(a->var) || !var_is_sym(b->var) || a->var == b->var ||
+	    over_limit(env))
+		return;
+	bpf_eval_expr(env, st, a, &sa);
+	bpf_eval_expr(env, st, b, &sb);
+	scalar_add_scaled(&bounds, &sa, &sb, -1);
+	scalar_bounds_sync(&bounds);
+	scalar_set_const(&zero, 0);
+	scalars_refine_cond_op(&bounds, &zero, op, false);
+	if (!scalar_intersect(&bounds, &bounds, 64)) {
+		st->equations.infeasible = true;
+		return;
+	}
+	d = bpf_new_sym(env, &st->equations, &bounds);
+	if (env->no_mem || d == VAR_NONE)
+		return;
+	if (!bpf_add_sym_equation(env, &st->equations, (struct bpf_sym_equation){
+			{ -1, a->coef, -b->coef }, { d, a->var, b->var }, idx, a->off - b->off }))
+		return;
+	propagate_bounds(env, st, false);
 }
 
 /* "@x != @low" holds. If @low is (u32)@x, then @x is above U32_MAX. */
@@ -1008,9 +1059,8 @@ void bpf_equations_jump(struct bpf_verifier_env *env, struct bpf_verifier_state 
 	refine_from_reg(env, st, insn->dst_reg);
 	if (src_is_reg)
 		refine_from_reg(env, st, insn->src_reg);
-	if (!st->equations.xreg_equation_cnt)
-		return;
-	propagate_bounds(env, st, false);
+	if (st->equations.xreg_equation_cnt)
+		propagate_bounds(env, st, false);
 	if (!src_is_reg || BPF_OP(insn->code) == BPF_JSET || !compares_numbers(st, insn) ||
 	    !bpf_xreg_expr(env, st, bpf_reg_to_xreg(st, insn->dst_reg), &a, &is_ptr) ||
 	    !bpf_xreg_expr(env, st, bpf_reg_to_xreg(st, insn->src_reg), &b, &is_ptr))
@@ -1030,7 +1080,16 @@ void bpf_equations_jump(struct bpf_verifier_env *env, struct bpf_verifier_state 
 		op = bpf_signed_opcode(op);
 		jmp32 = false;
 	}
-	refine_diff(env, st, &a, &b, op, jmp32);
+	/*
+	 * "a - b op 0" is exact in 64 bits: a 64-bit jump, or the difference does not wrap (above),
+	 * or an equality of two numbers that fit in 32 bits
+	 */
+	if (!refine_diff(env, st, &a, &b, op, jmp32) && op != BPF_JNE &&
+	    (BPF_CLASS(insn->code) == BPF_JMP || !jmp32 ||
+	     scalars_fit_in_bits(scalar_of(dst), scalar_of(src), 32)) &&
+	    jump_operand_sym(env, st, bpf_reg_to_xreg(st, insn->dst_reg), &a, is_ptr) &&
+	    jump_operand_sym(env, st, bpf_reg_to_xreg(st, insn->src_reg), &b, is_ptr))
+		add_diff(env, st, idx, &a, &b, op);
 	if (op == BPF_JNE && !jmp32) {
 		refine_carry(env, st, a, b, src);
 		refine_carry(env, st, b, a, dst);
