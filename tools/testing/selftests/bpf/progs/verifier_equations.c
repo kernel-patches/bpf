@@ -1585,4 +1585,45 @@ __naked void rest_of_packet_bad(void)
 	: __clobber_all);
 }
 
+/*
+ * A jump that compares two numbers relates them, so that a bound found later for one of them
+ * reaches the other: r7 < r6 and r6 <= 8, so r7 < 8. r7 is tested first.
+ */
+INDEX_TEST(compare_then_bound, 8, 7,
+	"r6 >>= 1;"
+	"call %[bpf_ktime_get_ns];"
+	"r7 = r0; r7 >>= 1;"
+	"if r7 >= r6 goto 9f;"
+	"if r6 > 8 goto 9f;")
+
+INDEX_TEST(compare_then_bound_32, 8, 7,
+	"w6 = w6;"
+	"call %[bpf_ktime_get_ns];"
+	"w7 = w0;"
+	"if w7 >= w6 goto 9f;"
+	"if w6 > 8 goto 9f;")
+
+INDEX_TEST(compare_then_bound_signed, 8, 7,
+	"r6 s>>= 1;"
+	"call %[bpf_ktime_get_ns];"
+	"r7 = r0; r7 s>>= 1;"
+	"if r7 s>= r6 goto 9f;"
+	"if r6 s> 8 goto 9f;"
+	"if r7 s< 0 goto 9f;")
+
+/* r7 == r6 and r6 <= 7, so r7 <= 7 */
+INDEX_TEST(equal_then_bound, 8, 7,
+	"call %[bpf_ktime_get_ns];"
+	"r7 = r0;"
+	"if r7 != r6 goto 9f;"
+	"if r6 > 7 goto 9f;")
+
+/* The jump compares the low 32 bits only. The high bits of r7 are not known. */
+ONE_TEST(compare_low_half_then_bound_bad,
+	 __failure __msg("math between fp pointer"), 8,
+	"call %[bpf_ktime_get_ns];"
+	"r7 = r0;"
+	"if w7 >= w6 goto 9f;"
+	"if r6 > 8 goto 9f;")
+
 char _license[] SEC("license") = "GPL";
