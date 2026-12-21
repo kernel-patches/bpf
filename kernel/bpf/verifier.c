@@ -7753,6 +7753,54 @@ overlap:
 	return -EACCES;
 }
 
+/* Most offsets a read from a read-only map at a variable offset may take
+ * for the verifier to read the value at each of them.
+ */
+#define RDONLY_READ_MAX_OFFS 256
+
+/* A read from a read-only map at a variable offset gives one of the values
+ * at the offsets the pointer may have: give the register their range.
+ * Example: a table of 16 bytes, all below 64, read at offset (x & 15)
+ * gives a number in [0, 63].
+ */
+static int mark_rdonly_read_range(struct bpf_map *map, const struct bpf_reg_state *reg,
+				  int off, int size, bool is_ldsx,
+				  struct bpf_reg_state *dst)
+{
+	u64 umin = U64_MAX, umax = 0, o;
+	s64 smin = S64_MAX, smax = S64_MIN;
+	int err;
+
+	if (reg_umax(reg) - reg_umin(reg) >= RDONLY_READ_MAX_OFFS)
+		return -ENOENT;
+	for (o = reg_umin(reg); o <= reg_umax(reg); o++) {
+		u64 val = 0;
+
+		if (!tnum_in(reg->var_off, tnum_const(o)))
+			continue;
+		err = bpf_map_direct_read(map, off + o, size, &val, is_ldsx);
+		if (err)
+			return err;
+		umin = min(umin, val);
+		umax = max(umax, val);
+		smin = min_t(s64, smin, val);
+		smax = max_t(s64, smax, val);
+	}
+	bpf_mark_reg_unknown(dst);
+	if (umin > umax)
+		return 0;
+	if (is_ldsx) {
+		reg_set_srange64(dst, smin, smax);
+		reg_set_srange32(dst, smin, smax);
+	} else {
+		reg_set_urange64(dst, umin, umax);
+		if (size < sizeof(u64))
+			reg_set_urange32(dst, umin, umax);
+	}
+	reg_bounds_sync(dst);
+	return 0;
+}
+
 static int check_map_mem_read(struct bpf_verifier_env *env, struct bpf_reg_state *reg, int off,
 			      int bpf_size, int value_regno, bool is_ldsx)
 {
@@ -7797,6 +7845,12 @@ static int check_map_mem_read(struct bpf_verifier_env *env, struct bpf_reg_state
 		regs[value_regno].type = SCALAR_VALUE;
 		__mark_reg_known(&regs[value_regno], val);
 		return 0;
+	}
+	if (bpf_map_is_rdonly(map) && map->ops->map_direct_value_addr) {
+		err = mark_rdonly_read_range(map, reg, off, size, is_ldsx,
+					     &regs[value_regno]);
+		if (err != -ENOENT)
+			return err;
 	}
 
 reg_unknown:
