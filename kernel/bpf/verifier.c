@@ -7804,6 +7804,29 @@ reg_unknown:
 	return 0;
 }
 
+/*
+ * The key of an array map is an index below max_entries. Callbacks of
+ * bpf_for_each_map_elem(), timers, task_work and RCU get a pointer to it.
+ * An inner map with BPF_F_INNER_MAP may be replaced by one with more
+ * entries. A mispredicted exit of the bpf_for_each_map_elem() loop may
+ * pass max_entries: bound the key only when Spectre v1 need not be
+ * mitigated.
+ */
+static void mark_array_key_range(struct bpf_verifier_env *env, struct bpf_map *map,
+				 struct bpf_reg_state *reg)
+{
+	if (!env->bypass_spec_v1)
+		return;
+	if (map->map_type != BPF_MAP_TYPE_ARRAY &&
+	    map->map_type != BPF_MAP_TYPE_PERCPU_ARRAY)
+		return;
+	if (map->map_flags & BPF_F_INNER_MAP)
+		return;
+	reg_set_urange64(reg, 0, map->max_entries - 1);
+	reg_set_urange32(reg, 0, map->max_entries - 1);
+	reg_bounds_sync(reg);
+}
+
 /* check whether memory at (regno + off) is accessible for t = (read | write)
  * if t==write, value_regno is a register which value is stored into memory
  * if t==read, value_regno is a register which will receive the value from memory
@@ -7839,8 +7862,17 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, struct b
 					      reg->map_ptr->key_size, false);
 		if (err)
 			return err;
-		if (value_regno >= 0)
+		if (value_regno >= 0) {
+			/* reg may be regs[value_regno]: look at it first */
+			struct bpf_map *map = reg->map_ptr;
+			bool whole_key = size == sizeof(u32) && !is_ldsx &&
+					 tnum_is_const(reg->var_off) &&
+					 off + reg->var_off.value == 0;
+
 			mark_reg_unknown(env, regs, value_regno);
+			if (whole_key)
+				mark_array_key_range(env, map, &regs[value_regno]);
+		}
 	} else if (reg->type == PTR_TO_MAP_VALUE) {
 		struct btf_field *kptr_field = NULL;
 
