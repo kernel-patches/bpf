@@ -301,7 +301,7 @@ static s32 e1000_reconfigure_k1_params(struct e1000_hw *hw)
 	u32 fextnvm12;
 	s32 ret_val;
 
-	if (hw->mac.type < e1000_pch_mtp) {
+	if (hw->mac.type < e1000_pch_mtp || hw->mac.type > e1000_pch_ptp) {
 		if (hw->adapter->flags2 & FLAG2_DISABLE_K1)
 			return e1000_configure_k1_ich8lan(hw, false);
 		return 0;
