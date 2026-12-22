@@ -96,6 +96,28 @@ struct hid_bpf_ops change_report_id = {
 	.hid_device_event = (void *)hid_change_report_id,
 };
 
+SEC("?struct_ops/hid_device_event")
+int BPF_PROG(hid_zero_size_event, struct hid_bpf_ctx *hid_ctx, enum hid_report_type type)
+{
+	__u8 *rw_data = hid_bpf_get_data(hid_ctx, 0 /* offset */, 3 /* size */);
+
+	if (!rw_data)
+		return 0; /* EPERM check */
+
+	callback_check = rw_data[1];
+
+	rw_data[2] = rw_data[1] + 5;
+
+	/* 0 keeps the size the report came with */
+	hid_ctx->size = 0;
+	return 0;
+}
+
+SEC(".struct_ops.link")
+struct hid_bpf_ops zero_size_event = {
+	.hid_device_event = (void *)hid_zero_size_event,
+};
+
 struct hid_hw_request_syscall_args {
 	/* data needs to come at offset 0 so we can use it in calls */
 	__u8 data[128];
