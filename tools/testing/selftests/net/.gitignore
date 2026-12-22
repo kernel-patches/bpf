@@ -58,6 +58,7 @@ timestamping
 tls
 tools
 tun
+tunnel_encap
 txring_overwrite
 txtimestamp
 udp_splice_checksum
