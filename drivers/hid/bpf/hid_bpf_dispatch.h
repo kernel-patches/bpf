@@ -24,6 +24,9 @@ struct hid_bpf_ctx *hid_bpf_allocate_context(unsigned int hid_id);
 void hid_bpf_release_context(struct hid_bpf_ctx *ctx);
 int hid_bpf_hw_request(struct hid_bpf_ctx *ctx, __u8 *buf, size_t buf__sz,
 		       enum hid_report_type rtype, enum hid_class_request reqtype);
+int hid_bpf_hw_output_report(struct hid_bpf_ctx *ctx, __u8 *buf, size_t buf__sz);
+int hid_bpf_try_input_report(struct hid_bpf_ctx *ctx, enum hid_report_type type, u8 *buf,
+			     const size_t buf__sz);
 
 struct bpf_prog;
 
