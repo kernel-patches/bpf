@@ -2308,10 +2308,6 @@ int hid_connect(struct hid_device *hdev, unsigned int connect_mask)
 	int len;
 	int ret;
 
-	ret = hid_bpf_connect_device(hdev);
-	if (ret)
-		return ret;
-
 	if (hdev->quirks & HID_QUIRK_HIDDEV_FORCE)
 		connect_mask |= (HID_CONNECT_HIDDEV_FORCE | HID_CONNECT_HIDDEV);
 	if (hdev->quirks & HID_QUIRK_HIDINPUT_FORCE)
@@ -2412,8 +2408,6 @@ void hid_disconnect(struct hid_device *hdev)
 	if (hdev->claimed & HID_CLAIMED_HIDRAW)
 		hidraw_disconnect(hdev);
 	hdev->claimed = 0;
-
-	hid_bpf_disconnect_device(hdev);
 }
 EXPORT_SYMBOL_GPL(hid_disconnect);
 
@@ -2442,7 +2436,11 @@ int hid_hw_start(struct hid_device *hdev, unsigned int connect_mask)
 		}
 	}
 
-	hid_bpf_start_device(hdev);
+	error = hid_bpf_start_device(hdev);
+	if (error) {
+		hid_hw_stop(hdev);
+		return error;
+	}
 
 	return 0;
 }

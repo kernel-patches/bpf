@@ -650,11 +650,13 @@ static const struct btf_kfunc_id_set hid_bpf_syscall_kfunc_set = {
 	.set   = &hid_bpf_syscall_kfunc_ids,
 };
 
-int hid_bpf_connect_device(struct hid_device *hdev)
+int hid_bpf_start_device(struct hid_device *hdev)
 {
 	bool need_to_allocate = false;
 	struct hid_bpf_ops *e;
 	int idx;
+
+	WRITE_ONCE(hdev->bpf.started, true);
 
 	idx = srcu_read_lock(&hdev->bpf.srcu);
 	list_for_each_entry_srcu(e, &hdev->bpf.prog_list, list,
@@ -672,12 +674,6 @@ int hid_bpf_connect_device(struct hid_device *hdev)
 
 	return hid_bpf_allocate_event_data(hdev);
 }
-EXPORT_SYMBOL_GPL(hid_bpf_connect_device);
-
-void hid_bpf_start_device(struct hid_device *hdev)
-{
-	WRITE_ONCE(hdev->bpf.started, true);
-}
 EXPORT_SYMBOL_GPL(hid_bpf_start_device);
 
 /* the kfuncs stop using the reports and the transport */
@@ -688,16 +684,12 @@ void hid_bpf_stop_device(struct hid_device *hdev)
 
 	WRITE_ONCE(hdev->bpf.started, false);
 	synchronize_srcu(&hdev->bpf.srcu);
-}
-EXPORT_SYMBOL_GPL(hid_bpf_stop_device);
 
-void hid_bpf_disconnect_device(struct hid_device *hdev)
-{
 	kfree(hdev->bpf.device_data);
 	hdev->bpf.device_data = NULL;
 	hdev->bpf.allocated_data = 0;
 }
-EXPORT_SYMBOL_GPL(hid_bpf_disconnect_device);
+EXPORT_SYMBOL_GPL(hid_bpf_stop_device);
 
 /* can be called more than once, hdev->bpf.srcu stays usable until hiddev_free() */
 void hid_bpf_destroy_device(struct hid_device *hdev)
