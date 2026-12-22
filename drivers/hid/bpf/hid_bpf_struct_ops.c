@@ -183,6 +183,38 @@ static int hid_bpf_ops_init_member(const struct btf_type *t,
 	return 0;
 }
 
+/* returns whether the device needs a reprobe */
+static bool __hid_bpf_unlink(struct hid_bpf_ops *ops, struct hid_device *hdev)
+{
+	struct hid_bpf_ops *e;
+	bool reconnect = false;
+
+	mutex_lock(&hdev->bpf.prog_list_lock);
+
+	list_del_rcu(&ops->list);
+	synchronize_srcu(&hdev->bpf.srcu);
+	ops->hdev = NULL;
+
+	if (hdev->bpf.rdesc_ops == ops) {
+		hdev->bpf.rdesc_ops = NULL;
+		/* no need to reprobe a device which is going away */
+		reconnect = !hdev->bpf.destroyed;
+	}
+
+	if (ops->hid_device_event) {
+		list_for_each_entry(e, &hdev->bpf.prog_list, list) {
+			if (e->hid_device_event)
+				goto out_unlock;
+		}
+		hid_bpf_free_event_data(hdev);
+	}
+
+out_unlock:
+	mutex_unlock(&hdev->bpf.prog_list_lock);
+
+	return reconnect;
+}
+
 static int hid_bpf_reg(void *kdata, struct bpf_link *link)
 {
 	struct hid_bpf_ops *ops = kdata;
@@ -219,12 +251,6 @@ static int hid_bpf_reg(void *kdata, struct bpf_link *link)
 		hdev->bpf.rdesc_ops = ops;
 	}
 
-	if (ops->hid_device_event) {
-		err = hid_bpf_allocate_event_data(hdev);
-		if (err)
-			goto out_unlock;
-	}
-
 	ops->hdev = hdev;
 	if (ops->flags & BPF_F_BEFORE)
 		list_add_rcu(&ops->list, &hdev->bpf.prog_list);
@@ -234,6 +260,16 @@ static int hid_bpf_reg(void *kdata, struct bpf_link *link)
 
 out_unlock:
 	mutex_unlock(&hdev->bpf.prog_list_lock);
+
+	/* sleepable, outside prog_list_lock: hid_bpf_unreg() waits for srcu under it */
+	if (!err && ops->hid_device_event) {
+		err = hid_bpf_attach_event_data(hdev);
+		if (err) {
+			__hid_bpf_unlink(ops, hdev);
+			hid_put_device(hdev);
+			return err;
+		}
+	}
 
 	if (err) {
 		if (hdev->bpf.rdesc_ops == ops)
@@ -250,26 +286,14 @@ static void hid_bpf_unreg(void *kdata, struct bpf_link *link)
 {
 	struct hid_bpf_ops *ops = kdata;
 	struct hid_device *hdev;
-	bool reconnect = false;
+	bool reconnect;
 
 	hdev = ops->hdev;
 
 	if (!hdev)
 		return;
 
-	mutex_lock(&hdev->bpf.prog_list_lock);
-
-	list_del_rcu(&ops->list);
-	synchronize_srcu(&hdev->bpf.srcu);
-	ops->hdev = NULL;
-
-	if (hdev->bpf.rdesc_ops == ops) {
-		hdev->bpf.rdesc_ops = NULL;
-		/* no need to reprobe a device which is going away */
-		reconnect = !hdev->bpf.destroyed;
-	}
-
-	mutex_unlock(&hdev->bpf.prog_list_lock);
+	reconnect = __hid_bpf_unlink(ops, hdev);
 
 	if (reconnect)
 		hid_bpf_reconnect(hdev);
