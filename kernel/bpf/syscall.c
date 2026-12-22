@@ -4462,6 +4462,11 @@ static int bpf_raw_tracepoint_open(const union bpf_attr *attr)
 	prog = bpf_prog_get(attr->raw_tracepoint.prog_fd);
 	if (IS_ERR(prog))
 		return PTR_ERR(prog);
+	if (prog->aux->token &&
+	    !bpf_token_allow_cmd(prog->aux->token, BPF_RAW_TRACEPOINT_OPEN)) {
+		bpf_prog_put(prog);
+		return -EPERM;
+	}
 
 	tp_name = u64_to_user_ptr(attr->raw_tracepoint.name);
 	cookie = attr->raw_tracepoint.cookie;
@@ -4682,6 +4687,11 @@ static int bpf_prog_attach(const union bpf_attr *attr)
 	prog = bpf_prog_get_type(attr->attach_bpf_fd, ptype);
 	if (IS_ERR(prog))
 		return PTR_ERR(prog);
+	if (prog->aux->token &&
+	    !bpf_token_allow_cmd(prog->aux->token, BPF_PROG_ATTACH)) {
+		ret = -EPERM;
+		goto out;
+	}
 
 	if (bpf_prog_attach_check_attach_type(prog, attr->attach_type)) {
 		bpf_prog_put(prog);
@@ -5895,6 +5905,11 @@ static int link_create(union bpf_attr *attr, bpfptr_t uattr)
 	prog = bpf_prog_get(attr->link_create.prog_fd);
 	if (IS_ERR(prog))
 		return PTR_ERR(prog);
+	if (prog->aux->token &&
+	    !bpf_token_allow_cmd(prog->aux->token, BPF_LINK_CREATE)) {
+		ret = -EPERM;
+		goto out;
+	}
 
 	ret = bpf_prog_attach_check_attach_type(prog,
 						attr->link_create.attach_type);
@@ -6045,6 +6060,11 @@ static int link_update(union bpf_attr *attr)
 	if (IS_ERR(new_prog)) {
 		ret = PTR_ERR(new_prog);
 		goto out_put_link;
+	}
+	if (new_prog->aux->token &&
+	    !bpf_token_allow_cmd(new_prog->aux->token, BPF_LINK_UPDATE)) {
+		ret = -EPERM;
+		goto out_put_progs;
 	}
 
 	if (flags & BPF_F_REPLACE) {
