@@ -2061,16 +2061,12 @@ ip6gre_changelink_common(struct net_device *dev, struct nlattr *tb[],
 	struct net *net = nt->net;
 	struct ip6gre_net *ign = net_generic(net, ip6gre_net_id);
 	struct ip_tunnel_encap ipencap;
+	bool has_encap;
 
 	if (dev == ign->fb_tunnel_dev)
 		return ERR_PTR(-EINVAL);
 
-	if (ip6gre_netlink_encap_parms(data, &ipencap)) {
-		int err = ip6_tnl_encap_setup(nt, &ipencap);
-
-		if (err < 0)
-			return ERR_PTR(err);
-	}
+	has_encap = ip6gre_netlink_encap_parms(data, &ipencap);
 
 	ip6gre_netlink_parms(data, p_p);
 
@@ -2085,6 +2081,17 @@ ip6gre_changelink_common(struct net_device *dev, struct nlattr *tb[],
 
 	if (ip6gre_tunnel_unregistering(t))
 		return ERR_PTR(-ENODEV);
+
+	/* Apply the encapsulation only after the new parameters passed
+	 * validation, so that a failed changelink leaves the tunnel
+	 * unchanged.
+	 */
+	if (has_encap) {
+		int err = ip6_tnl_encap_setup(nt, &ipencap);
+
+		if (err < 0)
+			return ERR_PTR(err);
+	}
 
 	return t;
 }
