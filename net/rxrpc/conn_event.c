@@ -263,6 +263,16 @@ out:
 }
 
 /*
+ * Drop the connection ref that rxrpc_post_challenge() gave to a CHALLENGE.
+ */
+static void rxrpc_put_challenge_conn(struct rxrpc_connection *conn,
+				     struct sk_buff *skb)
+{
+	rxrpc_skb(skb)->chall.conn = NULL;
+	rxrpc_put_connection(conn, rxrpc_conn_put_challenge_input);
+}
+
+/*
  * connection-level Rx packet processor
  */
 static int rxrpc_process_event(struct rxrpc_connection *conn,
@@ -272,16 +282,18 @@ static int rxrpc_process_event(struct rxrpc_connection *conn,
 	bool secured = false;
 	int ret;
 
-	if (conn->state == RXRPC_CONN_ABORTED)
+	if (conn->state == RXRPC_CONN_ABORTED) {
+		if (sp->hdr.type == RXRPC_PACKET_TYPE_CHALLENGE)
+			rxrpc_put_challenge_conn(conn, skb);
 		return -ECONNABORTED;
+	}
 
 	_enter("{%d},{%u,%%%u},", conn->debug_id, sp->hdr.type, sp->hdr.serial);
 
 	switch (sp->hdr.type) {
 	case RXRPC_PACKET_TYPE_CHALLENGE:
 		ret = conn->security->respond_to_challenge(conn, skb);
-		sp->chall.conn = NULL;
-		rxrpc_put_connection(conn, rxrpc_conn_put_challenge_input);
+		rxrpc_put_challenge_conn(conn, skb);
 		return ret;
 
 	case RXRPC_PACKET_TYPE_RESPONSE:
@@ -388,8 +400,9 @@ static void rxrpc_do_process_connection(struct rxrpc_connection *conn)
 	if (test_and_clear_bit(RXRPC_CONN_EV_CHALLENGE, &conn->events))
 		rxrpc_secure_connection(conn);
 
-	/* go through the conn-level event packets, releasing the ref on this
-	 * connection that each one has when we've finished with it */
+	/* Go through the conn-level event packets.  A CHALLENGE also holds a
+	 * ref on this connection, which rxrpc_process_event() drops.
+	 */
 	while ((skb = skb_dequeue(&conn->rx_queue))) {
 		rxrpc_see_skb(skb, rxrpc_skb_see_conn_work);
 		rxrpc_process_event(conn, skb);
@@ -407,6 +420,17 @@ void rxrpc_process_connection(struct work_struct *work)
 	if (__rxrpc_use_local(conn->local, rxrpc_local_use_conn_work)) {
 		rxrpc_do_process_connection(conn);
 		rxrpc_unuse_local(conn->local, rxrpc_local_unuse_conn_work);
+	} else {
+		struct sk_buff *skb;
+
+		/* The local endpoint is going away, so nothing will process
+		 * these packets.  Drop them or a CHALLENGE would pin the conn.
+		 */
+		while ((skb = skb_dequeue(&conn->rx_queue))) {
+			if (rxrpc_skb(skb)->hdr.type == RXRPC_PACKET_TYPE_CHALLENGE)
+				rxrpc_put_challenge_conn(conn, skb);
+			rxrpc_free_skb(skb, rxrpc_skb_put_conn_work);
+		}
 	}
 }
 
