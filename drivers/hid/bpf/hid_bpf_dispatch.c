@@ -7,6 +7,7 @@
  */
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+#include <kunit/static_stub.h>
 #include <linux/bitops.h>
 #include <linux/btf.h>
 #include <linux/btf_ids.h>
@@ -663,6 +664,8 @@ EXPORT_SYMBOL_GPL(hid_bpf_destroy_device);
 
 int hid_bpf_device_init(struct hid_device *hdev)
 {
+	KUNIT_STATIC_STUB_REDIRECT(hid_bpf_device_init, hdev);
+
 	INIT_LIST_HEAD(&hdev->bpf.prog_list);
 	mutex_init(&hdev->bpf.prog_list_lock);
 	return init_srcu_struct(&hdev->bpf.srcu);

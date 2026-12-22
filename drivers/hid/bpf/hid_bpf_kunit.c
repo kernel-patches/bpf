@@ -8,6 +8,7 @@
  * filled from C: no BPF program is involved.
  */
 
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
 
 /* a vendor defined device with a single 1-byte feature report, ID 1 */
@@ -126,8 +127,26 @@ static void hid_bpf_test_device(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, buf[1], HID_BPF_TEST_FEATURE_VALUE);
 }
 
+/* like init_srcu_struct() failing, which leaves the SRCU unusable */
+static int hid_bpf_test_device_init_fails(struct hid_device *hdev)
+{
+	return -ENOMEM;
+}
+
+/* hid_allocate_device() fails when hid_bpf_device_init() fails */
+static void hid_bpf_test_alloc_failure(struct kunit *test)
+{
+	struct hid_device *hdev;
+
+	kunit_activate_static_stub(test, hid_bpf_device_init, hid_bpf_test_device_init_fails);
+
+	hdev = hid_allocate_device();
+	KUNIT_EXPECT_EQ(test, PTR_ERR_OR_ZERO(hdev), -ENOMEM);
+}
+
 static struct kunit_case hid_bpf_test_cases[] = {
 	KUNIT_CASE(hid_bpf_test_device),
+	KUNIT_CASE(hid_bpf_test_alloc_failure),
 	{}
 };
 
