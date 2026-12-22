@@ -1261,6 +1261,79 @@ TEST_F(hid_bpf, test_device_event_oversized_report_zero_size)
 	ASSERT_EQ(buf[err - 1], 0xaa);
 }
 
+/*
+ * A report descriptor the kernel refuses: a report size over 256 bits
+ */
+static __u8 refused_rdesc[] = {
+	0x06, 0x00, 0xff,	/* Usage Page (Vendor Defined Page 1) */
+	0x09, 0x01,		/* Usage (Vendor Usage 1) */
+	0xa1, 0x01,		/* COLLECTION (Application) */
+	0x85, 0x01,			/* REPORT_ID (1) */
+	0x09, 0x01,			/* Usage (Vendor Usage 1) */
+	0x15, 0x00,			/* LOGICAL_MINIMUM (0) */
+	0x26, 0xff, 0x00,		/* LOGICAL_MAXIMUM (255) */
+	0x95, 0x01,			/* REPORT_COUNT (1) */
+	0x76, 0x00, 0x04,		/* REPORT_SIZE (1024) */
+	0x81, 0x02,			/* INPUT (Data,Var,Abs) */
+	0xc0,			/* END_COLLECTION */
+};
+
+/*
+ * A device whose own report descriptor the kernel refuses has no reports
+ * until a HID-BPF program fixes it. Attach one that fixes it and also
+ * has a hid_device_event hook, then inject an event: the program must see
+ * it and be able to change it.
+ */
+TEST_F(hid_bpf, test_rdesc_fixup_refused_device_event)
+{
+	const struct test_program progs[] = {
+		{ .name = "hid_rdesc_fixup_refused" },
+	};
+	__u8 buf[MAX_BUF_SIZE] = {0};
+	void *uhid_err;
+	int err;
+
+	if (variant->rdesc != rdesc)
+		SKIP(return, "not compatible report descriptor");
+
+	/*
+	 * The fixture's device replaced with one the kernel refuses. It starts
+	 * only once the program fixed its descriptor, so the uhid events are
+	 * listened to after that.
+	 */
+	uhid_destroy(_metadata, &self->hid);
+	pthread_join(self->hid.tid, &uhid_err);
+	close(self->hid.uhid_fd);
+	self->hid.pid = 0x0a37;
+	self->hid.uhid_fd = open("/dev/uhid", O_RDWR | O_CLOEXEC);
+	ASSERT_GE(self->hid.uhid_fd, 0) TH_LOG("open uhid-cdev failed");
+	err = uhid_create(_metadata, self->hid.uhid_fd, self->hid.dev_id, self->hid.bus,
+			  self->hid.vid, self->hid.pid, refused_rdesc, sizeof(refused_rdesc));
+	ASSERT_OK(err) TH_LOG("create uhid device failed");
+	self->hid.hid_id = get_hid_id(&self->hid);
+	ASSERT_GT(self->hid.hid_id, 0) TH_LOG("Could not locate uhid device id");
+
+	LOAD_PROGRAMS(progs);
+
+	err = uhid_start_listener(_metadata, &self->hid);
+	ASSERT_OK(err) TH_LOG("could not start udev listener");
+
+	/* inject one event */
+	buf[0] = 1;
+	buf[1] = 42;
+	uhid_send_event(_metadata, &self->hid, buf, 9);
+
+	/* check that hid_refused_event() was executed */
+	ASSERT_EQ(self->skel->data->callback_check, 42) TH_LOG("callback_check1");
+
+	/* read the data from hidraw */
+	memset(buf, 0, sizeof(buf));
+	err = read(self->hidraw_fd, buf, sizeof(buf));
+	ASSERT_EQ(err, 9) TH_LOG("read_hidraw");
+	ASSERT_EQ(buf[0], 1);
+	ASSERT_EQ(buf[2], 47);
+}
+
 static int libbpf_print_fn(enum libbpf_print_level level,
 			   const char *format, va_list args)
 {
