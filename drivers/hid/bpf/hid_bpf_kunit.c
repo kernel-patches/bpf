@@ -219,6 +219,64 @@ static void hid_bpf_test_reg_unreg_destroy(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, kref_read(&hdev->dev.kobj.kref), 1);
 }
 
+struct hid_bpf_test_event {
+	int calls;
+	u32 allocated_size;
+	u32 size;
+	u8 report[2];
+};
+
+static int hid_bpf_test_device_event(struct hid_bpf_ctx *ctx, enum hid_report_type type,
+				     u64 source)
+{
+	struct hid_bpf_test_event *ev = kunit_get_current_test()->priv;
+	u8 *data = hid_bpf_get_data(ctx, 0, sizeof(ev->report));
+
+	ev->calls++;
+	ev->allocated_size = ctx->allocated_size;
+	ev->size = ctx->size;
+	if (data)
+		memcpy(ev->report, data, sizeof(ev->report));
+
+	return 0;
+}
+
+/*
+ * Attaching a hid_device_event program to a bound device allocates the
+ * buffer the dispatcher hands to the program, with its size.
+ */
+static void hid_bpf_test_device_event_after_reg(struct kunit *test)
+{
+	struct hid_bpf_test_event ev = {};
+	u8 buf[2] = { 1, 0x42 }; /* report ID, value */
+	size_t buf_size = sizeof(buf);
+	u32 size = sizeof(buf);
+	struct hid_bpf_ops *ops;
+	struct hid_device *hdev;
+	u8 *data;
+
+	hdev = hid_bpf_test_create_device(test);
+	test->priv = &ev;
+
+	ops = kunit_kzalloc(test, sizeof(*ops), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ops);
+	ops->hid_id = hdev->id;
+	ops->hid_device_event = hid_bpf_test_device_event;
+
+	KUNIT_ASSERT_EQ(test, 0, hid_bpf_reg(ops, NULL));
+
+	data = dispatch_hid_bpf_device_event(hdev, HID_INPUT_REPORT, buf, &buf_size,
+					     &size, 0, 0, false);
+	KUNIT_EXPECT_FALSE(test, IS_ERR_OR_NULL(data));
+
+	KUNIT_EXPECT_EQ(test, ev.calls, 1);
+	KUNIT_EXPECT_GE(test, ev.allocated_size, sizeof(buf));
+	KUNIT_EXPECT_EQ(test, ev.size, sizeof(buf));
+	KUNIT_EXPECT_MEMEQ(test, ev.report, buf, sizeof(buf));
+
+	hid_bpf_unreg(ops, NULL);
+}
+
 /* like init_srcu_struct() failing, which leaves the SRCU unusable */
 static int hid_bpf_test_device_init_fails(struct hid_device *hdev)
 {
@@ -242,6 +300,7 @@ static struct kunit_case hid_bpf_test_cases[] = {
 	KUNIT_CASE(hid_bpf_test_dispatch_after_destroy),
 	KUNIT_CASE(hid_bpf_test_reg_destroy_unreg),
 	KUNIT_CASE(hid_bpf_test_reg_unreg_destroy),
+	KUNIT_CASE(hid_bpf_test_device_event_after_reg),
 	{}
 };
 
