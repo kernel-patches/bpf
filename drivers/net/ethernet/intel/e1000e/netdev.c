@@ -61,6 +61,13 @@ static const struct e1000_info *e1000_info_tbl[] = {
 
 static const struct dmi_system_id disable_k1_list[] = {
 	{
+		.ident = "Dell Latitude 5450",
+		.matches = {
+			DMI_MATCH(DMI_SYS_VENDOR, "Dell Inc."),
+			DMI_MATCH(DMI_PRODUCT_NAME, "Latitude 5450"),
+		},
+	},
+	{
 		.ident = "Dell Pro 16 Plus PB16250",
 		.matches = {
 			DMI_MATCH(DMI_SYS_VENDOR, "Dell Inc."),
