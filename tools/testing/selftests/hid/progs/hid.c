@@ -639,3 +639,49 @@ SEC(".struct_ops.link")
 struct hid_bpf_ops test_infinite_loop_input_report = {
 	.hid_device_event = (void *)hid_test_infinite_loop_input_report,
 };
+
+/*
+ * A hid_device_event program that keeps running until userspace tells it
+ * its link has been detached, or for one second: tells whether the detach
+ * waited for the running program.
+ */
+int slow_event_armed;
+int slow_event_entered;
+int slow_event_detached;
+int slow_event_ran_after_detach;
+
+static long slow_event_wait(__u64 index, void *deadline)
+{
+	if (slow_event_detached)
+		return 1;
+
+	return bpf_ktime_get_ns() > *(__u64 *)deadline;
+}
+
+SEC("?struct_ops/hid_device_event")
+int BPF_PROG(hid_test_slow_event, struct hid_bpf_ctx *hctx, enum hid_report_type type)
+{
+	__u64 deadline;
+	int i;
+
+	if (!slow_event_armed)
+		return 0;
+
+	slow_event_armed = 0;
+	slow_event_entered = 1;
+
+	deadline = bpf_ktime_get_ns() + 1000ULL * 1000 * 1000;
+	for (i = 0; i < 1024; i++) {
+		bpf_loop(1 << 20, slow_event_wait, &deadline, 0);
+		if (slow_event_detached || bpf_ktime_get_ns() > deadline)
+			break;
+	}
+
+	slow_event_ran_after_detach = slow_event_detached;
+	return 0;
+}
+
+SEC(".struct_ops.link")
+struct hid_bpf_ops test_slow_event = {
+	.hid_device_event = (void *)hid_test_slow_event,
+};

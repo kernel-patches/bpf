@@ -1010,6 +1010,187 @@ TEST_F(hid_bpf, test_rdesc_fixup_change_uniq_name_phys)
 
 }
 
+struct race_thread_args {
+	struct __test_metadata *_metadata;
+	FIXTURE_DATA(hid_bpf) * self;
+	bool done;
+	int ret;
+};
+
+/* wait up to @ms milliseconds for *flag, set by another thread */
+static bool wait_for_flag(bool *flag, int ms)
+{
+	for (int i = 0; i < ms && !__atomic_load_n(flag, __ATOMIC_ACQUIRE); i++)
+		usleep(1000);
+
+	return __atomic_load_n(flag, __ATOMIC_ACQUIRE);
+}
+
+static void set_flag(bool *flag)
+{
+	__atomic_store_n(flag, true, __ATOMIC_RELEASE);
+}
+
+static void *raw_request_thread(void *arg)
+{
+	struct race_thread_args *args = arg;
+	struct hid_hw_request_syscall_args req = {
+		.retval = -1,
+		.type = HID_FEATURE_REPORT,
+		.request_type = HID_REQ_GET_REPORT,
+		.size = MAX_BUF_SIZE,
+	};
+	DECLARE_LIBBPF_OPTS(bpf_test_run_opts, tattrs,
+			    .ctx_in = &req,
+			    .ctx_size_in = sizeof(req),
+	);
+	int err;
+
+	req.hid = args->self->hid.hid_id;
+	req.data[0] = 1; /* report ID */
+
+	err = bpf_prog_test_run_opts(bpf_program__fd(args->self->skel->progs.hid_user_raw_request),
+				     &tattrs);
+	args->ret = err ?: req.retval;
+	set_flag(&args->done);
+
+	return NULL;
+}
+
+static int unbind_hid_device(struct uhid_device *hid)
+{
+	char path[PATH_MAX], name[32];
+	int fd, len, ret = 0;
+
+	len = snprintf(name, sizeof(name), "%04X:%04X:%04X.%04X",
+		       hid->bus, hid->vid, hid->pid, hid->hid_id);
+	snprintf(path, sizeof(path), "/sys/bus/hid/devices/%s/driver/unbind", name);
+
+	fd = open(path, O_WRONLY);
+	if (fd < 0)
+		return -errno;
+
+	if (write(fd, name, len) != len)
+		ret = -errno;
+
+	close(fd);
+	return ret;
+}
+
+static void *unbind_thread(void *arg)
+{
+	struct race_thread_args *args = arg;
+
+	args->ret = unbind_hid_device(&args->self->hid);
+	set_flag(&args->done);
+
+	return NULL;
+}
+
+/*
+ * Unbind the device while hid_bpf_hw_request() is in flight.
+ *
+ * Unbinding the driver (or reprobing the device) frees the reports in
+ * hid_close_report(), and hid_bpf_hw_request() uses them: the unbind must
+ * wait for the HID-BPF calls in flight.
+ *
+ * The request is held in the transport: uhid waits for userspace to answer
+ * UHID_GET_REPORT. The unbind must not complete before the answer.
+ */
+TEST_F(hid_bpf, test_unbind_race_raw_request)
+{
+	struct race_thread_args request = {
+		._metadata = _metadata,
+		.self = self,
+	};
+	struct race_thread_args unbind = {
+		._metadata = _metadata,
+		.self = self,
+	};
+	pthread_t request_tid, unbind_tid;
+	bool unbound_during_request;
+	int err;
+
+	LOAD_BPF;
+
+	uhid_hold_get_report(&self->hid);
+
+	err = pthread_create(&request_tid, NULL, raw_request_thread, &request);
+	ASSERT_EQ(err, 0) TH_LOG("could not start the request thread: %d", err);
+
+	ASSERT_TRUE(uhid_wait_get_report(&self->hid)) TH_LOG("the request never reached uhid");
+
+	err = pthread_create(&unbind_tid, NULL, unbind_thread, &unbind);
+	ASSERT_EQ(err, 0) TH_LOG("could not start the unbind thread: %d", err);
+
+	/* give the unbind one second to (wrongly) complete */
+	unbound_during_request = wait_for_flag(&unbind.done, 1000);
+
+	ASSERT_OK(uhid_get_report_reply(_metadata, &self->hid));
+
+	pthread_join(request_tid, NULL);
+	pthread_join(unbind_tid, NULL);
+
+	ASSERT_EQ(unbind.ret, 0) TH_LOG("unbind failed: %d", unbind.ret);
+	ASSERT_FALSE(unbound_during_request)
+		TH_LOG("the device was unbound under hid_bpf_hw_request()");
+	ASSERT_EQ(request.ret, 2);
+}
+
+static void *input_event_thread(void *arg)
+{
+	struct race_thread_args *args = arg;
+	struct __test_metadata *_metadata = args->_metadata;
+	__u8 buf[3] = { 1, 2, 3 };
+
+	args->ret = uhid_send_event(_metadata, &args->self->hid, buf, sizeof(buf));
+	set_flag(&args->done);
+
+	return NULL;
+}
+
+/*
+ * Detach a hid_device_event program while it runs.
+ *
+ * Once the detach returned, the program must not run anymore. The program
+ * (test_slow_event) keeps running until userspace tells it the detach
+ * returned, or for one second, and records which came first.
+ */
+TEST_F(hid_bpf, test_unreg_race_device_event)
+{
+	const struct test_program progs[] = {
+		{ .name = "hid_test_slow_event" },
+	};
+	struct race_thread_args event = {
+		._metadata = _metadata,
+		.self = self,
+	};
+	pthread_t tid;
+	int err;
+
+	LOAD_PROGRAMS(progs);
+
+	self->skel->bss->slow_event_armed = 1;
+
+	err = pthread_create(&tid, NULL, input_event_thread, &event);
+	ASSERT_EQ(err, 0) TH_LOG("could not start the event thread: %d", err);
+
+	for (int i = 0; i < 2000 && !self->skel->bss->slow_event_entered; i++)
+		usleep(1000);
+	ASSERT_TRUE(self->skel->bss->slow_event_entered)
+		TH_LOG("the program never ran");
+
+	err = bpf_link__detach(self->hid_links[0]);
+	self->skel->bss->slow_event_detached = 1;
+
+	pthread_join(tid, NULL);
+
+	ASSERT_OK(err) TH_LOG("detach failed: %d", err);
+	ASSERT_OK(event.ret) TH_LOG("sending the event failed: %d", event.ret);
+	ASSERT_EQ(self->skel->bss->slow_event_ran_after_detach, 0)
+		TH_LOG("the program was still running after its detach returned");
+}
+
 static int libbpf_print_fn(enum libbpf_print_level level,
 			   const char *format, va_list args)
 {
