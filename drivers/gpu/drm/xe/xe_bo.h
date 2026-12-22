@@ -112,6 +112,7 @@ enum xe_madv_purgeable_state {
 	XE_MADV_PURGEABLE_PURGED,
 };
 
+struct drm_printer;
 struct sg_table;
 
 struct xe_bo *xe_bo_alloc(void);
@@ -434,8 +435,15 @@ uint64_t vram_region_gpu_offset(struct ttm_resource *res);
 
 bool xe_bo_can_migrate(struct xe_bo *bo, u32 mem_type);
 
+#define XE_BO_STICKY_TT_DMABUF		BIT(0)
+#define XE_BO_STICKY_TT_PREFETCH	BIT(1)
+
 int xe_bo_migrate(struct xe_bo *bo, u32 mem_type, struct ttm_operation_ctx *ctc,
 		  struct drm_exec *exec);
+int xe_bo_migrate_tt_sticky(struct xe_bo *bo, u8 mask,
+			    struct ttm_operation_ctx *ctc,
+			    struct drm_exec *exec);
+void xe_bo_reset_sticky_placement(struct xe_bo *bo, u8 mask);
 int xe_bo_evict(struct xe_bo *bo, struct drm_exec *exec);
 
 int xe_bo_evict_pinned(struct xe_bo *bo);
@@ -457,6 +465,11 @@ void xe_bo_runtime_pm_release_mmap_offset(struct xe_bo *bo);
 int xe_bo_dumb_create(struct drm_file *file_priv,
 		      struct drm_device *dev,
 		      struct drm_mode_create_dumb *args);
+
+#if IS_ENABLED(CONFIG_DEBUG_FS)
+int xe_bo_print_numa_info(struct drm_file *file, u32 handle,
+			  struct drm_printer *p);
+#endif
 
 bool xe_bo_needs_ccs_pages(struct xe_bo *bo);
 
@@ -622,6 +635,11 @@ struct xe_bo_shrink_flags {
 	u32 purge : 1;
 	u32 writeback : 1;
 };
+
+void xe_bo_bump_lru_locked(struct xe_bo *bo);
+
+bool xe_bo_shrink_backup_candidate(struct ttm_buffer_object *bo);
+bool xe_bo_shrink_too_young(struct ttm_buffer_object *bo, unsigned long min_age);
 
 long xe_bo_shrink(struct ttm_operation_ctx *ctx, struct ttm_buffer_object *bo,
 		  const struct xe_bo_shrink_flags flags,

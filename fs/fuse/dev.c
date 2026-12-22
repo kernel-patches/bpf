@@ -2049,6 +2049,10 @@ void fuse_chan_abort(struct fuse_chan *fch, bool abort_with_err)
 		spin_unlock(&fch->bg_lock);
 
 		fuse_chan_set_initialized(fch, NULL);
+
+		if (fiq->ops->abort)
+			fiq->ops->abort(fiq);
+
 		list_for_each_entry(fud, &fch->devices, entry) {
 			struct fuse_pqueue *fpq = &fud->pq;
 
@@ -2203,7 +2207,7 @@ static struct fuse_conn *fuse_get_conn_for_passthrough(struct file *file)
 	if (IS_ERR(fud))
 		return ERR_CAST(fud);
 
-	if (!smp_load_acquire(&fud->chan->initialized))
+	if (!smp_load_acquire(&fud->chan->initialized) || !READ_ONCE(fud->chan->connected))
 		return ERR_PTR(-ENOTCONN);
 
 	return fud->chan->conn;

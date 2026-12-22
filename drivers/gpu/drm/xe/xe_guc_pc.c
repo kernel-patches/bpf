@@ -36,6 +36,7 @@
 #include "xe_pm.h"
 #include "xe_sriov.h"
 #include "xe_wa.h"
+#include "xe_wedge.h"
 
 #define MCHBAR_MIRROR_BASE_SNB	0x140000
 
@@ -188,7 +189,7 @@ static int pc_action_reset(struct xe_guc_pc *pc)
 	int ret;
 
 	ret = xe_guc_ct_send(ct, action, ARRAY_SIZE(action), 0, 0);
-	if (ret && !(xe_device_wedged(pc_to_xe(pc)) && ret == -ECANCELED))
+	if (ret && !(xe_wedged(pc_to_xe(pc)) && ret == -ECANCELED))
 		xe_gt_err(pc_to_gt(pc), "GuC PC reset failed: %pe\n",
 			  ERR_PTR(ret));
 
@@ -212,7 +213,7 @@ static int pc_action_query_task_state(struct xe_guc_pc *pc)
 
 	/* Blocking here to ensure the results are ready before reading them */
 	ret = xe_guc_ct_send_block(ct, action, ARRAY_SIZE(action));
-	if (ret && !(xe_device_wedged(pc_to_xe(pc)) && ret == -ECANCELED))
+	if (ret && !(xe_wedged(pc_to_xe(pc)) && ret == -ECANCELED))
 		xe_gt_err(pc_to_gt(pc), "GuC PC query task state failed: %pe\n",
 			  ERR_PTR(ret));
 
@@ -235,7 +236,7 @@ static int pc_action_set_param(struct xe_guc_pc *pc, u8 id, u32 value)
 		return -EAGAIN;
 
 	ret = xe_guc_ct_send(ct, action, ARRAY_SIZE(action), 0, 0);
-	if (ret && !(xe_device_wedged(pc_to_xe(pc)) && ret == -ECANCELED))
+	if (ret && !(xe_wedged(pc_to_xe(pc)) && ret == -ECANCELED))
 		xe_gt_err(pc_to_gt(pc), "GuC PC set param[%u]=%u failed: %pe\n",
 			  id, value, ERR_PTR(ret));
 
@@ -257,7 +258,7 @@ static int pc_action_unset_param(struct xe_guc_pc *pc, u8 id)
 		return -EAGAIN;
 
 	ret = xe_guc_ct_send(ct, action, ARRAY_SIZE(action), 0, 0);
-	if (ret && !(xe_device_wedged(pc_to_xe(pc)) && ret == -ECANCELED))
+	if (ret && !(xe_wedged(pc_to_xe(pc)) && ret == -ECANCELED))
 		xe_gt_err(pc_to_gt(pc), "GuC PC unset param failed: %pe",
 			  ERR_PTR(ret));
 
@@ -364,7 +365,7 @@ static int pc_set_min_freq(struct xe_guc_pc *pc, u32 freq)
 				   freq);
 }
 
-static int pc_get_max_freq(struct xe_guc_pc *pc)
+static u32 pc_get_max_freq(struct xe_guc_pc *pc)
 {
 	u32 freq;
 
@@ -911,7 +912,7 @@ static bool pc_needs_min_freq_change(struct xe_guc_pc *pc)
 static int pc_adjust_freq_bounds(struct xe_guc_pc *pc)
 {
 	int ret;
-	u32 min_freq;
+	u32 min_freq, max_freq;
 
 	lockdep_assert_held(&pc->freq_lock);
 
@@ -924,24 +925,13 @@ static int pc_adjust_freq_bounds(struct xe_guc_pc *pc)
 	 * overclocking. Let's adjust it to the Hardware RP0, which is the
 	 * regular maximum
 	 */
-	if (pc_get_max_freq(pc) > pc->rp0_freq) {
-		ret = pc_set_max_freq(pc, pc->rp0_freq);
-		if (ret)
-			goto out;
-	}
+	max_freq = min(pc_get_max_freq(pc), pc->rp0_freq);
 
 	/*
 	 * Same thing happens for Server platforms where min is listed as
 	 * RPMax
 	 */
-	min_freq = pc_get_min_freq(pc);
-	if (min_freq > pc->rp0_freq) {
-		ret = pc_set_min_freq(pc, pc->rp0_freq);
-		if (ret)
-			goto out;
-
-		min_freq = pc->rp0_freq;
-	}
+	min_freq = min(pc_get_min_freq(pc), pc->rp0_freq);
 
 	/*
 	 * Setting GT RP min frequency to 1.2GHz by default for
@@ -954,8 +944,23 @@ static int pc_adjust_freq_bounds(struct xe_guc_pc *pc)
 	 * we aren't expecting high power output across board
 	 *
 	 */
-	if (pc_needs_min_freq_change(pc) && min_freq < BMG_MIN_FREQ)
-		ret = pc_set_min_freq(pc, BMG_MIN_FREQ);
+	if (pc_needs_min_freq_change(pc) && min_freq < BMG_MIN_FREQ) {
+		min_freq = min(BMG_MIN_FREQ, pc->rp0_freq);
+
+		if (pc->rp0_freq < BMG_MIN_FREQ)
+			xe_gt_info(pc_to_gt(pc),
+				   "Minimum frequency is clamped by RP0 to %u MHz\n",
+				   pc->rp0_freq);
+	}
+
+	if (max_freq != pc_get_max_freq(pc)) {
+		ret = pc_set_max_freq(pc, max_freq);
+		if (ret)
+			goto out;
+	}
+
+	if (min_freq != pc_get_min_freq(pc))
+		ret = pc_set_min_freq(pc, min_freq);
 
 out:
 	return ret;
@@ -1357,7 +1362,7 @@ static void xe_guc_pc_fini_hw(void *arg)
 	struct xe_guc_pc *pc = arg;
 	struct xe_device *xe = pc_to_xe(pc);
 
-	if (xe_device_wedged(xe))
+	if (xe_wedged(xe))
 		return;
 
 	xe_guc_pc_stop(pc);

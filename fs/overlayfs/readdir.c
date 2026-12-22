@@ -15,6 +15,7 @@
 #include <linux/cred.h>
 #include <linux/ratelimit.h>
 #include <linux/overflow.h>
+#include <linux/sched/signal.h>
 #include "overlayfs.h"
 
 struct ovl_cache_entry {
@@ -28,6 +29,7 @@ struct ovl_cache_entry {
 	bool is_upper;
 	bool is_whiteout;
 	bool check_xwhiteout;
+	bool looked_up;
 	const char *c_name;
 	int c_len;
 	char name[];
@@ -199,6 +201,7 @@ static struct ovl_cache_entry *ovl_cache_entry_new(struct ovl_readdir_data *rdd,
 	p->is_whiteout = false;
 	/* Defer check for overlay.whiteout to ovl_iterate() */
 	p->check_xwhiteout = rdd->in_xwhiteouts_dir && d_type == DT_REG;
+	p->looked_up = false;
 
 	if (c_name && c_name != name) {
 		p->c_name = c_name;
@@ -350,6 +353,15 @@ static bool ovl_fill_merge(struct dir_context *ctx, const char *name,
 	return ret >= 0;
 }
 
+/* True if a signal or a lack of memory may have caused @err */
+static bool ovl_lookup_cut_short(int err)
+{
+	/* A layer can report a kill as another error */
+	if (err && err != -ENOENT && fatal_signal_pending(current))
+		return true;
+	return err == -EINTR || err == -ERESTARTSYS || err == -ENOMEM;
+}
+
 static int ovl_check_whiteouts(const struct path *path, struct ovl_readdir_data *rdd)
 {
 	struct dentry *dentry, *dir = path->dentry;
@@ -364,8 +376,8 @@ static int ovl_check_whiteouts(const struct path *path, struct ovl_readdir_data 
 		if (!IS_ERR(dentry)) {
 			p->is_whiteout = ovl_is_whiteout(dentry);
 			dput(dentry);
-		} else if (PTR_ERR(dentry) == -EINTR) {
-			return -EINTR;
+		} else if (ovl_lookup_cut_short(PTR_ERR(dentry))) {
+			return PTR_ERR(dentry);
 		}
 	}
 
@@ -598,12 +610,15 @@ static int ovl_cache_update(const struct path *path, struct ovl_cache_entry *p, 
 		}
 	}
 	/* This checks also for xwhiteouts */
-	this = lookup_one(mnt_idmap(path->mnt), &QSTR_LEN(p->name, p->len), dir);
+	this = lookup_noperm(&QSTR_LEN(p->name, p->len), dir);
+	if (IS_ERR(this) && ovl_lookup_cut_short(PTR_ERR(this)))
+		return PTR_ERR(this);
 	if (IS_ERR_OR_NULL(this) || !this->d_inode) {
-		/* Mark a stale entry */
-		p->is_whiteout = true;
-		if (IS_ERR(this)) {
-			err = PTR_ERR(this);
+		err = PTR_ERR_OR_ZERO(this);
+		/* Hide a name only if absent */
+		if (!err || err == -ENOENT)
+			p->is_whiteout = true;
+		if (err) {
 			this = NULL;
 			goto fail;
 		}
@@ -621,6 +636,10 @@ get:
 
 		statpath.dentry = this;
 		err = vfs_getattr(&statpath, &stat, STATX_INO, 0);
+		if (ovl_lookup_cut_short(err)) {
+			dput(this);
+			return err;
+		}
 		if (err)
 			goto fail;
 
@@ -640,6 +659,8 @@ get:
 	}
 
 out:
+	/* Look up only once, so that a lasting error can't stall a listing */
+	p->looked_up = true;
 	p->ino = ino;
 	dput(this);
 	return err;
@@ -828,6 +849,9 @@ static int ovl_iterate_real(struct file *file, struct dir_context *ctx)
 	struct ovl_readdir_translate rdt = {
 		.ctx.actor = ovl_fill_real,
 		.ctx.count = ctx->count,
+		.ctx.total = ctx->total,
+		.ctx.done = ctx->done,
+		.ctx.private = ctx->private,
 		.orig_ctx = ctx,
 		.xinobits = ovl_xino_bits(ofs),
 		.xinowarn = ovl_xino_warn(ofs),
@@ -865,6 +889,10 @@ static int ovl_iterate_real(struct file *file, struct dir_context *ctx)
 
 	err = iterate_dir(od->realfile, &rdt.ctx);
 	ctx->pos = rdt.ctx.pos;
+	ctx->eof = rdt.ctx.eof;
+	/* What the real directory kept for the next pass, the caller frees it. */
+	ctx->done = rdt.ctx.done;
+	ctx->private = rdt.ctx.private;
 
 	return err;
 }
@@ -889,7 +917,7 @@ static int ovl_iterate_merged(struct file *file, struct dir_context *ctx)
 	while (od->cursor != &od->cache->entries) {
 		p = list_entry(od->cursor, struct ovl_cache_entry, l_node);
 		if (!p->is_whiteout) {
-			if (!p->ino || p->check_xwhiteout) {
+			if (!p->looked_up && (!p->ino || p->check_xwhiteout)) {
 				err = ovl_cache_update(&file->f_path, p, !p->ino);
 				if (err)
 					return err;
@@ -903,6 +931,7 @@ static int ovl_iterate_merged(struct file *file, struct dir_context *ctx)
 		od->cursor = p->l_node.next;
 		ctx->pos++;
 	}
+	ctx->eof = od->cursor == &od->cache->entries;
 	return 0;
 }
 
@@ -1081,6 +1110,26 @@ static int ovl_dir_release(struct inode *inode, struct file *file)
 	return 0;
 }
 
+static const struct file_operations ovl_dir_operations_noeof;
+static const struct file_operations ovl_dir_operations_eof64;
+static const struct file_operations ovl_dir_operations_eof64_only;
+
+/* A directory of one layer is parked where its layer would park it. */
+static const struct file_operations *
+ovl_real_dir_operations(struct file *realfile)
+{
+	switch (realfile->f_op->fop_flags & (FOP_DIR_EOF | FOP_DIR_EOF64)) {
+	case FOP_DIR_EOF:
+		return &ovl_dir_operations;
+	case FOP_DIR_EOF | FOP_DIR_EOF64:
+		return &ovl_dir_operations_eof64;
+	case FOP_DIR_EOF64:
+		return &ovl_dir_operations_eof64_only;
+	default:
+		return &ovl_dir_operations_noeof;
+	}
+}
+
 static int ovl_dir_open(struct inode *inode, struct file *file)
 {
 	struct path realpath;
@@ -1104,13 +1153,47 @@ static int ovl_dir_open(struct inode *inode, struct file *file)
 	od->is_upper = OVL_TYPE_UPPER(type);
 	file->private_data = od;
 
+	if (od->is_real)
+		replace_fops(file, ovl_real_dir_operations(realfile));
+
 	return 0;
 }
 
 WRAP_DIR_ITER(ovl_iterate) // FIXME!
 const struct file_operations ovl_dir_operations = {
+	.fop_flags	= FOP_DIR_EOF,
 	.read		= generic_read_dir,
 	.open		= ovl_dir_open,
+	.iterate_shared	= shared_ovl_iterate,
+	.llseek		= ovl_dir_llseek,
+	.fsync		= ovl_dir_fsync,
+	.release	= ovl_dir_release,
+	.setlease	= generic_setlease,
+};
+
+/* For a directory of one layer, see ovl_real_dir_operations() */
+static const struct file_operations ovl_dir_operations_noeof = {
+	.read		= generic_read_dir,
+	.iterate_shared	= shared_ovl_iterate,
+	.llseek		= ovl_dir_llseek,
+	.fsync		= ovl_dir_fsync,
+	.release	= ovl_dir_release,
+	.setlease	= generic_setlease,
+};
+
+static const struct file_operations ovl_dir_operations_eof64 = {
+	.fop_flags	= FOP_DIR_EOF | FOP_DIR_EOF64,
+	.read		= generic_read_dir,
+	.iterate_shared	= shared_ovl_iterate,
+	.llseek		= ovl_dir_llseek,
+	.fsync		= ovl_dir_fsync,
+	.release	= ovl_dir_release,
+	.setlease	= generic_setlease,
+};
+
+static const struct file_operations ovl_dir_operations_eof64_only = {
+	.fop_flags	= FOP_DIR_EOF64,
+	.read		= generic_read_dir,
 	.iterate_shared	= shared_ovl_iterate,
 	.llseek		= ovl_dir_llseek,
 	.fsync		= ovl_dir_fsync,

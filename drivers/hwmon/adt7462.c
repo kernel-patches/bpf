@@ -193,8 +193,8 @@ struct adt7462_data {
 	struct mutex		lock;
 	char			sensors_valid;
 	char			limits_valid;
-	unsigned long		sensors_last_updated;	/* In jiffies */
-	unsigned long		limits_last_updated;	/* In jiffies */
+	u64			sensors_last_updated;	/* In jiffies */
+	u64			limits_last_updated;	/* In jiffies */
 
 	u8			temp[ADT7462_TEMP_COUNT];
 				/* bits 6-7 are quarter pieces of temp */
@@ -673,13 +673,14 @@ static struct adt7462_data *adt7462_update_device(struct device *dev)
 {
 	struct adt7462_data *data = dev_get_drvdata(dev);
 	struct i2c_client *client = data->client;
-	unsigned long local_jiffies = jiffies;
+	u64 local_jiffies;
 	int i;
 
 	mutex_lock(&data->lock);
-	if (time_before(local_jiffies, data->sensors_last_updated +
-		SENSOR_REFRESH_INTERVAL)
-		&& data->sensors_valid)
+	local_jiffies = get_jiffies_64();
+	if (time_before64(local_jiffies, data->sensors_last_updated +
+			  SENSOR_REFRESH_INTERVAL) &&
+	    data->sensors_valid)
 		goto no_sensor_update;
 
 	for (i = 0; i < ADT7462_TEMP_COUNT; i++) {
@@ -694,11 +695,9 @@ static struct adt7462_data *adt7462_update_device(struct device *dev)
 	}
 
 	for (i = 0; i < ADT7462_FAN_COUNT; i++)
-		data->fan[i] = adt7462_read_word_data(client,
-						ADT7462_REG_FAN(i));
+		WRITE_ONCE(data->fan[i], adt7462_read_word_data(client, ADT7462_REG_FAN(i)));
 
-	data->fan_enabled = i2c_smbus_read_byte_data(client,
-					ADT7462_REG_FAN_ENABLE);
+	WRITE_ONCE(data->fan_enabled, i2c_smbus_read_byte_data(client, ADT7462_REG_FAN_ENABLE));
 
 	for (i = 0; i < ADT7462_PWM_COUNT; i++)
 		data->pwm[i] = i2c_smbus_read_byte_data(client,
@@ -726,9 +725,9 @@ static struct adt7462_data *adt7462_update_device(struct device *dev)
 	data->sensors_valid = 1;
 
 no_sensor_update:
-	if (time_before(local_jiffies, data->limits_last_updated +
-		LIMIT_REFRESH_INTERVAL)
-		&& data->limits_valid)
+	if (time_before64(local_jiffies, data->limits_last_updated +
+			  LIMIT_REFRESH_INTERVAL) &&
+	    data->limits_valid)
 		goto out;
 
 	for (i = 0; i < ADT7462_TEMP_COUNT; i++) {
@@ -988,7 +987,7 @@ static ssize_t alarm_show(struct device *dev,
 
 static int fan_enabled(struct adt7462_data *data, int fan)
 {
-	return data->fan_enabled & (1 << fan);
+	return READ_ONCE(data->fan_enabled) & (1 << fan);
 }
 
 static ssize_t fan_min_show(struct device *dev,
@@ -1040,13 +1039,15 @@ static ssize_t fan_show(struct device *dev, struct device_attribute *devattr,
 {
 	struct sensor_device_attribute *attr = to_sensor_dev_attr(devattr);
 	struct adt7462_data *data = adt7462_update_device(dev);
+	u16 fan;
 
+	fan = READ_ONCE(data->fan[attr->index]);
 	if (!fan_enabled(data, attr->index) ||
-	    !FAN_DATA_VALID(data->fan[attr->index]))
+	    !FAN_DATA_VALID(fan))
 		return sprintf(buf, "0\n");
 
 	return sprintf(buf, "%d\n",
-		       FAN_PERIOD_TO_RPM(data->fan[attr->index]));
+		       FAN_PERIOD_TO_RPM(fan));
 }
 
 static ssize_t force_pwm_max_show(struct device *dev,

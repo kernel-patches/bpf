@@ -12,7 +12,6 @@
 #include <linux/unistd.h>
 #include <linux/time.h>
 #include <linux/vmalloc.h>
-#include <linux/pagemap.h>
 #include <linux/i2c.h>
 #include <linux/mutex.h>
 #include <linux/uaccess.h>
@@ -409,8 +408,23 @@ static int go7007_start_streaming(struct vb2_queue *q, unsigned int count)
 	else
 		ret = 0;
 	mutex_unlock(&go->hw_lock);
-	if (ret)
+	if (ret) {
+		struct go7007_buffer *vb, *tmp;
+		unsigned long flags;
+
+		/*
+		 * The queued buffers were handed over to the driver before
+		 * start_streaming() was called, so they have to be returned
+		 * with VB2_BUF_STATE_QUEUED.
+		 */
+		spin_lock_irqsave(&go->spinlock, flags);
+		list_for_each_entry_safe(vb, tmp, &go->vidq_active, list) {
+			list_del(&vb->list);
+			vb2_buffer_done(&vb->vb.vb2_buf, VB2_BUF_STATE_QUEUED);
+		}
+		spin_unlock_irqrestore(&go->spinlock, flags);
 		return ret;
+	}
 	call_all(&go->v4l2_dev, video, s_stream, 1);
 	v4l2_ctrl_grab(go->mpeg_video_gop_size, true);
 	v4l2_ctrl_grab(go->mpeg_video_gop_closure, true);
@@ -425,6 +439,7 @@ static int go7007_start_streaming(struct vb2_queue *q, unsigned int count)
 static void go7007_stop_streaming(struct vb2_queue *q)
 {
 	struct go7007 *go = vb2_get_drv_priv(q);
+	struct go7007_buffer *vb, *tmp;
 	unsigned long flags;
 
 	go7007_stream_stop(go);
@@ -434,7 +449,11 @@ static void go7007_stop_streaming(struct vb2_queue *q)
 	call_all(&go->v4l2_dev, video, s_stream, 0);
 
 	spin_lock_irqsave(&go->spinlock, flags);
-	INIT_LIST_HEAD(&go->vidq_active);
+	list_for_each_entry_safe(vb, tmp, &go->vidq_active, list) {
+		list_del(&vb->list);
+		vb2_buffer_done(&vb->vb.vb2_buf, VB2_BUF_STATE_ERROR);
+	}
+	go->active_buf = NULL;
 	spin_unlock_irqrestore(&go->spinlock, flags);
 	v4l2_ctrl_grab(go->mpeg_video_gop_size, false);
 	v4l2_ctrl_grab(go->mpeg_video_gop_closure, false);

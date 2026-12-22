@@ -92,13 +92,10 @@ Q: What are the verifier limits?
 A: The only limit known to the user space is BPF_MAXINSNS (4096).
 It's the maximum number of instructions that the unprivileged bpf
 program can have. The verifier has various internal limits.
-Like the maximum number of instructions that can be explored during
-program analysis. Currently, that limit is set to 1 million.
-Which essentially means that the largest program can consist
-of 1 million NOP instructions. There is a limit to the maximum number
-of subsequent branches, a limit to the number of nested bpf-to-bpf
-calls, a limit to the number of the verifier states per instruction,
-a limit to the number of maps used by the program.
+The largest program can consist of 1 million instructions.
+There is a limit to the number of nested bpf-to-bpf
+calls, a limit to the work of the verifier and a limit to its memory.
+See 'Limits' in Documentation/bpf/verifier.rst.
 All these limits can be hit with a sufficiently complex program.
 There are also non-numerical limits that can cause the program
 to be rejected. The verifier used to recognize only pointer + constant
@@ -124,7 +121,7 @@ C code cannot express them and has to use builtin intrinsics?
 
 A: This is artifact of compatibility with classic BPF. Modern
 networking code in BPF performs better without them.
-See 'direct packet access'.
+See 'Packets' in Documentation/bpf/verifier.rst.
 
 Q: BPF instructions mapping not one-to-one to native CPU
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -223,12 +220,13 @@ Q: How much stack space a BPF program uses?
 -------------------------------------------
 A: A program may use up to 2 KiB of stack, combined over its call
 chain, when the JIT of the architecture reports support for large
-stacks (currently x86-64 and arm64); a single function may use all of
-it, and every frame of a program running on a private stack gets the
-whole amount. Elsewhere, and for programs verified for the interpreter,
-the limit is 512 bytes; the interpreter itself never runs a frame
-larger than that. The verifier computes the actual amount of stack
-used and both interpreter and most JITed code consume necessary amount.
+stacks (currently x86-64, arm64 and LoongArch); a single function may
+use all of it, and every frame of a program running on a private stack
+gets the whole amount. Elsewhere, and for programs verified for the
+interpreter, the limit is 512 bytes; the interpreter itself never runs
+a frame larger than that. The verifier computes the actual amount of
+stack used and both interpreter and most JITed code consume necessary
+amount.
 
 Q: Can BPF be offloaded to HW?
 ------------------------------

@@ -59,6 +59,23 @@ static void xe_dma_buf_detach(struct dma_buf *dmabuf,
 			      struct dma_buf_attachment *attach)
 {
 	struct drm_gem_object *obj = attach->dmabuf->priv;
+	struct xe_bo *bo = gem_to_xe_bo(obj);
+
+	if (!attach->peer2peer) {
+		bool has_non_p2p = false;
+		struct dma_buf_attachment *a;
+
+		dma_resv_lock(dmabuf->resv, NULL);
+		list_for_each_entry(a, &dmabuf->attachments, node) {
+			if (!a->peer2peer) {
+				has_non_p2p = true;
+				break;
+			}
+		}
+		if (!has_non_p2p)
+			xe_bo_reset_sticky_placement(bo, XE_BO_STICKY_TT_DMABUF);
+		dma_resv_unlock(dmabuf->resv);
+	}
 
 	xe_pm_runtime_put(to_xe_device(obj->dev));
 }
@@ -87,7 +104,8 @@ static int xe_dma_buf_pin(struct dma_buf_attachment *attach)
 	}
 
 	if (!allow_vram) {
-		ret = xe_bo_migrate(bo, XE_PL_TT, NULL, exec);
+		ret = xe_bo_migrate_tt_sticky(bo, XE_BO_STICKY_TT_DMABUF,
+					      NULL, exec);
 		if (ret) {
 			if (ret != -EINTR && ret != -ERESTARTSYS)
 				drm_dbg(&xe->drm,
@@ -97,10 +115,7 @@ static int xe_dma_buf_pin(struct dma_buf_attachment *attach)
 		}
 	}
 
-	ret = xe_bo_pin_external(bo, !allow_vram, exec);
-	xe_assert(xe, !ret);
-
-	return 0;
+	return xe_bo_pin_external(bo, !allow_vram, exec);
 }
 
 static void xe_dma_buf_unpin(struct dma_buf_attachment *attach)
@@ -119,7 +134,7 @@ static struct sg_table *xe_dma_buf_map(struct dma_buf_attachment *attach,
 	struct xe_bo *bo = gem_to_xe_bo(obj);
 	struct drm_exec *exec = XE_VALIDATION_UNSUPPORTED;
 	struct sg_table *sgt;
-	int r = 0;
+	int r;
 
 	if (xe_bo_is_purged(bo))
 		return ERR_PTR(-ENOENT);
@@ -127,14 +142,13 @@ static struct sg_table *xe_dma_buf_map(struct dma_buf_attachment *attach,
 	if (!attach->peer2peer && !xe_bo_can_migrate(bo, XE_PL_TT))
 		return ERR_PTR(-EOPNOTSUPP);
 
-	if (!xe_bo_is_pinned(bo)) {
-		if (!attach->peer2peer)
-			r = xe_bo_migrate(bo, XE_PL_TT, NULL, exec);
-		else
-			r = xe_bo_validate(bo, NULL, false, exec);
-		if (r)
-			return ERR_PTR(r);
-	}
+	if (!attach->peer2peer)
+		r = xe_bo_migrate_tt_sticky(bo, XE_BO_STICKY_TT_DMABUF,
+					    NULL, exec);
+	else
+		r = xe_bo_validate(bo, NULL, false, exec);
+	if (r)
+		return ERR_PTR(r);
 
 	switch (bo->ttm.resource->mem_type) {
 	case XE_PL_TT:
@@ -238,6 +252,27 @@ static const struct dma_buf_ops xe_dmabuf_ops = {
 	.vmap = drm_gem_dmabuf_vmap,
 	.vunmap = drm_gem_dmabuf_vunmap,
 };
+
+struct drm_gem_object *xe_dma_buf_to_gem(struct drm_device *dev,
+					 struct dma_buf *dma_buf)
+{
+	struct drm_gem_object *obj;
+
+	if (dma_buf->ops != &xe_dmabuf_ops)
+		return NULL;
+
+	obj = dma_buf->priv;
+	if (obj->dev != dev)
+		return NULL;
+
+	/*
+	 * Importing dmabuf exported from our own gem increases
+	 * refcount on gem itself instead of f_count of dmabuf.
+	 */
+	drm_gem_object_get(obj);
+
+	return obj;
+}
 
 struct dma_buf *xe_gem_prime_export(struct drm_gem_object *obj, int flags)
 {
@@ -374,17 +409,14 @@ struct drm_gem_object *xe_gem_prime_import(struct drm_device *dev,
 	struct dma_buf_attachment *attach;
 	struct drm_gem_object *obj;
 
-	if (dma_buf->ops == &xe_dmabuf_ops) {
-		obj = dma_buf->priv;
-		if (obj->dev == dev &&
-		    !XE_TEST_ONLY(test && test->force_different_devices)) {
-			/*
-			 * Importing dmabuf exported from out own gem increases
-			 * refcount on gem itself instead of f_count of dmabuf.
-			 */
-			drm_gem_object_get(obj);
+	obj = xe_dma_buf_to_gem(dev, dma_buf);
+	if (obj) {
+		if (!XE_TEST_ONLY(test && test->force_different_devices))
 			return obj;
-		}
+
+		/* Test only: force different devices */
+		drm_gem_object_put(obj);
+		obj = NULL;
 	}
 
 	/*

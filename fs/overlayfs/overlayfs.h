@@ -468,6 +468,26 @@ static inline const struct cred *ovl_creds(struct super_block *sb)
 	return OVL_FS(sb)->creator_cred;
 }
 
+/*
+ * With "override_creds", ovl_creds() may come from a child user namespace
+ * that maps fewer ids than the overlay.  An object given an id that those
+ * creds don't map can't be changed through the overlay afterwards, so refuse
+ * such an id, as copy up does for an existing object.  @ia_valid says which
+ * of @uid (ATTR_UID) and @gid (ATTR_GID) are set.
+ */
+static inline bool ovl_creds_has_mapping(struct super_block *sb,
+					 unsigned int ia_valid,
+					 kuid_t uid, kgid_t gid)
+{
+	struct user_namespace *ns = ovl_creds(sb)->user_ns;
+
+	if ((ia_valid & ATTR_UID) && !kuid_has_mapping(ns, uid))
+		return false;
+	if ((ia_valid & ATTR_GID) && !kgid_has_mapping(ns, gid))
+		return false;
+	return true;
+}
+
 int ovl_can_decode_fh(struct super_block *sb);
 struct dentry *ovl_indexdir(struct super_block *sb);
 bool ovl_index_all(struct super_block *sb);
@@ -697,11 +717,13 @@ static inline bool ovl_is_volatile(struct ovl_config *config)
 /*
  * To avoid regressions in existing setups with overlay lower offline changes,
  * we allow lower changes only if none of the new features are used.
+ * Data-only layers imply lower metacopy files, even without metacopy=on.
  */
 static inline bool ovl_allow_offline_changes(struct ovl_fs *ofs)
 {
 	return (!ofs->config.index && !ofs->config.metacopy &&
-		!ovl_redirect_dir(ofs) && !ovl_xino_warn(ofs));
+		!ofs->numdatalayer && !ovl_redirect_dir(ofs) &&
+		!ovl_xino_warn(ofs));
 }
 
 /* All layers on same fs? */
