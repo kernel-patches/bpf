@@ -35,11 +35,13 @@ dispatch_hid_bpf_device_event(struct hid_device *hdev, enum hid_report_type type
 	u32 allocated_data;
 	int ret;
 
-	if (unlikely(hdev->bpf.destroyed))
-		return ERR_PTR(-ENODEV);
-
 	if (type >= HID_REPORT_TYPES)
 		return ERR_PTR(-EINVAL);
+
+	/* hid_bpf_unreg() and hid_bpf_destroy_device() wait for us */
+	guard(srcu)(&hdev->bpf.srcu);
+	if (unlikely(hdev->bpf.destroyed))
+		return ERR_PTR(-ENODEV);
 
 	/*
 	 * No program has been attached yet. Pairs with smp_store_release()
@@ -63,20 +65,17 @@ dispatch_hid_bpf_device_event(struct hid_device *hdev, enum hid_report_type type
 	memset(ctx_kern.data, 0, allocated_data);
 	memcpy(ctx_kern.data, data, *size);
 
-	rcu_read_lock();
-	list_for_each_entry_rcu(e, &hdev->bpf.prog_list, list) {
+	list_for_each_entry_srcu(e, &hdev->bpf.prog_list, list,
+				 srcu_read_lock_held(&hdev->bpf.srcu)) {
 		if (e->hid_device_event) {
 			ret = e->hid_device_event(&ctx_kern.ctx, type, source);
-			if (ret < 0) {
-				rcu_read_unlock();
+			if (ret < 0)
 				return ERR_PTR(ret);
-			}
 
 			if (ret)
 				ctx_kern.ctx.size = ret;
 		}
 	}
-	rcu_read_unlock();
 
 	ret = ctx_kern.ctx.size;
 	if (ret) {
@@ -634,15 +633,17 @@ int hid_bpf_connect_device(struct hid_device *hdev)
 {
 	bool need_to_allocate = false;
 	struct hid_bpf_ops *e;
+	int idx;
 
-	rcu_read_lock();
-	list_for_each_entry_rcu(e, &hdev->bpf.prog_list, list) {
+	idx = srcu_read_lock(&hdev->bpf.srcu);
+	list_for_each_entry_srcu(e, &hdev->bpf.prog_list, list,
+				 srcu_read_lock_held(&hdev->bpf.srcu)) {
 		if (e->hid_device_event) {
 			need_to_allocate = true;
 			break;
 		}
 	}
-	rcu_read_unlock();
+	srcu_read_unlock(&hdev->bpf.srcu, idx);
 
 	/* only allocate BPF data if there are programs attached */
 	if (!need_to_allocate)
