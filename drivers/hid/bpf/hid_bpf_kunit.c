@@ -277,6 +277,97 @@ static void hid_bpf_test_device_event_after_reg(struct kunit *test)
 	hid_bpf_unreg(ops, NULL);
 }
 
+static int hid_bpf_test_hw_request(struct hid_bpf_ctx *ctx, unsigned char reportnum,
+				   enum hid_report_type rtype, enum hid_class_request reqtype,
+				   u64 source)
+{
+	return 0;
+}
+
+/*
+ * hid_destroy_device() calls hid_bpf_destroy_device() before
+ * hid_destroy_device(), which removes the device from the bus: in between,
+ * hid_bpf_reg() still finds the device. It must refuse it.
+ */
+static void hid_bpf_test_reg_after_destroy(struct kunit *test)
+{
+	struct hid_bpf_ops *ops;
+	struct hid_device *hdev;
+	int err;
+
+	hdev = hid_bpf_test_create_device(test);
+
+	ops = kunit_kzalloc(test, sizeof(*ops), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ops);
+	ops->hid_id = hdev->id;
+	ops->hid_hw_request = hid_bpf_test_hw_request;
+
+	/* only the HID-BPF part: the device stays on the bus */
+	hid_bpf_destroy_device(hdev);
+
+	err = hid_bpf_reg(ops, NULL);
+	KUNIT_EXPECT_EQ(test, err, -ENODEV);
+	KUNIT_EXPECT_NULL(test, ops->hdev);
+
+	if (!err)
+		hid_bpf_unreg(ops, NULL);
+}
+
+/*
+ * hid_bpf_destroy_device() drops the references of the attached programs:
+ * called again, like hid_destroy_device() does at the end of this test,
+ * it must not drop them twice.
+ */
+static void hid_bpf_test_destroy_attached(struct kunit *test)
+{
+	struct hid_bpf_ops *ops;
+	struct hid_device *hdev;
+	unsigned int refs;
+
+	hdev = hid_bpf_test_create_device(test);
+
+	ops = kunit_kzalloc(test, sizeof(*ops), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ops);
+	ops->hid_id = hdev->id;
+	ops->hid_hw_request = hid_bpf_test_hw_request;
+
+	KUNIT_ASSERT_EQ(test, 0, hid_bpf_reg(ops, NULL));
+
+	hid_bpf_destroy_device(hdev);
+	refs = kref_read(&hdev->dev.kobj.kref);
+
+	hid_bpf_destroy_device(hdev);
+	KUNIT_EXPECT_EQ(test, kref_read(&hdev->dev.kobj.kref), refs);
+
+	hid_bpf_unreg(ops, NULL);
+}
+
+/*
+ * A dispatcher checks hdev->bpf.destroyed under hdev->bpf.srcu: the SRCU
+ * must stay usable as long as the device is pinned, and show it destroyed.
+ */
+static void hid_bpf_test_srcu_outlives_destroy(struct kunit *test)
+{
+	struct hid_bpf_ctx *ctx = hid_bpf_test_destroy_pinned(test);
+	struct hid_device *hdev = (struct hid_device *)ctx->hid;
+	int idx;
+
+	idx = srcu_read_lock(&hdev->bpf.srcu);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(hdev->bpf.destroyed));
+	srcu_read_unlock(&hdev->bpf.srcu, idx);
+}
+
+static void hid_bpf_test_hw_request_after_destroy(struct kunit *test)
+{
+	struct hid_bpf_ctx *ctx = hid_bpf_test_destroy_pinned(test);
+	u8 buf[2] = { 1 }; /* report ID */
+	int ret;
+
+	ret = hid_bpf_hw_request(ctx, buf, sizeof(buf), HID_FEATURE_REPORT,
+				 HID_REQ_GET_REPORT);
+	KUNIT_EXPECT_EQ(test, ret, -ENODEV);
+}
+
 /* like init_srcu_struct() failing, which leaves the SRCU unusable */
 static int hid_bpf_test_device_init_fails(struct hid_device *hdev)
 {
@@ -301,6 +392,10 @@ static struct kunit_case hid_bpf_test_cases[] = {
 	KUNIT_CASE(hid_bpf_test_reg_destroy_unreg),
 	KUNIT_CASE(hid_bpf_test_reg_unreg_destroy),
 	KUNIT_CASE(hid_bpf_test_device_event_after_reg),
+	KUNIT_CASE(hid_bpf_test_reg_after_destroy),
+	KUNIT_CASE(hid_bpf_test_destroy_attached),
+	KUNIT_CASE(hid_bpf_test_srcu_outlives_destroy),
+	KUNIT_CASE(hid_bpf_test_hw_request_after_destroy),
 	{}
 };
 
