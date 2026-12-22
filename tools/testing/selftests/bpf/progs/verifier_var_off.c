@@ -805,4 +805,288 @@ __naked void stack_ptr_var_off_in_loop(void)
 "	::: __clobber_all);
 }
 
+__u8 var_write_table[8] SEC(".data.var_write_table");
+
+SEC("socket")
+__description("variable-offset stack write of a bounded number keeps spills bounded")
+__success __failure_unpriv
+__msg_unpriv("R2 variable stack access prohibited for !root")
+__naked void stack_var_write_spills(void)
+{
+	asm volatile ("					\
+	r1 = 0;						\
+	*(u64 *)(r10 - 8) = r1;				\
+	*(u64 *)(r10 - 16) = r1;			\
+	*(u64 *)(r10 - 24) = r1;			\
+	*(u64 *)(r10 - 32) = r1;			\
+	call %[bpf_get_prandom_u32];			\
+	r6 = r0;					\
+	r6 &= 7;					\
+	call %[bpf_get_prandom_u32];			\
+	r0 &= 3;					\
+	r0 <<= 3;					\
+	r2 = r10;					\
+	r2 += -32;					\
+	r2 += r0;					\
+	*(u64 *)(r2 + 0) = r6;				\
+	r6 = *(u64 *)(r10 - 32);			\
+	r1 = %[var_write_table] ll;			\
+	r1 += r6;					\
+	r0 = *(u8 *)(r1 + 0);				\
+	exit;						\
+"	:
+	: __imm(bpf_get_prandom_u32),
+	  __imm_addr(var_write_table)
+	: __clobber_all);
+}
+
+SEC("socket")
+__description("variable-offset stack write of a bounded number into 4-byte zero stores")
+__success __failure_unpriv
+__msg_unpriv("R2 variable stack access prohibited for !root")
+__naked void stack_var_write_zeros(void)
+{
+	asm volatile ("					\
+	*(u32 *)(r10 - 8) = 0;				\
+	*(u32 *)(r10 - 4) = 0;				\
+	*(u32 *)(r10 - 16) = 0;				\
+	*(u32 *)(r10 - 12) = 0;				\
+	*(u32 *)(r10 - 24) = 0;				\
+	*(u32 *)(r10 - 20) = 0;				\
+	*(u32 *)(r10 - 32) = 0;				\
+	*(u32 *)(r10 - 28) = 0;				\
+	call %[bpf_get_prandom_u32];			\
+	r6 = r0;					\
+	r6 &= 7;					\
+	call %[bpf_get_prandom_u32];			\
+	r0 &= 3;					\
+	r0 <<= 3;					\
+	r2 = r10;					\
+	r2 += -32;					\
+	r2 += r0;					\
+	*(u64 *)(r2 + 0) = r6;				\
+	r6 = *(u64 *)(r10 - 32);			\
+	r1 = %[var_write_table] ll;			\
+	r1 += r6;					\
+	r0 = *(u8 *)(r1 + 0);				\
+	exit;						\
+"	:
+	: __imm(bpf_get_prandom_u32),
+	  __imm_addr(var_write_table)
+	: __clobber_all);
+}
+
+SEC("socket")
+__description("variable-offset stack write after two paths meet keeps spills bounded")
+__success __failure_unpriv
+__msg_unpriv("R2 variable stack access prohibited for !root")
+__naked void stack_var_write_after_branch(void)
+{
+	asm volatile ("					\
+	r1 = 0;						\
+	*(u64 *)(r10 - 8) = r1;				\
+	*(u64 *)(r10 - 16) = r1;			\
+	*(u64 *)(r10 - 24) = r1;			\
+	*(u64 *)(r10 - 32) = r1;			\
+	call %[bpf_get_prandom_u32];			\
+	r6 = r0;					\
+	r6 &= 7;					\
+	/* a block starts at l0: unread slots may be cleaned there */	\
+	if r0 == 0 goto l0_%=;				\
+	r6 += 0;					\
+l0_%=:	call %[bpf_get_prandom_u32];			\
+	r0 &= 3;					\
+	r0 <<= 3;					\
+	r2 = r10;					\
+	r2 += -32;					\
+	r2 += r0;					\
+	*(u64 *)(r2 + 0) = r6;				\
+	r6 = *(u64 *)(r10 - 32);			\
+	r1 = %[var_write_table] ll;			\
+	r1 += r6;					\
+	r0 = *(u8 *)(r1 + 0);				\
+	exit;						\
+"	:
+	: __imm(bpf_get_prandom_u32),
+	  __imm_addr(var_write_table)
+	: __clobber_all);
+}
+
+SEC("socket")
+__description("variable-offset stack write keeps the value it may not overwrite")
+__failure __msg("invalid access to map value, value_size=8 off=8 size=1")
+__naked void stack_var_write_keeps_old(void)
+{
+	asm volatile ("					\
+	r1 = 0;						\
+	*(u64 *)(r10 - 8) = r1;				\
+	*(u64 *)(r10 - 16) = r1;			\
+	*(u64 *)(r10 - 24) = r1;			\
+	/* fp-32 holds 8, one past the table */		\
+	r1 = 8;						\
+	*(u64 *)(r10 - 32) = r1;			\
+	call %[bpf_get_prandom_u32];			\
+	r6 = r0;					\
+	r6 &= 7;					\
+	call %[bpf_get_prandom_u32];			\
+	r0 &= 3;					\
+	r0 <<= 3;					\
+	r2 = r10;					\
+	r2 += -32;					\
+	r2 += r0;					\
+	*(u64 *)(r2 + 0) = r6;				\
+	/* 0..7 if the store went to fp-32, else still 8 */	\
+	r6 = *(u64 *)(r10 - 32);			\
+	r1 = %[var_write_table] ll;			\
+	r1 += r6;					\
+	r0 = *(u8 *)(r1 + 0);				\
+	exit;						\
+"	:
+	: __imm(bpf_get_prandom_u32),
+	  __imm_addr(var_write_table)
+	: __clobber_all);
+}
+
+SEC("socket")
+__description("variable-offset stack write of a number that may be 15")
+__failure __msg("invalid access to map value, value_size=8 off=15 size=1")
+__naked void stack_var_write_large(void)
+{
+	asm volatile ("					\
+	r1 = 0;						\
+	*(u64 *)(r10 - 8) = r1;				\
+	*(u64 *)(r10 - 16) = r1;			\
+	*(u64 *)(r10 - 24) = r1;			\
+	*(u64 *)(r10 - 32) = r1;			\
+	call %[bpf_get_prandom_u32];			\
+	r6 = r0;					\
+	r6 &= 15;					\
+	call %[bpf_get_prandom_u32];			\
+	r0 &= 3;					\
+	r0 <<= 3;					\
+	r2 = r10;					\
+	r2 += -32;					\
+	r2 += r0;					\
+	*(u64 *)(r2 + 0) = r6;				\
+	r6 = *(u64 *)(r10 - 32);			\
+	r1 = %[var_write_table] ll;			\
+	r1 += r6;					\
+	r0 = *(u8 *)(r1 + 0);				\
+	exit;						\
+"	:
+	: __imm(bpf_get_prandom_u32),
+	  __imm_addr(var_write_table)
+	: __clobber_all);
+}
+
+SEC("socket")
+__description("variable-offset stack write of an unknown number")
+__failure __log_level(2)
+__msg("*(u64 *)(r2 +0) = r6 {{.*}} fp-32=mmmmmmmm")
+__msg("math between map_value pointer and register with unbounded min value")
+__naked void stack_var_write_unknown(void)
+{
+	asm volatile ("					\
+	r1 = 0;						\
+	*(u64 *)(r10 - 8) = r1;				\
+	*(u64 *)(r10 - 16) = r1;			\
+	*(u64 *)(r10 - 24) = r1;			\
+	*(u64 *)(r10 - 32) = r1;			\
+	call %[bpf_get_prandom_u32];			\
+	r6 = r0;					\
+	r6 <<= 32;					\
+	call %[bpf_get_prandom_u32];			\
+	r6 |= r0;					\
+	call %[bpf_get_prandom_u32];			\
+	r0 &= 3;					\
+	r0 <<= 3;					\
+	r2 = r10;					\
+	r2 += -32;					\
+	r2 += r0;					\
+	*(u64 *)(r2 + 0) = r6;				\
+	r6 = *(u64 *)(r10 - 32);			\
+	r1 = %[var_write_table] ll;			\
+	r1 += r6;					\
+	r0 = *(u8 *)(r1 + 0);				\
+	exit;						\
+"	:
+	: __imm(bpf_get_prandom_u32),
+	  __imm_addr(var_write_table)
+	: __clobber_all);
+}
+
+SEC("socket")
+__description("variable-offset stack write that skips a slot it could not keep")
+__success __failure_unpriv
+__msg_unpriv("R2 variable stack access prohibited for !root")
+__naked void stack_var_write_holes(void)
+{
+	asm volatile ("					\
+	r1 = 0;						\
+	*(u64 *)(r10 - 16) = r1;			\
+	*(u64 *)(r10 - 32) = r1;			\
+	*(u64 *)(r10 - 24) = r1;			\
+	*(u8 *)(r10 - 24) = 1;				\
+	call %[bpf_get_prandom_u32];			\
+	r6 = r0;					\
+	r6 &= 7;					\
+	call %[bpf_get_prandom_u32];			\
+	/* fp-32 or fp-16, never fp-24 */		\
+	r0 &= 16;					\
+	r2 = r10;					\
+	r2 += -32;					\
+	r2 += r0;					\
+	*(u64 *)(r2 + 0) = r6;				\
+	r6 = *(u64 *)(r10 - 16);			\
+	r1 = %[var_write_table] ll;			\
+	r1 += r6;					\
+	r0 = *(u8 *)(r1 + 0);				\
+	exit;						\
+"	:
+	: __imm(bpf_get_prandom_u32),
+	  __imm_addr(var_write_table)
+	: __clobber_all);
+}
+
+SEC("socket")
+__description("variable-offset stack write leaves a slot of data bytes unknown")
+__failure __log_level(2)
+__msg("fp-16=mmmmmmmm fp-24=scalar(smin=smin32=0,smax=umax=smax32=umax32=7,")
+__msg("math between map_value pointer and register with unbounded min value")
+__naked void stack_var_write_over_data(void)
+{
+	asm volatile ("					\
+	r1 = 0;						\
+	*(u64 *)(r10 - 8) = r1;				\
+	*(u64 *)(r10 - 24) = r1;			\
+	*(u64 *)(r10 - 32) = r1;			\
+	*(u8 *)(r10 - 9) = 1;				\
+	*(u8 *)(r10 - 10) = 1;				\
+	*(u8 *)(r10 - 11) = 1;				\
+	*(u8 *)(r10 - 12) = 1;				\
+	*(u8 *)(r10 - 13) = 1;				\
+	*(u8 *)(r10 - 14) = 1;				\
+	*(u8 *)(r10 - 15) = 1;				\
+	call %[bpf_get_prandom_u32];			\
+	r6 = r0;					\
+	r6 &= 7;					\
+	call %[bpf_get_prandom_u32];			\
+	r0 &= 3;					\
+	r0 <<= 3;					\
+	r2 = r10;					\
+	r2 += -32;					\
+	r2 += r0;					\
+	*(u64 *)(r2 + 0) = r6;				\
+	/* the slot of data bytes stays unknown */	\
+	r6 = *(u64 *)(r10 - 16);			\
+	r1 = %[var_write_table] ll;			\
+	r1 += r6;					\
+	r0 = *(u8 *)(r1 + 0);				\
+	exit;						\
+"	:
+	: __imm(bpf_get_prandom_u32),
+	  __imm_addr(var_write_table)
+	: __clobber_all);
+}
+
 char _license[] SEC("license") = "GPL";
