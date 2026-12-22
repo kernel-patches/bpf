@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * KUnit tests for HID-BPF
+ *
+ * Included at the end of hid_bpf_struct_ops.c, to reach hid_bpf_reg().
+ *
+ * The struct_ops and kfuncs are called directly, with a struct hid_bpf_ops
+ * filled from C: no BPF program is involved.
+ */
+
+#include <kunit/test.h>
+
+/* a vendor defined device with a single 1-byte feature report, ID 1 */
+static const u8 hid_bpf_test_rdesc[] = {
+	0x06, 0x00, 0xff,	/* Usage Page (Vendor Defined Page 1) */
+	0x09, 0x01,		/* Usage (Vendor Usage 1) */
+	0xa1, 0x01,		/* Collection (Application) */
+	0x85, 0x01,		/*  Report ID (1) */
+	0x09, 0x01,		/*  Usage (Vendor Usage 1) */
+	0x15, 0x00,		/*  Logical Minimum (0) */
+	0x26, 0xff, 0x00,	/*  Logical Maximum (255) */
+	0x75, 0x08,		/*  Report Size (8) */
+	0x95, 0x01,		/*  Report Count (1) */
+	0xb1, 0x02,		/*  Feature (Data,Var,Abs) */
+	0xc0,			/* End Collection */
+};
+
+static int hid_bpf_test_parse(struct hid_device *hdev)
+{
+	return hid_parse_report(hdev, hid_bpf_test_rdesc, sizeof(hid_bpf_test_rdesc));
+}
+
+static int hid_bpf_test_start(struct hid_device *hdev)
+{
+	return 0;
+}
+
+static void hid_bpf_test_stop(struct hid_device *hdev)
+{
+}
+
+static int hid_bpf_test_open(struct hid_device *hdev)
+{
+	return 0;
+}
+
+static void hid_bpf_test_close(struct hid_device *hdev)
+{
+}
+
+#define HID_BPF_TEST_FEATURE_VALUE 0x42
+
+/* answers GET_REPORT of feature 1 with HID_BPF_TEST_FEATURE_VALUE */
+static int hid_bpf_test_raw_request(struct hid_device *hdev, unsigned char reportnum,
+				    __u8 *buf, size_t len, unsigned char rtype,
+				    int reqtype)
+{
+	if (reportnum != 1 || rtype != HID_FEATURE_REPORT ||
+	    reqtype != HID_REQ_GET_REPORT || len < 2)
+		return -EIO;
+
+	buf[1] = HID_BPF_TEST_FEATURE_VALUE;
+	return 2;
+}
+
+static const struct hid_ll_driver hid_bpf_test_ll_driver = {
+	.parse = hid_bpf_test_parse,
+	.start = hid_bpf_test_start,
+	.stop = hid_bpf_test_stop,
+	.open = hid_bpf_test_open,
+	.close = hid_bpf_test_close,
+	.raw_request = hid_bpf_test_raw_request,
+};
+
+KUNIT_DEFINE_ACTION_WRAPPER(hid_bpf_test_destroy_device, hid_destroy_device,
+			    struct hid_device *);
+KUNIT_DEFINE_ACTION_WRAPPER(hid_bpf_test_release_context, hid_bpf_release_context,
+			    struct hid_bpf_ctx *);
+
+/* create and add a device, destroyed at the end of the test */
+static struct hid_device *hid_bpf_test_create_device(struct kunit *test)
+{
+	struct hid_device *hdev;
+
+	hdev = hid_allocate_device();
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, hdev);
+
+	/* hid_destroy_device() also frees a device that was never added */
+	KUNIT_ASSERT_EQ(test, 0,
+			kunit_add_action_or_reset(test, hid_bpf_test_destroy_device, hdev));
+
+	hdev->ll_driver = &hid_bpf_test_ll_driver;
+	hdev->bus = BUS_VIRTUAL;
+	hdev->vendor = 0x0001;
+	hdev->product = 0x0a37;
+	strscpy(hdev->name, "hid-bpf-kunit", sizeof(hdev->name));
+
+	KUNIT_ASSERT_EQ(test, 0, hid_add_device(hdev));
+	/* bound to hid-generic, the reports are parsed */
+	KUNIT_ASSERT_NOT_NULL(test, hdev->driver);
+
+	return hdev;
+}
+
+/* the device is added, found by HID-BPF, and reachable through a context */
+static void hid_bpf_test_device(struct kunit *test)
+{
+	struct hid_device *hdev, *found;
+	struct hid_bpf_ctx *ctx;
+	u8 buf[2] = { 1 }; /* report ID */
+
+	hdev = hid_bpf_test_create_device(test);
+
+	found = hid_get_device(hdev->id);
+	KUNIT_ASSERT_PTR_EQ(test, found, hdev);
+	hid_put_device(found);
+
+	ctx = hid_bpf_allocate_context(hdev->id);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_EQ(test, 0,
+			kunit_add_action_or_reset(test, hid_bpf_test_release_context, ctx));
+	KUNIT_EXPECT_PTR_EQ(test, ctx->hid, hdev);
+
+	KUNIT_EXPECT_EQ(test, 2, hid_bpf_hw_request(ctx, buf, sizeof(buf), HID_FEATURE_REPORT,
+						    HID_REQ_GET_REPORT));
+	KUNIT_EXPECT_EQ(test, buf[1], HID_BPF_TEST_FEATURE_VALUE);
+}
+
+static struct kunit_case hid_bpf_test_cases[] = {
+	KUNIT_CASE(hid_bpf_test_device),
+	{}
+};
+
+static struct kunit_suite hid_bpf_test_suite = {
+	.name = "hid-bpf",
+	.test_cases = hid_bpf_test_cases,
+};
+kunit_test_suite(hid_bpf_test_suite);

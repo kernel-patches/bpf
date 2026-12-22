@@ -13,4 +13,16 @@ config HID_BPF
 
 	For documentation, see Documentation/hid/hid-bpf.rst
 
+config HID_BPF_KUNIT_TEST
+	bool "KUnit tests for HID-BPF" if !KUNIT_ALL_TESTS
+	depends on HID_BPF && HID=y && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  KUnit tests for HID-BPF, calling the struct_ops and kfuncs from C
+	  on a fake HID device. HID-BPF needs the BPF JIT and ftrace, which
+	  UML doesn't have: run them on another architecture, for instance
+	  with "kunit.py run --arch=x86_64 --kunitconfig=drivers/hid/bpf".
+
+	  If unsure, say N.
+
 endmenu
