@@ -70,6 +70,7 @@ struct icss_iep {
 	struct ptp_clock_info ptp_info;
 	struct ptp_clock *ptp_clock;
 	struct mutex ptp_clk_mutex;	/* PHC access serializer */
+	struct mutex enable_lock;	/* Serializes perout/pps enable and work sync */
 	u32 def_inc;
 	s16 slow_cmp_inc;
 	u32 slow_cmp_count;

@@ -488,6 +488,7 @@ static int icss_iep_perout_enable(struct icss_iep *iep,
 				  struct ptp_perout_request *req, int on)
 {
 	int ret = 0;
+	bool cancel = false;
 
 	if (!on)
 		goto disable;
@@ -504,6 +505,7 @@ static int icss_iep_perout_enable(struct icss_iep *iep,
 	}
 
 disable:
+	mutex_lock(&iep->enable_lock);
 	mutex_lock(&iep->ptp_clk_mutex);
 
 	if (iep->pps_enabled) {
@@ -515,11 +517,18 @@ disable:
 		goto exit;
 
 	ret = icss_iep_perout_enable_hw(iep, req, on);
-	if (!ret)
+	if (!ret) {
 		iep->perout_enabled = !!on;
+		cancel = !on && iep->cap_cmp_irq;
+	}
 
 exit:
 	mutex_unlock(&iep->ptp_clk_mutex);
+	if (cancel) {
+		synchronize_irq(iep->cap_cmp_irq);
+		cancel_work_sync(&iep->work);
+	}
+	mutex_unlock(&iep->enable_lock);
 
 	return ret;
 }
@@ -533,6 +542,9 @@ static void icss_iep_cap_cmp_work(struct work_struct *work)
 	u64 ns, ns_next;
 
 	mutex_lock(&iep->ptp_clk_mutex);
+
+	if ((!iep->pps_enabled && !iep->perout_enabled) || !iep->ptp_clock)
+		goto exit;
 
 	ns = readl(iep->base + reg_offs[ICSS_IEP_CMP1_REG0]);
 	if (iep->plat_data->flags & ICSS_IEP_64BIT_COUNTER_SUPPORT) {
@@ -553,6 +565,7 @@ static void icss_iep_cap_cmp_work(struct work_struct *work)
 	ptp_clock_event(iep->ptp_clock, &pevent);
 	dev_dbg(iep->dev, "IEP:pps ts: %llu next:%llu:\n", ns, ns_next);
 
+exit:
 	mutex_unlock(&iep->ptp_clk_mutex);
 }
 
@@ -579,9 +592,11 @@ static int icss_iep_pps_enable(struct icss_iep *iep, int on)
 {
 	struct ptp_clock_request rq;
 	struct timespec64 ts;
+	bool cancel = false;
 	int ret = 0;
 	u64 ns;
 
+	mutex_lock(&iep->enable_lock);
 	mutex_lock(&iep->ptp_clk_mutex);
 
 	if (iep->perout_enabled) {
@@ -606,15 +621,20 @@ static int icss_iep_pps_enable(struct icss_iep *iep, int on)
 		ret = icss_iep_perout_enable_hw(iep, &rq.perout, on);
 	} else {
 		ret = icss_iep_perout_enable_hw(iep, &rq.perout, on);
-		if (iep->cap_cmp_irq)
-			cancel_work_sync(&iep->work);
 	}
 
-	if (!ret)
+	if (!ret) {
 		iep->pps_enabled = !!on;
+		cancel = !on && iep->cap_cmp_irq;
+	}
 
 exit:
 	mutex_unlock(&iep->ptp_clk_mutex);
+	if (cancel) {
+		synchronize_irq(iep->cap_cmp_irq);
+		cancel_work_sync(&iep->work);
+	}
+	mutex_unlock(&iep->enable_lock);
 
 	return ret;
 }
@@ -895,6 +915,7 @@ static int icss_iep_probe(struct platform_device *pdev)
 
 	iep->ptp_info = icss_iep_ptp_info;
 	mutex_init(&iep->ptp_clk_mutex);
+	mutex_init(&iep->enable_lock);
 	dev_set_drvdata(dev, iep);
 	icss_iep_disable(iep);
 
