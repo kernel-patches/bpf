@@ -1325,7 +1325,7 @@ static struct bpf_prog *bpf_migrate_filter(struct bpf_prog *fp)
 		goto out_err_free;
 
 	kfree(old_prog);
-	return fp;
+	return bpf_prog_trim(fp);
 
 out_err_free:
 	kfree(old_prog);

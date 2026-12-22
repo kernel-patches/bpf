@@ -2477,6 +2477,9 @@ static int jit_subprogs(struct bpf_verifier_env *env)
 			goto out_free;
 	}
 
+	for (i = 0; i < env->subprog_cnt; i++)
+		func[i] = bpf_prog_trim(func[i]);
+
 	for (i = 1; i < env->subprog_cnt; i++)
 		bpf_prog_kallsyms_add(func[i]);
 
