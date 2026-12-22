@@ -57,6 +57,7 @@ static const struct e1000_info *e1000_info_tbl[] = {
 	[board_pch_adp]		= &e1000_pch_adp_info,
 	[board_pch_mtp]		= &e1000_pch_mtp_info,
 	[board_pch_ptp]		= &e1000_pch_ptp_info,
+	[board_pch_nvp]		= &e1000_pch_nvp_info,
 };
 
 static const struct dmi_system_id disable_k1_list[] = {
@@ -8196,12 +8197,6 @@ static const struct pci_device_id e1000_pci_tbl[] = {
 		PCI_VDEVICE(INTEL, E1000_DEV_ID_PCH_LNP_I219_V20),
 		.driver_data = board_pch_mtp,
 	}, {
-		PCI_VDEVICE(INTEL, E1000_DEV_ID_PCH_LNP_I219_LM21),
-		.driver_data = board_pch_mtp,
-	}, {
-		PCI_VDEVICE(INTEL, E1000_DEV_ID_PCH_LNP_I219_V21),
-		.driver_data = board_pch_mtp,
-	}, {
 		PCI_VDEVICE(INTEL, E1000_DEV_ID_PCH_ARL_I219_LM24),
 		.driver_data = board_pch_mtp,
 	}, {
@@ -8220,11 +8215,17 @@ static const struct pci_device_id e1000_pci_tbl[] = {
 		PCI_VDEVICE(INTEL, E1000_DEV_ID_PCH_PTP_I219_V27),
 		.driver_data = board_pch_ptp,
 	}, {
+		PCI_VDEVICE(INTEL, E1000_DEV_ID_PCH_NVL_I219_LM28),
+		.driver_data = board_pch_nvp,
+	}, {
+		PCI_VDEVICE(INTEL, E1000_DEV_ID_PCH_NVL_I219_V28),
+		.driver_data = board_pch_nvp,
+	}, {
 		PCI_VDEVICE(INTEL, E1000_DEV_ID_PCH_NVL_I219_LM29),
-		.driver_data = board_pch_ptp,
+		.driver_data = board_pch_nvp,
 	}, {
 		PCI_VDEVICE(INTEL, E1000_DEV_ID_PCH_NVL_I219_V29),
-		.driver_data = board_pch_ptp
+		.driver_data = board_pch_nvp
 	},
 
 	{ }	/* terminate list */
