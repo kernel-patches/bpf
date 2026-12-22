@@ -357,3 +357,7 @@ static int __init hid_bpf_struct_ops_init(void)
 	return register_bpf_struct_ops(&bpf_hid_bpf_ops, hid_bpf_ops);
 }
 late_initcall(hid_bpf_struct_ops_init);
+
+#if IS_ENABLED(CONFIG_HID_BPF_KUNIT_TEST)
+#include "hid_bpf_kunit.c"
+#endif
