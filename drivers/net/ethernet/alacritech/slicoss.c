@@ -1071,7 +1071,7 @@ static int slic_load_rcvseq_firmware(struct slic_device *sdev)
 	codelen = slic_read_dword_from_firmware(fw, &idx);
 
 	/* do another sanity check against firmware size */
-	if ((codelen + 4) > fw->size) {
+	if (codelen > (fw->size - 4) / 5) {
 		dev_err(&sdev->pdev->dev,
 			"invalid rcv-sequencer firmware size %zu\n", fw->size);
 		err = -EINVAL;
@@ -1112,14 +1112,13 @@ static int slic_load_firmware(struct slic_device *sdev)
 	u32 sectstart[SLIC_FIRMWARE_MAX_SECTIONS];
 	u32 sectsize[SLIC_FIRMWARE_MAX_SECTIONS];
 	const struct firmware *fw;
-	unsigned int datalen;
+	u64 datalen;
 	const char *file;
 	int code_start;
 	unsigned int i;
 	u32 numsects;
 	int idx = 0;
 	u32 sect;
-	u32 instr;
 	u32 addr;
 	u32 base;
 	int err;
@@ -1159,7 +1158,7 @@ static int slic_load_firmware(struct slic_device *sdev)
 	/* do another sanity check against firmware size */
 	if (datalen > fw->size) {
 		dev_err(&sdev->pdev->dev,
-			"invalid firmware size %zu (expected >= %u)\n",
+			"invalid firmware size %zu (expected >= %llu)\n",
 			fw->size, datalen);
 		err = -EINVAL;
 		goto release;
@@ -1169,7 +1168,6 @@ static int slic_load_firmware(struct slic_device *sdev)
 		sectstart[i] = slic_read_dword_from_firmware(fw, &idx);
 
 	code_start = idx;
-	instr = slic_read_dword_from_firmware(fw, &idx);
 
 	for (sect = 0; sect < numsects; sect++) {
 		unsigned int ssize = sectsize[sect] >> 3;
@@ -1180,11 +1178,11 @@ static int slic_load_firmware(struct slic_device *sdev)
 			/* write out instruction address */
 			slic_write(sdev, SLIC_REG_WCS, base + addr);
 			/* write out instruction to low addr */
-			slic_write(sdev, SLIC_REG_WCS, instr);
-			instr = slic_read_dword_from_firmware(fw, &idx);
+			slic_write(sdev, SLIC_REG_WCS,
+				   slic_read_dword_from_firmware(fw, &idx));
 			/* write out instruction to high addr */
-			slic_write(sdev, SLIC_REG_WCS, instr);
-			instr = slic_read_dword_from_firmware(fw, &idx);
+			slic_write(sdev, SLIC_REG_WCS,
+				   slic_read_dword_from_firmware(fw, &idx));
 		}
 	}
 
@@ -1193,21 +1191,22 @@ static int slic_load_firmware(struct slic_device *sdev)
 	for (sect = 0; sect < numsects; sect++) {
 		unsigned int ssize = sectsize[sect] >> 3;
 
-		instr = slic_read_dword_from_firmware(fw, &idx);
 		base = sectstart[sect];
-		if (base < 0x8000)
+		if (base < 0x8000) {
+			idx += sectsize[sect];
 			continue;
+		}
 
 		for (addr = 0; addr < ssize; addr++) {
 			/* write out instruction address */
 			slic_write(sdev, SLIC_REG_WCS,
 				   SLIC_WCS_COMPARE | (base + addr));
 			/* write out instruction to low addr */
-			slic_write(sdev, SLIC_REG_WCS, instr);
-			instr = slic_read_dword_from_firmware(fw, &idx);
+			slic_write(sdev, SLIC_REG_WCS,
+				   slic_read_dword_from_firmware(fw, &idx));
 			/* write out instruction to high addr */
-			slic_write(sdev, SLIC_REG_WCS, instr);
-			instr = slic_read_dword_from_firmware(fw, &idx);
+			slic_write(sdev, SLIC_REG_WCS,
+				   slic_read_dword_from_firmware(fw, &idx));
 		}
 	}
 	slic_flush_write(sdev);
