@@ -408,6 +408,111 @@ static void hid_bpf_test_kfuncs_after_unbind(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, buf[1], HID_BPF_TEST_FEATURE_VALUE);
 }
 
+static int hid_bpf_test_noop_event(struct hid_bpf_ctx *ctx, enum hid_report_type type,
+				   u64 source)
+{
+	return 0;
+}
+
+static struct hid_bpf_ops *hid_bpf_test_event_ops(struct kunit *test, struct hid_device *hdev)
+{
+	struct hid_bpf_ops *ops;
+
+	ops = kunit_kzalloc(test, sizeof(*ops), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ops);
+	ops->hid_id = hdev->id;
+	ops->hid_device_event = hid_bpf_test_noop_event;
+
+	return ops;
+}
+
+/* report ID and value, the longest report of hid_bpf_test_rdesc */
+#define HID_BPF_TEST_REPORT_LEN 2
+
+/* size of the device event buffer, 0 without one */
+static u32 hid_bpf_test_event_data_size(struct hid_device *hdev)
+{
+	struct hid_bpf_event_data *event_data;
+	u32 size = 0;
+	int idx;
+
+	idx = srcu_read_lock(&hdev->bpf.srcu);
+	event_data = srcu_dereference(hdev->bpf.event_data, &hdev->bpf.srcu);
+	if (event_data)
+		size = event_data->size;
+	srcu_read_unlock(&hdev->bpf.srcu, idx);
+
+	return size;
+}
+
+/*
+ * The device event buffer follows the reports: there while the device is
+ * bound and a hid_device_event program is attached, holding the longest
+ * report.
+ */
+static void hid_bpf_test_event_data_lifetime(struct kunit *test)
+{
+	struct hid_device *hdev = hid_bpf_test_create_device(test);
+	struct hid_bpf_ops *ops = hid_bpf_test_event_ops(test, hdev);
+
+	KUNIT_ASSERT_EQ(test, 0, hid_bpf_reg(ops, NULL));
+	KUNIT_EXPECT_GE(test, hid_bpf_test_event_data_size(hdev), HID_BPF_TEST_REPORT_LEN);
+
+	device_release_driver(&hdev->dev);
+	KUNIT_EXPECT_EQ(test, hid_bpf_test_event_data_size(hdev), 0);
+
+	KUNIT_EXPECT_EQ(test, 1, device_attach(&hdev->dev));
+	KUNIT_EXPECT_GE(test, hid_bpf_test_event_data_size(hdev), HID_BPF_TEST_REPORT_LEN);
+
+	hid_bpf_unreg(ops, NULL);
+	KUNIT_EXPECT_EQ(test, hid_bpf_test_event_data_size(hdev), 0);
+}
+
+/* no reports to size the buffer from: no buffer until there are */
+static void hid_bpf_test_event_data_unbound(struct kunit *test)
+{
+	struct hid_device *hdev = hid_bpf_test_create_device(test);
+	struct hid_bpf_ops *ops = hid_bpf_test_event_ops(test, hdev);
+
+	device_release_driver(&hdev->dev);
+
+	KUNIT_ASSERT_EQ(test, 0, hid_bpf_reg(ops, NULL));
+	KUNIT_EXPECT_EQ(test, hid_bpf_test_event_data_size(hdev), 0);
+
+	KUNIT_EXPECT_EQ(test, 1, device_attach(&hdev->dev));
+	KUNIT_EXPECT_GE(test, hid_bpf_test_event_data_size(hdev), HID_BPF_TEST_REPORT_LEN);
+
+	hid_bpf_unreg(ops, NULL);
+}
+
+/* only hid_device_event programs need the buffer */
+static void hid_bpf_test_event_data_not_needed(struct kunit *test)
+{
+	struct hid_device *hdev = hid_bpf_test_create_device(test);
+	struct hid_bpf_ops *ops = hid_bpf_test_event_ops(test, hdev);
+
+	ops->hid_device_event = NULL;
+	ops->hid_hw_request = hid_bpf_test_hw_request;
+
+	KUNIT_ASSERT_EQ(test, 0, hid_bpf_reg(ops, NULL));
+	KUNIT_EXPECT_EQ(test, hid_bpf_test_event_data_size(hdev), 0);
+
+	hid_bpf_unreg(ops, NULL);
+}
+
+/* a refused registration leaves no buffer behind */
+static void hid_bpf_test_event_data_reg_fails(struct kunit *test)
+{
+	struct hid_device *hdev = hid_bpf_test_create_device(test);
+	struct hid_bpf_ops *ops = hid_bpf_test_event_ops(test, hdev);
+
+	/* only the HID-BPF part: the device stays on the bus */
+	hid_bpf_destroy_device(hdev);
+
+	KUNIT_ASSERT_EQ(test, -ENODEV, hid_bpf_reg(ops, NULL));
+	KUNIT_EXPECT_EQ(test, hid_bpf_test_event_data_size(hdev), 0);
+}
+
 /* like init_srcu_struct() failing, which leaves the SRCU unusable */
 static int hid_bpf_test_device_init_fails(struct hid_device *hdev)
 {
@@ -437,6 +542,10 @@ static struct kunit_case hid_bpf_test_cases[] = {
 	KUNIT_CASE(hid_bpf_test_srcu_outlives_destroy),
 	KUNIT_CASE(hid_bpf_test_hw_request_after_destroy),
 	KUNIT_CASE(hid_bpf_test_kfuncs_after_unbind),
+	KUNIT_CASE(hid_bpf_test_event_data_lifetime),
+	KUNIT_CASE(hid_bpf_test_event_data_unbound),
+	KUNIT_CASE(hid_bpf_test_event_data_not_needed),
+	KUNIT_CASE(hid_bpf_test_event_data_reg_fails),
 	{}
 };
 
