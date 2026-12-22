@@ -69,6 +69,7 @@ dispatch_hid_bpf_device_event(struct hid_device *hdev, enum hid_report_type type
 		},
 		.data = device_data,
 		.from_bpf = from_bpf,
+		.from_device_event = true,
 	};
 
 	memset(ctx_kern.data, 0, allocated_data);
@@ -579,12 +580,10 @@ hid_bpf_try_input_report(struct hid_bpf_ctx *ctx, enum hid_report_type type, u8 
 			 const size_t buf__sz)
 {
 	struct hid_bpf_ctx_kern *ctx_kern;
-	bool from_hid_event_hook;
 
 	ctx_kern = container_of(ctx, struct hid_bpf_ctx_kern, ctx);
-	from_hid_event_hook = ctx_kern->data && ctx_kern->data == ctx->hid->bpf.device_data;
 
-	return __hid_bpf_input_report(ctx, type, buf, buf__sz, from_hid_event_hook);
+	return __hid_bpf_input_report(ctx, type, buf, buf__sz, ctx_kern->from_device_event);
 }
 
 /**
