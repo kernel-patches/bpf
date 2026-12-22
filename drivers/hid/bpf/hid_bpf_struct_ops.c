@@ -254,24 +254,20 @@ static void hid_bpf_unreg(void *kdata, struct bpf_link *link)
 
 	hdev = ops->hdev;
 
-	/* check if __hid_bpf_ops_destroy_device() has been called */
 	if (!hdev)
 		return;
 
 	mutex_lock(&hdev->bpf.prog_list_lock);
 
-	if (!ops->hdev) {
-		mutex_unlock(&hdev->bpf.prog_list_lock);
-		return;
-	}
-
 	list_del_rcu(&ops->list);
 	synchronize_srcu(&hdev->bpf.srcu);
 	ops->hdev = NULL;
 
-	reconnect = hdev->bpf.rdesc_ops == ops;
-	if (reconnect)
+	if (hdev->bpf.rdesc_ops == ops) {
 		hdev->bpf.rdesc_ops = NULL;
+		/* no need to reprobe a device which is going away */
+		reconnect = !hdev->bpf.destroyed;
+	}
 
 	mutex_unlock(&hdev->bpf.prog_list_lock);
 
@@ -342,26 +338,10 @@ static struct bpf_struct_ops bpf_hid_bpf_ops = {
 
 void __hid_bpf_ops_destroy_device(struct hid_device *hdev)
 {
-	struct hid_bpf_ops *e;
-	int count = 0;
-
 	mutex_lock(&hdev->bpf.prog_list_lock);
-	/* the references below are only dropped once */
-	if (hdev->bpf.destroyed) {
-		mutex_unlock(&hdev->bpf.prog_list_lock);
-		return;
-	}
-
 	/* mark the device as destroyed in bpf so we don't reattach it */
 	hdev->bpf.destroyed = true;
-	list_for_each_entry(e, &hdev->bpf.prog_list, list) {
-		e->hdev = NULL;
-		count++;
-	}
 	mutex_unlock(&hdev->bpf.prog_list_lock);
-
-	while (count--)
-		hid_put_device(hdev);
 }
 
 static int __init hid_bpf_struct_ops_init(void)
