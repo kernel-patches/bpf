@@ -127,6 +127,48 @@ static void hid_bpf_test_device(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, buf[1], HID_BPF_TEST_FEATURE_VALUE);
 }
 
+/*
+ * A HID-BPF context holds a reference on the device, like a sleepable
+ * program racing the device removal: the hid_device stays allocated after
+ * hid_destroy_device(), only its HID-BPF and bus parts are torn down.
+ */
+static struct hid_bpf_ctx *hid_bpf_test_destroy_pinned(struct kunit *test)
+{
+	struct hid_bpf_ctx *ctx;
+	struct hid_device *hdev;
+
+	hdev = hid_bpf_test_create_device(test);
+
+	ctx = hid_bpf_allocate_context(hdev->id);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_EQ(test, 0,
+			kunit_add_action_or_reset(test, hid_bpf_test_release_context, ctx));
+
+	kunit_release_action(test, hid_bpf_test_destroy_device, hdev);
+
+	return ctx;
+}
+
+/* the dispatchers must not run on a destroyed device */
+static void hid_bpf_test_dispatch_after_destroy(struct kunit *test)
+{
+	struct hid_bpf_ctx *ctx = hid_bpf_test_destroy_pinned(test);
+	struct hid_device *hdev = (struct hid_device *)ctx->hid;
+	u8 buf[2] = { 1 }; /* report ID */
+	size_t buf_size = sizeof(buf);
+	u32 size = sizeof(buf);
+
+	KUNIT_EXPECT_EQ(test, -ENODEV,
+			dispatch_hid_bpf_raw_requests(hdev, 1, buf, sizeof(buf),
+						      HID_FEATURE_REPORT,
+						      HID_REQ_GET_REPORT, 0, false));
+	KUNIT_EXPECT_EQ(test, -ENODEV,
+			dispatch_hid_bpf_output_report(hdev, buf, sizeof(buf), 0, false));
+	KUNIT_EXPECT_PTR_EQ(test, ERR_PTR(-ENODEV),
+			    dispatch_hid_bpf_device_event(hdev, HID_INPUT_REPORT, buf,
+							  &buf_size, &size, 0, 0, false));
+}
+
 /* like init_srcu_struct() failing, which leaves the SRCU unusable */
 static int hid_bpf_test_device_init_fails(struct hid_device *hdev)
 {
@@ -147,6 +189,7 @@ static void hid_bpf_test_alloc_failure(struct kunit *test)
 static struct kunit_case hid_bpf_test_cases[] = {
 	KUNIT_CASE(hid_bpf_test_device),
 	KUNIT_CASE(hid_bpf_test_alloc_failure),
+	KUNIT_CASE(hid_bpf_test_dispatch_after_destroy),
 	{}
 };
 
