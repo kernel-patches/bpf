@@ -368,6 +368,41 @@ static void hid_bpf_test_hw_request_after_destroy(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ret, -ENODEV);
 }
 
+/*
+ * Unbinding the driver stops the transport and frees the reports: the
+ * kfuncs must refuse the device until a driver is bound again.
+ */
+static void hid_bpf_test_kfuncs_after_unbind(struct kunit *test)
+{
+	struct hid_bpf_ctx *ctx;
+	struct hid_device *hdev;
+	u8 buf[2] = { 1 }; /* report ID */
+
+	hdev = hid_bpf_test_create_device(test);
+
+	ctx = hid_bpf_allocate_context(hdev->id);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_EQ(test, 0,
+			kunit_add_action_or_reset(test, hid_bpf_test_release_context, ctx));
+
+	device_release_driver(&hdev->dev);
+	KUNIT_ASSERT_NULL(test, hdev->driver);
+
+	KUNIT_EXPECT_EQ(test, -ENODEV,
+			hid_bpf_hw_request(ctx, buf, sizeof(buf), HID_FEATURE_REPORT,
+					   HID_REQ_GET_REPORT));
+	KUNIT_EXPECT_EQ(test, -ENODEV, hid_bpf_hw_output_report(ctx, buf, sizeof(buf)));
+	KUNIT_EXPECT_EQ(test, -ENODEV,
+			hid_bpf_try_input_report(ctx, HID_INPUT_REPORT, buf, sizeof(buf)));
+
+	KUNIT_ASSERT_EQ(test, 1, device_attach(&hdev->dev));
+	KUNIT_ASSERT_NOT_NULL(test, hdev->driver);
+
+	KUNIT_EXPECT_EQ(test, 2, hid_bpf_hw_request(ctx, buf, sizeof(buf), HID_FEATURE_REPORT,
+						    HID_REQ_GET_REPORT));
+	KUNIT_EXPECT_EQ(test, buf[1], HID_BPF_TEST_FEATURE_VALUE);
+}
+
 /* like init_srcu_struct() failing, which leaves the SRCU unusable */
 static int hid_bpf_test_device_init_fails(struct hid_device *hdev)
 {
@@ -396,6 +431,7 @@ static struct kunit_case hid_bpf_test_cases[] = {
 	KUNIT_CASE(hid_bpf_test_destroy_attached),
 	KUNIT_CASE(hid_bpf_test_srcu_outlives_destroy),
 	KUNIT_CASE(hid_bpf_test_hw_request_after_destroy),
+	KUNIT_CASE(hid_bpf_test_kfuncs_after_unbind),
 	{}
 };
 
