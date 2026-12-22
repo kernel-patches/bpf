@@ -298,7 +298,7 @@ void __bpf_prog_free(struct bpf_prog *fp)
 		kfree(fp->aux);
 	}
 	free_percpu(fp->stats);
-	vfree(fp);
+	kvfree(fp);
 }
 
 int bpf_prog_calc_tag(struct bpf_prog *fp)
@@ -1952,6 +1952,38 @@ void bpf_jit_prog_release_other(struct bpf_prog *fp, struct bpf_prog *fp_other)
 	bpf_prog_dev_bound_moved(fp);
 	bpf_prog_clone_free(fp_other);
 }
+
+static struct kmem_cache *bpf_prog_cachep __ro_after_init;
+
+/*
+ * Nothing reads the insns of a JITed classic filter or subprogram: classic
+ * getters use orig_prog, and dumps use the insns of the main prog. Keep only
+ * the header, in a cache of its own.
+ */
+struct bpf_prog *bpf_prog_trim(struct bpf_prog *fp)
+{
+	struct bpf_prog *hdr;
+
+	if (!fp->jited)
+		return fp;
+
+	hdr = kmem_cache_alloc(bpf_prog_cachep, bpf_memcg_flags(GFP_KERNEL | BPF_GFP_MAYFAIL));
+	if (!hdr)
+		return fp;
+
+	memcpy(hdr, fp, sizeof(*hdr));
+	hdr->pages = 0;
+	hdr->aux->prog = hdr;
+	bpf_prog_clone_free(fp);
+	return hdr;
+}
+
+static int __init bpf_prog_cache_init(void)
+{
+	bpf_prog_cachep = KMEM_CACHE(bpf_prog, SLAB_NO_MERGE | SLAB_PANIC);
+	return 0;
+}
+early_initcall(bpf_prog_cache_init);
 
 /*
  * Apply the patches queued for 'prog' without a verifier env, which can't

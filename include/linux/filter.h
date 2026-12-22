@@ -1770,6 +1770,7 @@ const char *bpf_jit_get_prog_name(struct bpf_prog *prog);
 
 struct bpf_prog *bpf_jit_blind_constants(struct bpf_verifier_env *env, struct bpf_prog *prog);
 void bpf_jit_prog_release_other(struct bpf_prog *fp, struct bpf_prog *fp_other);
+struct bpf_prog *bpf_prog_trim(struct bpf_prog *fp);
 
 static inline bool bpf_prog_need_blind(const struct bpf_prog *prog)
 {
@@ -1938,6 +1939,11 @@ struct bpf_prog *bpf_jit_blind_constants(struct bpf_verifier_env *env, struct bp
 
 static inline void bpf_jit_prog_release_other(struct bpf_prog *fp, struct bpf_prog *fp_other)
 {
+}
+
+static inline struct bpf_prog *bpf_prog_trim(struct bpf_prog *fp)
+{
+	return fp;
 }
 #endif /* CONFIG_BPF_JIT */
 
