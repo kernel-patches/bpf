@@ -1540,11 +1540,25 @@ static int qcom_smd_remove_device(struct device *dev, void *data)
  */
 void qcom_smd_unregister_edge(struct qcom_smd_edge *edge)
 {
+	struct qcom_smd_channel *channel;
+	unsigned long flags;
 	int ret;
 
 	disable_irq(edge->irq);
 	cancel_work_sync(&edge->scan_work);
 	cancel_work_sync(&edge->state_work);
+
+	/*
+	 * With the interrupt disabled, senders waiting for tx space will never
+	 * be woken up. Close the channels and wake them up, so that they bail
+	 * out instead of blocking the removal of their rpmsg device.
+	 */
+	list_for_each_entry(channel, &edge->channels, list) {
+		spin_lock_irqsave(&channel->tx_lock, flags);
+		qcom_smd_channel_set_state(channel, SMD_CHANNEL_CLOSED);
+		spin_unlock_irqrestore(&channel->tx_lock, flags);
+		wake_up_interruptible_all(&channel->fblockread_event);
+	}
 
 	ret = device_for_each_child(&edge->dev, NULL, qcom_smd_remove_device);
 	if (ret)
