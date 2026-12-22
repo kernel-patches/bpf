@@ -719,6 +719,152 @@ cleanup:
 	return err;
 }
 
+static int token_test_cgroup_fd = -1;
+
+static int userns_raw_tp_cmd_denied(int mnt_fd, struct token_lsm *lsm_skel)
+{
+	LIBBPF_OPTS(bpf_prog_load_opts, prog_opts);
+	struct bpf_insn insns[] = {
+		BPF_MOV64_IMM(BPF_REG_0, 0),
+		BPF_EXIT_INSN(),
+	};
+	int err, token_fd = -1, prog_fd = -1, link_fd = -1;
+
+	token_fd = bpf_token_create(mnt_fd, NULL);
+	if (!ASSERT_GT(token_fd, 0, "token_create")) {
+		err = -EINVAL;
+		goto cleanup;
+	}
+
+	prog_opts.prog_flags = BPF_F_TOKEN_FD;
+	prog_opts.token_fd = token_fd;
+	prog_fd = bpf_prog_load(BPF_PROG_TYPE_RAW_TRACEPOINT,
+				"token_raw_tp", "GPL", insns,
+				ARRAY_SIZE(insns), &prog_opts);
+	if (!ASSERT_GT(prog_fd, 0, "prog_load")) {
+		err = -EINVAL;
+		goto cleanup;
+	}
+
+	link_fd = bpf_raw_tracepoint_open("sched_process_exec", prog_fd);
+	if (!ASSERT_EQ(link_fd, -EPERM, "raw_tp_command_denied")) {
+		zclose(link_fd);
+		err = -EINVAL;
+		goto cleanup;
+	}
+
+	err = 0;
+cleanup:
+	zclose(link_fd);
+	zclose(prog_fd);
+	zclose(token_fd);
+	return err;
+}
+
+static int userns_prog_attach_cmd_denied(int mnt_fd, struct token_lsm *lsm_skel)
+{
+	LIBBPF_OPTS(bpf_prog_load_opts, prog_opts);
+	struct bpf_insn insns[] = {
+		BPF_MOV64_IMM(BPF_REG_0, 1),
+		BPF_EXIT_INSN(),
+	};
+	int err, token_fd = -1, prog_fd = -1, link_fd = -1;
+
+	token_fd = bpf_token_create(mnt_fd, NULL);
+	if (!ASSERT_GT(token_fd, 0, "token_create")) {
+		err = -EINVAL;
+		goto cleanup;
+	}
+
+	prog_opts.prog_flags = BPF_F_TOKEN_FD;
+	prog_opts.token_fd = token_fd;
+	prog_opts.expected_attach_type = BPF_CGROUP_INET_INGRESS;
+	prog_fd = bpf_prog_load(BPF_PROG_TYPE_CGROUP_SKB, "token_cgroup_skb",
+				"GPL", insns, ARRAY_SIZE(insns), &prog_opts);
+	if (!ASSERT_GT(prog_fd, 0, "prog_load")) {
+		err = -EINVAL;
+		goto cleanup;
+	}
+
+	err = bpf_prog_attach(prog_fd, token_test_cgroup_fd,
+			      BPF_CGROUP_INET_INGRESS, 0);
+	if (!ASSERT_EQ(err, -EPERM, "prog_attach_command_denied")) {
+		if (!err)
+			bpf_prog_detach2(prog_fd, token_test_cgroup_fd,
+					 BPF_CGROUP_INET_INGRESS);
+		err = -EINVAL;
+		goto cleanup;
+	}
+
+	link_fd = bpf_link_create(prog_fd, token_test_cgroup_fd,
+				  BPF_CGROUP_INET_INGRESS, NULL);
+	if (!ASSERT_EQ(link_fd, -EPERM, "link_create_command_denied")) {
+		zclose(link_fd);
+		err = -EINVAL;
+		goto cleanup;
+	}
+
+	err = 0;
+cleanup:
+	zclose(link_fd);
+	zclose(prog_fd);
+	zclose(token_fd);
+	return err;
+}
+
+static int userns_link_update_cmd_denied(int mnt_fd, struct token_lsm *lsm_skel)
+{
+	LIBBPF_OPTS(bpf_prog_load_opts, prog_opts);
+	struct bpf_insn insns[] = {
+		BPF_MOV64_IMM(BPF_REG_0, 1),
+		BPF_EXIT_INSN(),
+	};
+	int err, token_fd = -1, prog_fd = -1, new_prog_fd = -1, link_fd = -1;
+
+	token_fd = bpf_token_create(mnt_fd, NULL);
+	if (!ASSERT_GT(token_fd, 0, "token_create")) {
+		err = -EINVAL;
+		goto cleanup;
+	}
+
+	prog_opts.prog_flags = BPF_F_TOKEN_FD;
+	prog_opts.token_fd = token_fd;
+	prog_opts.expected_attach_type = BPF_CGROUP_INET_INGRESS;
+	prog_fd = bpf_prog_load(BPF_PROG_TYPE_CGROUP_SKB, "token_cgroup_skb",
+				"GPL", insns, ARRAY_SIZE(insns), &prog_opts);
+	if (!ASSERT_GT(prog_fd, 0, "prog_load")) {
+		err = -EINVAL;
+		goto cleanup;
+	}
+	new_prog_fd = bpf_prog_load(BPF_PROG_TYPE_CGROUP_SKB, "token_cgroup_skb",
+				    "GPL", insns, ARRAY_SIZE(insns), &prog_opts);
+	if (!ASSERT_GT(new_prog_fd, 0, "new_prog_load")) {
+		err = -EINVAL;
+		goto cleanup;
+	}
+
+	link_fd = bpf_link_create(prog_fd, token_test_cgroup_fd,
+				  BPF_CGROUP_INET_INGRESS, NULL);
+	if (!ASSERT_GT(link_fd, 0, "link_create")) {
+		err = -EINVAL;
+		goto cleanup;
+	}
+
+	err = bpf_link_update(link_fd, new_prog_fd, NULL);
+	if (!ASSERT_EQ(err, -EPERM, "link_update_command_denied")) {
+		err = -EINVAL;
+		goto cleanup;
+	}
+
+	err = 0;
+cleanup:
+	zclose(link_fd);
+	zclose(new_prog_fd);
+	zclose(prog_fd);
+	zclose(token_fd);
+	return err;
+}
+
 static int userns_obj_priv_map(int mnt_fd, struct token_lsm *lsm_skel)
 {
 	LIBBPF_OPTS(bpf_object_open_opts, opts);
@@ -1142,6 +1288,47 @@ cleanup:
 
 void serial_test_token(void)
 {
+	if (test__start_subtest("raw_tp_cmd_denied")) {
+		if (libbpf_probe_bpf_prog_type(BPF_PROG_TYPE_RAW_TRACEPOINT, NULL) != 1) {
+			test__skip();
+		} else {
+			struct bpffs_opts opts = {
+				.cmds = bit(BPF_PROG_LOAD),
+				.progs = bit(BPF_PROG_TYPE_RAW_TRACEPOINT),
+				.attachs = ~0ULL,
+			};
+
+			subtest_userns(&opts, userns_raw_tp_cmd_denied);
+		}
+	}
+	if (test__start_subtest("prog_attach_cmd_denied")) {
+		struct bpffs_opts opts = {
+			.cmds = bit(BPF_PROG_LOAD),
+			.progs = bit(BPF_PROG_TYPE_CGROUP_SKB),
+			.attachs = bit(BPF_CGROUP_INET_INGRESS),
+		};
+
+		token_test_cgroup_fd = test__join_cgroup("/token_prog_attach_cmd_denied");
+		if (ASSERT_OK_FD(token_test_cgroup_fd, "join_cgroup")) {
+			subtest_userns(&opts, userns_prog_attach_cmd_denied);
+			close(token_test_cgroup_fd);
+			token_test_cgroup_fd = -1;
+		}
+	}
+	if (test__start_subtest("link_update_cmd_denied")) {
+		struct bpffs_opts opts = {
+			.cmds = bit(BPF_PROG_LOAD) | bit(BPF_LINK_CREATE),
+			.progs = bit(BPF_PROG_TYPE_CGROUP_SKB),
+			.attachs = bit(BPF_CGROUP_INET_INGRESS),
+		};
+
+		token_test_cgroup_fd = test__join_cgroup("/token_link_update_cmd_denied");
+		if (ASSERT_OK_FD(token_test_cgroup_fd, "join_cgroup")) {
+			subtest_userns(&opts, userns_link_update_cmd_denied);
+			close(token_test_cgroup_fd);
+			token_test_cgroup_fd = -1;
+		}
+	}
 	if (test__start_subtest("map_token")) {
 		struct bpffs_opts opts = {
 			.cmds_str = "map_create",
