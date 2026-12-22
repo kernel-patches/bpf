@@ -18,6 +18,8 @@ void __hid_bpf_ops_destroy_device(struct hid_device *hdev);
 int hid_bpf_reconnect(struct hid_device *hdev);
 
 /* kfuncs, also called from the KUnit tests */
+__u8 *hid_bpf_get_data(struct hid_bpf_ctx *ctx, unsigned int offset,
+		       const size_t rdwr_buf_size);
 struct hid_bpf_ctx *hid_bpf_allocate_context(unsigned int hid_id);
 void hid_bpf_release_context(struct hid_bpf_ctx *ctx);
 int hid_bpf_hw_request(struct hid_bpf_ctx *ctx, __u8 *buf, size_t buf__sz,
