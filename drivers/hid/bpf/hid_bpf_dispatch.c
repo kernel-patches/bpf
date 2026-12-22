@@ -295,6 +295,15 @@ int hid_bpf_reconnect(struct hid_device *hdev)
 	return 0;
 }
 
+/*
+ * Under hdev->bpf.srcu: the reports are parsed and the transport is
+ * started, until hid_hw_stop() or hid_bpf_destroy_device() waits for us.
+ */
+static bool hid_bpf_device_usable(struct hid_device *hdev)
+{
+	return !READ_ONCE(hdev->bpf.destroyed) && READ_ONCE(hdev->bpf.started);
+}
+
 /* Disables missing prototype warnings */
 __bpf_kfunc_start_defs();
 
@@ -437,9 +446,8 @@ hid_bpf_hw_request(struct hid_bpf_ctx *ctx, __u8 *buf, size_t buf__sz,
 	if (ctx_kern->from_bpf)
 		return -EDEADLOCK;
 
-	/* hid_bpf_destroy_device() waits for us before the transport goes away */
 	guard(srcu)(&ctx->hid->bpf.srcu);
-	if (ctx->hid->bpf.destroyed)
+	if (!hid_bpf_device_usable(ctx->hid))
 		return -ENODEV;
 
 	/* check arguments */
@@ -503,7 +511,7 @@ hid_bpf_hw_output_report(struct hid_bpf_ctx *ctx, __u8 *buf, size_t buf__sz)
 		return -EDEADLOCK;
 
 	guard(srcu)(&ctx->hid->bpf.srcu);
-	if (ctx->hid->bpf.destroyed)
+	if (!hid_bpf_device_usable(ctx->hid))
 		return -ENODEV;
 
 	/* check arguments */
@@ -531,6 +539,11 @@ __hid_bpf_input_report(struct hid_bpf_ctx *ctx, enum hid_report_type type, u8 *b
 	ctx_kern = container_of(ctx, struct hid_bpf_ctx_kern, ctx);
 	if (ctx_kern->from_bpf)
 		return -EDEADLOCK;
+
+	/* hid_bpf_try_input_report() may not hold driver_input_lock */
+	guard(srcu)(&ctx->hid->bpf.srcu);
+	if (!hid_bpf_device_usable(ctx->hid))
+		return -ENODEV;
 
 	/* check arguments */
 	ret = __hid_bpf_hw_check_params(ctx, buf, &size, type, false);
@@ -652,6 +665,23 @@ int hid_bpf_connect_device(struct hid_device *hdev)
 	return hid_bpf_allocate_event_data(hdev);
 }
 EXPORT_SYMBOL_GPL(hid_bpf_connect_device);
+
+void hid_bpf_start_device(struct hid_device *hdev)
+{
+	WRITE_ONCE(hdev->bpf.started, true);
+}
+EXPORT_SYMBOL_GPL(hid_bpf_start_device);
+
+/* the kfuncs stop using the reports and the transport */
+void hid_bpf_stop_device(struct hid_device *hdev)
+{
+	if (!hdev->bpf.started)
+		return;
+
+	WRITE_ONCE(hdev->bpf.started, false);
+	synchronize_srcu(&hdev->bpf.srcu);
+}
+EXPORT_SYMBOL_GPL(hid_bpf_stop_device);
 
 void hid_bpf_disconnect_device(struct hid_device *hdev)
 {

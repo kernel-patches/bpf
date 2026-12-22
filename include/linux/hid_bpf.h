@@ -191,6 +191,9 @@ struct hid_bpf {
 					 */
 	u32 allocated_data;
 	bool destroyed;			/* prevents the assignment of any progs */
+	bool started;			/* between hid_hw_start() and hid_hw_stop(),
+					 * checked by the kfuncs under srcu
+					 */
 
 	struct hid_bpf_ops *rdesc_ops;
 	struct list_head prog_list;
@@ -211,6 +214,8 @@ int dispatch_hid_bpf_output_report(struct hid_device *hdev, __u8 *buf, u32 size,
 				   u64 source, bool from_bpf);
 int hid_bpf_connect_device(struct hid_device *hdev);
 void hid_bpf_disconnect_device(struct hid_device *hdev);
+void hid_bpf_start_device(struct hid_device *hdev);
+void hid_bpf_stop_device(struct hid_device *hdev);
 void hid_bpf_destroy_device(struct hid_device *hid);
 int hid_bpf_device_init(struct hid_device *hid);
 void hid_bpf_device_free(struct hid_device *hid);
@@ -231,6 +236,8 @@ static inline int dispatch_hid_bpf_output_report(struct hid_device *hdev, __u8 *
 						 u64 source, bool from_bpf) { return 0; }
 static inline int hid_bpf_connect_device(struct hid_device *hdev) { return 0; }
 static inline void hid_bpf_disconnect_device(struct hid_device *hdev) {}
+static inline void hid_bpf_start_device(struct hid_device *hdev) {}
+static inline void hid_bpf_stop_device(struct hid_device *hdev) {}
 static inline void hid_bpf_destroy_device(struct hid_device *hid) {}
 static inline int hid_bpf_device_init(struct hid_device *hid) { return 0; }
 static inline void hid_bpf_device_free(struct hid_device *hid) {}

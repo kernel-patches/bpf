@@ -2442,6 +2442,8 @@ int hid_hw_start(struct hid_device *hdev, unsigned int connect_mask)
 		}
 	}
 
+	hid_bpf_start_device(hdev);
+
 	return 0;
 }
 EXPORT_SYMBOL_GPL(hid_hw_start);
@@ -2460,6 +2462,7 @@ EXPORT_SYMBOL_GPL(hid_hw_start);
  */
 void hid_hw_stop(struct hid_device *hdev)
 {
+	hid_bpf_stop_device(hdev);
 	if (hdev->io_started)
 		hid_device_io_stop(hdev);
 	hid_disconnect(hdev);
