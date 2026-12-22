@@ -12,9 +12,15 @@ struct hid_bpf_ctx_kern {
 	bool from_device_event;
 };
 
+struct hid_bpf_event_data {
+	u32 size;
+	u8 data[];
+};
+
 struct hid_device *hid_get_device(unsigned int hid_id);
 void hid_put_device(struct hid_device *hid);
-int hid_bpf_allocate_event_data(struct hid_device *hdev);
+int hid_bpf_attach_event_data(struct hid_device *hdev);
+void hid_bpf_free_event_data(struct hid_device *hdev);
 void __hid_bpf_ops_destroy_device(struct hid_device *hdev);
 int hid_bpf_reconnect(struct hid_device *hdev);
 

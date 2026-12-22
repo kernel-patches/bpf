@@ -2127,7 +2127,7 @@ static int __hid_input_report(struct hid_device *hid, enum hid_report_type type,
 	struct hid_report_enum *report_enum;
 	struct hid_driver *hdrv;
 	struct hid_report *report;
-	int ret = 0;
+	int ret = 0, idx;
 
 	if (!hid)
 		return -ENODEV;
@@ -2139,6 +2139,8 @@ static int __hid_input_report(struct hid_device *hid, enum hid_report_type type,
 	} else if (!lock_already_taken && ret) {
 		return -EBUSY;
 	}
+
+	idx = hid_bpf_event_begin(hid);
 
 	if (!hid->driver) {
 		ret = -ENODEV;
@@ -2180,6 +2182,7 @@ static int __hid_input_report(struct hid_device *hid, enum hid_report_type type,
 	ret = hid_report_raw_event(hid, type, data, bufsize, size, interrupt);
 
 unlock:
+	hid_bpf_event_end(hid, idx);
 	if (!lock_already_taken)
 		up(&hid->driver_input_lock);
 	return ret;
