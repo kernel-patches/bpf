@@ -1479,6 +1479,9 @@ static int bcm_sf2_sw_probe(struct platform_device *pdev)
 	ds->ops = &bcm_sf2_ops;
 	ds->phylink_mac_ops = &bcm_sf2_phylink_mac_ops;
 
+	/* The switch does not learn addresses from the frames the CPU sends */
+	ds->assisted_learning_on_cpu_port = true;
+
 	/* Advertise the 8 egress queues */
 	ds->num_tx_queues = SF2_NUM_EGRESS_QUEUES;
 
