@@ -28,6 +28,17 @@ struct uhid_device {
 	__u32 vid;
 	__u32 pid;
 	pthread_t tid;		/* thread for reading uhid events */
+
+	/*
+	 * When hold_get_report is set, UHID_GET_REPORT is not answered: the
+	 * request is recorded and signaled, the test answers it with
+	 * uhid_get_report_reply().
+	 */
+	pthread_mutex_t get_report_mtx;
+	pthread_cond_t get_report_cond;
+	bool hold_get_report;
+	bool get_report_pending;
+	__u32 get_report_id;
 };
 
 static unsigned char rdesc[] = {
@@ -191,9 +202,11 @@ static void uhid_destroy(struct __test_metadata *_metadata, struct uhid_device *
 	uhid_write(_metadata, hid->uhid_fd, &ev);
 }
 
-static int uhid_event(struct __test_metadata *_metadata, int fd)
+static int uhid_event(struct __test_metadata *_metadata, struct uhid_device *hid)
 {
 	struct uhid_event ev, answer;
+	int fd = hid->uhid_fd;
+	bool held = false;
 	ssize_t ret;
 
 	memset(&ev, 0, sizeof(ev));
@@ -242,6 +255,17 @@ static int uhid_event(struct __test_metadata *_metadata, int fd)
 	case UHID_GET_REPORT:
 		UHID_LOG("UHID_GET_REPORT from uhid-dev");
 
+		pthread_mutex_lock(&hid->get_report_mtx);
+		if (hid->hold_get_report) {
+			hid->get_report_id = ev.u.get_report.id;
+			hid->get_report_pending = true;
+			pthread_cond_signal(&hid->get_report_cond);
+			held = true;
+		}
+		pthread_mutex_unlock(&hid->get_report_mtx);
+		if (held)
+			break;
+
 		answer.type = UHID_GET_REPORT_REPLY;
 		answer.u.get_report_reply.id = ev.u.get_report.id;
 		answer.u.get_report_reply.err = ev.u.get_report.rnum == 1 ? 0 : -EIO;
@@ -268,18 +292,18 @@ static int uhid_event(struct __test_metadata *_metadata, int fd)
 }
 
 struct uhid_thread_args {
-	int fd;
+	struct uhid_device *hid;
 	struct __test_metadata *_metadata;
 };
 static void *uhid_read_events_thread(void *arg)
 {
 	struct uhid_thread_args *args = (struct uhid_thread_args *)arg;
 	struct __test_metadata *_metadata = args->_metadata;
+	struct uhid_device *hid = args->hid;
 	struct pollfd pfds[1];
-	int fd = args->fd;
 	int ret = 0;
 
-	pfds[0].fd = fd;
+	pfds[0].fd = hid->uhid_fd;
 	pfds[0].events = POLLIN;
 
 	uhid_stopped = false;
@@ -291,7 +315,7 @@ static void *uhid_read_events_thread(void *arg)
 			break;
 		}
 		if (pfds[0].revents & POLLIN) {
-			ret = uhid_event(_metadata, fd);
+			ret = uhid_event(_metadata, hid);
 			if (ret)
 				break;
 		}
@@ -300,26 +324,78 @@ static void *uhid_read_events_thread(void *arg)
 	return (void *)(long)ret;
 }
 
-static int uhid_start_listener(struct __test_metadata *_metadata, pthread_t *tid, int uhid_fd)
+static int uhid_start_listener(struct __test_metadata *_metadata, struct uhid_device *hid)
 {
 	struct uhid_thread_args args = {
-		.fd = uhid_fd,
+		.hid = hid,
 		._metadata = _metadata,
 	};
 	int err;
 
+	pthread_mutex_init(&hid->get_report_mtx, NULL);
+	pthread_cond_init(&hid->get_report_cond, NULL);
+	hid->hold_get_report = false;
+	hid->get_report_pending = false;
+
 	pthread_mutex_lock(&uhid_started_mtx);
-	err = pthread_create(tid, NULL, uhid_read_events_thread, (void *)&args);
+	err = pthread_create(&hid->tid, NULL, uhid_read_events_thread, (void *)&args);
 	ASSERT_EQ(0, err) {
 		TH_LOG("Could not start the uhid thread: %d", err);
 		pthread_mutex_unlock(&uhid_started_mtx);
-		close(uhid_fd);
+		close(hid->uhid_fd);
 		return -EIO;
 	}
 	pthread_cond_wait(&uhid_started, &uhid_started_mtx);
 	pthread_mutex_unlock(&uhid_started_mtx);
 
 	return 0;
+}
+
+/* hold the next UHID_GET_REPORTs until uhid_get_report_reply() */
+static __maybe_unused void uhid_hold_get_report(struct uhid_device *hid)
+{
+	pthread_mutex_lock(&hid->get_report_mtx);
+	hid->hold_get_report = true;
+	pthread_mutex_unlock(&hid->get_report_mtx);
+}
+
+/* wait up to 2 seconds for a held UHID_GET_REPORT */
+static __maybe_unused bool uhid_wait_get_report(struct uhid_device *hid)
+{
+	struct timespec deadline;
+	bool pending;
+
+	clock_gettime(CLOCK_REALTIME, &deadline);
+	deadline.tv_sec += 2;
+
+	pthread_mutex_lock(&hid->get_report_mtx);
+	while (!hid->get_report_pending &&
+	       !pthread_cond_timedwait(&hid->get_report_cond, &hid->get_report_mtx, &deadline))
+		;
+	pending = hid->get_report_pending;
+	pthread_mutex_unlock(&hid->get_report_mtx);
+
+	return pending;
+}
+
+/* answer the held UHID_GET_REPORT with feature_data */
+static __maybe_unused int uhid_get_report_reply(struct __test_metadata *_metadata,
+						 struct uhid_device *hid)
+{
+	struct uhid_event answer = {
+		.type = UHID_GET_REPORT_REPLY,
+	};
+
+	pthread_mutex_lock(&hid->get_report_mtx);
+	answer.u.get_report_reply.id = hid->get_report_id;
+	hid->get_report_pending = false;
+	pthread_mutex_unlock(&hid->get_report_mtx);
+
+	answer.u.get_report_reply.err = 0;
+	answer.u.get_report_reply.size = sizeof(feature_data);
+	memcpy(answer.u.get_report_reply.data, feature_data, sizeof(feature_data));
+
+	return uhid_write(_metadata, hid->uhid_fd, &answer);
 }
 
 static int uhid_send_event(struct __test_metadata *_metadata, struct uhid_device *hid,
@@ -492,7 +568,7 @@ static int setup_uhid(struct __test_metadata *_metadata, struct uhid_device *hid
 	ASSERT_GT(hid->hid_id, 0)
 		TH_LOG("Could not locate uhid device id: %d", hid->hid_id);
 
-	ret = uhid_start_listener(_metadata, &hid->tid, hid->uhid_fd);
+	ret = uhid_start_listener(_metadata, hid);
 	ASSERT_EQ(0, ret) {
 		TH_LOG("could not start udev listener: %d", ret);
 		close(hid->uhid_fd);
