@@ -10,10 +10,15 @@ readonly DST=1
 readonly DST_NAT=100
 readonly NS_SRC=$BASE$SRC
 readonly NS_DST=$BASE$DST
+readonly NS_GW=${BASE}3
 
 # "baremetal" network used for raw UDP traffic
 readonly BM_NET_V4=192.168.1.
 readonly BM_NET_V6=2001:db8::
+
+# "gateway" client-side network used for forwarded Geneve tests
+readonly GW_NET_V4=192.168.2.
+readonly GW_NET_V6=2001:db8:2::
 
 # "overlay" network used for UDP over UDP tunnel traffic
 readonly OL_NET_V4=172.16.1.
@@ -25,7 +30,7 @@ cleanup() {
 	local -r jobs="$(jobs -p)"
 	[ -n "${jobs}" ] && kill -1 ${jobs} 2>/dev/null
 
-	for ns in $NS_SRC $NS_DST; do
+	for ns in $NS_SRC $NS_DST $NS_GW; do
 		ip netns del $ns 2>/dev/null
 	done
 }
@@ -323,6 +328,74 @@ for family in 4 6; do
 	done
 
 	run_test_csum "GSO after GRO" "$OL_NET$DST"
+	cleanup
+
+	# two-pass software GSO over bonding + Geneve
+	GW_NET=$GW_NET_V4
+	GW_PREFIX="${GW_NET}0/24"
+	GENEVE_CSUM="udpcsum"
+	if [ $family = 6 ]; then
+		GW_NET=$GW_NET_V6
+		GW_PREFIX="${GW_NET}/64"
+		GENEVE_CSUM=""
+	fi
+
+	for ns in $NS_SRC $NS_GW $NS_DST; do
+		ip netns add $ns
+		ip -n $ns link set dev lo up
+		ip netns exec $ns sysctl -qw net.ipv6.conf.default.router_solicitations=0
+		ip netns exec $ns sysctl -qw net.ipv6.conf.all.router_solicitations=0
+	done
+
+	ip link add name veth$SRC type veth peer name veth_gw
+	ip link set dev veth$SRC netns $NS_SRC
+	ip link set dev veth_gw netns $NS_GW
+	ip -n $NS_SRC link set dev veth$SRC up
+	ip -n $NS_SRC addr add dev veth$SRC $GW_NET$SRC/$SUFFIX
+	ip netns exec $NS_SRC ethtool -K veth$SRC tso off gso off
+
+	ip -n $NS_GW link set dev veth_gw up
+	ip -n $NS_GW addr add dev veth_gw $GW_NET$DST/$SUFFIX
+	ip -n $NS_GW link set veth_gw xdp object ${BPF_FILE} section xdp 2>/dev/null
+	ip netns exec $NS_GW ethtool -K veth_gw generic-receive-offload on
+	ip netns exec $NS_GW bash -c 'echo 1 > /sys/class/net/veth_gw/threaded'
+
+	ip link add name veth_slave type veth peer name veth$DST
+	ip link set dev veth_slave netns $NS_GW
+	ip link set dev veth$DST netns $NS_DST
+
+	ip -n $NS_GW link add bond0 type bond mode active-backup
+	ip -n $NS_GW link set dev veth_slave down
+	ip -n $NS_GW link set dev veth_slave master bond0
+	ip -n $NS_GW link set dev veth_slave mtu 1600
+	ip -n $NS_GW link set dev bond0 mtu 1600 up
+	ip -n $NS_GW addr add dev bond0 $BM_NET$SRC/$SUFFIX
+	ip netns exec $NS_GW ethtool -K bond0 tx-gso-list off
+	ip netns exec $NS_GW ethtool -K veth_slave tx-gso-list off tx-udp_tnl-csum-segmentation off
+	# Complete checksums before crossing the veth so the receiver verifies them.
+	ip netns exec $NS_GW ethtool -K veth_slave tx-checksumming off
+
+	ip -n $NS_GW link add dev geneve0 type geneve id 100 remote $BM_NET$DST $GENEVE_CSUM
+	ip -n $NS_GW link set dev geneve0 mtu 1500 up
+	ip -n $NS_GW addr add dev geneve0 $OL_NET$SRC/$SUFFIX
+
+	ip -n $NS_DST link set dev veth$DST mtu 1600 up
+	ip -n $NS_DST addr add dev veth$DST $BM_NET$DST/$SUFFIX
+	ip -n $NS_DST link add dev geneve0 type geneve id 100 remote $BM_NET$SRC $GENEVE_CSUM
+	ip -n $NS_DST link set dev geneve0 mtu 1500 up
+	ip -n $NS_DST addr add dev geneve0 $OL_NET$DST/$SUFFIX
+
+	if [ $family = 4 ]; then
+		ip -n $NS_SRC route add default via $GW_NET$DST
+		ip netns exec $NS_GW sysctl -qw net.ipv4.ip_forward=1
+		ip -n $NS_DST route add $GW_PREFIX via $OL_NET$SRC
+	else
+		ip -6 -n $NS_SRC route add default via $GW_NET$DST
+		ip netns exec $NS_GW sysctl -qw net.ipv6.conf.all.forwarding=1
+		ip -6 -n $NS_DST route add $GW_PREFIX via $OL_NET$SRC
+	fi
+
+	run_test_csum "GSO after GRO over bonding Geneve" "$OL_NET$DST"
 	cleanup
 done
 
