@@ -7962,6 +7962,17 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, struct b
 				if (err)
 					return err;
 			}
+			/*
+			 * vlan_present is computed with a branch, so under Spectre v1 it may
+			 * be any value; no field gets a range there, for simplicity.
+			 */
+			if (info.reg_type == SCALAR_VALUE && info.max_value &&
+			    !info.is_ldsx && env->bypass_spec_v1) {
+				err = __mark_reg_s32_range(env, regs, value_regno,
+							   0, info.max_value);
+				if (err)
+					return err;
+			}
 		}
 
 	} else if (reg->type == PTR_TO_STACK) {
