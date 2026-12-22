@@ -169,6 +169,56 @@ static void hid_bpf_test_dispatch_after_destroy(struct kunit *test)
 							  &buf_size, &size, 0, 0, false));
 }
 
+KUNIT_DEFINE_ACTION_WRAPPER(hid_bpf_test_put_device, put_device, struct device *);
+
+/*
+ * A device with a registered program, and a reference of ours: the device
+ * stays allocated after hid_destroy_device(), and must be left with only
+ * that reference once the program is unregistered and the device destroyed.
+ */
+static struct hid_bpf_ops *hid_bpf_test_reg_pinned(struct kunit *test)
+{
+	struct hid_bpf_ops *ops;
+	struct hid_device *hdev;
+
+	hdev = hid_bpf_test_create_device(test);
+
+	ops = kunit_kzalloc(test, sizeof(*ops), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ops);
+	ops->hid_id = hdev->id;
+
+	get_device(&hdev->dev);
+	KUNIT_ASSERT_EQ(test, 0,
+			kunit_add_action_or_reset(test, hid_bpf_test_put_device, &hdev->dev));
+
+	KUNIT_ASSERT_EQ(test, 0, hid_bpf_reg(ops, NULL));
+	KUNIT_ASSERT_PTR_EQ(test, ops->hdev, hdev);
+
+	return ops;
+}
+
+static void hid_bpf_test_reg_destroy_unreg(struct kunit *test)
+{
+	struct hid_bpf_ops *ops = hid_bpf_test_reg_pinned(test);
+	struct hid_device *hdev = ops->hdev;
+
+	kunit_release_action(test, hid_bpf_test_destroy_device, hdev);
+	hid_bpf_unreg(ops, NULL);
+
+	KUNIT_EXPECT_EQ(test, kref_read(&hdev->dev.kobj.kref), 1);
+}
+
+static void hid_bpf_test_reg_unreg_destroy(struct kunit *test)
+{
+	struct hid_bpf_ops *ops = hid_bpf_test_reg_pinned(test);
+	struct hid_device *hdev = ops->hdev;
+
+	hid_bpf_unreg(ops, NULL);
+	kunit_release_action(test, hid_bpf_test_destroy_device, hdev);
+
+	KUNIT_EXPECT_EQ(test, kref_read(&hdev->dev.kobj.kref), 1);
+}
+
 /* like init_srcu_struct() failing, which leaves the SRCU unusable */
 static int hid_bpf_test_device_init_fails(struct hid_device *hdev)
 {
@@ -190,6 +240,8 @@ static struct kunit_case hid_bpf_test_cases[] = {
 	KUNIT_CASE(hid_bpf_test_device),
 	KUNIT_CASE(hid_bpf_test_alloc_failure),
 	KUNIT_CASE(hid_bpf_test_dispatch_after_destroy),
+	KUNIT_CASE(hid_bpf_test_reg_destroy_unreg),
+	KUNIT_CASE(hid_bpf_test_reg_unreg_destroy),
 	{}
 };
 
