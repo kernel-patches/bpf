@@ -730,7 +730,7 @@ static int pse_pi_disable(struct regulator_dev *rdev)
 		pi->admin_state_enabled = 0;
 
 	mutex_unlock(&pcdev->lock);
-	return 0;
+	return ret;
 }
 
 static int _pse_pi_get_voltage(struct regulator_dev *rdev)
