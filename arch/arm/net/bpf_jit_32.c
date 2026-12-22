@@ -7,6 +7,7 @@
  * Copyright (c) 2011 Mircea Gherzan <mgherzan@gmail.com>
  */
 
+#include <linux/atomic.h>
 #include <linux/bpf.h>
 #include <linux/bitops.h>
 #include <linux/compiler.h>
@@ -194,6 +195,7 @@ static const s8 bpf2a32[][2] = {
  */
 
 struct jit_ctx {
+	const struct bpf_verifier_env *env;
 	const struct bpf_prog *prog;
 	unsigned int idx;
 	unsigned int prologue_bytes;
@@ -254,6 +256,111 @@ static s64 jit_smod64(s64 dividend, s64 divisor)
 	q = div64_s64(dividend, divisor);
 
 	return dividend - q * divisor;
+}
+
+/* Wrappers for 32-bit and 64-bit eBPF atomic operations */
+static void jit_atomic32_add(u32 val, atomic_t *ptr)
+{
+	atomic_add(val, ptr);
+}
+
+static void jit_atomic32_and(u32 val, atomic_t *ptr)
+{
+	atomic_and(val, ptr);
+}
+
+static void jit_atomic32_or(u32 val, atomic_t *ptr)
+{
+	atomic_or(val, ptr);
+}
+
+static void jit_atomic32_xor(u32 val, atomic_t *ptr)
+{
+	atomic_xor(val, ptr);
+}
+
+static u32 jit_atomic32_fetch_add(u32 val, atomic_t *ptr)
+{
+	return (u32)atomic_fetch_add(val, ptr);
+}
+
+static u32 jit_atomic32_fetch_and(u32 val, atomic_t *ptr)
+{
+	return (u32)atomic_fetch_and(val, ptr);
+}
+
+static u32 jit_atomic32_fetch_or(u32 val, atomic_t *ptr)
+{
+	return (u32)atomic_fetch_or(val, ptr);
+}
+
+static u32 jit_atomic32_fetch_xor(u32 val, atomic_t *ptr)
+{
+	return (u32)atomic_fetch_xor(val, ptr);
+}
+
+static u32 jit_atomic32_xchg(u32 val, atomic_t *ptr)
+{
+	return (u32)atomic_xchg(ptr, val);
+}
+
+static u32 jit_atomic32_cmpxchg(u32 old, u32 new_val, atomic_t *ptr)
+{
+	return (u32)atomic_cmpxchg(ptr, old, new_val);
+}
+
+static void jit_atomic64_add(u64 val, atomic64_t *ptr)
+{
+	atomic64_add(val, ptr);
+}
+
+static void jit_atomic64_and(u64 val, atomic64_t *ptr)
+{
+	atomic64_and(val, ptr);
+}
+
+static void jit_atomic64_or(u64 val, atomic64_t *ptr)
+{
+	atomic64_or(val, ptr);
+}
+
+static void jit_atomic64_xor(u64 val, atomic64_t *ptr)
+{
+	atomic64_xor(val, ptr);
+}
+
+static u64 jit_atomic64_fetch_add(u64 val, atomic64_t *ptr)
+{
+	return (u64)atomic64_fetch_add(val, ptr);
+}
+
+static u64 jit_atomic64_fetch_and(u64 val, atomic64_t *ptr)
+{
+	return (u64)atomic64_fetch_and(val, ptr);
+}
+
+static u64 jit_atomic64_fetch_or(u64 val, atomic64_t *ptr)
+{
+	return (u64)atomic64_fetch_or(val, ptr);
+}
+
+static u64 jit_atomic64_fetch_xor(u64 val, atomic64_t *ptr)
+{
+	return (u64)atomic64_fetch_xor(val, ptr);
+}
+
+static u64 jit_atomic64_xchg(u64 val, atomic64_t *ptr)
+{
+	return (u64)atomic64_xchg(ptr, val);
+}
+
+/*
+ * Keep both u64 arguments first so old sits in r0:r1, new_val sits in
+ * r2:r3, and ptr is passed at [sp+0] identically under both EABI and OABI.
+ */
+static u64 jit_atomic64_cmpxchg(u64 old, u64 new_val, atomic64_t *ptr)
+{
+	return (u64)atomic64_cmpxchg(ptr, old, new_val);
 }
 
 static inline void _emit(int cond, u32 inst, struct jit_ctx *ctx)
@@ -1490,6 +1597,180 @@ static inline void emit_push_r64(const s8 src[], struct jit_ctx *ctx)
 	emit(ARM_PUSH(reg_set), ctx);
 }
 
+static inline void patch_branch(struct jit_ctx *ctx, unsigned int from,
+				int cond, unsigned int to)
+{
+	if (ctx->target) {
+		u32 inst = ARM_B(to - from - 2) | (cond << 28);
+
+		ctx->target[from] = __opcode_to_mem_arm(inst);
+	}
+}
+
+static int emit_a32_atomic(const s8 dst[], const s8 src[], s16 off, s32 imm,
+			   bool is_dw, bool maybe_misaligned,
+			   struct jit_ctx *ctx)
+{
+	const s8 *tmp = bpf2a32[TMP_REG_1];
+	const s8 *tmp2 = bpf2a32[TMP_REG_2];
+	unsigned int jmp_misaligned_idx = 0;
+	const s8 *rs;
+	s8 rd32;
+	u32 fn;
+
+	switch (imm) {
+	case BPF_ADD:
+		fn = is_dw ? (u32)jit_atomic64_add : (u32)jit_atomic32_add;
+		break;
+	case BPF_ADD | BPF_FETCH:
+		fn = is_dw ? (u32)jit_atomic64_fetch_add :
+			     (u32)jit_atomic32_fetch_add;
+		break;
+	case BPF_AND:
+		fn = is_dw ? (u32)jit_atomic64_and : (u32)jit_atomic32_and;
+		break;
+	case BPF_AND | BPF_FETCH:
+		fn = is_dw ? (u32)jit_atomic64_fetch_and :
+			     (u32)jit_atomic32_fetch_and;
+		break;
+	case BPF_OR:
+		fn = is_dw ? (u32)jit_atomic64_or : (u32)jit_atomic32_or;
+		break;
+	case BPF_OR | BPF_FETCH:
+		fn = is_dw ? (u32)jit_atomic64_fetch_or :
+			     (u32)jit_atomic32_fetch_or;
+		break;
+	case BPF_XOR:
+		fn = is_dw ? (u32)jit_atomic64_xor : (u32)jit_atomic32_xor;
+		break;
+	case BPF_XOR | BPF_FETCH:
+		fn = is_dw ? (u32)jit_atomic64_fetch_xor :
+			     (u32)jit_atomic32_fetch_xor;
+		break;
+	case BPF_XCHG:
+		fn = is_dw ? (u32)jit_atomic64_xchg : (u32)jit_atomic32_xchg;
+		break;
+	case BPF_CMPXCHG:
+		fn = is_dw ? (u32)jit_atomic64_cmpxchg :
+			     (u32)jit_atomic32_cmpxchg;
+		break;
+	default:
+		return -EFAULT;
+	}
+
+	rd32 = arm_bpf_get_reg32(dst_lo, tmp[1], ctx);
+	if (off != 0) {
+		int off_imm = off > 0 ? imm8m(off) : imm8m(-(s32)off);
+
+		if (off_imm >= 0) {
+			emit(off > 0 ? ARM_ADD_I(tmp[1], rd32, off_imm) :
+				       ARM_SUB_I(tmp[1], rd32, off_imm), ctx);
+		} else {
+			emit_a32_mov_i(tmp[0], off, ctx);
+			emit(ARM_ADD_R(tmp[1], rd32, tmp[0]), ctx);
+		}
+	} else if (rd32 != tmp[1]) {
+		emit(ARM_MOV_R(tmp[1], rd32), ctx);
+	}
+
+	if (is_dw) {
+		rs = arm_bpf_get_reg64(src, tmp2, ctx);
+		if (rs != tmp2) {
+			emit(ARM_MOV_R(tmp2[1], rs[1]), ctx);
+			emit(ARM_MOV_R(tmp2[0], rs[0]), ctx);
+		}
+	} else {
+		s8 rs32 = arm_bpf_get_reg32(src_lo, tmp2[1], ctx);
+
+		if (rs32 != tmp2[1])
+			emit(ARM_MOV_R(tmp2[1], rs32), ctx);
+	}
+
+	emit(ARM_PUSH(CALLER_MASK), ctx);
+
+	if (maybe_misaligned) {
+		emit(ARM_TST_I(tmp[1], is_dw ? 7 : 3), ctx);
+		jmp_misaligned_idx = ctx->idx;
+		_emit(ARM_COND_NE, ARM_B(0), ctx);
+	}
+
+	if (imm == BPF_CMPXCHG) {
+		if (is_dw) {
+			emit(ARM_MOV_R(ARM_R2, tmp2[1]), ctx);
+			emit(ARM_MOV_R(ARM_R3, tmp2[0]), ctx);
+			/*
+			 * tmp[1] (r6) < tmp[0] (r7), so pushing both places
+			 * ptr at [sp+0] and keeps sp 8-byte aligned across
+			 * EABI and OABI.
+			 */
+			emit(ARM_PUSH(BIT(tmp[1]) | BIT(tmp[0])), ctx);
+		} else {
+			emit(ARM_MOV_R(ARM_R1, tmp2[1]), ctx);
+			emit(ARM_MOV_R(ARM_R2, tmp[1]), ctx);
+		}
+	} else {
+		if (is_dw) {
+			emit(ARM_MOV_R(ARM_R0, tmp2[1]), ctx);
+			emit(ARM_MOV_R(ARM_R1, tmp2[0]), ctx);
+			emit(ARM_MOV_R(ARM_R2, tmp[1]), ctx);
+		} else {
+			emit(ARM_MOV_R(ARM_R0, tmp2[1]), ctx);
+			emit(ARM_MOV_R(ARM_R1, tmp[1]), ctx);
+		}
+	}
+
+	emit_mov_i(ARM_IP, fn, ctx);
+	emit_blx_r(ARM_IP, ctx);
+	if (is_dw && imm == BPF_CMPXCHG)
+		emit(ARM_ADD_I(ARM_SP, ARM_SP, 8), ctx);
+
+	if (imm & BPF_FETCH) {
+		emit(ARM_MOV_R(tmp2[1], ARM_R0), ctx);
+		if (is_dw)
+			emit(ARM_MOV_R(tmp2[0], ARM_R1), ctx);
+		else if (!ctx->prog->aux->verifier_zext)
+			emit(ARM_MOV_I(tmp2[0], 0), ctx);
+	}
+
+	if (maybe_misaligned) {
+		unsigned int jmp_done_idx = ctx->idx;
+
+		emit(ARM_B(0), ctx);
+
+		/*
+		 * Misaligned PTR_TO_MEM atomic: skip the exclusive op (which
+		 * would trigger an unhandled alignment fault on ARMv6/v7),
+		 * report to the program stream, and zero any fetch result.
+		 */
+		patch_branch(ctx, jmp_misaligned_idx, ARM_COND_NE, ctx->idx);
+		emit(ARM_MOV_R(ARM_R0, ARM_PC), ctx);
+		emit_mov_i(ARM_IP, (u32)bpf_prog_report_misaligned, ctx);
+		emit_blx_r(ARM_IP, ctx);
+		if (imm & BPF_FETCH) {
+			emit(ARM_MOV_I(tmp2[1], 0), ctx);
+			if (is_dw || !ctx->prog->aux->verifier_zext)
+				emit(ARM_MOV_I(tmp2[0], 0), ctx);
+		}
+		patch_branch(ctx, jmp_done_idx, ARM_COND_AL, ctx->idx);
+	}
+
+	emit(ARM_POP(CALLER_MASK), ctx);
+
+	if (imm & BPF_FETCH) {
+		const s8 *ret_reg = (imm == BPF_CMPXCHG) ?
+				    bpf2a32[BPF_REG_0] : src;
+		if (is_dw) {
+			arm_bpf_put_reg64(ret_reg, tmp2, ctx);
+		} else {
+			arm_bpf_put_reg32(ret_reg[1], tmp2[1], ctx);
+			if (!ctx->prog->aux->verifier_zext)
+				arm_bpf_put_reg32(ret_reg[0], tmp2[0], ctx);
+		}
+	}
+
+	return 0;
+}
+
 static void build_prologue(struct jit_ctx *ctx)
 {
 	const s8 arm_r0 = bpf2a32[BPF_REG_0][1];
@@ -1866,7 +2147,13 @@ exit:
 	/* Atomic ops */
 	case BPF_STX | BPF_ATOMIC | BPF_W:
 	case BPF_STX | BPF_ATOMIC | BPF_DW:
-		goto notyet;
+		if (emit_a32_atomic(dst, src, off, imm,
+				    BPF_SIZE(code) == BPF_DW,
+				    bpf_insn_maybe_misaligned(ctx->env,
+							      ctx->prog, i),
+				    ctx))
+			goto notyet;
+		break;
 	/* STX: *(size *)(dst + off) = src */
 	case BPF_STX | BPF_MEM | BPF_W:
 	case BPF_STX | BPF_MEM | BPF_H:
@@ -2123,6 +2410,7 @@ struct bpf_prog *bpf_int_jit_compile(struct bpf_verifier_env *env, struct bpf_pr
 		return prog;
 
 	memset(&ctx, 0, sizeof(ctx));
+	ctx.env = env;
 	ctx.prog = prog;
 	ctx.cpu_architecture = cpu_architecture();
 
