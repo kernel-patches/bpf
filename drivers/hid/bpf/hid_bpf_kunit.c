@@ -203,6 +203,11 @@ static void hid_bpf_test_reg_destroy_unreg(struct kunit *test)
 	struct hid_device *hdev = ops->hdev;
 
 	kunit_release_action(test, hid_bpf_test_destroy_device, hdev);
+
+	/* the registration still holds the device, off the bus */
+	KUNIT_EXPECT_PTR_EQ(test, ops->hdev, hdev);
+	KUNIT_EXPECT_EQ(test, kref_read(&hdev->dev.kobj.kref), 2);
+
 	hid_bpf_unreg(ops, NULL);
 
 	KUNIT_EXPECT_EQ(test, kref_read(&hdev->dev.kobj.kref), 1);
@@ -314,9 +319,9 @@ static void hid_bpf_test_reg_after_destroy(struct kunit *test)
 }
 
 /*
- * hid_bpf_destroy_device() drops the references of the attached programs:
- * called again, like hid_destroy_device() does at the end of this test,
- * it must not drop them twice.
+ * Calling hid_bpf_destroy_device() again, like hid_destroy_device() does
+ * at the end of this test, must not touch the references of the attached
+ * programs.
  */
 static void hid_bpf_test_destroy_attached(struct kunit *test)
 {
