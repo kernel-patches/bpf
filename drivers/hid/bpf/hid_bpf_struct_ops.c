@@ -197,9 +197,12 @@ static int hid_bpf_reg(void *kdata, struct bpf_link *link)
 	if (IS_ERR(hdev))
 		return PTR_ERR(hdev);
 
-	ops->hdev = hdev;
-
 	mutex_lock(&hdev->bpf.prog_list_lock);
+
+	if (hdev->bpf.destroyed) {
+		err = -ENODEV;
+		goto out_unlock;
+	}
 
 	count = list_count_nodes(&hdev->bpf.prog_list);
 	if (count >= HID_BPF_MAX_PROGS_PER_DEV) {
@@ -222,6 +225,7 @@ static int hid_bpf_reg(void *kdata, struct bpf_link *link)
 			goto out_unlock;
 	}
 
+	ops->hdev = hdev;
 	if (ops->flags & BPF_F_BEFORE)
 		list_add_rcu(&ops->list, &hdev->bpf.prog_list);
 	else
@@ -342,6 +346,14 @@ void __hid_bpf_ops_destroy_device(struct hid_device *hdev)
 	int count = 0;
 
 	mutex_lock(&hdev->bpf.prog_list_lock);
+	/* the references below are only dropped once */
+	if (hdev->bpf.destroyed) {
+		mutex_unlock(&hdev->bpf.prog_list_lock);
+		return;
+	}
+
+	/* mark the device as destroyed in bpf so we don't reattach it */
+	hdev->bpf.destroyed = true;
 	list_for_each_entry(e, &hdev->bpf.prog_list, list) {
 		e->hdev = NULL;
 		count++;
