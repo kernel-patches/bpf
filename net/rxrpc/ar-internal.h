@@ -1445,20 +1445,6 @@ void rxrpc_notify_socket(struct rxrpc_call *);
 int rxrpc_recvmsg(struct socket *, struct msghdr *, size_t, int);
 
 /*
- * Abort a call due to a protocol error.
- */
-static inline int rxrpc_abort_eproto(struct rxrpc_call *call,
-				     struct sk_buff *skb,
-				     s32 abort_code,
-				     enum rxrpc_abort_reason why)
-{
-	struct rxrpc_skb_priv *sp = rxrpc_skb(skb);
-
-	rxrpc_abort_call(call, sp->hdr.seq, abort_code, -EPROTO, why);
-	return -EPROTO;
-}
-
-/*
  * rtt.c
  */
 void rxrpc_call_add_rtt(struct rxrpc_call *call, enum rxrpc_rtt_rx_trace why,
@@ -1499,6 +1485,19 @@ struct key *rxrpc_look_up_server_security(struct rxrpc_connection *,
 bool rxrpc_propose_abort(struct rxrpc_call *call, s32 abort_code, int error,
 			 enum rxrpc_abort_reason why);
 int rxrpc_do_sendmsg(struct rxrpc_sock *, struct msghdr *, size_t);
+
+/*
+ * Abort a call due to a protocol error found outside of the I/O thread.  The
+ * I/O thread makes the abort and disconnects the call.
+ */
+static inline int rxrpc_abort_eproto(struct rxrpc_call *call,
+				     struct sk_buff *skb,
+				     s32 abort_code,
+				     enum rxrpc_abort_reason why)
+{
+	rxrpc_propose_abort(call, abort_code, -EPROTO, why);
+	return -EPROTO;
+}
 
 /*
  * server_key.c
