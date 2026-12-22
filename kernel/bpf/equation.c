@@ -30,12 +30,6 @@ static u64 low_bits(u32 bits)
 
 /* Arithmetic */
 
-static bool scalar_is_unknown(const struct scalar *s)
-{
-	return s->r64.size == U64_MAX && s->r32.size == U32_MAX && tnum_is_unknown(s->var_off) &&
-	       s->step == 1;
-}
-
 static void scalar_scale(struct scalar *dst, const struct scalar *src, s64 coef)
 {
 	struct cnum64 r64 = src->r64;

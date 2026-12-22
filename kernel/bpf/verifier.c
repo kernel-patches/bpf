@@ -4104,11 +4104,171 @@ static int check_stack_write_fixed_off(struct bpf_verifier_env *env,
 	return 0;
 }
 
+/* An 8-byte spilled scalar fills the slot */
+static bool stack_slot_is_full_spill(const struct bpf_stack_state *ss)
+{
+	return bpf_is_spilled_scalar_reg(ss) && bpf_spill_size(ss) == BPF_REG_SIZE;
+}
+
+static bool spill_is_zero(const struct bpf_stack_state *ss)
+{
+	return ss->spilled_ptr.type == SCALAR_VALUE &&
+	       tnum_equals_const(ss->spilled_ptr.var_off, 0);
+}
+
+/*
+ * All 8 bytes of the slot are known: an 8-byte spilled scalar, or zeros, from
+ * STACK_ZERO bytes or a spill of 0, as in mark_reg_stack_read()
+ */
+static bool stack_slot_is_scalar(const struct bpf_stack_state *ss)
+{
+	int i;
+
+	if (stack_slot_is_full_spill(ss))
+		return true;
+	for (i = 0; i < BPF_REG_SIZE; i++) {
+		if (ss->slot_type[i] == STACK_ZERO)
+			continue;
+		if (ss->slot_type[i] == STACK_SPILL && spill_is_zero(ss))
+			continue;
+		return false;
+	}
+	return true;
+}
+
+/*
+ * No byte of the slot holds a register or a special object: data, zeros, or
+ * bytes not written yet or no longer live
+ */
+static bool stack_slot_is_data(struct bpf_verifier_env *env, const struct bpf_stack_state *ss)
+{
+	int i;
+
+	for (i = 0; i < BPF_REG_SIZE; i++) {
+		switch (ss->slot_type[i]) {
+		case STACK_MISC:
+		case STACK_ZERO:
+			break;
+		case STACK_INVALID:
+		case STACK_POISON:
+			if (!env->allow_uninit_stack)
+				return false;
+			break;
+		default:
+			return false;
+		}
+	}
+	return true;
+}
+
+/* The slot gets the union of its scalar and @value_reg, as an 8-byte spill */
+static void stack_slot_union(struct bpf_verifier_env *env, struct bpf_func_state *state,
+			     int spi, const struct bpf_reg_state *value_reg)
+{
+	struct bpf_stack_state *ss = bpf_stack_slot(state, spi);
+	struct bpf_reg_state *spill = &ss->spilled_ptr;
+	int i;
+
+	/* zeros stay zeros, as in the generic path */
+	if (!stack_slot_is_full_spill(ss) && tnum_equals_const(value_reg->var_off, 0))
+		return;
+	if (!stack_slot_is_full_spill(ss)) {
+		bool from_unproven = ss->slot_type[BPF_REG_SIZE - 1] == STACK_SPILL &&
+				     spill->from_unproven;
+
+		/* zeros: a spill of 0 */
+		bpf_mark_reg_unknown(spill);
+		bpf_mark_reg_known_scalar(spill, 0);
+		spill->from_unproven = from_unproven;
+		for (i = 0; i < BPF_REG_SIZE; i++)
+			ss->slot_type[i] = STACK_SPILL;
+	}
+	bpf_diag_mod_begin(env, spill, value_reg, BPF_DIAG_MOD_VAR_WRITE);
+	/* grew_once stays the slot's: the slot's value at a loop header, see join_range() */
+	scalar_union(scalar_of(spill), scalar_of(value_reg));
+	scalar_of(spill)->from_unproven |= scalar_of(value_reg)->from_unproven;
+	reg_bounds_sync(spill);
+	/* no longer a copy of another register */
+	spill->id = 0;
+	spill->parent_id = 0;
+	bpf_diag_mod_end(env);
+	bpf_equations_forget_xreg(env, env->cur_state,
+				  bpf_xreg(state->frameno, bpf_spi_to_xreg(spi)));
+}
+
+/*
+ * An 8-byte scalar written at a variable offset where every offset the
+ * pointer may have is the start of a slot: a slot that holds an 8-byte
+ * spilled scalar or zeros gets the union of its scalar and the written one,
+ * as a spill; a slot of data bytes gets STACK_MISC bytes, as in the generic
+ * path (STACK_ZERO bytes stay when 0 is written). Any other slot, such as a
+ * spilled pointer or a dynptr, leaves the write to the generic path.
+ * Example: every v[k] of a u64 v[4] holds a number below 64, and so does x:
+ * after v[y & 3] = x, every v[k] still does.
+ */
+static bool stack_write_var_off_union(struct bpf_verifier_env *env,
+				      struct bpf_func_state *state,
+				      const struct bpf_reg_state *ptr_reg, int off,
+				      int size, const struct bpf_reg_state *value_reg)
+{
+	bool writing_zero;
+	s64 o;
+	int i;
+
+	/*
+	 * As in check_stack_write_fixed_off(), scalars are spilled with
+	 * CAP_BPF; without allow_ptr_leaks the generic path rejects a write
+	 * over spills.
+	 */
+	if (!env->bpf_capable || !env->allow_ptr_leaks || size != BPF_REG_SIZE ||
+	    !value_reg || value_reg->type != SCALAR_VALUE)
+		return false;
+	/* an unknown value makes every slot unknown, as the generic path does */
+	if (scalar_is_unknown(scalar_of(value_reg)))
+		return false;
+	/* both scans below are charged here, also when the first one fails */
+	bpf_add_cost(env, 2 * (reg_smax(ptr_reg) - reg_smin(ptr_reg) + 1), BPF_COST_SCAN);
+	for (o = reg_smin(ptr_reg); o <= reg_smax(ptr_reg); o++) {
+		struct bpf_stack_state *ss;
+
+		if (!tnum_in(ptr_reg->var_off, tnum_const(o)))
+			continue;
+		if ((o + off) % BPF_REG_SIZE)
+			return false;
+		ss = bpf_stack_slot(state, (-(o + off) - 1) / BPF_REG_SIZE);
+		if (!stack_slot_is_scalar(ss) && !stack_slot_is_data(env, ss))
+			return false;
+	}
+	writing_zero = tnum_equals_const(value_reg->var_off, 0);
+	for (o = reg_smin(ptr_reg); o <= reg_smax(ptr_reg); o++) {
+		struct bpf_stack_state *ss;
+		int spi;
+
+		if (!tnum_in(ptr_reg->var_off, tnum_const(o)))
+			continue;
+		spi = (-(o + off) - 1) / BPF_REG_SIZE;
+		mark_stack_slot_scratched(env, spi);
+		ss = bpf_stack_slot(state, spi);
+		if (stack_slot_is_scalar(ss)) {
+			stack_slot_union(env, state, spi, value_reg);
+			continue;
+		}
+		scrub_special_slot(state, spi);
+		for (i = 0; i < BPF_REG_SIZE; i++)
+			if (!writing_zero || ss->slot_type[i] != STACK_ZERO)
+				ss->slot_type[i] = STACK_MISC;
+		bpf_diag_record_scrub_stack(env, state, o + off, o + off + BPF_REG_SIZE,
+					    BPF_DIAG_MOD_VAR_WRITE);
+	}
+	return true;
+}
+
 /* Write the stack: 'stack[ptr_reg + off] = value_regno'. 'ptr_reg' is
  * known to contain a variable offset.
  * This function checks whether the write is permitted and conservatively
  * tracks the effects of the write, considering that each stack slot in the
- * dynamic range is potentially written to.
+ * dynamic range is potentially written to (or, in
+ * stack_write_var_off_union(), each slot at an offset the pointer may have).
  *
  * 'value_regno' can be -1, meaning that an unknown value is being written to
  * the stack.
@@ -4121,6 +4281,11 @@ static int check_stack_write_fixed_off(struct bpf_verifier_env *env,
  * initialized by this write (even though we don't know exactly what offsets
  * are going to be written to). The idea is that we don't want the verifier to
  * reject future reads that access slots written to through variable offsets.
+ *
+ * An 8-byte scalar written where every offset is the start of a slot that
+ * holds a spilled scalar, zeros or data bytes leaves each slot of a scalar
+ * or zeros a spill of the union of its value and the written one, see
+ * stack_write_var_off_union().
  */
 static int check_stack_write_var_off(struct bpf_verifier_env *env,
 				     /* func where register points to */
@@ -4148,6 +4313,9 @@ static int check_stack_write_var_off(struct bpf_verifier_env *env,
 	if ((value_reg && bpf_register_is_null(value_reg)) ||
 	    (!value_reg && is_bpf_st_mem(insn) && insn->imm == 0))
 		writing_zero = true;
+
+	if (stack_write_var_off_union(env, state, ptr_reg, off, size, value_reg))
+		return 0;
 
 	err = destroy_dynptrs_in_stack_slots(env, state, bpf_get_spi(max_off - 1),
 					     bpf_get_spi(min_off));

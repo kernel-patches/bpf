@@ -100,6 +100,13 @@ struct scalar {
 	bool from_unproven;
 };
 
+/* Any number, as scalar_set_unknown() leaves it */
+static inline bool scalar_is_unknown(const struct scalar *s)
+{
+	return s->r64.size == U64_MAX && s->r32.size == U32_MAX && tnum_is_unknown(s->var_off) &&
+	       s->step == 1;
+}
+
 /* The struct scalar that is an anonymous member of *@p */
 #define scalar_of(p) container_of_const(&(p)->var_off, struct scalar, var_off)
 
