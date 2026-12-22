@@ -769,6 +769,7 @@ void hiddev_free(struct kref *ref)
 
 	hid_close_report(hid);
 	hid_free_bpf_rdesc(hid);
+	hid_bpf_device_free(hid);
 	kfree(hid->dev_rdesc);
 	kfree(hid);
 }
@@ -3091,6 +3092,13 @@ struct hid_device *hid_allocate_device(void)
 	if (hdev == NULL)
 		return ERR_PTR(ret);
 
+	/* hiddev_free() needs it, so do it before device_initialize() */
+	ret = hid_bpf_device_init(hdev);
+	if (ret) {
+		kfree(hdev);
+		return ERR_PTR(ret);
+	}
+
 	device_initialize(&hdev->dev);
 	hdev->dev.release = hid_device_release;
 	hdev->dev.bus = &hid_bus_type;
@@ -3109,19 +3117,7 @@ struct hid_device *hid_allocate_device(void)
 	INIT_LIST_HEAD(&hdev->batteries);
 #endif
 
-	ret = hid_bpf_device_init(hdev);
-	if (ret)
-		goto out_err;
-
 	return hdev;
-
-out_err:
-	/* init_srcu_struct() was called but failed; the SRCU struct
-	 * is not usable.  Skip hid_destroy_device() which would call
-	 * cleanup_srcu_struct() on the failed state.
-	 */
-	put_device(&hdev->dev);
-	return ERR_PTR(ret);
 }
 EXPORT_SYMBOL_GPL(hid_allocate_device);
 
