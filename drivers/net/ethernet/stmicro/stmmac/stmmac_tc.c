@@ -424,6 +424,8 @@ static int tc_parse_flow_actions(struct stmmac_priv *priv,
 	struct flow_action_entry *act;
 	int i;
 
+	entry->action = 0;
+
 	if (!flow_action_has_entries(action))
 		return -EINVAL;
 
