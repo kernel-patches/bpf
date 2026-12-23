@@ -5877,6 +5877,12 @@ static int __bpf_getsockopt(struct sock *sk, int level, int optname,
 		goto done;
 	}
 
+	/*
+	 * This can run in softirq. Disable page faults, so that the usercopy
+	 * check in copy_to_iter() skips find_vmap_area(). Its lock is not
+	 * softirq safe.
+	 */
+	pagefault_disable();
 	if (level == SOL_SOCKET)
 		err = sol_socket_sockopt(sk, optname, optval, &optlen, true);
 	else if (IS_ENABLED(CONFIG_INET) && level == SOL_TCP)
@@ -5887,6 +5893,7 @@ static int __bpf_getsockopt(struct sock *sk, int level, int optname,
 		err = sol_ipv6_sockopt(sk, optname, optval, &optlen, true);
 	else
 		err = -EINVAL;
+	pagefault_enable();
 
 done:
 	if (err)
