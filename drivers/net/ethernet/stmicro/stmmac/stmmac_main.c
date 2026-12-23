@@ -2888,7 +2888,7 @@ static void stmmac_bump_dma_threshold(struct stmmac_priv *priv, u32 chan)
 	u32 thresh = priv->tx_threshold[chan];
 
 	if (unlikely(thresh == SF_DMA_MODE) || thresh > 256)
-		return;
+		goto resume;
 
 	thresh += 64;
 
@@ -2898,6 +2898,34 @@ static void stmmac_bump_dma_threshold(struct stmmac_priv *priv, u32 chan)
 		stmmac_set_dma_operation_mode(priv, thresh, SF_DMA_MODE, chan);
 
 	priv->tx_threshold[chan] = thresh;
+
+resume:
+	/* TX FIFO underflow suspends the TX DMA engine on legacy DWMAC and
+	 * sun8i EMAC until a transmit poll demand is issued after clearing
+	 * the underflow status bit. For enhanced descriptors, defer the
+	 * poll demand until stmmac_tx_clean() finishes flushing the TX FIFO
+	 * in enh_desc_get_tx_status().
+	 */
+	if (!priv->plat->enh_desc) {
+		stmmac_enable_dma_transmission(priv, priv->ioaddr, chan);
+	} else {
+		struct stmmac_tx_queue *tx_q = &priv->dma_conf.tx_queue[chan];
+		struct stmmac_channel *ch = &priv->channel[chan];
+		struct napi_struct *tx_napi;
+
+		atomic_set(&tx_q->tx_resume, 1);
+		/* Order flag visibility before scheduling TX NAPI */
+		smp_mb();
+		tx_napi = tx_q->xsk_pool ? &ch->rxtx_napi : &ch->tx_napi;
+		if (napi_schedule_prep(tx_napi)) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&ch->lock, flags);
+			stmmac_disable_dma_irq(priv, priv->ioaddr, chan, 0, 1);
+			spin_unlock_irqrestore(&ch->lock, flags);
+			__napi_schedule(tx_napi);
+		}
+	}
 }
 
 /**
@@ -2918,10 +2946,15 @@ static int stmmac_tx_clean(struct stmmac_priv *priv, int budget, u32 queue,
 	unsigned int bytes_compl = 0, pkts_compl = 0;
 	unsigned int entry, xmits = 0, count = 0;
 	u32 tx_packets = 0, tx_errors = 0;
+	bool tx_resume;
 
 	__netif_tx_lock_bh(netdev_get_tx_queue(priv->dev, queue));
 
 	tx_q->xsk_frames_done = 0;
+
+	/* Sample before cleaning; avoid an atomic RMW in the common case. */
+	tx_resume = unlikely(atomic_read(&tx_q->tx_resume)) &&
+		    atomic_xchg(&tx_q->tx_resume, 0);
 
 	entry = tx_q->dirty_tx;
 
@@ -3039,6 +3072,9 @@ static int stmmac_tx_clean(struct stmmac_priv *priv, int budget, u32 queue,
 		entry = STMMAC_NEXT_ENTRY(entry, priv->dma_conf.dma_tx_size);
 	}
 	tx_q->dirty_tx = entry;
+
+	if (unlikely(tx_resume) && tx_q->dirty_tx != tx_q->cur_tx)
+		stmmac_enable_dma_transmission(priv, priv->ioaddr, queue);
 
 	netdev_tx_completed_queue(netdev_get_tx_queue(priv->dev, queue),
 				  pkts_compl, bytes_compl);
@@ -8599,6 +8635,7 @@ static void stmmac_reset_tx_queue(struct stmmac_priv *priv, u32 queue)
 	tx_q->cur_tx = 0;
 	tx_q->dirty_tx = 0;
 	tx_q->mss = 0;
+	atomic_set(&tx_q->tx_resume, 0);
 
 	netdev_tx_reset_queue(netdev_get_tx_queue(priv->dev, queue));
 }
