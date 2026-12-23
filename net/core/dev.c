@@ -12249,9 +12249,9 @@ void netdev_run_todo(void)
 
 		netdev_name_node_alt_flush(dev);
 		netdev_name_node_free(dev->name_node);
-		netdev_do_free_pcpu_stats(dev);
 		if (dev->priv_destructor)
 			dev->priv_destructor(dev);
+		netdev_do_free_pcpu_stats(dev);
 		if (dev->needs_free_netdev)
 			free_netdev(dev);
 
