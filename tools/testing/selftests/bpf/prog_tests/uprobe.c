@@ -230,12 +230,132 @@ cleanup:
 	test_uprobe__destroy(skel);
 }
 
+static void regs_tailcall_caller_first(void)
+{
+	struct test_uprobe *skel;
+	__u32 key = 0, val;
+	int map_fd, err;
+
+	skel = test_uprobe__open();
+	if (!ASSERT_OK_PTR(skel, "skel_open"))
+		return;
+
+	bpf_program__set_autoload(skel->progs.test_tailcall_caller_nowrite, true);
+	bpf_program__set_autoload(skel->progs.test_tailcall_callee_write, true);
+
+	err = test_uprobe__load(skel);
+	if (!ASSERT_OK(err, "skel_load"))
+		goto cleanup;
+
+	map_fd = bpf_map__fd(skel->maps.tailcall_progs);
+	val = bpf_program__fd(skel->progs.test_tailcall_callee_write);
+	err = bpf_map_update_elem(map_fd, &key, &val, BPF_ANY);
+	ASSERT_EQ(err, -EINVAL, "map_update_write_into_nowrite_owner");
+
+cleanup:
+	test_uprobe__destroy(skel);
+}
+
+static void regs_tailcall_callee_first(void)
+{
+	struct test_uprobe *skel1 = NULL, *skel2 = NULL;
+	__u32 key = 0, val;
+	int map_fd, err;
+
+	skel1 = test_uprobe__open();
+	if (!ASSERT_OK_PTR(skel1, "skel1_open"))
+		return;
+
+	bpf_program__set_autoload(skel1->progs.test_tailcall_callee_write, true);
+
+	err = test_uprobe__load(skel1);
+	if (!ASSERT_OK(err, "skel1_load"))
+		goto cleanup;
+
+	map_fd = bpf_map__fd(skel1->maps.tailcall_progs);
+	val = bpf_program__fd(skel1->progs.test_tailcall_callee_write);
+	err = bpf_map_update_elem(map_fd, &key, &val, BPF_ANY);
+	if (!ASSERT_OK(err, "map_update_write_callee"))
+		goto cleanup;
+
+	skel2 = test_uprobe__open();
+	if (!ASSERT_OK_PTR(skel2, "skel2_open"))
+		goto cleanup;
+
+	err = bpf_map__reuse_fd(skel2->maps.tailcall_progs, map_fd);
+	if (!ASSERT_OK(err, "reuse_fd"))
+		goto cleanup;
+
+	bpf_program__set_autoload(skel2->progs.test_tailcall_caller_nowrite, true);
+
+	err = test_uprobe__load(skel2);
+	ASSERT_EQ(err, -EINVAL, "load_nowrite_caller_with_write_owner");
+
+cleanup:
+	test_uprobe__destroy(skel2);
+	test_uprobe__destroy(skel1);
+}
+
+static void regs_tailcall_both_write(void)
+{
+	struct pt_regs before = {}, after = {}, expected = {
+		.rax = 0xc0ffee,
+	};
+	LIBBPF_OPTS(bpf_uprobe_opts, uprobe_opts);
+	struct test_uprobe *skel;
+	__u32 key = 0, val;
+	int map_fd, err;
+
+	skel = test_uprobe__open();
+	if (!ASSERT_OK_PTR(skel, "skel_open"))
+		return;
+
+	bpf_program__set_autoload(skel->progs.test_tailcall_caller_write, true);
+	bpf_program__set_autoload(skel->progs.test_tailcall_callee_write, true);
+
+	err = test_uprobe__load(skel);
+	if (!ASSERT_OK(err, "skel_load"))
+		goto cleanup;
+
+	map_fd = bpf_map__fd(skel->maps.tailcall_progs);
+	val = bpf_program__fd(skel->progs.test_tailcall_callee_write);
+	err = bpf_map_update_elem(map_fd, &key, &val, BPF_ANY);
+	if (!ASSERT_OK(err, "map_update_both_write"))
+		goto cleanup;
+
+	skel->bss->my_pid = getpid();
+	skel->bss->regs = expected;
+
+	uprobe_opts.func_name = "uprobe_regs_change_trigger";
+	skel->links.test_tailcall_caller_write = bpf_program__attach_uprobe_opts(
+						skel->progs.test_tailcall_caller_write,
+						-1,
+						"/proc/self/exe",
+						0 /* offset */,
+						&uprobe_opts);
+	if (!ASSERT_OK_PTR(skel->links.test_tailcall_caller_write,
+			   "bpf_program__attach_uprobe_opts"))
+		goto cleanup;
+
+	uprobe_regs_change(&before, &after);
+	ASSERT_EQ(after.rax, expected.rax, "ax");
+
+cleanup:
+	test_uprobe__destroy(skel);
+}
+
 static void test_uprobe_regs_change(void)
 {
 	if (test__start_subtest("regs_change_common"))
 		regs_common();
 	if (test__start_subtest("regs_change_ip"))
 		regs_ip();
+	if (test__start_subtest("regs_change_tailcall_caller_first"))
+		regs_tailcall_caller_first();
+	if (test__start_subtest("regs_change_tailcall_callee_first"))
+		regs_tailcall_callee_first();
+	if (test__start_subtest("regs_change_tailcall_both_write"))
+		regs_tailcall_both_write();
 }
 #else
 static void test_uprobe_regs_change(void) { }

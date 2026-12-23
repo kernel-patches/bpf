@@ -96,4 +96,38 @@ int BPF_UPROBE(test_regs_change_ip)
 	ctx->ip = ip;
 	return 0;
 }
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PROG_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u32);
+} tailcall_progs SEC(".maps");
+
+SEC("?uprobe")
+int BPF_UPROBE(test_tailcall_caller_nowrite)
+{
+	bpf_tail_call(ctx, &tailcall_progs, 0);
+	return 0;
+}
+
+SEC("?uprobe")
+int BPF_UPROBE(test_tailcall_caller_write)
+{
+	pid_t pid = bpf_get_current_pid_tgid() >> 32;
+
+	if (pid != my_pid)
+		return 0;
+
+	ctx->ax = 0;
+	bpf_tail_call(ctx, &tailcall_progs, 0);
+	return 0;
+}
+
+SEC("?uprobe")
+int BPF_UPROBE(test_tailcall_callee_write)
+{
+	ctx->ax = regs.ax;
+	return 0;
+}
 #endif
