@@ -403,6 +403,9 @@ struct virtnet_info {
 	/* xdp_queue_pairs may be 0, when xdp is already loaded. So add this. */
 	bool xdp_enabled;
 
+	/* XDP program kept across freeze/restore */
+	struct bpf_prog *frozen_xdp_prog;
+
 	/* I like... big packets and I cannot lie! */
 	bool big_packets;
 
@@ -1688,6 +1691,16 @@ out:
 
 	virtnet_xdp_put_sq(vi, sq);
 	return ret;
+}
+
+static int virtnet_ndo_xdp_xmit(struct net_device *dev, int n,
+				struct xdp_frame **frames, u32 flags)
+{
+	/* The queues are freed while the device is suspended */
+	if (unlikely(!netif_device_present(dev)))
+		return -ENXIO;
+
+	return virtnet_xdp_xmit(dev, n, frames, flags);
 }
 
 static void put_xdp_frags(struct receive_queue *rq, struct xdp_buff *xdp)
@@ -5829,6 +5842,36 @@ static void virtnet_freeze_down(struct virtio_device *vdev)
 }
 
 static int init_vqs(struct virtnet_info *vi);
+static int virtnet_set_guest_offloads(struct virtnet_info *vi, u64 offloads);
+static void _free_receive_bufs(struct virtnet_info *vi);
+
+static void virtnet_put_frozen_xdp(struct virtnet_info *vi)
+{
+	if (vi->frozen_xdp_prog) {
+		bpf_prog_put(vi->frozen_xdp_prog);
+		vi->frozen_xdp_prog = NULL;
+	}
+}
+
+static void virtnet_restore_xdp(struct virtnet_info *vi)
+{
+	struct bpf_prog *prog = vi->frozen_xdp_prog;
+	int i;
+
+	if (!prog)
+		return;
+
+	vi->frozen_xdp_prog = NULL;
+	bpf_prog_add(prog, vi->max_queue_pairs - 1);
+	for (i = 0; i < vi->max_queue_pairs; i++)
+		rcu_assign_pointer(vi->rq[i].xdp_prog, prog);
+
+	/* The reset turned all guest offloads back on, whatever
+	 * vi->guest_offloads says, so clear them unconditionally.
+	 */
+	if (vi->guest_offloads_capable && virtnet_set_guest_offloads(vi, 0))
+		netdev_warn(vi->dev, "Failed to disable guest offloads for XDP\n");
+}
 
 static void virtnet_restore_vlans(struct virtnet_info *vi)
 {
@@ -5864,7 +5907,7 @@ static int virtnet_restore_up(struct virtio_device *vdev)
 
 	err = init_vqs(vi);
 	if (err)
-		return err;
+		goto err_put_xdp;
 
 	err = virtnet_create_page_pools(vi);
 	if (err)
@@ -5876,16 +5919,25 @@ static int virtnet_restore_up(struct virtio_device *vdev)
 
 	virtnet_send_mac_address(vi, vi->dev->dev_addr);
 	virtnet_restore_vlans(vi);
+	virtnet_restore_xdp(vi);
 
-	if (netif_running(vi->dev))
+	if (netif_running(vi->dev)) {
 		err = virtnet_open(vi->dev);
-	rtnl_unlock();
-	if (err)
-		goto err_destroy_pools;
+		if (err) {
+			/* Drop the XDP program before the queues are freed */
+			_free_receive_bufs(vi);
+			rtnl_unlock();
+			goto err_destroy_pools;
+		}
+	}
 
+	/* Attach under RTNL, so virtnet_xdp_set() never sees the device
+	 * absent while the queues are back in use.
+	 */
 	netif_tx_lock_bh(vi->dev);
 	netif_device_attach(vi->dev);
 	netif_tx_unlock_bh(vi->dev);
+	rtnl_unlock();
 
 	enable_rx_mode_work(vi);
 	return 0;
@@ -5900,6 +5952,10 @@ err_destroy_pools:
 err_del_vqs:
 	virtio_reset_device(vdev);
 	virtnet_del_vqs(vi);
+err_put_xdp:
+	rtnl_lock();
+	virtnet_put_frozen_xdp(vi);
+	rtnl_unlock();
 	return err;
 }
 
@@ -6158,6 +6214,25 @@ static int virtnet_xdp_set(struct net_device *dev, struct bpf_prog *prog,
 	u16 xdp_qp = 0, curr_qp;
 	int i, err;
 
+	/* Suspended, or the restore failed: the queues are gone, only
+	 * forget the program.
+	 */
+	if (!netif_device_present(dev)) {
+		if (prog) {
+			NL_SET_ERR_MSG_MOD(extack, "Device is suspended");
+			return -EBUSY;
+		}
+		/* Let a running ndo_xdp_xmit() finish with the old counts */
+		synchronize_net();
+		virtnet_put_frozen_xdp(vi);
+		vi->curr_queue_pairs -= vi->xdp_queue_pairs;
+		vi->xdp_queue_pairs = 0;
+		netif_set_real_num_rx_queues(dev, vi->curr_queue_pairs);
+		xdp_features_clear_redirect_target(dev);
+		vi->xdp_enabled = false;
+		return 0;
+	}
+
 	if (!virtio_has_feature(vi->vdev, VIRTIO_NET_F_CTRL_GUEST_OFFLOADS)
 	    && (virtio_has_feature(vi->vdev, VIRTIO_NET_F_GUEST_TSO4) ||
 	        virtio_has_feature(vi->vdev, VIRTIO_NET_F_GUEST_TSO6) ||
@@ -6396,7 +6471,7 @@ static const struct net_device_ops virtnet_netdev = {
 	.ndo_vlan_rx_add_vid = virtnet_vlan_rx_add_vid,
 	.ndo_vlan_rx_kill_vid = virtnet_vlan_rx_kill_vid,
 	.ndo_bpf		= virtnet_xdp,
-	.ndo_xdp_xmit		= virtnet_xdp_xmit,
+	.ndo_xdp_xmit		= virtnet_ndo_xdp_xmit,
 	.ndo_xsk_wakeup         = virtnet_xsk_wakeup,
 	.ndo_features_check	= virtnet_features_check,
 	.ndo_get_phys_port_name	= virtnet_get_phys_port_name,
@@ -7333,6 +7408,7 @@ static void virtnet_remove(struct virtio_device *vdev)
 	net_failover_destroy(vi->failover);
 
 	remove_vq_common(vi);
+	virtnet_put_frozen_xdp(vi);
 
 	free_netdev(vi->dev);
 }
@@ -7343,6 +7419,18 @@ static __maybe_unused int virtnet_freeze(struct virtio_device *vdev)
 
 	virtnet_cpu_notif_remove(vi);
 	virtnet_freeze_down(vdev);
+
+	/* remove_vq_common() drops the XDP program, keep it for restore,
+	 * unless it was detached after the device was detached above.
+	 */
+	rtnl_lock();
+	if (vi->xdp_enabled) {
+		vi->frozen_xdp_prog = rtnl_dereference(vi->rq[0].xdp_prog);
+		if (vi->frozen_xdp_prog)
+			bpf_prog_inc(vi->frozen_xdp_prog);
+	}
+	rtnl_unlock();
+
 	remove_vq_common(vi);
 
 	return 0;
