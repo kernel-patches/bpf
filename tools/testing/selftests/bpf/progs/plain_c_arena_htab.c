@@ -201,9 +201,14 @@ int arena_htab_llvm(void *ctx)
 	cast_kern(htab);
 	htab_init(htab);
 
-	/* first run. No old elems in the table */
-	for (i = 0; i < 100000; i++) {
-		htab_update_elem(htab, i, i);
+	/*
+	 * first run. No old elems in the table. With 4K pages the arena is
+	 * full before 15000 inserts. Stop when it is full, or at 15000 with
+	 * larger pages, so that the may_goto time does not run out.
+	 */
+	for (i = 0; i < 15000; i++) {
+		if (htab_update_elem(htab, i, i))
+			break;
 		arr[i] = i;
 	}
 
