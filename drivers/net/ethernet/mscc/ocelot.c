@@ -1572,6 +1572,7 @@ static int ocelot_mact_read(struct ocelot *ocelot, int port, int row, int col,
 
 	entry->vid = (mach >> 16) & 0xfff;
 	ether_addr_copy(entry->mac, mac);
+	entry->type = ANA_TABLES_MACACCESS_ENTRYTYPE_X(val);
 
 	return 0;
 }
