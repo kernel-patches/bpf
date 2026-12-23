@@ -2378,24 +2378,6 @@ static int netvsc_register_vf(struct net_device *vf_netdev, int context)
 		return NOTIFY_DONE;
 	}
 
-	/* if synthetic interface is a different namespace,
-	 * then move the VF to that namespace; join will be
-	 * done again in that context.
-	 */
-	if (!net_eq(dev_net(ndev), dev_net(vf_netdev))) {
-		ret = dev_change_net_namespace(vf_netdev,
-					       dev_net(ndev), "eth%d");
-		if (ret)
-			netdev_err(vf_netdev,
-				   "could not move to same namespace as %s: %d\n",
-				   ndev->name, ret);
-		else
-			netdev_info(vf_netdev,
-				    "VF moved to namespace with: %s\n",
-				    ndev->name);
-		return NOTIFY_DONE;
-	}
-
 	/* Install netvsc's program before joining, so that a VF which
 	 * refuses it never gets used. Syncing the features first turns
 	 * off LRO, which the VF may not run XDP with.
@@ -2430,6 +2412,14 @@ static int netvsc_register_vf(struct net_device *vf_netdev, int context)
 
 	vf_netdev->wanted_features = ndev->features;
 	netdev_update_features(vf_netdev);
+
+	/* If the synthetic interface is in a different namespace, the VF
+	 * has to move there. Leave that to vfns_work: the move takes the
+	 * VF's instance lock, which is held around NETDEV_REGISTER. The VF
+	 * joins again when it registers in the new namespace.
+	 */
+	if (!net_eq(dev_net(ndev), dev_net(vf_netdev)))
+		schedule_delayed_work(&net_device_ctx->vfns_work, 0);
 
 	return NOTIFY_OK;
 }
@@ -2518,7 +2508,11 @@ static int netvsc_unregister_vf(struct net_device *vf_netdev)
 
 	netdev_info(ndev, "VF unregistering: %s\n", vf_netdev->name);
 
-	reinit_completion(&net_device_ctx->vf_add);
+	/* A VF which only moves to another netns keeps its association with
+	 * the host, so no new message will come to complete vf_add.
+	 */
+	if (vf_netdev->reg_state == NETREG_UNREGISTERING)
+		reinit_completion(&net_device_ctx->vf_add);
 	netdev_rx_handler_unregister(vf_netdev);
 
 	/* Take our program back now that frames from the VF no longer
