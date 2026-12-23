@@ -101,6 +101,7 @@ struct rvu_debugfs {
 	struct dentry *mcs_rx;
 	struct dentry *mcs_tx;
 	struct dump_ctx npa_aura_ctx;
+	struct dump_ctx npa_halo_ctx;
 	struct dump_ctx npa_pool_ctx;
 	struct dump_ctx nix_cq_ctx;
 	struct dump_ctx nix_rq_ctx;
