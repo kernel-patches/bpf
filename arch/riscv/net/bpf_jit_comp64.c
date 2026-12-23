@@ -758,22 +758,23 @@ static int emit_atomic_rmw(u8 rd, u8 rs, const struct bpf_insn *insn,
 }
 
 /*
- * Sign-extend the register if necessary
+ * Sign- or zero-extend the register according to the RISC-V LP64 ABI.
  */
-static int sign_extend(u8 rd, u8 rs, u8 sz, bool sign, struct rv_jit_context *ctx)
+static int emit_abi_ext(u8 rd, u8 rs, u8 sz, bool sign,
+			struct rv_jit_context *ctx)
 {
-	if (!sign && (sz == 1 || sz == 2)) {
-		if (rd != rs)
-			emit_mv(rd, rs, ctx);
-		return 0;
-	}
-
 	switch (sz) {
 	case 1:
-		emit_sextb(rd, rs, ctx);
+		if (sign)
+			emit_sextb(rd, rs, ctx);
+		else
+			emit_andi(rd, rs, 0xff, ctx);
 		break;
 	case 2:
-		emit_sexth(rd, rs, ctx);
+		if (sign)
+			emit_sexth(rd, rs, ctx);
+		else
+			emit_zexth(rd, rs, ctx);
 		break;
 	case 4:
 		emit_sextw(rd, rs, ctx);
@@ -783,7 +784,7 @@ static int sign_extend(u8 rd, u8 rs, u8 sz, bool sign, struct rv_jit_context *ct
 			emit_mv(rd, rs, ctx);
 		break;
 	default:
-		pr_err("bpf-jit: invalid size %d for sign_extend\n", sz);
+		pr_err("bpf-jit: invalid size %d for ABI extension\n", sz);
 		return -EINVAL;
 	}
 
@@ -1416,8 +1417,10 @@ static int __arch_prepare_bpf_trampoline(struct bpf_tramp_image *im,
 	if (save_ret) {
 		emit_ld(regmap[BPF_REG_0], -(retval_off - 8), RV_REG_FP, ctx);
 		if (is_struct_ops) {
-			ret = sign_extend(RV_REG_A0, regmap[BPF_REG_0], m->ret_size,
-					  m->ret_flags & BTF_FMODEL_SIGNED_ARG, ctx);
+			bool sign = m->ret_flags & BTF_FMODEL_SIGNED_ARG;
+
+			ret = emit_abi_ext(RV_REG_A0, regmap[BPF_REG_0],
+					   m->ret_size, sign, ctx);
 			if (ret)
 				goto out;
 		} else {
@@ -1995,17 +1998,23 @@ int bpf_jit_emit_insn(const struct bpf_insn *insn, struct rv_jit_context *ctx,
 				bool sign = fm->arg_flags[idx] & BTF_FMODEL_SIGNED_ARG;
 				u8 arg_sz = fm->arg_size[idx];
 
-				if (arg_sz == 8 || (arg_sz != 4 && !sign))
+				if (arg_sz != 1 && arg_sz != 2 && arg_sz != 4)
 					continue;
 
 				if (idx < RV_MAX_REG_ARGS) {
-					if (sign_extend(RV_REG_A0 + idx, RV_REG_A0 + idx, arg_sz, sign, ctx))
+					u8 reg = RV_REG_A0 + idx;
+
+					if (emit_abi_ext(reg, reg, arg_sz,
+							 sign, ctx))
 						return -EINVAL;
 				} else {
-					emit_ld(RV_REG_T1, (idx - RV_MAX_REG_ARGS) * 8, RV_REG_SP, ctx);
-					if (sign_extend(RV_REG_T1, RV_REG_T1, arg_sz, sign, ctx))
+					int off = (idx - RV_MAX_REG_ARGS) * 8;
+
+					emit_ld(RV_REG_T1, off, RV_REG_SP, ctx);
+					if (emit_abi_ext(RV_REG_T1, RV_REG_T1,
+							 arg_sz, sign, ctx))
 						return -EINVAL;
-					emit_sd(RV_REG_SP, (idx - RV_MAX_REG_ARGS) * 8, RV_REG_T1, ctx);
+					emit_sd(RV_REG_SP, off, RV_REG_T1, ctx);
 				}
 			}
 		}
