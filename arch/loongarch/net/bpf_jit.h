@@ -81,16 +81,18 @@ static inline int epilogue_offset(const struct jit_ctx *ctx)
  */
 static inline void emit_abi_ext(struct jit_ctx *ctx, int reg, u8 size, bool sign)
 {
-	/* ABI requires unsigned char/short to be zero-extended */
-	if (!sign && (size == 1 || size == 2))
-		return;
-
 	switch (size) {
 	case 1:
-		emit_insn(ctx, extwb, reg, reg);
+		if (sign)
+			emit_insn(ctx, extwb, reg, reg);
+		else
+			emit_insn(ctx, andi, reg, reg, 0xff);
 		break;
 	case 2:
-		emit_insn(ctx, extwh, reg, reg);
+		if (sign)
+			emit_insn(ctx, extwh, reg, reg);
+		else
+			emit_insn(ctx, bstrpickd, reg, reg, 15, 0);
 		break;
 	case 4:
 		emit_insn(ctx, addiw, reg, reg, 0);
