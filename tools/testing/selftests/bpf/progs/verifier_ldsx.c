@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 
+#include <stdbool.h>
 #include <linux/bpf.h>
 #include <bpf/bpf_helpers.h>
 #include "bpf_misc.h"
+#include "bpf_kfuncs.h"
 #include <bpf_arena_common.h>
 
 #if (defined(__TARGET_ARCH_arm64) || defined(__TARGET_ARCH_x86) || \
@@ -266,6 +268,12 @@ struct {
 SEC("syscall")
 __description("Arena LDSX Disasm")
 __success
+__xlated(": r8 = *(s32 *)(r0 +16)")
+__xlated(": r8 = *(s16 *)(r0 +24)")
+__xlated(": r8 = *(s8 *)(r0 +32)")
+__xlated(": r9 = *(s32 *)(r1 +16)")
+__xlated(": r9 = *(s16 *)(r1 +24)")
+__xlated(": r9 = *(s8 *)(r1 +32)")
 __arch_x86_64
 __jited("movslq	0x10(%rax,%r12), %r14")
 __jited("movswq	0x18(%rax,%r12), %r14")
@@ -453,9 +461,40 @@ __naked void arena_ldsx_s32(void *ctx)
 	);
 }
 
+SEC("socket")
+__description("Signed probe loads disasm")
+__success
+__arch_x86_64
+__arch_arm64
+__arch_riscv64
+__arch_s390x
+__arch_loongarch
+__xlated(": r1 = *(s32 *)(r0 +0)")
+__xlated(": r2 = *(s16 *)(r0 +0)")
+__xlated(": r3 = *(s8 *)(r0 +0)")
+__naked void probe_memsx(void)
+{
+	asm volatile (
+	"r1 = 0;"
+	"r2 = 0;"
+	"call %[bpf_rdonly_cast];"
+	"r1 = *(s32 *)(r0 + 0);"
+	"r2 = *(s16 *)(r0 + 0);"
+	"r3 = *(s8 *)(r0 + 0);"
+	"r0 = r1;"
+	"r0 += r2;"
+	"r0 += r3;"
+	"exit;"
+	:
+	: __imm(bpf_rdonly_cast)
+	: __clobber_all
+	);
+}
+
 /* to retain debug info for BTF generation */
 void kfunc_root(void)
 {
+	bpf_rdonly_cast(0, 0);
 	bpf_arena_alloc_pages(0, 0, 0, 0, 0);
 }
 
