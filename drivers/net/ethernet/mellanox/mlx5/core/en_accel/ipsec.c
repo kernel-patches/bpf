@@ -40,7 +40,6 @@
 #include "en.h"
 #include "eswitch.h"
 #include "ipsec.h"
-#include "ipsec_rxtx.h"
 #include "en_rep.h"
 #include "lib/eq.h"
 
@@ -678,22 +677,6 @@ static void mlx5e_ipsec_modify_state(struct work_struct *_work)
 	mlx5_accel_esp_modify_xfrm(sa_entry, attrs);
 }
 
-static void mlx5e_ipsec_set_esn_ops(struct mlx5e_ipsec_sa_entry *sa_entry)
-{
-	struct xfrm_state *x = sa_entry->x;
-
-	if (x->xso.type != XFRM_DEV_OFFLOAD_CRYPTO ||
-	    x->xso.dir != XFRM_DEV_OFFLOAD_OUT)
-		return;
-
-	if (x->props.flags & XFRM_STATE_ESN) {
-		sa_entry->set_iv_op = mlx5e_ipsec_set_iv_esn;
-		return;
-	}
-
-	sa_entry->set_iv_op = mlx5e_ipsec_set_iv;
-}
-
 static void mlx5e_ipsec_handle_netdev_event(struct work_struct *_work)
 {
 	struct mlx5e_ipsec_work *work =
@@ -918,8 +901,6 @@ static int mlx5e_xfrm_add_state(struct net_device *dev,
 			   GFP_KERNEL);
 	if (err)
 		goto err_add_rule;
-
-	mlx5e_ipsec_set_esn_ops(sa_entry);
 
 	if (sa_entry->dwork)
 		queue_delayed_work(ipsec->wq, &sa_entry->dwork->dwork,
