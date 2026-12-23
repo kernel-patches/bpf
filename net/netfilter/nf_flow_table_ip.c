@@ -11,6 +11,7 @@
 #include <linux/if_vlan.h>
 #include <net/gre.h>
 #include <net/gso.h>
+#include <net/dst_metadata.h>
 #include <net/ip.h>
 #include <net/ipv6.h>
 #include <net/ip6_route.h>
@@ -454,6 +455,7 @@ static void nf_flow_encap_pop(struct nf_flowtable_ctx *ctx,
 			break;
 		}
 	}
+	skb_dst_drop_wrong_family(skb);
 
 	if (skb->protocol == htons(ETH_P_IP) ||
 	    skb->protocol == htons(ETH_P_IPV6))

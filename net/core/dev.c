@@ -5818,6 +5818,7 @@ u32 bpf_prog_run_generic_xdp(struct sk_buff *skb, struct xdp_buff *xdp,
 		__skb_push(skb, ETH_HLEN);
 		skb->pkt_type = PACKET_HOST;
 		skb->protocol = eth_type_trans(skb, skb->dev);
+		skb_dst_drop_wrong_family(skb);
 	}
 
 	/* Redirect/Tx gives L2 packet, code that will reuse skb must __skb_pull
@@ -6338,6 +6339,9 @@ another_round:
 	skb->skb_iif = skb->dev->ifindex;
 
 	__this_cpu_inc(softnet_data.processed);
+
+	/* A device may have changed the type of a packet that has a route */
+	skb_dst_drop_wrong_family(skb);
 
 	if (static_branch_unlikely(&generic_xdp_needed_key)) {
 		int ret2;

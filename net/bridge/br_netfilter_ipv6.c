@@ -28,6 +28,7 @@
 #include <linux/in_route.h>
 #include <linux/inetdevice.h>
 
+#include <net/dst_metadata.h>
 #include <net/ip.h>
 #include <net/ipv6.h>
 #include <net/ip6_route.h>
@@ -178,6 +179,7 @@ unsigned int br_nf_pre_routing_ipv6(void *priv,
 	nf_bridge->ipv6_daddr = ipv6_hdr(skb)->daddr;
 
 	skb->protocol = htons(ETH_P_IPV6);
+	skb_dst_drop_wrong_family(skb);
 	skb->transport_header = skb->network_header + sizeof(struct ipv6hdr);
 
 	NF_HOOK(NFPROTO_IPV6, NF_INET_PRE_ROUTING, state->net, state->sk, skb,

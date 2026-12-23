@@ -69,6 +69,7 @@
 
 #include <net/protocol.h>
 #include <net/dst.h>
+#include <net/dst_metadata.h>
 #include <net/sock.h>
 #include <net/checksum.h>
 #include <net/gro.h>
@@ -6883,6 +6884,7 @@ struct sk_buff *skb_vlan_untag(struct sk_buff *skb)
 
 	skb_pull_rcsum(skb, VLAN_HLEN);
 	vlan_set_encap_proto(skb, vhdr);
+	skb_dst_drop_wrong_family(skb);
 
 	skb = skb_reorder_vlan_header(skb);
 	if (unlikely(!skb))
@@ -6959,6 +6961,7 @@ int __skb_vlan_pop(struct sk_buff *skb, u16 *vlan_tci)
 	skb_postpull_rcsum(skb, skb->data + (2 * ETH_ALEN), VLAN_HLEN);
 
 	vlan_remove_tag(skb, vlan_tci);
+	skb_dst_drop_wrong_family(skb);
 
 	skb->mac_header += VLAN_HLEN;
 
@@ -7226,6 +7229,7 @@ int skb_mpls_pop(struct sk_buff *skb, __be16 next_proto, int mac_len,
 		skb_mod_eth_type(skb, hdr, next_proto);
 	}
 	skb->protocol = next_proto;
+	skb_dst_drop_wrong_family(skb);
 
 	/* Clear the inner state when the last label is gone or the recorded
 	 * inner header precedes the current network header. Point it at the

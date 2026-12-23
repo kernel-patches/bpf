@@ -12,6 +12,7 @@
 #include <linux/skbuff.h>
 #include <linux/etherdevice.h>
 #include <linux/if_vlan.h>
+#include <net/dst_metadata.h>
 #include "hsr_main.h"
 #include "hsr_framereg.h"
 
@@ -172,6 +173,7 @@ static struct sk_buff *create_stripped_skb_hsr(struct sk_buff *skb_in,
 	memcpy(dst, src, copylen);
 
 	skb->protocol = eth_hdr(skb)->h_proto;
+	skb_dst_drop_wrong_family(skb);
 	return skb;
 }
 
@@ -260,6 +262,7 @@ static struct sk_buff *prp_fill_rct(struct sk_buff *skb,
 	trailer->sequence_nr = htons(frame->sequence_nr);
 	trailer->PRP_suffix = htons(ETH_P_PRP);
 	skb->protocol = eth_hdr(skb)->h_proto;
+	skb_dst_drop_wrong_family(skb);
 
 	return skb;
 }

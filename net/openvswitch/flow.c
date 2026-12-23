@@ -972,6 +972,7 @@ static int key_extract(struct sk_buff *skb, struct sw_flow_key *key)
 			skb->protocol = key->eth.cvlan.tpid;
 		else
 			skb->protocol = key->eth.type;
+		skb_dst_drop_wrong_family(skb);
 
 		skb_reset_network_header(skb);
 		__skb_push(skb, skb->data - skb_mac_header(skb));
