@@ -264,71 +264,10 @@ static void stack_map_build_id_cache_set_unresolved(struct stack_map_build_id_ca
 	};
 }
 
-struct stack_map_vma_lock {
-	struct vm_area_struct *vma;
-	struct mm_struct *mm;
-};
-
-/*
- * Acquire a stable read-side reference on the VMA covering @ip.
- *
- * On NOMMU configurations, returns with the mmap_lock held.  If the MMU
- * is enabled, the per-VMA lock will be held instead.  The lock
- * should be released with stack_map_unlock_vma() which will release the
- * appropriate lock.  Once the lock is released, the VMA may be freed.
- *
- * Returns NULL on failure, in which case no lock is held.
- */
-static struct vm_area_struct *
-stack_map_lock_vma(struct stack_map_vma_lock *lock, unsigned long ip)
-{
-	struct mm_struct *mm = lock->mm;
-	struct vm_area_struct *vma;
-
-	vma = lock_vma_under_rcu(mm, ip);
-	if (vma) {
-		lock->vma = vma;
-		return vma;
-	}
-
-	/*
-	 * Taking mmap_read_lock() is unsafe here, because the caller BPF
-	 * program might already hold it, causing a deadlock.
-	 */
-	if (!mmap_read_trylock(mm))
-		return NULL;
-
-	vma = vma_lookup(mm, ip);
-	if (!vma) {
-		mmap_read_unlock(mm);
-		return NULL;
-	}
-
-#ifdef CONFIG_MMU
-	if (!vma_start_read_locked(vma)) {
-		mmap_read_unlock(mm);
-		return NULL;
-	}
-	mmap_read_unlock(mm);
-#endif
-	lock->vma = vma;
-	return vma;
-}
-
-static void stack_map_unlock_vma(struct stack_map_vma_lock *lock)
-{
-#ifdef CONFIG_MMU
-	vma_end_read(lock->vma);
-#else
-	mmap_read_unlock(lock->mm);
-#endif
-	lock->vma = NULL;
-}
-
 static void stack_map_get_build_id_offset_sleepable(struct bpf_stack_build_id *id_offs,
 						    u32 trace_nr)
 {
-	struct stack_map_vma_lock lock = { .mm = current->mm };
+	struct vma_read_context lock;
 	struct stack_map_build_id_cache cache = {};
 	struct stack_map_cached_vma *res = &cache.resolved;
 	unsigned long vm_pgoff, vm_start, vm_end;
@@ -337,13 +276,22 @@ static void stack_map_get_build_id_offset_sleepable(struct bpf_stack_build_id *i
 	u64 offset;
 	u64 ip;
 
+	vma_read_context_init(&lock, current->mm);
+
 	for (u32 i = 0; i < trace_nr; i++) {
 		ip = READ_ONCE(id_offs[i].ip);
 
 		if (!stack_map_build_id_set_from_cache(&cache, &id_offs[i], ip))
 			continue;
 
-		vma = stack_map_lock_vma(&lock, ip);
+		/*
+		 * Stabilise the VMA covering ip with the per-VMA lock, or with
+		 * the mmap lock if that is not possible. Waiting for the mmap
+		 * lock is unsafe here, because the caller BPF program might
+		 * already hold it, causing a deadlock, so it is only trylocked.
+		 * Once the lock is released, the VMA may be freed.
+		 */
+		vma = vma_read_context_trylock(&lock, ip);
 		if (!vma) {
 			stack_map_build_id_set_ip(&id_offs[i]);
 			continue;
@@ -354,7 +302,7 @@ static void stack_map_get_build_id_offset_sleepable(struct bpf_stack_build_id *i
 		vm_end = vma->vm_end;
 
 		if (vma_is_anonymous(vma) || !vma->vm_file) {
-			stack_map_unlock_vma(&lock);
+			vma_read_context_unlock(&lock);
 			stack_map_build_id_set_ip(&id_offs[i]);
 			stack_map_build_id_cache_set_unresolved(&cache, vm_start, vm_end);
 			continue;
@@ -368,7 +316,7 @@ static void stack_map_get_build_id_offset_sleepable(struct bpf_stack_build_id *i
 		 * of the same ELF binary): reuse its build_id without re-parsing.
 		 */
 		if (file == res->file) {
-			stack_map_unlock_vma(&lock);
+			vma_read_context_unlock(&lock);
 			stack_map_build_id_set_valid(&id_offs[i], offset, res->build_id);
 			res->vm_start = vm_start;
 			res->vm_end = vm_end;
@@ -377,7 +325,7 @@ static void stack_map_get_build_id_offset_sleepable(struct bpf_stack_build_id *i
 		}
 
 		file = get_file(file);
-		stack_map_unlock_vma(&lock);
+		vma_read_context_unlock(&lock);
 
 		/* build_id_parse_file() may block on filesystem reads */
 		if (build_id_parse_file(file, id_offs[i].build_id, NULL)) {

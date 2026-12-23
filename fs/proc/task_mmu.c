@@ -135,56 +135,35 @@ static void release_task_mempolicy(struct proc_maps_private *priv)
 }
 #endif
 
-static void unlock_ctx_mm(struct proc_maps_locking_ctx *lock_ctx)
-{
-	mmap_read_unlock(lock_ctx->mm);
-	lock_ctx->mmap_locked = false;
-}
-
-static void unlock_ctx_vma(struct proc_maps_locking_ctx *lock_ctx)
-{
-	if (lock_ctx->locked_vma) {
-		vma_end_read(lock_ctx->locked_vma);
-		lock_ctx->locked_vma = NULL;
-	}
-}
-
-static void reset_lock_ctx(struct proc_maps_locking_ctx *lock_ctx)
-{
-	lock_ctx->locked_vma = NULL;
-	lock_ctx->mmap_locked = false;
-}
-
 static struct vm_area_struct *get_next_vma(struct proc_maps_private *priv,
 					   loff_t last_pos)
 {
-	struct proc_maps_locking_ctx *lock_ctx = &priv->lock_ctx;
-	struct vm_area_struct *vma;
+	struct vma_read_context *lock_ctx = &priv->lock_ctx;
+	int err;
 
-	if (lock_ctx->mmap_locked)
+	if (vma_read_context_is_mmap_locked(lock_ctx))
 		return vma_next(&priv->iter);
 
-	unlock_ctx_vma(lock_ctx);
-	vma = lock_next_vma(&priv->rvmi, last_pos);
-	if (!IS_ERR_OR_NULL(vma))
-		lock_ctx->locked_vma = vma;
+	vma_read_context_unlock(lock_ctx);
+	err = vma_read_context_lock_next(lock_ctx, &priv->rvmi, last_pos);
+	if (err)
+		return ERR_PTR(err);
 
-	return vma;
+	return lock_ctx->locked_vma;
 }
 
 static bool fallback_to_mmap_lock(struct proc_maps_private *priv,
 		loff_t pos)
 {
-	struct proc_maps_locking_ctx *lock_ctx = &priv->lock_ctx;
+	struct vma_read_context *lock_ctx = &priv->lock_ctx;
 
-	if (lock_ctx->mmap_locked)
+	if (vma_read_context_is_mmap_locked(lock_ctx))
 		return false;
 
 	rcu_read_unlock();
-	mmap_read_lock(lock_ctx->mm);
+	vma_read_context_mmap_lock(lock_ctx);
 	/* Reinitialize the iterator after taking mmap_lock */
 	vma_iter_set(&priv->iter, pos);
-	lock_ctx->mmap_locked = true;
 
 	return true;
 }
@@ -192,7 +171,7 @@ static bool fallback_to_mmap_lock(struct proc_maps_private *priv,
 #if defined(CONFIG_PROC_PAGE_MONITOR) || defined(CONFIG_NUMA)
 static void drop_rcu(struct proc_maps_private *priv)
 {
-	if (priv->lock_ctx.mmap_locked)
+	if (vma_read_context_is_mmap_locked(&priv->lock_ctx))
 		return;
 
 	rcu_read_unlock();
@@ -200,7 +179,7 @@ static void drop_rcu(struct proc_maps_private *priv)
 
 static void reacquire_rcu(struct proc_maps_private *priv)
 {
-	if (priv->lock_ctx.mmap_locked)
+	if (vma_read_context_is_mmap_locked(&priv->lock_ctx))
 		return;
 
 	rcu_read_lock();
@@ -219,7 +198,7 @@ retry:
 	/* Store previous position to be able to restart if needed */
 	priv->last_pos = *ppos;
 	if (IS_ERR(vma)) {
-		if (PTR_ERR(vma) == -EAGAIN && fallback_to_mmap_lock(priv, *ppos))
+		if (PTR_ERR(vma) == -EOVERFLOW && fallback_to_mmap_lock(priv, *ppos))
 			goto retry;
 
 		/* Advance to avoid spurious buggy seq warning in dmesg */
@@ -242,7 +221,6 @@ retry:
 static void *m_start(struct seq_file *m, loff_t *ppos)
 {
 	struct proc_maps_private *priv = m->private;
-	struct proc_maps_locking_ctx *lock_ctx;
 	struct vm_area_struct *vma;
 	loff_t last_addr = *ppos;
 	struct mm_struct *mm;
@@ -255,8 +233,7 @@ static void *m_start(struct seq_file *m, loff_t *ppos)
 	if (!priv->task)
 		return ERR_PTR(-ESRCH);
 
-	lock_ctx = &priv->lock_ctx;
-	mm = lock_ctx->mm;
+	mm = priv->lock_ctx.mm;
 	if (!mm || !mmget_not_zero(mm)) {
 		put_task_struct(priv->task);
 		priv->task = NULL;
@@ -264,7 +241,6 @@ static void *m_start(struct seq_file *m, loff_t *ppos)
 	}
 
 	rcu_read_lock();
-	reset_lock_ctx(lock_ctx);
 	/*
 	 * Reset current position if last_addr was set before
 	 * and it's not a sentinel.
@@ -317,12 +293,9 @@ static void m_stop(struct seq_file *m, void *v)
 		return;
 
 	release_task_mempolicy(priv);
-	if (priv->lock_ctx.mmap_locked) {
-		unlock_ctx_mm(&priv->lock_ctx);
-	} else {
-		unlock_ctx_vma(&priv->lock_ctx);
+	if (!vma_read_context_is_mmap_locked(&priv->lock_ctx))
 		rcu_read_unlock();
-	}
+	vma_read_context_unlock(&priv->lock_ctx);
 	mmput(mm);
 	put_task_struct(priv->task);
 	priv->task = NULL;
@@ -332,18 +305,18 @@ static int proc_maps_open(struct inode *inode, struct file *file,
 			const struct seq_operations *ops, int psize)
 {
 	struct proc_maps_private *priv = __seq_open_private(file, ops, psize);
+	struct mm_struct *mm;
 
 	if (!priv)
 		return -ENOMEM;
 
 	priv->inode = inode;
-	priv->lock_ctx.mm = proc_mem_open(inode, PTRACE_MODE_READ);
-	if (IS_ERR(priv->lock_ctx.mm)) {
-		int err = PTR_ERR(priv->lock_ctx.mm);
-
+	mm = proc_mem_open(inode, PTRACE_MODE_READ);
+	if (IS_ERR(mm)) {
 		seq_release_private(inode, file);
-		return err;
+		return PTR_ERR(mm);
 	}
+	vma_read_context_init(&priv->lock_ctx, mm);
 
 	return 0;
 }
@@ -515,43 +488,37 @@ static int pid_maps_open(struct inode *inode, struct file *file)
 		PROCMAP_QUERY_VMA_FLAGS				\
 )
 
-static struct vm_area_struct *query_vma_find_by_addr(struct proc_maps_locking_ctx *lock_ctx,
+static struct vm_area_struct *query_vma_find_by_addr(struct vma_read_context *lock_ctx,
 						     unsigned long addr)
 {
 	struct mm_struct *mm = lock_ctx->mm;
-	struct vm_area_struct *vma;
 	struct vma_iterator vmi;
 	struct vma_rcu_iter rvmi;
+	int err;
 
-	if (lock_ctx->mmap_locked)
+	if (vma_read_context_is_mmap_locked(lock_ctx))
 		return find_vma(mm, addr);
 
 	/* Unlock previously locked VMA and find the next one under RCU */
-	unlock_ctx_vma(lock_ctx);
+	vma_read_context_unlock(lock_ctx);
 	rcu_read_lock();
 	vma_rcu_iter_init(&rvmi, mm, &vmi, addr);
-	vma = lock_next_vma(&rvmi, addr);
+	err = vma_read_context_lock_next(lock_ctx, &rvmi, addr);
 	rcu_read_unlock();
 
-	if (!vma)
-		return NULL;
+	if (!err)
+		return lock_ctx->locked_vma;
 
-	if (!IS_ERR(vma)) {
-		lock_ctx->locked_vma = vma;
-		return vma;
-	}
-
-	if (PTR_ERR(vma) == -EAGAIN) {
+	if (err == -EOVERFLOW) {
 		/* Fallback to mmap_lock on vma->vm_refcnt overflow */
-		mmap_read_lock(mm);
-		vma = find_vma(mm, addr);
-		lock_ctx->mmap_locked = true;
+		vma_read_context_mmap_lock(lock_ctx);
+		return find_vma(mm, addr);
 	}
 
-	return vma;
+	return ERR_PTR(err);
 }
 
-static struct vm_area_struct *query_matching_vma(struct proc_maps_locking_ctx *lock_ctx,
+static struct vm_area_struct *query_matching_vma(struct vma_read_context *lock_ctx,
 						 unsigned long addr, u32 flags)
 {
 	struct vm_area_struct *vma;
@@ -603,7 +570,7 @@ no_vma:
 
 static int do_procmap_query(struct mm_struct *mm, void __user *uarg)
 {
-	struct proc_maps_locking_ctx lock_ctx = { .mm = mm };
+	struct vma_read_context lock_ctx;
 	struct procmap_query karg;
 	struct vm_area_struct *vma;
 	struct file *vm_file = NULL;
@@ -636,7 +603,7 @@ static int do_procmap_query(struct mm_struct *mm, void __user *uarg)
 	if (!mm || !mmget_not_zero(mm))
 		return -ESRCH;
 
-	reset_lock_ctx(&lock_ctx);
+	vma_read_context_init(&lock_ctx, mm);
 	vma = query_matching_vma(&lock_ctx, karg.query_addr, karg.query_flags);
 	if (IS_ERR(vma)) {
 		err = PTR_ERR(vma);
@@ -710,10 +677,7 @@ static int do_procmap_query(struct mm_struct *mm, void __user *uarg)
 		vm_file = get_file(vma->vm_file);
 
 	/* unlock vma or mmap_lock, and put mm_struct before copying data to user */
-	if (lock_ctx.mmap_locked)
-		unlock_ctx_mm(&lock_ctx);
-	else
-		unlock_ctx_vma(&lock_ctx);
+	vma_read_context_unlock(&lock_ctx);
 	mmput(mm);
 
 	if (karg.build_id_size) {
@@ -754,10 +718,7 @@ static int do_procmap_query(struct mm_struct *mm, void __user *uarg)
 	return 0;
 
 out:
-	if (lock_ctx.mmap_locked)
-		unlock_ctx_mm(&lock_ctx);
-	else
-		unlock_ctx_vma(&lock_ctx);
+	vma_read_context_unlock(&lock_ctx);
 	mmput(mm);
 out_file:
 	if (vm_file)
@@ -1257,7 +1218,7 @@ static const struct mm_walk_ops smaps_shmem_walk_vma_lock_ops = {
 static const struct mm_walk_ops *
 get_smaps_walk_ops(struct proc_maps_private *priv)
 {
-	if (priv->lock_ctx.mmap_locked)
+	if (vma_read_context_is_mmap_locked(&priv->lock_ctx))
 		return &smaps_walk_ops;
 	return &smaps_walk_vma_lock_ops;
 }
@@ -1265,7 +1226,7 @@ get_smaps_walk_ops(struct proc_maps_private *priv)
 static const struct mm_walk_ops *
 get_smaps_shmem_walk_ops(struct proc_maps_private *priv)
 {
-	if (priv->lock_ctx.mmap_locked)
+	if (vma_read_context_is_mmap_locked(&priv->lock_ctx))
 		return  &smaps_shmem_walk_ops;
 	return &smaps_shmem_walk_vma_lock_ops;
 }
@@ -1408,7 +1369,7 @@ static int show_smap(struct seq_file *m, void *v)
 static int show_smaps_rollup(struct seq_file *m, void *v)
 {
 	struct proc_maps_private *priv = m->private;
-	struct proc_maps_locking_ctx *lock_ctx = &priv->lock_ctx;
+	struct vma_read_context *lock_ctx = &priv->lock_ctx;
 	struct mm_struct *mm = lock_ctx->mm;
 	struct mem_size_stats mss = {};
 	unsigned long last_vma_end = 0;
@@ -1428,7 +1389,6 @@ static int show_smaps_rollup(struct seq_file *m, void *v)
 
 	hold_task_mempolicy(priv);
 	rcu_read_lock();
-	reset_lock_ctx(lock_ctx);
 
 	vma_rcu_iter_init(&priv->rvmi, mm, &priv->iter, 0);
 	vma = proc_get_vma(m, &pos);
@@ -1466,9 +1426,9 @@ static int show_smaps_rollup(struct seq_file *m, void *v)
 		 * To relieve pressure, check if it is indeed contended, then
 		 * temporarily release it.
 		 */
-		if (lock_ctx->mmap_locked &&
+		if (vma_read_context_is_mmap_locked(lock_ctx) &&
 		    mmap_lock_is_contended(lock_ctx->mm)) {
-			unlock_ctx_mm(lock_ctx);
+			vma_read_context_unlock(lock_ctx);
 			/*
 			 * Even though we previously fell back to mmap lock,
 			 * we try taking VMA lock for the next VMA, since it
@@ -1476,7 +1436,6 @@ static int show_smaps_rollup(struct seq_file *m, void *v)
 			 * we will fall back to mmap lock again.
 			 */
 			rcu_read_lock();
-			reset_lock_ctx(lock_ctx);
 			/* Resume from the last position. */
 			pos = last_vma_end;
 			vma_rcu_iter_init(&priv->rvmi, mm, &priv->iter, pos);
@@ -1492,12 +1451,9 @@ empty_set:
 	__show_smap(m, &mss, true);
 
 out_unlock:
-	if (lock_ctx->mmap_locked) {
-		unlock_ctx_mm(lock_ctx);
-	} else {
-		unlock_ctx_vma(lock_ctx);
+	if (!vma_read_context_is_mmap_locked(lock_ctx))
 		rcu_read_unlock();
-	}
+	vma_read_context_unlock(lock_ctx);
 	release_task_mempolicy(priv);
 	mmput(mm);
 out_put_task:
@@ -1524,6 +1480,7 @@ static int smaps_rollup_open(struct inode *inode, struct file *file)
 {
 	int ret;
 	struct proc_maps_private *priv;
+	struct mm_struct *mm;
 
 	priv = kzalloc_obj(*priv, GFP_KERNEL_ACCOUNT);
 	if (!priv)
@@ -1534,13 +1491,14 @@ static int smaps_rollup_open(struct inode *inode, struct file *file)
 		goto out_free;
 
 	priv->inode = inode;
-	priv->lock_ctx.mm = proc_mem_open(inode, PTRACE_MODE_READ);
-	if (IS_ERR_OR_NULL(priv->lock_ctx.mm)) {
-		ret = priv->lock_ctx.mm ? PTR_ERR(priv->lock_ctx.mm) : -ESRCH;
+	mm = proc_mem_open(inode, PTRACE_MODE_READ);
+	if (IS_ERR_OR_NULL(mm)) {
+		ret = mm ? PTR_ERR(mm) : -ESRCH;
 
 		single_release(inode, file);
 		goto out_free;
 	}
+	vma_read_context_init(&priv->lock_ctx, mm);
 
 	return 0;
 
@@ -3491,7 +3449,7 @@ static const struct mm_walk_ops show_numa_vma_lock_ops = {
 static const struct mm_walk_ops *
 get_show_numa_ops(struct proc_maps_private *priv)
 {
-	if (priv->lock_ctx.mmap_locked)
+	if (vma_read_context_is_mmap_locked(&priv->lock_ctx))
 		return &show_numa_ops;
 	return &show_numa_vma_lock_ops;
 }
