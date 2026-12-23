@@ -956,4 +956,184 @@ int array_park_map_value(void *ctx)
 	return 0;
 }
 
+__u8 loop_table[64] SEC(".data.loop_table");
+
+static int loop_table_cb(__u64 idx, __u64 *sum)
+{
+	*sum += loop_table[idx];
+	return 0;
+}
+
+SEC("socket")
+__success
+__caps_unpriv(CAP_BPF) __failure_unpriv
+__msg_unpriv("math between map_value pointer and register with unbounded min value")
+int loop_index_below_nr_loops(void *unused)
+{
+	__u64 sum = 0;
+
+	/* bpf_loop() calls loop_table_cb() with idx 0 .. 63 */
+	bpf_loop(64, loop_table_cb, &sum, 0);
+	return sum;
+}
+
+SEC("?raw_tp")
+__failure __msg("invalid access to map value, value_size=64 off=64 size=1")
+int loop_index_past_table(void *unused)
+{
+	__u64 sum = 0;
+
+	/* idx 64 is past the end of loop_table */
+	bpf_loop(65, loop_table_cb, &sum, 0);
+	return sum;
+}
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 64);
+	__type(key, __u32);
+	__type(value, __u64);
+} array_64 SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 65);
+	__type(key, __u32);
+	__type(value, __u64);
+} array_65 SEC(".maps");
+
+static int key_table_cb(struct bpf_map *map, __u32 *key, __u64 *val, __u64 *sum)
+{
+	*sum += loop_table[*key];
+	return 0;
+}
+
+SEC("socket")
+__success
+__caps_unpriv(CAP_BPF) __failure_unpriv __msg_unpriv("unbounded memory access")
+int array_key_below_max_entries(void *unused)
+{
+	__u64 sum = 0;
+
+	/* the key of an array map with 64 entries is below 64 */
+	bpf_for_each_map_elem(&array_64, key_table_cb, &sum, 0);
+	return sum;
+}
+
+SEC("?raw_tp")
+__failure __msg("invalid access to map value, value_size=64 off=64 size=1")
+int array_key_past_table(void *unused)
+{
+	__u64 sum = 0;
+
+	/* key 64 is past the end of loop_table */
+	bpf_for_each_map_elem(&array_65, key_table_cb, &sum, 0);
+	return sum;
+}
+
+/* The key is loaded into the register that points to it */
+static __naked __noinline __used void key_same_reg_cb(void)
+{
+	asm volatile (
+	"w2 = *(u32 *)(r2 + 0);"
+	"r1 = %[loop_table] ll;"
+	"r1 += r2;"
+	"r0 = *(u8 *)(r1 + 0);"
+	"r0 = 0;"
+	"exit;"
+	:: __imm_addr(loop_table)
+	: __clobber_all
+	);
+}
+
+SEC("?raw_tp")
+__success
+int array_key_same_reg(void *unused)
+{
+	bpf_for_each_map_elem(&array_64, key_same_reg_cb, NULL, 0);
+	return 0;
+}
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 64);
+	__type(key, __u32);
+	__type(value, __u64);
+} percpu_array_64 SEC(".maps");
+
+SEC("?raw_tp")
+__success
+int percpu_array_key_below_max_entries(void *unused)
+{
+	__u64 sum = 0;
+
+	bpf_for_each_map_elem(&percpu_array_64, key_table_cb, &sum, 0);
+	return sum;
+}
+
+struct fixed_inner_array_64 {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 64);
+	__type(key, __u32);
+	__type(value, __u64);
+} fixed_inner_array SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY_OF_MAPS);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__array(values, struct fixed_inner_array_64);
+} fixed_outer_array SEC(".maps") = {
+	.values = { [0] = &fixed_inner_array },
+};
+
+SEC("?raw_tp")
+__success
+int fixed_inner_array_key(void *unused)
+{
+	__u32 zero = 0;
+	__u64 sum = 0;
+	void *inner;
+
+	/* without BPF_F_INNER_MAP every inner array has 64 entries */
+	inner = bpf_map_lookup_elem(&fixed_outer_array, &zero);
+	if (!inner)
+		return 0;
+	bpf_for_each_map_elem(inner, key_table_cb, &sum, 0);
+	return sum;
+}
+
+struct inner_array_64 {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(map_flags, BPF_F_INNER_MAP);
+	__uint(max_entries, 64);
+	__type(key, __u32);
+	__type(value, __u64);
+} inner_array SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY_OF_MAPS);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__array(values, struct inner_array_64);
+} outer_array SEC(".maps") = {
+	.values = { [0] = &inner_array },
+};
+
+SEC("?raw_tp")
+__failure __msg("unbounded memory access")
+int inner_array_key_unbounded(void *unused)
+{
+	__u32 zero = 0;
+	__u64 sum = 0;
+	void *inner;
+
+	/* BPF_F_INNER_MAP: the array at run time may have more entries */
+	inner = bpf_map_lookup_elem(&outer_array, &zero);
+	if (!inner)
+		return 0;
+	bpf_for_each_map_elem(inner, key_table_cb, &sum, 0);
+	return sum;
+}
+
 char _license[] SEC("license") = "GPL";
