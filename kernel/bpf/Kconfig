@@ -100,6 +100,18 @@ config BPF_PROG_INSN_RO
 
 	  If unsure, say N.
 
+config BPF_PROG_INSN_RO_KUNIT_TEST
+	bool "Test BPF instruction rewrites and page permissions" if !KUNIT_ALL_TESTS
+	depends on KUNIT=y && BPF_SYSCALL && BPF_JIT
+	depends on X86_64 || ARM64 || (RISCV && 64BIT)
+	default KUNIT_ALL_TESTS
+	help
+	  Test helper fixups, access metadata and patch list limits at boot.
+	  With BPF_PROG_INSN_RO enabled, also check page permissions before
+	  and after rewrites, including changes spanning two pages.
+
+	  If unsure, say N.
+
 config BPF_UNPRIV_DEFAULT_OFF
 	bool "Disable unprivileged BPF by default"
 	default y
