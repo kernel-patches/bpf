@@ -4553,6 +4553,7 @@ static inline void skb_split_inside_header(struct sk_buff *skb,
 
 	skb_shinfo(skb1)->nr_frags = skb_shinfo(skb)->nr_frags;
 	skb1->unreadable	   = skb->unreadable;
+	skb->unreadable		   = 0;
 	skb_shinfo(skb)->nr_frags  = 0;
 	skb1->data_len		   = skb->data_len;
 	skb1->len		   += skb1->data_len;
@@ -4601,7 +4602,10 @@ static inline void skb_split_no_header(struct sk_buff *skb,
 	}
 	skb_shinfo(skb1)->nr_frags = k;
 
-	skb1->unreadable = skb->unreadable;
+	if (k)
+		skb1->unreadable = skb->unreadable;
+	if (!skb_shinfo(skb)->nr_frags)
+		skb->unreadable = 0;
 }
 
 /**
@@ -4676,6 +4680,9 @@ int skb_shift(struct sk_buff *tgt, struct sk_buff *skb, int shiftlen)
 	todo = shiftlen;
 	from = 0;
 	to = skb_shinfo(tgt)->nr_frags;
+	if (unlikely(tgt->unreadable != skb->unreadable) &&
+	    (tgt->unreadable || to || skb_has_frag_list(tgt)))
+		return 0;
 	fragfrom = &skb_shinfo(skb)->frags[from];
 
 	/* Actual merge is delayed until the point when we know we can
@@ -4755,6 +4762,8 @@ int skb_shift(struct sk_buff *tgt, struct sk_buff *skb, int shiftlen)
 
 	/* Ready to "commit" this state change to tgt */
 	skb_shinfo(tgt)->nr_frags = to;
+	if (to && skb->unreadable)
+		tgt->unreadable = 1;
 
 	if (merge >= 0) {
 		fragfrom = &skb_shinfo(skb)->frags[0];
@@ -4769,6 +4778,8 @@ int skb_shift(struct sk_buff *tgt, struct sk_buff *skb, int shiftlen)
 	while (from < skb_shinfo(skb)->nr_frags)
 		skb_shinfo(skb)->frags[to++] = skb_shinfo(skb)->frags[from++];
 	skb_shinfo(skb)->nr_frags = to;
+	if (!to && !skb_has_frag_list(skb))
+		skb->unreadable = 0;
 
 onlymerged:
 	/* Most likely the tgt won't ever need its checksum anymore, skb on
