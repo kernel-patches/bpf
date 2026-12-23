@@ -3009,10 +3009,8 @@ static void rtl_prepare_power_down(struct rtl8169_private *tp)
 	    tp->mac_version == RTL_GIGA_MAC_VER_33)
 		rtl_ephy_write(tp, 0x19, 0xff64);
 
-	if (device_may_wakeup(tp_to_dev(tp))) {
-		phylink_speed_down(tp->phylink, false);
+	if (device_may_wakeup(tp_to_dev(tp)))
 		rtl_wol_enable_rx(tp);
-	}
 }
 
 static void rtl_set_tx_config_registers(struct rtl8169_private *tp)
@@ -5973,6 +5971,16 @@ rtl8169_get_stats64(struct net_device *dev, struct rtnl_link_stats64 *stats)
 	pm_runtime_put_noidle(&pdev->dev);
 }
 
+/*
+ * Reduce the link speed for WoL. Must run before phy_stop(), which clears
+ * the link partner's advertisement that phy_speed_down() needs.
+ */
+static void rtl_wol_speed_down(struct rtl8169_private *tp)
+{
+	if (netif_running(tp->dev) && device_may_wakeup(tp_to_dev(tp)))
+		phylink_speed_down(tp->phylink, false);
+}
+
 static void rtl8169_net_suspend(struct rtl8169_private *tp)
 {
 	netif_device_detach(tp->dev);
@@ -6001,6 +6009,10 @@ static int rtl8169_suspend(struct device *device)
 	struct rtl8169_private *tp = dev_get_drvdata(device);
 
 	rtnl_lock();
+	rtl_wol_speed_down(tp);
+	/* mac_managed_pm is set, so phylib won't stop the PHY for us */
+	if (netif_running(tp->dev))
+		phylink_suspend(tp->phylink, false);
 	rtl8169_net_suspend(tp);
 	if (!device_may_wakeup(tp_to_dev(tp)))
 		clk_disable_unprepare(tp->clk);
@@ -6012,6 +6024,7 @@ static int rtl8169_suspend(struct device *device)
 static int rtl8169_resume(struct device *device)
 {
 	struct rtl8169_private *tp = dev_get_drvdata(device);
+	int ret;
 
 	if (!device_may_wakeup(tp_to_dev(tp)))
 		clk_prepare_enable(tp->clk);
@@ -6022,7 +6035,14 @@ static int rtl8169_resume(struct device *device)
 	if (rtl_is_8116af(tp))
 		rtl_lowpower_hidden_functions(tp->pci_dev);
 
-	return rtl8169_runtime_resume(device);
+	ret = rtl8169_runtime_resume(device);
+
+	rtnl_lock();
+	if (netif_running(tp->dev))
+		phylink_resume(tp->phylink);
+	rtnl_unlock();
+
+	return ret;
 }
 
 static int rtl8169_runtime_suspend(struct device *device)
@@ -6036,6 +6056,7 @@ static int rtl8169_runtime_suspend(struct device *device)
 
 	rtnl_lock();
 	__rtl8169_set_wol(tp, WAKE_PHY);
+	rtl_wol_speed_down(tp);
 	rtl8169_net_suspend(tp);
 	rtnl_unlock();
 
@@ -6052,6 +6073,7 @@ static void rtl_shutdown(struct pci_dev *pdev)
 	struct rtl8169_private *tp = pci_get_drvdata(pdev);
 
 	rtnl_lock();
+	rtl_wol_speed_down(tp);
 	rtl8169_net_suspend(tp);
 	rtnl_unlock();
 
