@@ -7,6 +7,7 @@
  */
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+#include <kunit/static_stub.h>
 #include <linux/bitops.h>
 #include <linux/btf.h>
 #include <linux/btf_ids.h>
@@ -28,54 +29,56 @@ dispatch_hid_bpf_device_event(struct hid_device *hdev, enum hid_report_type type
 			      size_t *buf_size, u32 *size, int interrupt, u64 source,
 			      bool from_bpf)
 {
+	struct hid_bpf_event_data *event_data;
 	struct hid_bpf_ctx_kern ctx_kern;
 	struct hid_bpf_ops *e;
-	u8 *device_data;
-	u32 allocated_data;
 	int ret;
-
-	if (unlikely(hdev->bpf.destroyed))
-		return ERR_PTR(-ENODEV);
 
 	if (type >= HID_REPORT_TYPES)
 		return ERR_PTR(-EINVAL);
 
-	/*
-	 * No program has been attached yet. Pairs with smp_store_release()
-	 * in __hid_bpf_allocate_data().
-	 */
-	device_data = smp_load_acquire(&hdev->bpf.device_data);
-	if (!device_data)
+	/* hid_bpf_unreg() and hid_bpf_destroy_device() wait for us */
+	guard(srcu)(&hdev->bpf.srcu);
+	if (unlikely(hdev->bpf.destroyed))
+		return ERR_PTR(-ENODEV);
+
+	event_data = srcu_dereference(hdev->bpf.event_data, &hdev->bpf.srcu);
+	if (!event_data)
 		return data;
 
-	allocated_data = READ_ONCE(hdev->bpf.allocated_data);
+	/*
+	 * A device may send a report longer than its report descriptor
+	 * declares, and so longer than the buffer: the programs get what
+	 * fits, which holds the longest report the descriptor declares.
+	 * Cut *size itself: a program leaving ctx->size at 0 keeps it.
+	 */
+	*size = min(*size, event_data->size);
+
 	ctx_kern = (struct hid_bpf_ctx_kern){
 		.ctx = {
 			.hid = hdev,
-			.allocated_size = allocated_data,
+			.allocated_size = event_data->size,
 			.size = *size,
 		},
-		.data = device_data,
+		.data = event_data->data,
 		.from_bpf = from_bpf,
+		.from_device_event = true,
 	};
 
-	memset(ctx_kern.data, 0, allocated_data);
+	memset(ctx_kern.data, 0, event_data->size);
 	memcpy(ctx_kern.data, data, *size);
 
-	rcu_read_lock();
-	list_for_each_entry_rcu(e, &hdev->bpf.prog_list, list) {
+	list_for_each_entry_srcu(e, &hdev->bpf.prog_list, list,
+				 srcu_read_lock_held(&hdev->bpf.srcu)) {
 		if (e->hid_device_event) {
 			ret = e->hid_device_event(&ctx_kern.ctx, type, source);
-			if (ret < 0) {
-				rcu_read_unlock();
+			if (ret < 0)
 				return ERR_PTR(ret);
-			}
 
 			if (ret)
 				ctx_kern.ctx.size = ret;
 		}
 	}
-	rcu_read_unlock();
 
 	ret = ctx_kern.ctx.size;
 	if (ret) {
@@ -89,6 +92,19 @@ dispatch_hid_bpf_device_event(struct hid_device *hdev, enum hid_report_type type
 	return ctx_kern.data;
 }
 EXPORT_SYMBOL_GPL(dispatch_hid_bpf_device_event);
+
+/* the buffer returned by dispatch_hid_bpf_device_event() stays valid until hid_bpf_event_end() */
+int hid_bpf_event_begin(struct hid_device *hdev)
+{
+	return srcu_read_lock(&hdev->bpf.srcu);
+}
+EXPORT_SYMBOL_GPL(hid_bpf_event_begin);
+
+void hid_bpf_event_end(struct hid_device *hdev, int idx)
+{
+	srcu_read_unlock(&hdev->bpf.srcu, idx);
+}
+EXPORT_SYMBOL_GPL(hid_bpf_event_end);
 
 int dispatch_hid_bpf_raw_requests(struct hid_device *hdev,
 				  unsigned char reportnum, u8 *buf,
@@ -108,13 +124,15 @@ int dispatch_hid_bpf_raw_requests(struct hid_device *hdev,
 	struct hid_bpf_ops *e;
 	int ret, idx;
 
-	if (unlikely(hdev->bpf.destroyed))
-		return -ENODEV;
-
 	if (rtype >= HID_REPORT_TYPES)
 		return -EINVAL;
 
 	idx = srcu_read_lock(&hdev->bpf.srcu);
+	if (unlikely(hdev->bpf.destroyed)) {
+		ret = -ENODEV;
+		goto out;
+	}
+
 	list_for_each_entry_srcu(e, &hdev->bpf.prog_list, list,
 				 srcu_read_lock_held(&hdev->bpf.srcu)) {
 		if (!e->hid_hw_request)
@@ -148,10 +166,12 @@ int dispatch_hid_bpf_output_report(struct hid_device *hdev,
 	struct hid_bpf_ops *e;
 	int ret, idx;
 
-	if (unlikely(hdev->bpf.destroyed))
-		return -ENODEV;
-
 	idx = srcu_read_lock(&hdev->bpf.srcu);
+	if (unlikely(hdev->bpf.destroyed)) {
+		ret = -ENODEV;
+		goto out;
+	}
+
 	list_for_each_entry_srcu(e, &hdev->bpf.prog_list, list,
 				 srcu_read_lock_held(&hdev->bpf.srcu)) {
 		if (!e->hid_hw_output_report)
@@ -234,11 +254,14 @@ void hid_put_device(struct hid_device *hid)
 	put_device(&hid->dev);
 }
 
-static int __hid_bpf_allocate_data(struct hid_device *hdev, u8 **data, u32 *size)
+static int hid_bpf_allocate_event_data(struct hid_device *hdev)
 {
-	u8 *alloc_data;
+	struct hid_bpf_event_data *event_data;
 	unsigned int i, j, max_report_len = 0;
 	size_t alloc_size = 0;
+
+	if (rcu_access_pointer(hdev->bpf.event_data))
+		return 0;
 
 	/* compute the maximum report length for this device */
 	for (i = 0; i < HID_REPORT_TYPES; i++) {
@@ -260,24 +283,41 @@ static int __hid_bpf_allocate_data(struct hid_device *hdev, u8 **data, u32 *size
 	 */
 	alloc_size = DIV_ROUND_UP(max_report_len, 64) * 64;
 
-	alloc_data = kzalloc(alloc_size, GFP_KERNEL);
-	if (!alloc_data)
+	if (!alloc_size)
+		return 0;
+
+	event_data = kzalloc(struct_size(event_data, data, alloc_size), GFP_KERNEL);
+	if (!event_data)
 		return -ENOMEM;
 
-	WRITE_ONCE(*size, alloc_size);
-	/* Pairs with smp_load_acquire() in dispatch_hid_bpf_device_event() */
-	smp_store_release(data, alloc_data);
+	event_data->size = alloc_size;
+
+	/* the device start and a registration may both get here */
+	if (cmpxchg(&hdev->bpf.event_data, NULL, RCU_INITIALIZER(event_data)))
+		kfree(event_data);
 
 	return 0;
 }
 
-int hid_bpf_allocate_event_data(struct hid_device *hdev)
+int hid_bpf_attach_event_data(struct hid_device *hdev)
 {
-	/* hdev->bpf.device_data is already allocated, abort */
-	if (hdev->bpf.device_data)
+	guard(srcu)(&hdev->bpf.srcu);
+	if (!READ_ONCE(hdev->bpf.started))
 		return 0;
 
-	return __hid_bpf_allocate_data(hdev, &hdev->bpf.device_data, &hdev->bpf.allocated_data);
+	return hid_bpf_allocate_event_data(hdev);
+}
+
+void hid_bpf_free_event_data(struct hid_device *hdev)
+{
+	struct hid_bpf_event_data *event_data;
+
+	event_data = unrcu_pointer(xchg(&hdev->bpf.event_data, RCU_INITIALIZER(NULL)));
+	if (!event_data)
+		return;
+
+	synchronize_srcu(&hdev->bpf.srcu);
+	kfree(event_data);
 }
 
 int hid_bpf_reconnect(struct hid_device *hdev)
@@ -289,6 +329,15 @@ int hid_bpf_reconnect(struct hid_device *hdev)
 	}
 
 	return 0;
+}
+
+/*
+ * Under hdev->bpf.srcu: the reports are parsed and the transport is
+ * started, until hid_hw_stop() or hid_bpf_destroy_device() waits for us.
+ */
+static bool hid_bpf_device_usable(struct hid_device *hdev)
+{
+	return !READ_ONCE(hdev->bpf.destroyed) && READ_ONCE(hdev->bpf.started);
 }
 
 /* Disables missing prototype warnings */
@@ -433,6 +482,10 @@ hid_bpf_hw_request(struct hid_bpf_ctx *ctx, __u8 *buf, size_t buf__sz,
 	if (ctx_kern->from_bpf)
 		return -EDEADLOCK;
 
+	guard(srcu)(&ctx->hid->bpf.srcu);
+	if (!hid_bpf_device_usable(ctx->hid))
+		return -ENODEV;
+
 	/* check arguments */
 	ret = __hid_bpf_hw_check_params(ctx, buf, &size, rtype, true);
 	if (ret)
@@ -493,6 +546,10 @@ hid_bpf_hw_output_report(struct hid_bpf_ctx *ctx, __u8 *buf, size_t buf__sz)
 	if (ctx_kern->from_bpf)
 		return -EDEADLOCK;
 
+	guard(srcu)(&ctx->hid->bpf.srcu);
+	if (!hid_bpf_device_usable(ctx->hid))
+		return -ENODEV;
+
 	/* check arguments */
 	ret = __hid_bpf_hw_check_params(ctx, buf, &size, HID_OUTPUT_REPORT, true);
 	if (ret)
@@ -519,6 +576,11 @@ __hid_bpf_input_report(struct hid_bpf_ctx *ctx, enum hid_report_type type, u8 *b
 	if (ctx_kern->from_bpf)
 		return -EDEADLOCK;
 
+	/* hid_bpf_try_input_report() may not hold driver_input_lock */
+	guard(srcu)(&ctx->hid->bpf.srcu);
+	if (!hid_bpf_device_usable(ctx->hid))
+		return -ENODEV;
+
 	/* check arguments */
 	ret = __hid_bpf_hw_check_params(ctx, buf, &size, type, false);
 	if (ret)
@@ -544,12 +606,10 @@ hid_bpf_try_input_report(struct hid_bpf_ctx *ctx, enum hid_report_type type, u8 
 			 const size_t buf__sz)
 {
 	struct hid_bpf_ctx_kern *ctx_kern;
-	bool from_hid_event_hook;
 
 	ctx_kern = container_of(ctx, struct hid_bpf_ctx_kern, ctx);
-	from_hid_event_hook = ctx_kern->data && ctx_kern->data == ctx->hid->bpf.device_data;
 
-	return __hid_bpf_input_report(ctx, type, buf, buf__sz, from_hid_event_hook);
+	return __hid_bpf_input_report(ctx, type, buf, buf__sz, ctx_kern->from_device_event);
 }
 
 /**
@@ -616,58 +676,70 @@ static const struct btf_kfunc_id_set hid_bpf_syscall_kfunc_set = {
 	.set   = &hid_bpf_syscall_kfunc_ids,
 };
 
-int hid_bpf_connect_device(struct hid_device *hdev)
+int hid_bpf_start_device(struct hid_device *hdev)
 {
-	bool need_to_allocate = false;
 	struct hid_bpf_ops *e;
 
-	rcu_read_lock();
-	list_for_each_entry_rcu(e, &hdev->bpf.prog_list, list) {
-		if (e->hid_device_event) {
-			need_to_allocate = true;
-			break;
-		}
+	WRITE_ONCE(hdev->bpf.started, true);
+
+	/*
+	 * hid_bpf_reg() adds the program then checks started: one of us sees
+	 * the other. Pairs with the synchronize_srcu() in hid_bpf_reg().
+	 */
+	smp_mb();
+
+	guard(srcu)(&hdev->bpf.srcu);
+	list_for_each_entry_srcu(e, &hdev->bpf.prog_list, list,
+				 srcu_read_lock_held(&hdev->bpf.srcu)) {
+		if (e->hid_device_event)
+			return hid_bpf_allocate_event_data(hdev);
 	}
-	rcu_read_unlock();
 
-	/* only allocate BPF data if there are programs attached */
-	if (!need_to_allocate)
-		return 0;
-
-	return hid_bpf_allocate_event_data(hdev);
+	return 0;
 }
-EXPORT_SYMBOL_GPL(hid_bpf_connect_device);
+EXPORT_SYMBOL_GPL(hid_bpf_start_device);
 
-void hid_bpf_disconnect_device(struct hid_device *hdev)
+/* the kfuncs stop using the reports and the transport */
+void hid_bpf_stop_device(struct hid_device *hdev)
 {
-	kfree(hdev->bpf.device_data);
-	hdev->bpf.device_data = NULL;
-	hdev->bpf.allocated_data = 0;
-}
-EXPORT_SYMBOL_GPL(hid_bpf_disconnect_device);
+	if (!hdev->bpf.started)
+		return;
 
+	WRITE_ONCE(hdev->bpf.started, false);
+	synchronize_srcu(&hdev->bpf.srcu);
+	hid_bpf_free_event_data(hdev);
+}
+EXPORT_SYMBOL_GPL(hid_bpf_stop_device);
+
+/* can be called more than once, hdev->bpf.srcu stays usable until hiddev_free() */
 void hid_bpf_destroy_device(struct hid_device *hdev)
 {
 	if (!hdev)
 		return;
 
-	/* mark the device as destroyed in bpf so we don't reattach it */
-	hdev->bpf.destroyed = true;
-
 	__hid_bpf_ops_destroy_device(hdev);
 
 	synchronize_srcu(&hdev->bpf.srcu);
-	cleanup_srcu_struct(&hdev->bpf.srcu);
 }
 EXPORT_SYMBOL_GPL(hid_bpf_destroy_device);
 
 int hid_bpf_device_init(struct hid_device *hdev)
 {
+	KUNIT_STATIC_STUB_REDIRECT(hid_bpf_device_init, hdev);
+
 	INIT_LIST_HEAD(&hdev->bpf.prog_list);
 	mutex_init(&hdev->bpf.prog_list_lock);
 	return init_srcu_struct(&hdev->bpf.srcu);
 }
 EXPORT_SYMBOL_GPL(hid_bpf_device_init);
+
+/* A reference to hdev is enough to use hdev->bpf.srcu */
+void hid_bpf_device_free(struct hid_device *hdev)
+{
+	kfree(rcu_dereference_protected(hdev->bpf.event_data, 1));
+	cleanup_srcu_struct(&hdev->bpf.srcu);
+}
+EXPORT_SYMBOL_GPL(hid_bpf_device_free);
 
 static int __init hid_bpf_init(void)
 {

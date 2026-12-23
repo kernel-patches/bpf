@@ -769,6 +769,7 @@ void hiddev_free(struct kref *ref)
 
 	hid_close_report(hid);
 	hid_free_bpf_rdesc(hid);
+	hid_bpf_device_free(hid);
 	kfree(hid->dev_rdesc);
 	kfree(hid);
 }
@@ -2126,7 +2127,7 @@ static int __hid_input_report(struct hid_device *hid, enum hid_report_type type,
 	struct hid_report_enum *report_enum;
 	struct hid_driver *hdrv;
 	struct hid_report *report;
-	int ret = 0;
+	int ret = 0, idx;
 
 	if (!hid)
 		return -ENODEV;
@@ -2138,6 +2139,8 @@ static int __hid_input_report(struct hid_device *hid, enum hid_report_type type,
 	} else if (!lock_already_taken && ret) {
 		return -EBUSY;
 	}
+
+	idx = hid_bpf_event_begin(hid);
 
 	if (!hid->driver) {
 		ret = -ENODEV;
@@ -2179,6 +2182,7 @@ static int __hid_input_report(struct hid_device *hid, enum hid_report_type type,
 	ret = hid_report_raw_event(hid, type, data, bufsize, size, interrupt);
 
 unlock:
+	hid_bpf_event_end(hid, idx);
 	if (!lock_already_taken)
 		up(&hid->driver_input_lock);
 	return ret;
@@ -2307,10 +2311,6 @@ int hid_connect(struct hid_device *hdev, unsigned int connect_mask)
 	int len;
 	int ret;
 
-	ret = hid_bpf_connect_device(hdev);
-	if (ret)
-		return ret;
-
 	if (hdev->quirks & HID_QUIRK_HIDDEV_FORCE)
 		connect_mask |= (HID_CONNECT_HIDDEV_FORCE | HID_CONNECT_HIDDEV);
 	if (hdev->quirks & HID_QUIRK_HIDINPUT_FORCE)
@@ -2411,8 +2411,6 @@ void hid_disconnect(struct hid_device *hdev)
 	if (hdev->claimed & HID_CLAIMED_HIDRAW)
 		hidraw_disconnect(hdev);
 	hdev->claimed = 0;
-
-	hid_bpf_disconnect_device(hdev);
 }
 EXPORT_SYMBOL_GPL(hid_disconnect);
 
@@ -2441,6 +2439,12 @@ int hid_hw_start(struct hid_device *hdev, unsigned int connect_mask)
 		}
 	}
 
+	error = hid_bpf_start_device(hdev);
+	if (error) {
+		hid_hw_stop(hdev);
+		return error;
+	}
+
 	return 0;
 }
 EXPORT_SYMBOL_GPL(hid_hw_start);
@@ -2459,6 +2463,7 @@ EXPORT_SYMBOL_GPL(hid_hw_start);
  */
 void hid_hw_stop(struct hid_device *hdev)
 {
+	hid_bpf_stop_device(hdev);
 	if (hdev->io_started)
 		hid_device_io_stop(hdev);
 	hid_disconnect(hdev);
@@ -3091,6 +3096,13 @@ struct hid_device *hid_allocate_device(void)
 	if (hdev == NULL)
 		return ERR_PTR(ret);
 
+	/* hiddev_free() needs it, so do it before device_initialize() */
+	ret = hid_bpf_device_init(hdev);
+	if (ret) {
+		kfree(hdev);
+		return ERR_PTR(ret);
+	}
+
 	device_initialize(&hdev->dev);
 	hdev->dev.release = hid_device_release;
 	hdev->dev.bus = &hid_bus_type;
@@ -3109,19 +3121,7 @@ struct hid_device *hid_allocate_device(void)
 	INIT_LIST_HEAD(&hdev->batteries);
 #endif
 
-	ret = hid_bpf_device_init(hdev);
-	if (ret)
-		goto out_err;
-
 	return hdev;
-
-out_err:
-	/* init_srcu_struct() was called but failed; the SRCU struct
-	 * is not usable.  Skip hid_destroy_device() which would call
-	 * cleanup_srcu_struct() on the failed state.
-	 */
-	put_device(&hdev->dev);
-	return ERR_PTR(ret);
 }
 EXPORT_SYMBOL_GPL(hid_allocate_device);
 

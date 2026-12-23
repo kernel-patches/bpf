@@ -183,14 +183,17 @@ struct hid_bpf_ops {
 	struct hid_device *hdev;
 };
 
+struct hid_bpf_event_data;
+
 /* stored in each device */
 struct hid_bpf {
-	u8 *device_data;		/* allocated when a bpf program of type
-					 * SEC(f.../hid_bpf_device_event) has been attached
-					 * to this HID device
-					 */
-	u32 allocated_data;
+	struct hid_bpf_event_data __rcu *event_data;	/* buffer of the hid_device_event
+							 * programs, while started
+							 */
 	bool destroyed;			/* prevents the assignment of any progs */
+	bool started;			/* between hid_hw_start() and hid_hw_stop(),
+					 * checked by the kfuncs under srcu
+					 */
 
 	struct hid_bpf_ops *rdesc_ops;
 	struct list_head prog_list;
@@ -209,10 +212,13 @@ int dispatch_hid_bpf_raw_requests(struct hid_device *hdev,
 				  u64 source, bool from_bpf);
 int dispatch_hid_bpf_output_report(struct hid_device *hdev, __u8 *buf, u32 size,
 				   u64 source, bool from_bpf);
-int hid_bpf_connect_device(struct hid_device *hdev);
-void hid_bpf_disconnect_device(struct hid_device *hdev);
+int hid_bpf_event_begin(struct hid_device *hdev);
+void hid_bpf_event_end(struct hid_device *hdev, int idx);
+int hid_bpf_start_device(struct hid_device *hdev);
+void hid_bpf_stop_device(struct hid_device *hdev);
 void hid_bpf_destroy_device(struct hid_device *hid);
 int hid_bpf_device_init(struct hid_device *hid);
+void hid_bpf_device_free(struct hid_device *hid);
 const u8 *call_hid_bpf_rdesc_fixup(struct hid_device *hdev, const u8 *rdesc, unsigned int *size);
 #else /* CONFIG_HID_BPF */
 static inline u8 *dispatch_hid_bpf_device_event(struct hid_device *hid, enum hid_report_type type,
@@ -228,10 +234,13 @@ static inline int dispatch_hid_bpf_raw_requests(struct hid_device *hdev,
 						u64 source, bool from_bpf) { return 0; }
 static inline int dispatch_hid_bpf_output_report(struct hid_device *hdev, __u8 *buf, u32 size,
 						 u64 source, bool from_bpf) { return 0; }
-static inline int hid_bpf_connect_device(struct hid_device *hdev) { return 0; }
-static inline void hid_bpf_disconnect_device(struct hid_device *hdev) {}
+static inline int hid_bpf_event_begin(struct hid_device *hdev) { return 0; }
+static inline void hid_bpf_event_end(struct hid_device *hdev, int idx) {}
+static inline int hid_bpf_start_device(struct hid_device *hdev) { return 0; }
+static inline void hid_bpf_stop_device(struct hid_device *hdev) {}
 static inline void hid_bpf_destroy_device(struct hid_device *hid) {}
 static inline int hid_bpf_device_init(struct hid_device *hid) { return 0; }
+static inline void hid_bpf_device_free(struct hid_device *hid) {}
 static inline const u8 *call_hid_bpf_rdesc_fixup(struct hid_device *hdev, const u8 *rdesc,
 						 unsigned int *size) { return rdesc; }
 

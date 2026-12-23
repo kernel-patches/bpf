@@ -1010,6 +1010,330 @@ TEST_F(hid_bpf, test_rdesc_fixup_change_uniq_name_phys)
 
 }
 
+struct race_thread_args {
+	struct __test_metadata *_metadata;
+	FIXTURE_DATA(hid_bpf) * self;
+	bool done;
+	int ret;
+};
+
+/* wait up to @ms milliseconds for *flag, set by another thread */
+static bool wait_for_flag(bool *flag, int ms)
+{
+	for (int i = 0; i < ms && !__atomic_load_n(flag, __ATOMIC_ACQUIRE); i++)
+		usleep(1000);
+
+	return __atomic_load_n(flag, __ATOMIC_ACQUIRE);
+}
+
+static void set_flag(bool *flag)
+{
+	__atomic_store_n(flag, true, __ATOMIC_RELEASE);
+}
+
+static void *raw_request_thread(void *arg)
+{
+	struct race_thread_args *args = arg;
+	struct hid_hw_request_syscall_args req = {
+		.retval = -1,
+		.type = HID_FEATURE_REPORT,
+		.request_type = HID_REQ_GET_REPORT,
+		.size = MAX_BUF_SIZE,
+	};
+	DECLARE_LIBBPF_OPTS(bpf_test_run_opts, tattrs,
+			    .ctx_in = &req,
+			    .ctx_size_in = sizeof(req),
+	);
+	int err;
+
+	req.hid = args->self->hid.hid_id;
+	req.data[0] = 1; /* report ID */
+
+	err = bpf_prog_test_run_opts(bpf_program__fd(args->self->skel->progs.hid_user_raw_request),
+				     &tattrs);
+	args->ret = err ?: req.retval;
+	set_flag(&args->done);
+
+	return NULL;
+}
+
+static int unbind_hid_device(struct uhid_device *hid)
+{
+	char path[PATH_MAX], name[32];
+	int fd, len, ret = 0;
+
+	len = snprintf(name, sizeof(name), "%04X:%04X:%04X.%04X",
+		       hid->bus, hid->vid, hid->pid, hid->hid_id);
+	snprintf(path, sizeof(path), "/sys/bus/hid/devices/%s/driver/unbind", name);
+
+	fd = open(path, O_WRONLY);
+	if (fd < 0)
+		return -errno;
+
+	if (write(fd, name, len) != len)
+		ret = -errno;
+
+	close(fd);
+	return ret;
+}
+
+static void *unbind_thread(void *arg)
+{
+	struct race_thread_args *args = arg;
+
+	args->ret = unbind_hid_device(&args->self->hid);
+	set_flag(&args->done);
+
+	return NULL;
+}
+
+/*
+ * Unbind the device while hid_bpf_hw_request() is in flight.
+ *
+ * Unbinding the driver (or reprobing the device) frees the reports in
+ * hid_close_report(), and hid_bpf_hw_request() uses them: the unbind must
+ * wait for the HID-BPF calls in flight.
+ *
+ * The request is held in the transport: uhid waits for userspace to answer
+ * UHID_GET_REPORT. The unbind must not complete before the answer.
+ */
+TEST_F(hid_bpf, test_unbind_race_raw_request)
+{
+	struct race_thread_args request = {
+		._metadata = _metadata,
+		.self = self,
+	};
+	struct race_thread_args unbind = {
+		._metadata = _metadata,
+		.self = self,
+	};
+	pthread_t request_tid, unbind_tid;
+	bool unbound_during_request;
+	int err;
+
+	LOAD_BPF;
+
+	uhid_hold_get_report(&self->hid);
+
+	err = pthread_create(&request_tid, NULL, raw_request_thread, &request);
+	ASSERT_EQ(err, 0) TH_LOG("could not start the request thread: %d", err);
+
+	ASSERT_TRUE(uhid_wait_get_report(&self->hid)) TH_LOG("the request never reached uhid");
+
+	err = pthread_create(&unbind_tid, NULL, unbind_thread, &unbind);
+	ASSERT_EQ(err, 0) TH_LOG("could not start the unbind thread: %d", err);
+
+	/* give the unbind one second to (wrongly) complete */
+	unbound_during_request = wait_for_flag(&unbind.done, 1000);
+
+	ASSERT_OK(uhid_get_report_reply(_metadata, &self->hid));
+
+	pthread_join(request_tid, NULL);
+	pthread_join(unbind_tid, NULL);
+
+	ASSERT_EQ(unbind.ret, 0) TH_LOG("unbind failed: %d", unbind.ret);
+	ASSERT_FALSE(unbound_during_request)
+		TH_LOG("the device was unbound under hid_bpf_hw_request()");
+	ASSERT_EQ(request.ret, 2);
+}
+
+static void *input_event_thread(void *arg)
+{
+	struct race_thread_args *args = arg;
+	struct __test_metadata *_metadata = args->_metadata;
+	__u8 buf[3] = { 1, 2, 3 };
+
+	args->ret = uhid_send_event(_metadata, &args->self->hid, buf, sizeof(buf));
+	set_flag(&args->done);
+
+	return NULL;
+}
+
+/*
+ * Detach a hid_device_event program while it runs.
+ *
+ * Once the detach returned, the program must not run anymore. The program
+ * (test_slow_event) keeps running until userspace tells it the detach
+ * returned, or for one second, and records which came first.
+ */
+TEST_F(hid_bpf, test_unreg_race_device_event)
+{
+	const struct test_program progs[] = {
+		{ .name = "hid_test_slow_event" },
+	};
+	struct race_thread_args event = {
+		._metadata = _metadata,
+		.self = self,
+	};
+	pthread_t tid;
+	int err;
+
+	LOAD_PROGRAMS(progs);
+
+	self->skel->bss->slow_event_armed = 1;
+
+	err = pthread_create(&tid, NULL, input_event_thread, &event);
+	ASSERT_EQ(err, 0) TH_LOG("could not start the event thread: %d", err);
+
+	for (int i = 0; i < 2000 && !self->skel->bss->slow_event_entered; i++)
+		usleep(1000);
+	ASSERT_TRUE(self->skel->bss->slow_event_entered)
+		TH_LOG("the program never ran");
+
+	err = bpf_link__detach(self->hid_links[0]);
+	self->skel->bss->slow_event_detached = 1;
+
+	pthread_join(tid, NULL);
+
+	ASSERT_OK(err) TH_LOG("detach failed: %d", err);
+	ASSERT_OK(event.ret) TH_LOG("sending the event failed: %d", event.ret);
+	ASSERT_EQ(self->skel->bss->slow_event_ran_after_detach, 0)
+		TH_LOG("the program was still running after its detach returned");
+}
+
+/*
+ * A device may send a report longer than its report descriptor declares,
+ * and so longer than the buffer HID-BPF gives its programs: the programs
+ * get what fits, and so does hidraw.
+ */
+TEST_F(hid_bpf, test_device_event_oversized_report)
+{
+	const struct test_program progs[] = {
+		{ .name = "hid_first_event" },
+	};
+	__u8 buf[MAX_BUF_SIZE] = {0};
+	int err;
+
+	LOAD_PROGRAMS(progs);
+
+	/* inject one event, longer than any report the descriptor declares */
+	buf[0] = 1;
+	buf[1] = 42;
+	memset(&buf[3], 0xaa, sizeof(buf) - 3);
+	uhid_send_event(_metadata, &self->hid, buf, sizeof(buf));
+
+	/* check that hid_first_event() was executed */
+	ASSERT_EQ(self->skel->data->callback_check, 42) TH_LOG("callback_check1");
+
+	/* read the data from hidraw: cut to the buffer */
+	memset(buf, 0, sizeof(buf));
+	err = read(self->hidraw_fd, buf, sizeof(buf));
+	ASSERT_GT(err, 0) TH_LOG("read_hidraw");
+	ASSERT_LT(err, sizeof(buf)) TH_LOG("read_hidraw");
+	ASSERT_EQ(buf[0], 1);
+	ASSERT_EQ(buf[2], 47);
+	ASSERT_EQ(buf[err - 1], 0xaa);
+}
+
+/*
+ * Same, with a program that sets ctx->size to 0, which keeps the size the
+ * report came with: that size must be the one cut to the buffer, not the
+ * device's. Otherwise the HID core gets the buffer with the device's size:
+ * hid_report_raw_event() drops the report, so hidraw gets nothing, but
+ * hid_dump_report() and a driver's raw_event() read past the buffer.
+ */
+TEST_F(hid_bpf, test_device_event_oversized_report_zero_size)
+{
+	const struct test_program progs[] = {
+		{ .name = "hid_zero_size_event" },
+	};
+	__u8 buf[MAX_BUF_SIZE] = {0};
+	int err;
+
+	LOAD_PROGRAMS(progs);
+
+	/* inject one event, longer than any report the descriptor declares */
+	buf[0] = 1;
+	buf[1] = 42;
+	memset(&buf[3], 0xaa, sizeof(buf) - 3);
+	uhid_send_event(_metadata, &self->hid, buf, sizeof(buf));
+
+	/* check that hid_zero_size_event() was executed */
+	ASSERT_EQ(self->skel->data->callback_check, 42) TH_LOG("callback_check1");
+
+	/* read the data from hidraw: cut to the buffer */
+	memset(buf, 0, sizeof(buf));
+	err = read(self->hidraw_fd, buf, sizeof(buf));
+	ASSERT_GT(err, 0) TH_LOG("read_hidraw");
+	ASSERT_LT(err, sizeof(buf)) TH_LOG("read_hidraw");
+	ASSERT_EQ(buf[0], 1);
+	ASSERT_EQ(buf[2], 47);
+	ASSERT_EQ(buf[err - 1], 0xaa);
+}
+
+/*
+ * A report descriptor the kernel refuses: a report size over 256 bits
+ */
+static __u8 refused_rdesc[] = {
+	0x06, 0x00, 0xff,	/* Usage Page (Vendor Defined Page 1) */
+	0x09, 0x01,		/* Usage (Vendor Usage 1) */
+	0xa1, 0x01,		/* COLLECTION (Application) */
+	0x85, 0x01,			/* REPORT_ID (1) */
+	0x09, 0x01,			/* Usage (Vendor Usage 1) */
+	0x15, 0x00,			/* LOGICAL_MINIMUM (0) */
+	0x26, 0xff, 0x00,		/* LOGICAL_MAXIMUM (255) */
+	0x95, 0x01,			/* REPORT_COUNT (1) */
+	0x76, 0x00, 0x04,		/* REPORT_SIZE (1024) */
+	0x81, 0x02,			/* INPUT (Data,Var,Abs) */
+	0xc0,			/* END_COLLECTION */
+};
+
+/*
+ * A device whose own report descriptor the kernel refuses has no reports
+ * until a HID-BPF program fixes it. Attach one that fixes it and also
+ * has a hid_device_event hook, then inject an event: the program must see
+ * it and be able to change it.
+ */
+TEST_F(hid_bpf, test_rdesc_fixup_refused_device_event)
+{
+	const struct test_program progs[] = {
+		{ .name = "hid_rdesc_fixup_refused" },
+	};
+	__u8 buf[MAX_BUF_SIZE] = {0};
+	void *uhid_err;
+	int err;
+
+	if (variant->rdesc != rdesc)
+		SKIP(return, "not compatible report descriptor");
+
+	/*
+	 * The fixture's device replaced with one the kernel refuses. It starts
+	 * only once the program fixed its descriptor, so the uhid events are
+	 * listened to after that.
+	 */
+	uhid_destroy(_metadata, &self->hid);
+	pthread_join(self->hid.tid, &uhid_err);
+	close(self->hid.uhid_fd);
+	self->hid.pid = 0x0a37;
+	self->hid.uhid_fd = open("/dev/uhid", O_RDWR | O_CLOEXEC);
+	ASSERT_GE(self->hid.uhid_fd, 0) TH_LOG("open uhid-cdev failed");
+	err = uhid_create(_metadata, self->hid.uhid_fd, self->hid.dev_id, self->hid.bus,
+			  self->hid.vid, self->hid.pid, refused_rdesc, sizeof(refused_rdesc));
+	ASSERT_OK(err) TH_LOG("create uhid device failed");
+	self->hid.hid_id = get_hid_id(&self->hid);
+	ASSERT_GT(self->hid.hid_id, 0) TH_LOG("Could not locate uhid device id");
+
+	LOAD_PROGRAMS(progs);
+
+	err = uhid_start_listener(_metadata, &self->hid);
+	ASSERT_OK(err) TH_LOG("could not start udev listener");
+
+	/* inject one event */
+	buf[0] = 1;
+	buf[1] = 42;
+	uhid_send_event(_metadata, &self->hid, buf, 9);
+
+	/* check that hid_refused_event() was executed */
+	ASSERT_EQ(self->skel->data->callback_check, 42) TH_LOG("callback_check1");
+
+	/* read the data from hidraw */
+	memset(buf, 0, sizeof(buf));
+	err = read(self->hidraw_fd, buf, sizeof(buf));
+	ASSERT_EQ(err, 9) TH_LOG("read_hidraw");
+	ASSERT_EQ(buf[0], 1);
+	ASSERT_EQ(buf[2], 47);
+}
+
 static int libbpf_print_fn(enum libbpf_print_level level,
 			   const char *format, va_list args)
 {

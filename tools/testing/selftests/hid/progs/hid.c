@@ -96,6 +96,28 @@ struct hid_bpf_ops change_report_id = {
 	.hid_device_event = (void *)hid_change_report_id,
 };
 
+SEC("?struct_ops/hid_device_event")
+int BPF_PROG(hid_zero_size_event, struct hid_bpf_ctx *hid_ctx, enum hid_report_type type)
+{
+	__u8 *rw_data = hid_bpf_get_data(hid_ctx, 0 /* offset */, 3 /* size */);
+
+	if (!rw_data)
+		return 0; /* EPERM check */
+
+	callback_check = rw_data[1];
+
+	rw_data[2] = rw_data[1] + 5;
+
+	/* 0 keeps the size the report came with */
+	hid_ctx->size = 0;
+	return 0;
+}
+
+SEC(".struct_ops.link")
+struct hid_bpf_ops zero_size_event = {
+	.hid_device_event = (void *)hid_zero_size_event,
+};
+
 struct hid_hw_request_syscall_args {
 	/* data needs to come at offset 0 so we can use it in calls */
 	__u8 data[128];
@@ -638,4 +660,103 @@ int BPF_PROG(hid_test_infinite_loop_input_report, struct hid_bpf_ctx *hctx,
 SEC(".struct_ops.link")
 struct hid_bpf_ops test_infinite_loop_input_report = {
 	.hid_device_event = (void *)hid_test_infinite_loop_input_report,
+};
+
+/*
+ * A report descriptor for a device whose own one the kernel refuses: one
+ * input report, ID 1, of 8 bytes
+ */
+static const __u8 fixed_refused_rdesc[] = {
+	0x06, 0x00, 0xff,	/* Usage Page (Vendor Defined Page 1) */
+	0x09, 0x01,		/* Usage (Vendor Usage 1) */
+	0xa1, 0x01,		/* COLLECTION (Application) */
+	0x85, 0x01,			/* REPORT_ID (1) */
+	0x19, 0x01,			/* USAGE_MINIMUM (1) */
+	0x29, 0x08,			/* USAGE_MAXIMUM (8) */
+	0x15, 0x00,			/* LOGICAL_MINIMUM (0) */
+	0x26, 0xff, 0x00,		/* LOGICAL_MAXIMUM (255) */
+	0x95, 0x08,			/* REPORT_COUNT (8) */
+	0x75, 0x08,			/* REPORT_SIZE (8) */
+	0x81, 0x02,			/* INPUT (Data,Var,Abs) */
+	0xc0,			/* END_COLLECTION */
+};
+
+SEC("?struct_ops.s/hid_rdesc_fixup")
+int BPF_PROG(hid_rdesc_fixup_refused, struct hid_bpf_ctx *hid_ctx)
+{
+	__u8 *data = hid_bpf_get_data(hid_ctx, 0 /* offset */, 4096 /* size */);
+
+	if (!data)
+		return 0; /* EPERM check */
+
+	__builtin_memcpy(data, fixed_refused_rdesc, sizeof(fixed_refused_rdesc));
+
+	return sizeof(fixed_refused_rdesc);
+}
+
+SEC("?struct_ops/hid_device_event")
+int BPF_PROG(hid_refused_event, struct hid_bpf_ctx *hid_ctx, enum hid_report_type type)
+{
+	__u8 *rw_data = hid_bpf_get_data(hid_ctx, 0 /* offset */, 3 /* size */);
+
+	if (!rw_data)
+		return 0; /* EPERM check */
+
+	callback_check = rw_data[1];
+
+	rw_data[2] = rw_data[1] + 5;
+
+	return hid_ctx->size;
+}
+
+SEC(".struct_ops.link")
+struct hid_bpf_ops rdesc_fixup_refused = {
+	.hid_rdesc_fixup = (void *)hid_rdesc_fixup_refused,
+	.hid_device_event = (void *)hid_refused_event,
+};
+
+/*
+ * A hid_device_event program that keeps running until userspace tells it
+ * its link has been detached, or for one second: tells whether the detach
+ * waited for the running program.
+ */
+int slow_event_armed;
+int slow_event_entered;
+int slow_event_detached;
+int slow_event_ran_after_detach;
+
+static long slow_event_wait(__u64 index, void *deadline)
+{
+	if (slow_event_detached)
+		return 1;
+
+	return bpf_ktime_get_ns() > *(__u64 *)deadline;
+}
+
+SEC("?struct_ops/hid_device_event")
+int BPF_PROG(hid_test_slow_event, struct hid_bpf_ctx *hctx, enum hid_report_type type)
+{
+	__u64 deadline;
+	int i;
+
+	if (!slow_event_armed)
+		return 0;
+
+	slow_event_armed = 0;
+	slow_event_entered = 1;
+
+	deadline = bpf_ktime_get_ns() + 1000ULL * 1000 * 1000;
+	for (i = 0; i < 1024; i++) {
+		bpf_loop(1 << 20, slow_event_wait, &deadline, 0);
+		if (slow_event_detached || bpf_ktime_get_ns() > deadline)
+			break;
+	}
+
+	slow_event_ran_after_detach = slow_event_detached;
+	return 0;
+}
+
+SEC(".struct_ops.link")
+struct hid_bpf_ops test_slow_event = {
+	.hid_device_event = (void *)hid_test_slow_event,
 };
