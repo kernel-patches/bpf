@@ -552,10 +552,6 @@ int bpf_patch_list_commit(struct bpf_verifier_env *env)
 	if (!data)
 		goto out;
 
-	prog = bpf_prog_realloc(prog, bpf_prog_size(img.new_cnt), GFP_USER | BPF_GFP_MAYFAIL);
-	if (!prog)
-		goto out;
-	env->prog = prog;
 	err = 0;
 
 	if (img.del)
@@ -568,11 +564,11 @@ int bpf_patch_list_commit(struct bpf_verifier_env *env)
 		bpf_insn_array_remap(env->insn_array_maps[i], img.new_off,
 				     img.new_tgt, img.cnt, img.grow);
 
-	bpf_patch_image_install(prog, &img);
+	env->prog = bpf_patch_image_install(prog, &img, pl);
 out:
 	vfree(data);
 	bpf_patch_image_free(&img);
-	bpf_patch_list_release(pl);
+	bpf_patch_list_reset(pl);
 	return err;
 }
 

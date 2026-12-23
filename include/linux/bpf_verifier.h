@@ -1857,16 +1857,19 @@ struct bpf_insn_patch {
  * bpf_patch_list_commit() in O(prog->len + inserted insns).
  */
 struct bpf_patch_list {
+	struct bpf_prog *spare;		/* previous sealed image, owned by this load */
 	struct bpf_insn_patch *patches;
 	struct bpf_insn *insns;
 	u32 cnt;
 	u32 cap;
 	u32 insn_cnt;
 	u32 insn_cap;
+	bool keep_prog;		/* constant blinding needs the original for fallback */
 };
 
 /* the image of a program with the queued patches applied, see bpf_patch_list_build() */
 struct bpf_patch_image {
+	struct bpf_prog *replacement;
 	struct bpf_insn *insns;
 	u32 *new_off;
 	u32 *new_tgt;
@@ -1901,12 +1904,16 @@ int __bpf_patch_list_del(struct bpf_patch_list *pl, const struct bpf_prog *prog,
 int __bpf_patch_list_insert(struct bpf_patch_list *pl, const struct bpf_prog *prog,
 			    u32 off, const struct bpf_insn *insns, u32 cnt, bool behind);
 void bpf_patch_list_jump(struct bpf_patch_list *pl, const struct bpf_insn *insn, u32 to, u32 back);
+#if IS_ENABLED(CONFIG_KUNIT)
+int bpf_patch_list_reserve_insns(struct bpf_patch_list *pl, u32 cnt);
+#endif
+void bpf_patch_list_reset(struct bpf_patch_list *pl);
 void bpf_patch_list_release(struct bpf_patch_list *pl);
-int bpf_patch_list_build(const struct bpf_patch_list *pl, const struct bpf_prog *prog,
+int bpf_patch_list_build(struct bpf_patch_list *pl, const struct bpf_prog *prog,
 			 struct bpf_patch_image *img);
 void bpf_patch_image_free(struct bpf_patch_image *img);
-void bpf_patch_image_install(struct bpf_prog *prog, const struct bpf_patch_image *img);
-
+struct bpf_prog *bpf_patch_image_install(struct bpf_prog *prog, struct bpf_patch_image *img,
+					 struct bpf_patch_list *pl);
 int __must_check bpf_prog_seal_insns(struct bpf_prog *prog);
 int __must_check bpf_prog_replace_insns(struct bpf_prog *prog, u32 off,
 					const struct bpf_insn *insns, u32 cnt);
