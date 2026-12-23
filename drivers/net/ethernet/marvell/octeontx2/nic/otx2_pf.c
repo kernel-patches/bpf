@@ -1771,6 +1771,9 @@ err_free_rq_ptrs:
 	otx2_free_aura_ptr(pf, AURA_NIX_RQ);
 	otx2_ctx_disable(mbox, NPA_AQ_CTYPE_POOL, true);
 	otx2_ctx_disable(mbox, NPA_AQ_CTYPE_AURA, true);
+	/* RQ/SQ pools use the unified Halo context on CN20K */
+	if (is_cn20k(pf->pdev))
+		otx2_ctx_disable(mbox, NPA_AQ_CTYPE_HALO, true);
 	otx2_aura_pool_free(pf);
 err_free_nix_lf:
 	mutex_lock(&mbox->lock);
@@ -1861,6 +1864,9 @@ void otx2_free_hw_resources(struct otx2_nic *pf)
 	/* Disable NPA Pool and Aura hw context */
 	otx2_ctx_disable(mbox, NPA_AQ_CTYPE_POOL, true);
 	otx2_ctx_disable(mbox, NPA_AQ_CTYPE_AURA, true);
+	/* RQ/SQ pools use the unified Halo context on CN20K */
+	if (is_cn20k(pf->pdev))
+		otx2_ctx_disable(mbox, NPA_AQ_CTYPE_HALO, true);
 	otx2_aura_pool_free(pf);
 
 	mutex_lock(&mbox->lock);

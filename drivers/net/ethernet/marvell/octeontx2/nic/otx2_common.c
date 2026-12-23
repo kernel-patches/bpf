@@ -909,6 +909,18 @@ int otx2_rq_init(struct otx2_nic *pfvf, u16 qidx, u16 lpb_aura)
 	aq->rq.xqe_drop = RQ_DROP_LVL_CQ(pfvf->hw.rq_skid, qset->rqe_cnt);
 	aq->rq.lpb_aura_pass = RQ_PASS_LVL_AURA;
 	aq->rq.lpb_aura_drop = RQ_DROP_LVL_AURA;
+	/* On CN20K the LPBs come from a Halo, which has a single level and
+	 * no aura level: the aura level NIX reads for it is always 0, so the
+	 * aura pass/drop check always fails and RED drops every packet.
+	 * Disable the aura check (pass = drop = 0) and check the Halo's
+	 * level as the pool level instead.
+	 */
+	if (is_cn20k(pfvf->pdev)) {
+		aq->rq.lpb_pool_pass = RQ_PASS_LVL_AURA;
+		aq->rq.lpb_pool_drop = RQ_DROP_LVL_AURA;
+		aq->rq.lpb_aura_pass = 0;
+		aq->rq.lpb_aura_drop = 0;
+	}
 
 	/* Fill AQ info */
 	aq->qidx = qidx;
