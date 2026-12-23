@@ -162,6 +162,7 @@ struct ionic_devinfo {
 };
 
 struct ionic_dev {
+	/* RCU: cleared before BAR0 unmap */
 	union ionic_dev_info_regs __iomem *dev_info_regs;
 	union ionic_dev_cmd_regs __iomem *dev_cmd_regs;
 	struct ionic_hwstamp_regs __iomem *hwstamp_regs;
