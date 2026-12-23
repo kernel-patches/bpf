@@ -1400,6 +1400,7 @@ err_sgt_get:
 static netdev_tx_t __dpaa2_eth_tx(struct sk_buff *skb,
 				  struct net_device *net_dev)
 {
+	bool onestep = skb->cb[0] == TX_TSTAMP_ONESTEP_SYNC;
 	struct dpaa2_eth_priv *priv = netdev_priv(net_dev);
 	int total_enqueued = 0, retries = 0, enqueued;
 	struct dpaa2_eth_drv_stats *percpu_extras;
@@ -1426,7 +1427,7 @@ static netdev_tx_t __dpaa2_eth_tx(struct sk_buff *skb,
 	if (unlikely(!skb)) {
 		/* skb_unclone_full() has already freed the skb */
 		percpu_stats->tx_dropped++;
-		return NETDEV_TX_OK;
+		goto err_unclone;
 	}
 
 	needed_headroom = dpaa2_eth_needed_headroom(skb);
@@ -1521,6 +1522,9 @@ static netdev_tx_t __dpaa2_eth_tx(struct sk_buff *skb,
 
 err_build_fd:
 	dev_kfree_skb(skb);
+err_unclone:
+	if (onestep)
+		mutex_unlock(&priv->onestep_tstamp_lock);
 
 	return NETDEV_TX_OK;
 }
