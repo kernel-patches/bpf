@@ -110,7 +110,7 @@ int free_reserved(void *ctx)
 	int ret;
 
 	/* Add an arbitrary page offset. */
-	addr = arena_base(&arena) + 32768 * __PAGE_SIZE;
+	addr = arena_base(&arena) + 32768UL * __PAGE_SIZE;
 
 	page = bpf_arena_alloc_pages(&arena, addr, 2, NUMA_NO_NODE, 0);
 	if (!page)
