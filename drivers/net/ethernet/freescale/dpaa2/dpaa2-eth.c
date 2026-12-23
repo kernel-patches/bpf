@@ -1241,7 +1241,7 @@ void dpaa2_eth_free_tx_fd(struct dpaa2_eth_priv *priv,
 			shhwtstamps.hwtstamp = ns_to_ktime(ns);
 			skb_tstamp_tx(skb, &shhwtstamps);
 		} else if (skb->cb[0] == TX_TSTAMP_ONESTEP_SYNC) {
-			mutex_unlock(&priv->onestep_tstamp_lock);
+			up(&priv->onestep_tstamp_lock);
 		}
 	}
 
@@ -1524,7 +1524,7 @@ err_build_fd:
 	dev_kfree_skb(skb);
 err_unclone:
 	if (onestep)
-		mutex_unlock(&priv->onestep_tstamp_lock);
+		up(&priv->onestep_tstamp_lock);
 
 	return NETDEV_TX_OK;
 }
@@ -1545,7 +1545,7 @@ static void dpaa2_eth_tx_onestep_tstamp(struct work_struct *work)
 		 * confirm the packet has been sent on hardware, or
 		 * when clean up during transmit failure.
 		 */
-		mutex_lock(&priv->onestep_tstamp_lock);
+		down(&priv->onestep_tstamp_lock);
 		__dpaa2_eth_tx(skb, priv->net_dev);
 	}
 }
@@ -4901,7 +4901,7 @@ static int dpaa2_eth_probe(struct fsl_mc_device *dpni_dev)
 	}
 
 	INIT_WORK(&priv->tx_onestep_tstamp, dpaa2_eth_tx_onestep_tstamp);
-	mutex_init(&priv->onestep_tstamp_lock);
+	sema_init(&priv->onestep_tstamp_lock, 1);
 	skb_queue_head_init(&priv->tx_skbs);
 
 	priv->rx_copybreak = DPAA2_ETH_DEFAULT_COPYBREAK;

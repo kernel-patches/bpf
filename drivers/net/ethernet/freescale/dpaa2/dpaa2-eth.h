@@ -11,6 +11,7 @@
 #include <linux/if_vlan.h>
 #include <linux/fsl/mc.h>
 #include <linux/net_tstamp.h>
+#include <linux/semaphore.h>
 #include <net/devlink.h>
 #include <net/xdp.h>
 
@@ -623,12 +624,12 @@ struct dpaa2_eth_priv {
 	struct sk_buff_head	tx_skbs;
 	/* The one-step timestamping configuration on hardware
 	 * registers could only be done when no one-step
-	 * timestamping frames are in flight. So we use a mutex
-	 * lock here to make sure the lock is released by last
+	 * timestamping frames are in flight. So we use a semaphore
+	 * here to make sure the lock is released by last
 	 * one-step timestamping packet through TX confirmation
 	 * queue before transmit current packet.
 	 */
-	struct mutex		onestep_tstamp_lock;
+	struct semaphore	onestep_tstamp_lock;
 	struct devlink *devlink;
 	struct dpaa2_eth_trap_data *trap_data;
 	struct devlink_port devlink_port;
