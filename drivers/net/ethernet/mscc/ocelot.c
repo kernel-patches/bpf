@@ -1640,6 +1640,14 @@ int ocelot_fdb_dump(struct ocelot *ocelot, int port,
 			else if (err)
 				break;
 
+			/* IP multicast entries belong to the MDB. They encode
+			 * the destination ports in the MAC address and have a
+			 * DEST_IDX of 0, which is not a reference to port 0.
+			 */
+			if (entry.type == ENTRYTYPE_MACv4 ||
+			    entry.type == ENTRYTYPE_MACv6)
+				continue;
+
 			is_static = (entry.type == ENTRYTYPE_LOCKED);
 
 			/* Hide the reserved VLANs used for
