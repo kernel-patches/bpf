@@ -2052,8 +2052,8 @@ void scx_sub_disable(struct scx_sched *sch)
 		ecaps_report(sch);
 	cpus_read_unlock();
 
-	percpu_down_write(&scx_fork_rwsem);
 	scx_cgroup_lock();
+	percpu_down_write(&scx_fork_rwsem);
 
 	/*
 	 * An enable that failed before scx_link_sched() succeeded never owned a
@@ -2142,8 +2142,8 @@ void scx_sub_disable(struct scx_sched *sch)
 dump:
 	scx_disable_dump(sch);
 
-	scx_cgroup_unlock();
 	percpu_up_write(&scx_fork_rwsem);
+	scx_cgroup_unlock();
 
 	scx_ops_cid_sched_updated_disable(sch);
 
@@ -2390,8 +2390,8 @@ void scx_sub_enable_workfn(struct kthread_work *work)
 
 	scx_ops_cid_sched_updated_enable(sch);
 
-	percpu_down_write(&scx_fork_rwsem);
 	scx_cgroup_lock();
+	percpu_down_write(&scx_fork_rwsem);
 
 	/*
 	 * Set cgroup->scx_sched's and check CSS_ONLINE. Either we see
@@ -2522,8 +2522,8 @@ void scx_sub_enable_workfn(struct kthread_work *work)
 
 	scx_enabling_sub_sched = NULL;
 
-	scx_cgroup_unlock();
 	percpu_up_write(&scx_fork_rwsem);
+	scx_cgroup_unlock();
 
 	/*
 	 * Report the caps granted from ops.sub_attach() before bypass lifts and
@@ -2570,8 +2570,8 @@ abort:
 	scx_enabling_sub_sched = NULL;
 err_unlock_and_disable:
 	/* we'll soon enter disable path, keep bypass on */
-	scx_cgroup_unlock();
 	percpu_up_write(&scx_fork_rwsem);
+	scx_cgroup_unlock();
 err_disable:
 	mutex_unlock(&scx_enable_mutex);
 	/*
