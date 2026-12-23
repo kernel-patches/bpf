@@ -1907,6 +1907,33 @@ int bpf_patch_list_build(const struct bpf_patch_list *pl, const struct bpf_prog 
 void bpf_patch_image_free(struct bpf_patch_image *img);
 void bpf_patch_image_install(struct bpf_prog *prog, const struct bpf_patch_image *img);
 
+int __must_check bpf_prog_seal_insns(struct bpf_prog *prog);
+int __must_check bpf_prog_replace_insns(struct bpf_prog *prog, u32 off,
+					const struct bpf_insn *insns, u32 cnt);
+
+static inline int __must_check
+bpf_prog_replace_insn(struct bpf_prog *prog, u32 off, struct bpf_insn insn)
+{
+	return bpf_prog_replace_insns(prog, off, &insn, 1);
+}
+
+/* Keep pending edits separate from the instruction generator buffers. */
+struct bpf_insn_batch {
+	struct bpf_insn *insns;
+	u32 cap;
+	u32 start;
+	u32 cnt;
+};
+
+DEFINE_FREE(bpf_insn_batch, struct bpf_insn_batch, kvfree(_T.insns))
+
+int __must_check bpf_prog_flush_insns(struct bpf_prog *prog, struct bpf_insn_batch *batch);
+int __must_check bpf_prog_queue_insns(struct bpf_prog *prog, struct bpf_insn_batch *batch,
+				      u32 off, const struct bpf_insn *insns, u32 cnt);
+
+int __must_check bpf_prog_queue_imm64(struct bpf_prog *prog, struct bpf_insn_batch *batch,
+				      u32 off, u64 imm);
+
 /* single container for all structs
  * one verifier_env per bpf_check() call
  */

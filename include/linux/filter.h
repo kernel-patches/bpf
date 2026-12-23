@@ -1377,9 +1377,18 @@ static inline unsigned int bpf_prog_size(unsigned int proglen)
 		   offsetof(struct bpf_prog, insns[proglen]));
 }
 
+/*
+ * Put the header at the end of the first page when the verifier needs
+ * separate permissions for insnsi. Keep bpf_prog_size() and the layout
+ * seen by the interpreter, JITs and socket memory accounting unchanged.
+ */
+#define BPF_PROG_HEADROOM \
+	(IS_ENABLED(CONFIG_BPF_PROG_INSN_RO) ? PAGE_SIZE - offsetof(struct bpf_prog, insnsi) : 0)
+
 /* The most insns that a program has room for: bpf_prog->pages counts its pages in 16 bits */
 #define BPF_PROG_MAX_LEN \
-	((U16_MAX * PAGE_SIZE - offsetof(struct bpf_prog, insnsi)) / sizeof(struct bpf_insn))
+	((U16_MAX * PAGE_SIZE - BPF_PROG_HEADROOM - offsetof(struct bpf_prog, insnsi)) / \
+	 sizeof(struct bpf_insn))
 
 bool bpf_prog_has_arena_insns(const struct bpf_prog *prog);
 
@@ -1451,10 +1460,27 @@ bpf_ctx_narrow_access_offset(u32 off, u32 size, u32 size_default)
 
 #define bpf_classic_proglen(fprog) (fprog->len * sizeof(fprog->filter[0]))
 
+/*
+ * Only BPF_PROG_LOAD and its derived programs use headroom. Classic
+ * filters and trampolines still start at the vmalloc base. The offset
+ * describes the allocation layout. The loader sets the instruction page
+ * permissions after importing the program.
+ */
+static inline unsigned int bpf_prog_headroom(const struct bpf_prog *prog)
+{
+	return IS_ENABLED(CONFIG_BPF_PROG_INSN_RO) ? offset_in_page(prog) : 0;
+}
+
 static inline int __must_check bpf_prog_lock_ro(struct bpf_prog *fp)
 {
+	/* A JIT subprogram need not have an ID of its own. */
+	if (bpf_prog_headroom(fp))
+		fp->insns_final = 1;
 #ifndef CONFIG_BPF_JIT_ALWAYS_ON
 	if (!fp->jited) {
+		/* Only the header page is still writable for verifier allocations. */
+		if (fp->insns_final)
+			return set_memory_ro((unsigned long)fp & PAGE_MASK, 1);
 		set_vm_flush_reset_perms(fp);
 		return set_memory_ro((unsigned long)fp, fp->pages);
 	}
@@ -1499,7 +1525,7 @@ int bpf_prog_alloc_jited_linfo(struct bpf_prog *prog);
 void bpf_prog_jit_attempt_done(struct bpf_prog *prog);
 
 struct bpf_prog *bpf_prog_alloc(unsigned int size, gfp_t gfp_extra_flags);
-struct bpf_prog *bpf_prog_alloc_no_stats(unsigned int size, gfp_t gfp_extra_flags);
+struct bpf_prog *bpf_prog_alloc_for_verifier(unsigned int size, gfp_t extra, bool stats);
 struct bpf_prog *bpf_prog_realloc(struct bpf_prog *fp_old, unsigned int size,
 				  gfp_t gfp_extra_flags);
 void __bpf_prog_free(struct bpf_prog *fp);

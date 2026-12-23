@@ -103,26 +103,176 @@ enum page_size_enum {
 	__PAGE_SIZE = PAGE_SIZE
 };
 
-struct bpf_prog *bpf_prog_alloc_no_stats(unsigned int size, gfp_t gfp_extra_flags)
+static void *bpf_prog_base(const struct bpf_prog *prog)
 {
-	gfp_t gfp_flags = bpf_memcg_flags(GFP_KERNEL | __GFP_ZERO | gfp_extra_flags);
-	struct bpf_prog_aux *aux;
-	struct bpf_prog *fp;
+	return (void *)prog - bpf_prog_headroom(prog);
+}
 
-	size = round_up(size, __PAGE_SIZE);
-	/* fp->pages cannot count more */
-	if (size / PAGE_SIZE > U16_MAX)
-		return NULL;
-	fp = __vmalloc(size, gfp_flags);
-	if (fp == NULL)
-		return NULL;
+static u32 bpf_prog_pages(unsigned int size, unsigned int headroom)
+{
+	if (size > U16_MAX * PAGE_SIZE - headroom)
+		return 0;
+	return DIV_ROUND_UP(size + headroom, PAGE_SIZE);
+}
 
-	aux = kzalloc_obj(*aux, bpf_memcg_flags(GFP_KERNEL | gfp_extra_flags));
-	if (aux == NULL) {
-		vfree(fp);
-		return NULL;
+static bool bpf_prog_fits(const struct bpf_prog *prog, u32 len)
+{
+	size_t capacity = (size_t)prog->pages * PAGE_SIZE;
+	size_t prefix = bpf_prog_headroom(prog) + offsetof(struct bpf_prog, insnsi);
+
+	return capacity >= prefix && len <= (capacity - prefix) / sizeof(struct bpf_insn);
+}
+
+int bpf_prog_seal_insns(struct bpf_prog *prog)
+{
+#ifdef CONFIG_BPF_PROG_INSN_RO
+	struct vm_struct *area;
+
+	if (!PAGE_ALIGNED(prog->insnsi) || prog->pages < 2 || !bpf_prog_fits(prog, prog->len))
+		return -EINVAL;
+	area = find_vm_area(bpf_prog_base(prog));
+	if (!area || area->nr_pages != prog->pages)
+		return -EINVAL;
+
+	/* Even a failed permission change can update a prefix of the range. */
+	area->flags |= VM_FLUSH_RESET_PERMS;
+	return set_memory_ro((unsigned long)prog->insnsi, prog->pages - 1);
+#else
+	return 0;
+#endif
+}
+
+/* Limit time with interrupts disabled on arm64, independent of page size. */
+#define BPF_INSN_BATCH_SIZE (SZ_16K / sizeof(struct bpf_insn))
+
+#ifdef CONFIG_BPF_PROG_INSN_RO
+int __weak bpf_arch_copy_insns(void *dst, const void *src, size_t len)
+{
+	void *ret = bpf_arch_text_copy(dst, (void *)src, len);
+
+	if (IS_ERR(ret))
+		return PTR_ERR(ret);
+	return ret == dst ? 0 : -EFAULT;
+}
+
+static int bpf_prog_write_insns(struct bpf_insn *dst, const struct bpf_insn *src, u32 cnt)
+{
+	while (cnt) {
+		u32 n = min_t(u32, cnt, BPF_INSN_BATCH_SIZE);
+		size_t bytes = n * sizeof(*src);
+		int err;
+
+		/* Each architecture already handles crossings within a copy. */
+		err = bpf_arch_copy_insns(dst, src, bytes);
+		if (err)
+			return err;
+		if (memcmp(dst, src, bytes))
+			return -EFAULT;
+		dst += n;
+		src += n;
+		cnt -= n;
 	}
-	fp->pages = size / PAGE_SIZE;
+	return 0;
+}
+#endif
+
+/*
+ * Only for unpublished programs. The verifier may edit instructions,
+ * but the mapping it reads, and later hands to the JIT, stays read-only.
+ * Bound the copy by both the logical length and the backing allocation.
+ */
+int bpf_prog_replace_insns(struct bpf_prog *prog, u32 off,
+			   const struct bpf_insn *insns, u32 cnt)
+{
+	if (!bpf_prog_fits(prog, prog->len) || range_end_overflows(off, cnt, prog->len))
+		return -EINVAL;
+	if (!cnt)
+		return 0;
+
+#ifdef CONFIG_BPF_PROG_INSN_RO
+	if (bpf_prog_headroom(prog)) {
+		if (prog->insns_final)
+			return -EPERM;
+		return bpf_prog_write_insns(prog->insnsi + off, insns, cnt);
+	}
+#endif
+	memcpy(prog->insnsi + off, insns, cnt * sizeof(*insns));
+	return 0;
+}
+
+/*
+ * Batch a forward pass that consumes the result only after the last edit.
+ * Take gaps from the current image when extending the batch. A relocation
+ * between map loads may have already changed these instructions.
+ */
+int bpf_prog_flush_insns(struct bpf_prog *prog, struct bpf_insn_batch *batch)
+{
+	u32 cnt = batch->cnt;
+
+	if (!cnt)
+		return 0;
+	batch->cnt = 0;
+	return bpf_prog_replace_insns(prog, batch->start, batch->insns, cnt);
+}
+
+int bpf_prog_queue_insns(struct bpf_prog *prog, struct bpf_insn_batch *batch,
+			 u32 off, const struct bpf_insn *insns, u32 cnt)
+{
+	u32 end = batch->start + batch->cnt;
+	u32 gap = off - end;
+	int err;
+
+	if (!IS_ENABLED(CONFIG_BPF_PROG_INSN_RO))
+		return bpf_prog_replace_insns(prog, off, insns, cnt);
+	if (!bpf_prog_fits(prog, prog->len) || range_end_overflows(off, cnt, prog->len))
+		return -EINVAL;
+	if (!cnt)
+		return 0;
+	if (prog->insns_final)
+		return -EPERM;
+	if (!batch->insns) {
+		batch->cap = min_t(u32, prog->len, BPF_INSN_BATCH_SIZE);
+		batch->insns = kvmalloc_array(batch->cap, sizeof(*insns), BPF_VERIFIER_GFP);
+		if (!batch->insns)
+			return -ENOMEM;
+	}
+	if (cnt > batch->cap)
+		return -EINVAL;
+
+	if (!batch->cnt || off < end || off + cnt - batch->start > batch->cap) {
+		err = bpf_prog_flush_insns(prog, batch);
+		if (err)
+			return err;
+		batch->start = off;
+		gap = 0;
+	}
+	if (gap)
+		memcpy(batch->insns + batch->cnt, prog->insnsi + end, gap * sizeof(*insns));
+	memcpy(batch->insns + batch->cnt + gap, insns, cnt * sizeof(*insns));
+	batch->cnt += gap + cnt;
+	return 0;
+}
+
+int bpf_prog_queue_imm64(struct bpf_prog *prog, struct bpf_insn_batch *batch, u32 off, u64 imm)
+{
+	struct bpf_insn pair[2];
+
+	if (!bpf_prog_fits(prog, prog->len) || range_overflows(off, 2U, prog->len))
+		return -EINVAL;
+	memcpy(pair, prog->insnsi + off, sizeof(pair));
+	pair[0].imm = lower_32_bits(imm);
+	pair[1].imm = upper_32_bits(imm);
+	return bpf_prog_queue_insns(prog, batch, off, pair, ARRAY_SIZE(pair));
+}
+
+static struct bpf_prog *bpf_prog_init(struct bpf_prog *fp, u32 pages, gfp_t extra)
+{
+	struct bpf_prog_aux *aux;
+
+	aux = kzalloc_obj(*aux, bpf_memcg_flags(GFP_KERNEL | extra));
+	if (!aux)
+		return NULL;
+	fp->pages = pages;
 	fp->aux = aux;
 	fp->aux->main_prog_aux = aux;
 	fp->aux->prog = fp;
@@ -145,20 +295,40 @@ struct bpf_prog *bpf_prog_alloc_no_stats(unsigned int size, gfp_t gfp_extra_flag
 	return fp;
 }
 
-struct bpf_prog *bpf_prog_alloc(unsigned int size, gfp_t gfp_extra_flags)
+static struct bpf_prog *bpf_prog_alloc_mem(unsigned int size, gfp_t gfp_extra_flags,
+					   unsigned int headroom)
+{
+	gfp_t gfp_flags = bpf_memcg_flags(GFP_KERNEL | __GFP_ZERO | gfp_extra_flags);
+	u32 pages = bpf_prog_pages(size, headroom);
+	struct bpf_prog *fp;
+	void *base;
+
+	if (!pages)
+		return NULL;
+	base = __vmalloc(pages * PAGE_SIZE, gfp_flags);
+	if (!base)
+		return NULL;
+	fp = bpf_prog_init(base + headroom, pages, gfp_extra_flags);
+	if (!fp)
+		vfree(base);
+	return fp;
+}
+
+static struct bpf_prog *bpf_prog_alloc_stats(unsigned int size, gfp_t gfp_extra_flags,
+					     unsigned int headroom)
 {
 	gfp_t gfp_flags = bpf_memcg_flags(GFP_KERNEL | __GFP_ZERO | gfp_extra_flags);
 	struct bpf_prog *prog;
 	int cpu;
 
-	prog = bpf_prog_alloc_no_stats(size, gfp_extra_flags);
+	prog = bpf_prog_alloc_mem(size, gfp_extra_flags, headroom);
 	if (!prog)
 		return NULL;
 
 	prog->stats = alloc_percpu_gfp(struct bpf_prog_stats, gfp_flags);
 	if (!prog->stats) {
 		kfree(prog->aux);
-		vfree(prog);
+		vfree(bpf_prog_base(prog));
 		return NULL;
 	}
 
@@ -169,6 +339,19 @@ struct bpf_prog *bpf_prog_alloc(unsigned int size, gfp_t gfp_extra_flags)
 		u64_stats_init(&pstats->syncp);
 	}
 	return prog;
+}
+
+struct bpf_prog *bpf_prog_alloc(unsigned int size, gfp_t gfp_extra_flags)
+{
+	return bpf_prog_alloc_stats(size, gfp_extra_flags, 0);
+}
+
+struct bpf_prog *bpf_prog_alloc_for_verifier(unsigned int size, gfp_t extra, bool stats)
+{
+	BUILD_BUG_ON(offsetof(struct bpf_prog, insnsi) >= PAGE_SIZE);
+	if (stats)
+		return bpf_prog_alloc_stats(size, extra, BPF_PROG_HEADROOM);
+	return bpf_prog_alloc_mem(size, extra, BPF_PROG_HEADROOM);
 }
 
 int bpf_prog_alloc_jited_linfo(struct bpf_prog *prog)
@@ -253,35 +436,82 @@ void bpf_prog_fill_jited_linfo(struct bpf_prog *prog,
 			insn_to_jit_off[linfo[i].insn_off - insn_start - 1];
 }
 
+/*
+ * A new image starts with empty instruction pages. The old program owns
+ * its auxiliary data and statistics until all fallible work is complete.
+ */
+static struct bpf_prog *bpf_prog_new_image(const struct bpf_prog *old, u32 pages, gfp_t flags)
+{
+	struct bpf_prog *new;
+	void *base;
+	int err;
+
+	base = __vmalloc(pages * PAGE_SIZE, flags | __GFP_ZERO);
+	if (!base)
+		return ERR_PTR(-ENOMEM);
+	new = base + bpf_prog_headroom(old);
+	new->pages = pages;
+	if (!bpf_prog_headroom(old))
+		return new;
+	err = bpf_prog_seal_insns(new);
+	if (err) {
+		vfree(base);
+		return ERR_PTR(err);
+	}
+	return new;
+}
+
+static void bpf_prog_copy_header(struct bpf_prog *new, const struct bpf_prog *old)
+{
+	u16 pages = new->pages;
+
+	memcpy(new, old, offsetof(struct bpf_prog, insnsi));
+	new->pages = pages;
+}
+
+static struct bpf_prog *bpf_prog_copy(const struct bpf_prog *old, u32 pages, gfp_t flags)
+{
+	struct bpf_prog *new;
+
+	if (!bpf_prog_fits(old, old->len))
+		return NULL;
+	new = bpf_prog_new_image(old, pages, flags);
+	if (IS_ERR(new))
+		return NULL;
+	bpf_prog_copy_header(new, old);
+	if (bpf_prog_replace_insns(new, 0, old->insnsi, old->len)) {
+		vfree(bpf_prog_base(new));
+		return NULL;
+	}
+	return new;
+}
+
+static void bpf_prog_move(struct bpf_prog *old, struct bpf_prog *new, bool keep_old)
+{
+	new->aux->prog = new;
+	bpf_prog_dev_bound_moved(new);
+	if (keep_old)
+		return;
+	old->aux = NULL;
+	old->stats = NULL;
+	__bpf_prog_free(old);
+}
+
 struct bpf_prog *bpf_prog_realloc(struct bpf_prog *fp_old, unsigned int size,
 				  gfp_t gfp_extra_flags)
 {
 	gfp_t gfp_flags = bpf_memcg_flags(GFP_KERNEL | __GFP_ZERO | gfp_extra_flags);
+	u32 pages = bpf_prog_pages(size, bpf_prog_headroom(fp_old));
 	struct bpf_prog *fp;
-	u32 pages;
 
-	size = round_up(size, PAGE_SIZE);
-	pages = size / PAGE_SIZE;
+	if (!pages)
+		return NULL;
 	if (pages <= fp_old->pages)
 		return fp_old;
-	/* fp->pages cannot count more */
-	if (pages > U16_MAX)
-		return NULL;
 
-	fp = __vmalloc(size, gfp_flags);
-	if (fp) {
-		memcpy(fp, fp_old, fp_old->pages * PAGE_SIZE);
-		fp->pages = pages;
-		fp->aux->prog = fp;
-		bpf_prog_dev_bound_moved(fp);
-
-		/* We keep fp->aux from fp_old around in the new
-		 * reallocated structure.
-		 */
-		fp_old->aux = NULL;
-		fp_old->stats = NULL;
-		__bpf_prog_free(fp_old);
-	}
+	fp = bpf_prog_copy(fp_old, pages, gfp_flags);
+	if (fp)
+		bpf_prog_move(fp_old, fp, false);
 
 	return fp;
 }
@@ -298,7 +528,7 @@ void __bpf_prog_free(struct bpf_prog *fp)
 		kfree(fp->aux);
 	}
 	free_percpu(fp->stats);
-	vfree(fp);
+	vfree(bpf_prog_base(fp));
 }
 
 int bpf_prog_calc_tag(struct bpf_prog *fp)
@@ -1904,18 +2134,9 @@ static struct bpf_prog *bpf_prog_clone_create(struct bpf_prog *fp_other,
 					      gfp_t gfp_extra_flags)
 {
 	gfp_t gfp_flags = GFP_KERNEL | __GFP_ZERO | gfp_extra_flags;
-	struct bpf_prog *fp;
 
-	fp = __vmalloc(fp_other->pages * PAGE_SIZE, gfp_flags);
-	if (fp != NULL) {
-		/* aux->prog still points to the fp_other one, so
-		 * when promoting the clone to the real program,
-		 * this still needs to be adapted.
-		 */
-		memcpy(fp, fp_other, fp_other->pages * PAGE_SIZE);
-	}
-
-	return fp;
+	/* aux->prog still names the original until the clone is promoted. */
+	return bpf_prog_copy(fp_other, fp_other->pages, gfp_flags);
 }
 
 static void bpf_prog_clone_free(struct bpf_prog *fp)
@@ -1923,9 +2144,7 @@ static void bpf_prog_clone_free(struct bpf_prog *fp)
 	/* aux was stolen by the other clone, so we cannot free
 	 * it from this path! It will be freed eventually by the
 	 * other program on release.
-	 *
-	 * At this point, we don't need a deferred release since
-	 * clone is guaranteed to not be locked.
+	 * The vmalloc area owns any permission reset on release.
 	 */
 	fp->aux = NULL;
 	fp->stats = NULL;

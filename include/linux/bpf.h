@@ -2108,7 +2108,8 @@ struct bpf_prog {
 				call_session_cookie:1, /* Do we call bpf_session_cookie() */
 				tstamp_type_access:1, /* Accessed __sk_buff->tstamp_type */
 				sleepable:1,	/* BPF program is sleepable */
-				percpu_state:1; /* Runs must not overlap on a CPU */
+				percpu_state:1, /* Runs must not overlap on a CPU */
+				insns_final:1;	/* No more verifier or JIT fixups */
 	enum bpf_prog_type	type;		/* Type of BPF program */
 	enum bpf_attach_type	expected_attach_type; /* For some prog types */
 	u32			len;		/* Number of filter blocks */
@@ -4529,6 +4530,9 @@ void bpf_arch_poke_desc_update(struct bpf_jit_poke_descriptor *poke,
 			       struct bpf_prog *new, struct bpf_prog *old);
 
 void *bpf_arch_text_copy(void *dst, void *src, size_t len);
+#ifdef CONFIG_BPF_PROG_INSN_RO
+int bpf_arch_copy_insns(void *dst, const void *src, size_t len);
+#endif
 int bpf_arch_text_invalidate(void *dst, size_t len);
 
 struct btf_id_set;
