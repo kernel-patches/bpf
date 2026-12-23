@@ -346,10 +346,10 @@ static int rhashtable_rehash_table(struct rhashtable *ht)
 		cond_resched();
 	}
 
-	/* Publish the new table pointer. */
-	rcu_assign_pointer(ht->tbl, new_tbl);
-
 	spin_lock(&ht->lock);
+
+	/* Serialize publication with rhashtable_walk_enter(). */
+	rcu_assign_pointer(ht->tbl, new_tbl);
 	old_tbl->dying = true;
 
 	list_for_each_entry(walker, &old_tbl->walkers, list)
@@ -1405,7 +1405,9 @@ void rhashtable_flush_and_free(struct rhashtable *ht,
 
 	mutex_lock(&ht->mutex);
 	old_tbl = rht_dereference(ht->tbl, ht);
+	spin_lock(&ht->lock);
 	RCU_INIT_POINTER(ht->tbl, NULL);
+	spin_unlock(&ht->lock);
 	mutex_unlock(&ht->mutex);
 
 	/* Wait for insertions/removals on the old ht->tbl to complete. */
@@ -1417,12 +1419,13 @@ void rhashtable_flush_and_free(struct rhashtable *ht,
 
 	atomic_set(&ht->nelems, 0);
 
+	tbl = old_tbl;
+	spin_lock(&ht->lock);
+
 	/* No need for mutex as rehashes have all stopped. */
 	rcu_assign_pointer(ht->tbl, new_tbl);
 
 	/* Detach walkers from the old hash table. */
-	tbl = old_tbl;
-	spin_lock(&ht->lock);
 	do {
 		tbl->dying = true;
 		list_for_each_entry(walker, &tbl->walkers, list) {
