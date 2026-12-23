@@ -2863,7 +2863,7 @@ static int __maybe_unused bcm_sysport_resume(struct device *d)
 	ret = tdma_enable_set(priv, 1);
 	if (ret) {
 		netdev_err(dev, "TDMA timeout!\n");
-		goto out_free_rx_ring;
+		goto out_disable_rdma;
 	}
 
 	phy_resume(dev->phydev);
@@ -2874,6 +2874,9 @@ static int __maybe_unused bcm_sysport_resume(struct device *d)
 
 	return 0;
 
+out_disable_rdma:
+	umac_enable_set(priv, CMD_RX_EN | CMD_TX_EN, 0);
+	rdma_enable_set(priv, 0);
 out_free_rx_ring:
 	bcm_sysport_fini_rx_ring(priv);
 out_free_tx_rings:
