@@ -3098,7 +3098,8 @@ static struct bpf_prog *bpf_prog_alloc_attr(union bpf_attr *attr, bpfptr_t uattr
 	}
 
 	/* plain bpf_prog allocation */
-	prog = bpf_prog_alloc(bpf_prog_size(attr->insn_cnt), GFP_USER | BPF_GFP_MAYFAIL);
+	prog = bpf_prog_alloc_for_verifier(bpf_prog_size(attr->insn_cnt),
+					   GFP_USER | BPF_GFP_MAYFAIL, true);
 	if (!prog) {
 		if (dst_prog)
 			bpf_prog_put(dst_prog);
@@ -3137,7 +3138,13 @@ static struct bpf_prog *bpf_prog_alloc_attr(union bpf_attr *attr, bpfptr_t uattr
 			     make_bpfptr(attr->insns, uattr.is_kernel),
 			     bpf_prog_insn_size(prog)) != 0)
 		goto free_prog;
+	/* Protect the submitted image before the first verifier or LSM read. */
+	err = bpf_prog_seal_insns(prog);
+	if (err)
+		goto free_prog;
+
 	/* copy eBPF program license from user space */
+	err = -EFAULT;
 	if (strncpy_from_bpfptr(license,
 				make_bpfptr(attr->license, uattr.is_kernel),
 				sizeof(license) - 1) < 0)

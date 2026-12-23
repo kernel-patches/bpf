@@ -2005,6 +2005,9 @@ struct bpf_prog_aux {
 	bool arena_stack_entry;
 	struct bpf_prog **func;
 	struct bpf_prog_aux *main_prog_aux;
+#ifdef CONFIG_BPF_PROG_INSN_RO
+	struct bpf_subprog_pack *subprog_pack;
+#endif
 	/* main prog: the prog has timed may_goto */
 	bool has_may_goto;
 	/* the function keeps the state of may_goto in the cpu register */

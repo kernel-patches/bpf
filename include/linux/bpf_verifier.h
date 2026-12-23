@@ -3273,6 +3273,10 @@ int bpf_insert_arena_stack(struct bpf_verifier_env *env);
 int bpf_opt_subreg_zext_lo32_rnd_hi32(struct bpf_verifier_env *env, const union bpf_attr *attr);
 int bpf_convert_ctx_accesses(struct bpf_verifier_env *env);
 int bpf_jit_subprogs(struct bpf_verifier_env *env);
+int bpf_prepare_subprog(struct bpf_verifier_env *env, struct bpf_insn *dst, u32 start, u32 len);
+#ifdef CONFIG_BPF_PROG_INSN_RO
+int bpf_alloc_subprog_pack(struct bpf_verifier_env *env, struct bpf_prog **func);
+#endif
 int bpf_check_unwind_gotos(struct bpf_verifier_env *env);
 int bpf_fixup_call_args(struct bpf_verifier_env *env);
 int bpf_do_misc_fixups(struct bpf_verifier_env *env);

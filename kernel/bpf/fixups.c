@@ -2314,8 +2314,45 @@ static int insn_callee(struct bpf_verifier_env *env, int idx)
 	return bpf_find_subprog(env, idx + env->prog->insnsi[idx].imm + 1);
 }
 
+/* Initialize a private copy before any JIT can see it. */
+int bpf_prepare_subprog(struct bpf_verifier_env *env, struct bpf_insn *dst, u32 start, u32 len)
+{
+	u32 j;
+
+	if (bpf_must_abort())
+		return -EINTR;
+	memcpy(dst, env->prog->insnsi + start, len * sizeof(*dst));
+	for (j = 0; j < len; j++) {
+		struct bpf_insn *insn = &dst[j];
+		int callee;
+
+		if (!bpf_pseudo_func(insn) && !bpf_pseudo_call(insn))
+			continue;
+		callee = insn_callee(env, start + j);
+		if (verifier_bug_if(callee < 0, env, "No program to jit at insn %u", start + j))
+			return -EFAULT;
+		if (bpf_pseudo_func(insn)) {
+#ifdef MODULES_VADDR
+			u64 addr = MODULES_VADDR;
+#else
+			u64 addr = VMALLOC_START;
+#endif
+			/* Keep the first pass close to the size of the final address. */
+			if (j + 1 >= len)
+				return -EINVAL;
+			insn[0].imm = lower_32_bits(addr);
+			insn[1].imm = upper_32_bits(addr);
+			j++;
+		} else {
+			insn->imm = callee;
+		}
+	}
+	return 0;
+}
+
 static int jit_subprogs(struct bpf_verifier_env *env)
 {
+	struct bpf_insn_batch dump __free(bpf_insn_batch) = {};
 	struct bpf_prog *prog = env->prog, **func, *tmp;
 	int i, j, subprog_start, subprog_end = 0, len, subprog;
 	struct bpf_map *map_ptr;
@@ -2334,53 +2371,32 @@ static int jit_subprogs(struct bpf_verifier_env *env)
 	func = kvzalloc_objs(prog, env->subprog_cnt, BPF_VERIFIER_GFP);
 	if (!func)
 		goto out_done;
+#ifdef CONFIG_BPF_PROG_INSN_RO
+	err = bpf_alloc_subprog_pack(env, func);
+	if (err)
+		goto out_free;
+#endif
 
 	for (i = 0; i < env->subprog_cnt; i++) {
 		subprog_start = subprog_end;
 		subprog_end = env->subprog_info[i + 1].start;
 
 		len = subprog_end - subprog_start;
-		err = -ENOMEM;
-		/* bpf_prog_run() doesn't call subprogs directly,
-		 * hence main prog stats include the runtime of subprogs.
-		 * subprogs don't have IDs and not reachable via prog_get_next_id
-		 * func[i]->stats will never be accessed and stays NULL
-		 */
-		func[i] = bpf_prog_alloc_for_verifier(bpf_prog_size(len),
-						      GFP_USER | BPF_GFP_MAYFAIL, false);
-		if (!func[i])
-			goto out_free;
-		memcpy(func[i]->insnsi, &prog->insnsi[subprog_start],
-		       len * sizeof(struct bpf_insn));
+		/* The main program accounts for each function's run time. */
+		if (!IS_ENABLED(CONFIG_BPF_PROG_INSN_RO)) {
+			err = -ENOMEM;
+			func[i] = bpf_prog_alloc_for_verifier(bpf_prog_size(len),
+							      GFP_USER | BPF_GFP_MAYFAIL, false);
+			if (!func[i])
+				goto out_free;
+			func[i]->len = len;
+			err = bpf_prepare_subprog(env, func[i]->insnsi, subprog_start, len);
+			if (err)
+				goto out_free;
+		}
 		main = env->subprog_info[i].main;
 		func[i]->type = prog->type;
-		func[i]->len = len;
-		for (j = 0, insn = func[i]->insnsi; j < len; j++, insn++) {
-			if (!bpf_pseudo_func(insn) && !bpf_pseudo_call(insn))
-				continue;
-			/* a hard reject, there is no fall back to the interpreter */
-			subprog = insn_callee(env, subprog_start + j);
-			if (verifier_bug_if(subprog < 0, env, "No program to jit at insn %d",
-					    subprog_start + j)) {
-				err = -EFAULT;
-				goto out_free;
-			}
-			/* JITs take the address from aux->func[] in the last pass */
-			insn->imm = subprog;
-			if (bpf_pseudo_func(insn)) {
-#if defined(MODULES_VADDR)
-				u64 addr = MODULES_VADDR;
-#else
-				u64 addr = VMALLOC_START;
-#endif
-				/* jit (e.g. x86_64) may emit fewer instructions
-				 * if it learns a u32 imm is the same as a u64 imm.
-				 * Set close enough to possible prog address.
-				 */
-				insn[0].imm = (u32)addr;
-				insn[1].imm = addr >> 32;
-			}
-		}
+		err = -ENOMEM;
 		if (i && main)
 			memcpy(func[i]->digest, prog->digest, sizeof(prog->digest));
 		else if (bpf_prog_calc_tag(func[i]))
@@ -2475,14 +2491,21 @@ static int jit_subprogs(struct bpf_verifier_env *env)
 	 * run last pass of JIT
 	 */
 	for (i = 0; i < env->subprog_cnt; i++) {
+		struct bpf_insn_batch batch __free(bpf_insn_batch) = {};
+
 		insn = func[i]->insnsi;
 		for (j = 0; j < func[i]->len; j++, insn++) {
 			if (!bpf_pseudo_func(insn))
 				continue;
 			subprog = insn_callee(env, func[i]->aux->subprog_start + j);
-			insn[0].imm = (u32)(long)func[subprog]->bpf_func;
-			insn[1].imm = ((u64)(long)func[subprog]->bpf_func) >> 32;
+			err = bpf_prog_queue_imm64(func[i], &batch, j,
+						   (unsigned long)func[subprog]->bpf_func);
+			if (err)
+				goto out_free;
 		}
+		err = bpf_prog_flush_insns(func[i], &batch);
+		if (err)
+			goto out_free;
 
 		/* we use the aux data to keep a list of the start addresses
 		 * of the JITed images for each function in the program
@@ -2519,26 +2542,35 @@ static int jit_subprogs(struct bpf_verifier_env *env)
 		func[i]->aux->used_map_cnt = 0;
 	}
 
-	/* finally lock prog and jit images for all functions and
-	 * populate kallsysm. Begin at the first subprogram, since
-	 * bpf_prog_load will add the kallsyms for the main program.
-	 */
-	for (i = 1; i < env->subprog_cnt; i++) {
+	/* Finalize every JIT image, including the main function's separate copy. */
+	for (i = 0; i < env->subprog_cnt; i++) {
 		err = bpf_prog_lock_ro(func[i]);
 		if (err)
 			goto out_free;
 	}
 
-	for (i = 1; i < env->subprog_cnt; i++)
-		bpf_prog_kallsyms_add(func[i]);
-
 	/* Last step: make now unused interpreter insns from main
 	 * prog consistent for later dump requests, so they can
 	 * later look the same as if they were interpreted only.
 	 */
-	for (i = 0, insn = prog->insnsi; i < prog->len; i++, insn++)
-		if (bpf_pseudo_func(insn))
-			insn[1].imm = insn_callee(env, i);
+	for (i = 0, insn = prog->insnsi; i < prog->len; i++, insn++) {
+		struct bpf_insn hi;
+
+		if (!bpf_pseudo_func(insn))
+			continue;
+		hi = insn[1];
+		hi.imm = insn_callee(env, i);
+		err = bpf_prog_queue_insns(prog, &dump, i + 1, &hi, 1);
+		if (err)
+			goto out_free;
+	}
+	err = bpf_prog_flush_insns(prog, &dump);
+	if (err)
+		goto out_free;
+
+	/* The loader registers the main program after the last fallible edit. */
+	for (i = 1; i < env->subprog_cnt; i++)
+		bpf_prog_kallsyms_add(func[i]);
 
 	prog->jited = 1;
 	prog->bpf_func = func[0]->bpf_func;

@@ -355,6 +355,121 @@ struct bpf_prog *bpf_prog_alloc_for_verifier(unsigned int size, gfp_t extra, boo
 	return bpf_prog_alloc_mem(size, extra, BPF_PROG_HEADROOM);
 }
 
+#ifdef CONFIG_BPF_PROG_INSN_RO
+/*
+ * Group the header pages, then the instruction pages, in one allocation.
+ * Seal the latter in one operation. The JIT sees the usual interleaved
+ * layout through a second mapping, with a guard page between functions.
+ * Only header pages have writable aliases in these two mappings.
+ */
+struct bpf_subprog_pack {
+	void *base;
+	void *view;
+	refcount_t refs;
+};
+
+static void bpf_subprog_pack_put(struct bpf_subprog_pack *pack)
+{
+	if (!refcount_dec_and_test(&pack->refs))
+		return;
+	vunmap(pack->view);
+	vfree(pack->base);
+	kfree(pack);
+}
+
+int bpf_alloc_subprog_pack(struct bpf_verifier_env *env, struct bpf_prog **func)
+{
+	const struct bpf_subprog_info *sub = env->subprog_info;
+	const gfp_t flags = GFP_USER | BPF_GFP_MAYFAIL;
+	u32 nr = env->subprog_cnt, pages = nr, i, pos;
+	struct vm_struct *area, *view;
+	struct bpf_subprog_pack *pack;
+	unsigned long addr;
+	int err = -ENOMEM;
+
+	if (!nr || !bpf_prog_fits(env->prog, env->prog->len))
+		return -EINVAL;
+	for (i = 0; i < nr; i++) {
+		u32 len = sub[i + 1].start - sub[i].start;
+		u32 count = DIV_ROUND_UP(len, PAGE_SIZE / sizeof(struct bpf_insn));
+
+		if (!len || range_overflows(sub[i].start, len, env->prog->len))
+			return -EINVAL;
+		if (count >= U16_MAX || check_add_overflow(pages, count, &pages))
+			return -E2BIG;
+	}
+	if (pages > INT_MAX)
+		return -E2BIG;
+
+	pack = kzalloc_obj(*pack, BPF_VERIFIER_GFP);
+	if (!pack)
+		return -ENOMEM;
+	/* The constructor holds one reference until every view is ready. */
+	refcount_set(&pack->refs, 1);
+	pack->base = __vmalloc((unsigned long)pages * PAGE_SIZE,
+			       bpf_memcg_flags(flags | __GFP_ZERO));
+	if (!pack->base)
+		goto out;
+	area = find_vm_area(pack->base);
+	if (!area || area->nr_pages != pages) {
+		err = -EINVAL;
+		goto out;
+	}
+
+	for (i = 0, pos = nr; i < nr; i++) {
+		u32 len = sub[i + 1].start - sub[i].start;
+		void *dst = pack->base + (unsigned long)pos * PAGE_SIZE;
+
+		err = bpf_prepare_subprog(env, dst, sub[i].start, len);
+		if (err)
+			goto out;
+		pos += DIV_ROUND_UP(len, PAGE_SIZE / sizeof(struct bpf_insn));
+	}
+	area->flags |= VM_FLUSH_RESET_PERMS;
+	err = set_memory_ro((unsigned long)pack->base + (unsigned long)nr * PAGE_SIZE,
+			    pages - nr);
+	if (err)
+		goto out;
+
+	err = -ENOMEM;
+	view = get_vm_area(((unsigned long)pages + nr - 1) * PAGE_SIZE, VM_MAP);
+	if (!view)
+		goto out;
+	pack->view = view->addr;
+	addr = (unsigned long)view->addr;
+	for (i = 0, pos = nr; i < nr; i++) {
+		u32 len = sub[i + 1].start - sub[i].start;
+		u32 count = DIV_ROUND_UP(len, PAGE_SIZE / sizeof(struct bpf_insn));
+		unsigned long start = addr + PAGE_SIZE;
+		unsigned long end = start + (unsigned long)count * PAGE_SIZE;
+		struct bpf_prog *fp;
+
+		err = vmap_pages_range(addr, start, PAGE_KERNEL, &area->pages[i], PAGE_SHIFT);
+		if (err)
+			goto out;
+		err = vmap_pages_range(start, end, PAGE_KERNEL_RO, &area->pages[pos], PAGE_SHIFT);
+		if (err)
+			goto out;
+
+		fp = bpf_prog_init((void *)addr + BPF_PROG_HEADROOM, count + 1, flags);
+		if (!fp) {
+			err = -ENOMEM;
+			goto out;
+		}
+		refcount_inc(&pack->refs);
+		fp->aux->subprog_pack = pack;
+		fp->len = len;
+		func[i] = fp;
+		pos += count;
+		addr = end + PAGE_SIZE;
+	}
+out:
+	/* The caller releases all initialized functions, including on failure. */
+	bpf_subprog_pack_put(pack);
+	return err;
+}
+#endif
+
 int bpf_prog_alloc_jited_linfo(struct bpf_prog *prog)
 {
 	if (!prog->aux->nr_linfo || !prog->jit_requested)
@@ -474,6 +589,11 @@ static struct bpf_prog *bpf_prog_copy(const struct bpf_prog *old, u32 pages, gfp
 {
 	struct bpf_prog *new;
 
+#ifdef CONFIG_BPF_PROG_INSN_RO
+	/* Packed functions have their final size and share their backing pages. */
+	if (old->aux->subprog_pack)
+		return NULL;
+#endif
 	if (!bpf_prog_fits(old, old->len))
 		return NULL;
 	new = bpf_prog_new_image(old, pages, flags);
@@ -519,6 +639,9 @@ struct bpf_prog *bpf_prog_realloc(struct bpf_prog *fp_old, unsigned int size,
 
 void __bpf_prog_free(struct bpf_prog *fp)
 {
+#ifdef CONFIG_BPF_PROG_INSN_RO
+	struct bpf_subprog_pack *pack = fp->aux ? fp->aux->subprog_pack : NULL;
+#endif
 	if (fp->aux) {
 #ifdef CONFIG_BPF_SYSCALL
 		bpf_prog_stream_free(fp);
@@ -529,6 +652,12 @@ void __bpf_prog_free(struct bpf_prog *fp)
 		kfree(fp->aux);
 	}
 	free_percpu(fp->stats);
+#ifdef CONFIG_BPF_PROG_INSN_RO
+	if (pack) {
+		bpf_subprog_pack_put(pack);
+		return;
+	}
+#endif
 	vfree(bpf_prog_base(fp));
 }
 

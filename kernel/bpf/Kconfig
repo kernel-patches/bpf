@@ -84,6 +84,22 @@ config BPF_JIT_DEFAULT_ON
 	def_bool ARCH_WANT_DEFAULT_BPF_JIT || BPF_JIT_ALWAYS_ON
 	depends on HAVE_EBPF_JIT && BPF_JIT
 
+config BPF_PROG_INSN_RO
+	bool "Protect BPF instruction pages during verification and JIT compilation"
+	depends on BPF_SYSCALL && BPF_JIT && ARCH_HAS_SET_MEMORY
+	depends on X86_64 || ARM64 || (RISCV && 64BIT)
+	help
+	  Make the instruction pages of BPF_PROG_LOAD programs read-only
+	  before verification. Apply verifier rewrites through the
+	  architecture's text copy operation. Keep the instruction mapping
+	  read-only during JIT compilation and until the program is freed.
+
+	  This costs up to one additional page per image and can increase
+	  load time and direct map fragmentation. Protection of direct map
+	  aliases follows the architecture's page permission policy.
+
+	  If unsure, say N.
+
 config BPF_UNPRIV_DEFAULT_OFF
 	bool "Disable unprivileged BPF by default"
 	default y

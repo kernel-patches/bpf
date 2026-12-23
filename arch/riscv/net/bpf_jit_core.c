@@ -278,6 +278,19 @@ u64 bpf_jit_alloc_exec_limit(void)
 	return BPF_JIT_REGION_SIZE;
 }
 
+#ifdef CONFIG_BPF_PROG_INSN_RO
+/* The verifier edits data. Only native JIT text needs an I-cache broadcast. */
+int bpf_arch_copy_insns(void *dst, const void *src, size_t len)
+{
+	int ret;
+
+	mutex_lock(&text_mutex);
+	ret = patch_insn_write(dst, src, len);
+	mutex_unlock(&text_mutex);
+	return ret;
+}
+#endif
+
 void *bpf_arch_text_copy(void *dst, void *src, size_t len)
 {
 	int ret;
