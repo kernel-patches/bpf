@@ -400,6 +400,9 @@ static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
 	if (skb->pkt_type != PACKET_HOST)
 		goto err;
 
+	if (unlikely(skb->encapsulation && skb_is_gso(skb)))
+		goto err;
+
 	if ((skb = skb_share_check(skb, GFP_ATOMIC)) == NULL)
 		goto err;
 
@@ -425,6 +428,9 @@ static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
 	/* Pop the label */
 	skb_pull(skb, sizeof(*hdr));
 	skb_reset_network_header(skb);
+	if (skb_transport_header_was_set(skb) &&
+	    skb->transport_header <= skb->network_header)
+		skb->transport_header = skb->network_header;
 
 	skb_orphan(skb);
 
@@ -465,10 +471,16 @@ static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
 		if (!mpls_egress(net, rt, skb, dec))
 			goto err;
 	} else {
+		bool trans_update;
 		bool bos;
 		int i;
+
+		trans_update = skb_transport_header_was_set(skb) &&
+			       skb->transport_header <= skb->network_header;
 		skb_push(skb, new_header_size);
 		skb_reset_network_header(skb);
+		if (trans_update)
+			skb->transport_header = skb->network_header;
 		/* Push the new labels */
 		hdr = mpls_hdr(skb);
 		bos = dec.bos;
