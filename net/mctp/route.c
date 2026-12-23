@@ -321,6 +321,7 @@ __releases(&key->lock)
 	trace_mctp_key_release(key, reason);
 	skb = key->reasm_head;
 	key->reasm_head = NULL;
+	mctp_key_reasm_uncharge(key);
 
 	if (!key->manual_alloc) {
 		key->reasm_dead = true;
@@ -384,10 +385,44 @@ static void mctp_skb_set_flow(struct sk_buff *skb, struct mctp_sk_key *key) {}
 static void mctp_flow_prepare_output(struct sk_buff *skb, struct mctp_dev *dev) {}
 #endif
 
+static bool mctp_reasm_mem_charge(struct mctp_sk_key *key, unsigned long size)
+{
+	struct mctp_sock *msk = container_of(key->sk, struct mctp_sock, sk);
+	long limit = READ_ONCE(key->sk->sk_rcvbuf);
+	long old = atomic_long_read(&msk->reasm_mem);
+	long prev;
+
+	if (limit <= 0 || size > limit)
+		return false;
+
+	for (;;) {
+		if (old > limit - size)
+			return false;
+		prev = atomic_long_cmpxchg(&msk->reasm_mem, old, old + size);
+		if (prev == old)
+			break;
+		old = prev;
+	}
+
+	key->reasm_mem += size;
+	return true;
+}
+
+void mctp_key_reasm_uncharge(struct mctp_sk_key *key)
+{
+	struct mctp_sock *msk = container_of(key->sk, struct mctp_sock, sk);
+
+	if (key->reasm_mem) {
+		atomic_long_sub(key->reasm_mem, &msk->reasm_mem);
+		key->reasm_mem = 0;
+	}
+}
+
 /* takes ownership of skb, both in success and failure cases */
 static int mctp_frag_queue(struct mctp_sk_key *key, struct sk_buff *skb)
 {
 	struct mctp_hdr *hdr = mctp_hdr(skb);
+	int rc = -EINVAL;
 	u8 exp_seq, this_seq;
 
 	this_seq = (hdr->flags_seq_tag >> MCTP_HDR_SEQ_SHIFT)
@@ -399,10 +434,15 @@ static int mctp_frag_queue(struct mctp_sk_key *key, struct sk_buff *skb)
 		 * this will free the skb; callers can no longer access it
 		 * safely.
 		 */
-		key->reasm_head = skb_unclone_full(skb, GFP_ATOMIC);
-		if (!key->reasm_head)
+		skb = skb_unclone_full(skb, GFP_ATOMIC);
+		if (!skb)
 			return -ENOMEM;
+		if (!mctp_reasm_mem_charge(key, sizeof(*key) + skb->truesize)) {
+			kfree_skb(skb);
+			return -ENOBUFS;
+		}
 
+		key->reasm_head = skb;
 		key->reasm_tailp = &(skb_shinfo(key->reasm_head)->frag_list);
 		key->last_seq = this_seq;
 		return 0;
@@ -415,6 +455,10 @@ static int mctp_frag_queue(struct mctp_sk_key *key, struct sk_buff *skb)
 
 	if (key->reasm_head->len + skb->len > mctp_message_maxlen)
 		goto err_free;
+	if (!mctp_reasm_mem_charge(key, skb->truesize)) {
+		rc = -ENOBUFS;
+		goto err_free;
+	}
 
 	skb->next = NULL;
 	skb->sk = NULL;
@@ -431,7 +475,7 @@ static int mctp_frag_queue(struct mctp_sk_key *key, struct sk_buff *skb)
 
 err_free:
 	kfree_skb(skb);
-	return -EINVAL;
+	return rc;
 }
 
 static int mctp_dst_input(struct mctp_dst *dst, struct sk_buff *skb)
@@ -546,8 +590,13 @@ static int mctp_dst_input(struct mctp_dst *dst, struct sk_buff *skb)
 			/* we can queue without the key lock here, as the
 			 * key isn't observable yet
 			 */
-			mctp_frag_queue(key, skb);
+			rc = mctp_frag_queue(key, skb);
 			skb = NULL;
+			if (rc) {
+				mctp_key_unref(key);
+				key = NULL;
+				goto out_unlock;
+			}
 
 			/* if the key_add fails, we've raced with another
 			 * SOM packet with the same src, dest and tag. There's
@@ -564,6 +613,7 @@ static int mctp_dst_input(struct mctp_dst *dst, struct sk_buff *skb)
 				 */
 				kfree_skb(key->reasm_head);
 				key->reasm_head = NULL;
+				mctp_key_reasm_uncharge(key);
 			}
 
 			/* we don't need to release key->lock on exit, so
