@@ -23516,11 +23516,11 @@ ret_put:
 	return ret;
 }
 
-/* replace pseudo btf_id with kernel symbol address */
+/* Resolve a pseudo BTF ID for the caller to apply with other relocations. */
 static int __check_pseudo_btf_id(struct bpf_verifier_env *env,
-				 struct bpf_insn *insn,
+				 const struct bpf_insn *insn,
 				 struct bpf_insn_aux_data *aux,
-				 struct btf *btf)
+				 struct btf *btf, u64 *addr)
 {
 	const struct btf_var_secinfo *vsi;
 	const struct btf_type *datasec;
@@ -23529,7 +23529,6 @@ static int __check_pseudo_btf_id(struct bpf_verifier_env *env,
 	bool percpu = false;
 	u32 type, id = insn->imm;
 	s32 datasec_id;
-	u64 addr;
 	int i;
 
 	t = btf_type_by_id(btf, id);
@@ -23544,14 +23543,12 @@ static int __check_pseudo_btf_id(struct bpf_verifier_env *env,
 	}
 
 	sym_name = btf_name_by_offset(btf, t->name_off);
-	addr = kallsyms_lookup_name(sym_name);
-	if (!addr) {
+	*addr = kallsyms_lookup_name(sym_name);
+	if (!*addr) {
 		verbose(env, "ldimm64 failed to find the address for kernel symbol '%s'.\n",
 			sym_name);
 		return -ENOENT;
 	}
-	insn[0].imm = (u32)addr;
-	insn[1].imm = addr >> 32;
 
 	if (btf_type_is_func(t)) {
 		aux->btf_var.reg_type = PTR_TO_MEM | MEM_RDONLY;
@@ -23607,8 +23604,8 @@ static int __check_pseudo_btf_id(struct bpf_verifier_env *env,
 }
 
 static int check_pseudo_btf_id(struct bpf_verifier_env *env,
-			       struct bpf_insn *insn,
-			       struct bpf_insn_aux_data *aux)
+			       const struct bpf_insn *insn,
+			       struct bpf_insn_aux_data *aux, u64 *addr)
 {
 	struct btf *btf;
 	int btf_fd;
@@ -23635,7 +23632,7 @@ static int check_pseudo_btf_id(struct bpf_verifier_env *env,
 		btf = btf_vmlinux;
 	}
 
-	err = __check_pseudo_btf_id(env, insn, aux, btf);
+	err = __check_pseudo_btf_id(env, insn, aux, btf, addr);
 	if (err) {
 		btf_put(btf);
 		return err;
@@ -24249,6 +24246,7 @@ static int check_arena_stack(struct bpf_verifier_env *env)
  */
 static int check_and_resolve_insns(struct bpf_verifier_env *env)
 {
+	struct bpf_insn_batch batch __free(bpf_insn_batch) = {};
 	struct bpf_insn *insn = env->prog->insnsi;
 	int insn_cnt = env->prog->len;
 	int i, err;
@@ -24293,10 +24291,10 @@ static int check_and_resolve_insns(struct bpf_verifier_env *env)
 
 			if (insn[0].src_reg == BPF_PSEUDO_BTF_ID) {
 				aux = &env->insn_aux_data[i];
-				err = check_pseudo_btf_id(env, insn, aux);
+				err = check_pseudo_btf_id(env, insn, aux, &addr);
 				if (err)
 					return err;
-				goto next_insn;
+				goto store_addr;
 			}
 
 			if (insn[0].src_reg == BPF_PSEUDO_FUNC) {
@@ -24365,8 +24363,10 @@ static int check_and_resolve_insns(struct bpf_verifier_env *env)
 				addr += off;
 			}
 
-			insn[0].imm = (u32)addr;
-			insn[1].imm = addr >> 32;
+store_addr:
+			err = bpf_prog_queue_imm64(env->prog, &batch, i, addr);
+			if (err)
+				return err;
 
 next_insn:
 			insn++;
@@ -24384,6 +24384,10 @@ next_insn:
 		if (err)
 			return err;
 	}
+
+	err = bpf_prog_flush_insns(env->prog, &batch);
+	if (err)
+		return err;
 
 	/* now all pseudo BPF_LD_IMM64 instructions load valid
 	 * 'struct bpf_map *' into a register instead of user map_fd.
@@ -24502,19 +24506,27 @@ static void release_btfs(struct bpf_verifier_env *env)
 }
 
 /* convert pseudo BPF_LD_IMM64 into generic BPF_LD_IMM64 */
-static void convert_pseudo_ld_imm64(struct bpf_verifier_env *env)
+static int convert_pseudo_ld_imm64(struct bpf_verifier_env *env)
 {
+	struct bpf_insn_batch batch __free(bpf_insn_batch) = {};
 	struct bpf_insn *insn = env->prog->insnsi;
 	int insn_cnt = env->prog->len;
-	int i;
+	int i, err;
 
 	for (i = 0; i < insn_cnt; i++, insn++) {
+		struct bpf_insn load;
+
 		if (insn->code != (BPF_LD | BPF_IMM | BPF_DW))
 			continue;
-		if (insn->src_reg == BPF_PSEUDO_FUNC)
+		if (!insn->src_reg || insn->src_reg == BPF_PSEUDO_FUNC)
 			continue;
-		insn->src_reg = 0;
+		load = *insn;
+		load.src_reg = 0;
+		err = bpf_prog_queue_insns(env->prog, &batch, i, &load, 1);
+		if (err)
+			return err;
 	}
+	return bpf_prog_flush_insns(env->prog, &batch);
 }
 
 static void release_insn_arrays(struct bpf_verifier_env *env)
@@ -24536,20 +24548,23 @@ static void release_insn_arrays(struct bpf_verifier_env *env)
  * code also wouldn't work since we can have subprogs where the dead
  * code could be located.
  */
-static void sanitize_dead_code(struct bpf_verifier_env *env)
+static int sanitize_dead_code(struct bpf_verifier_env *env)
 {
+	struct bpf_insn_batch batch __free(bpf_insn_batch) = {};
 	struct bpf_insn_aux_data *aux_data = env->insn_aux_data;
 	struct bpf_insn trap = BPF_JMP_IMM(BPF_JA, 0, 0, -1);
-	struct bpf_insn *insn = env->prog->insnsi;
 	const int insn_cnt = env->prog->len;
-	int i;
+	int i, err;
 
 	for (i = 0; i < insn_cnt; i++) {
 		if (aux_data[i].seen)
 			continue;
-		memcpy(insn + i, &trap, sizeof(trap));
+		err = bpf_prog_queue_insns(env->prog, &batch, i, &trap, 1);
+		if (err)
+			return err;
 		aux_data[i].zext_dst = false;
 	}
+	return bpf_prog_flush_insns(env->prog, &batch);
 }
 
 static void free_states(struct bpf_verifier_env *env)
@@ -26958,6 +26973,7 @@ static int finish_entry(struct bpf_verifier_env *env, int s)
 	struct bpf_prog *prog = env->prog, *entry, *func = prog->aux->func[s];
 	struct bpf_prog_aux *aux, *from = prog->aux;
 	u32 i, start = func->aux->subprog_start;
+	int err;
 
 	if (bpf_must_abort())
 		return -EINTR;
@@ -26970,7 +26986,9 @@ static int finish_entry(struct bpf_verifier_env *env, int s)
 	aux = entry->aux;
 
 	entry->len = func->len;
-	memcpy(entry->insnsi, prog->insnsi + start, bpf_prog_insn_size(entry));
+	err = bpf_prog_replace_insns(entry, 0, prog->insnsi + start, entry->len);
+	if (err)
+		return err;
 	entry->jited = entry->jit_requested = entry->jit_required = 1;
 	entry->blinded = prog->blinded;
 	entry->bpf_func = func->bpf_func;
@@ -28019,18 +28037,18 @@ skip_full_check:
 		ret = bpf_insert_recursion_checks(env);
 
 	if (ret == 0)
-		bpf_lower_cast_mov(env);
+		ret = bpf_lower_cast_mov(env);
 
 	if (is_priv) {
 		if (ret == 0)
-			bpf_opt_hard_wire_dead_code_branches(env);
+			ret = bpf_opt_hard_wire_dead_code_branches(env);
 		if (ret == 0)
 			ret = bpf_opt_remove_dead_code(env);
 		if (ret == 0)
 			ret = bpf_opt_remove_nops(env);
 	} else {
 		if (ret == 0)
-			sanitize_dead_code(env);
+			ret = sanitize_dead_code(env);
 	}
 
 	if (ret == 0)
@@ -28074,7 +28092,9 @@ skip_full_check:
 		/* program is valid. Convert pseudo bpf_ld_imm64 into generic
 		 * bpf_ld_imm64 instructions
 		 */
-		convert_pseudo_ld_imm64(env);
+		ret = convert_pseudo_ld_imm64(env);
+		if (ret)
+			goto err_release_maps;
 	}
 
 	adjust_btf_func(env);

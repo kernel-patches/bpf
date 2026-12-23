@@ -698,9 +698,9 @@ static int patch_insn_target(const struct bpf_patch_image *img, const struct bpf
  *
  * The caller sees to the order, to off < prog->len and to len > 0.
  */
-struct bpf_insn *__bpf_patch_list_add(struct bpf_patch_list *pl,
-				      const struct bpf_prog *prog, u32 off,
-				      const struct bpf_insn *patch, u32 len)
+const struct bpf_insn *__bpf_patch_list_add(struct bpf_patch_list *pl,
+					    const struct bpf_prog *prog, u32 off,
+					    const struct bpf_insn *patch, u32 len)
 {
 	struct bpf_insn_patch *p = pl->cnt ? &pl->patches[pl->cnt - 1] : NULL;
 	int err;

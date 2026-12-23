@@ -170,8 +170,8 @@ static int get_callee_stack_depth(struct bpf_verifier_env *env,
  * one moves nothing and is done right away in the program, unless 'off' has a
  * queued patch: the commit takes the insn from there.
  */
-struct bpf_insn *bpf_patch_list_add(struct bpf_verifier_env *env, u32 off,
-				    const struct bpf_insn *patch, u32 len)
+const struct bpf_insn *bpf_patch_list_add(struct bpf_verifier_env *env, u32 off,
+					  const struct bpf_insn *patch, u32 len)
 {
 	struct bpf_patch_list *pl = &env->patch_list;
 	struct bpf_insn_patch *p = pl->cnt ? &pl->patches[pl->cnt - 1] : NULL;
@@ -186,8 +186,11 @@ struct bpf_insn *bpf_patch_list_add(struct bpf_verifier_env *env, u32 off,
 
 	if (len == 1 && (!p || off != p->off)) {
 		struct bpf_insn *insn = &env->prog->insnsi[off];
+		int err;
 
-		*insn = *patch;
+		err = bpf_prog_replace_insn(env->prog, off, *patch);
+		if (err)
+			return ERR_PTR(err);
 		env->insn_aux_data[off].zext_dst = bpf_insn_def32(env->prog, insn) >= 0;
 		/*
 		 * A non-memory accessing insn could have been replaced by a
@@ -849,7 +852,7 @@ static int insert_unwind_gotos(struct bpf_verifier_env *env, const int *added)
 	const struct bpf_pad_plan *plan, *cancel_plan;
 	const struct bpf_subprog_info *sub;
 	const struct bpf_insn_patch *p;
-	struct bpf_insn *insn;
+	const struct bpf_insn *insn;
 	int i, s, pads, err;
 
 	for (s = 0; s < env->subprog_cnt; s++) {
@@ -918,7 +921,7 @@ static int retarget_may_gotos(struct bpf_verifier_env *env, const int *added)
 	struct bpf_patch_list *pl = &env->patch_list;
 	const struct bpf_subprog_info *sub;
 	const struct bpf_pad_plan *plan;
-	struct bpf_insn *insn;
+	const struct bpf_insn *insn;
 	int i, s;
 
 	for (s = 0; s < env->subprog_cnt; s++) {
@@ -1018,7 +1021,8 @@ int bpf_insert_sites(struct bpf_verifier_env *env)
 {
 	struct bpf_insn patch[2] = { BPF_RAW_INSN(BPF_JMP | BPF_JCOND, 0, 0, 0, 0) };
 	struct bpf_insn_aux_data *aux = env->insn_aux_data;
-	struct bpf_insn *pads = NULL, *new, *insn;
+	struct bpf_insn *pads = NULL, *new;
+	const struct bpf_insn *insn;
 	const struct bpf_pad_plan *plan;
 	struct bpf_subprog_info *sub;
 	int i, s, cnt, err = 0;
@@ -1085,16 +1089,26 @@ int bpf_insert_sites(struct bpf_verifier_env *env)
 				if (plan->kind == BPF_SITE_FAULT && aux[i].fault_unwinds)
 					sub->fault_pad = cnt;
 				/* no call is made, see check_kfunc_call() */
-				if (plan->kind == BPF_SITE_THROW)
-					env->prog->insnsi[i] = BPF_RAW_INSN(BPF_JMP32 | BPF_JA, 0, 0, 0,
-									    cnt - i - 1);
+				if (plan->kind == BPF_SITE_THROW) {
+					err = bpf_prog_replace_insn(env->prog, i,
+								    BPF_JMP32_A(cnt - i - 1));
+					if (err)
+						goto out;
+				}
 			}
 		}
 		/* a pad calls no subprog but the exception callback, see emit_pad() */
-		for (insn = &env->prog->insnsi[i]; added[s] && i < sub[1].start; i++, insn++)
-			if (bpf_pseudo_call(insn))
-				insn->imm = env->subprog_info[env->exception_callback_subprog].start -
-					    i - 1;
+		for (insn = &env->prog->insnsi[i]; added[s] && i < sub[1].start; i++, insn++) {
+			struct bpf_insn call;
+
+			if (!bpf_pseudo_call(insn))
+				continue;
+			call = *insn;
+			call.imm = env->subprog_info[env->exception_callback_subprog].start - i - 1;
+			err = bpf_prog_replace_insn(env->prog, i, call);
+			if (err)
+				goto out;
+		}
 	}
 	err = insert_slot_stores(env, new, added);
 	err = err ?: insert_unwind_gotos(env, added);
@@ -1168,7 +1182,8 @@ static int emit_stack_check(struct bpf_insn *buf, int off)
 int bpf_insert_recursion_checks(struct bpf_verifier_env *env)
 {
 	struct bpf_subprog_info *si = env->subprog_info;
-	struct bpf_insn buf[24], nop = BPF_JMP_A(0), *insn;
+	struct bpf_insn buf[24], nop = BPF_JMP_A(0);
+	const struct bpf_insn *insn;
 	int s, n, jmp, bail, err;
 	bool found = false;
 
@@ -1257,7 +1272,7 @@ bool bpf_insn_is_cond_jump(u8 code)
 	return op != BPF_JA && op != BPF_EXIT && op != BPF_CALL;
 }
 
-void bpf_opt_hard_wire_dead_code_branches(struct bpf_verifier_env *env)
+int bpf_opt_hard_wire_dead_code_branches(struct bpf_verifier_env *env)
 {
 	struct bpf_insn_aux_data *aux_data = env->insn_aux_data;
 	struct bpf_insn ja = BPF_JMP_IMM(BPF_JA, 0, 0, 0);
@@ -1265,7 +1280,7 @@ void bpf_opt_hard_wire_dead_code_branches(struct bpf_verifier_env *env)
 	struct bpf_insn *insn = env->prog->insnsi;
 	const int insn_cnt = env->prog->len;
 	bool unwinds, calls;
-	int i;
+	int i, err;
 
 	for (i = 0; i < insn_cnt; i++, insn++) {
 		unwinds = bpf_is_pad_goto(insn) && aux_data[i + 1 + bpf_jmp_offset(insn)].seen;
@@ -1277,7 +1292,9 @@ void bpf_opt_hard_wire_dead_code_branches(struct bpf_verifier_env *env)
 		 * Don't let the removal of dead code put something else there.
 		 */
 		if ((unwinds || (calls && !env->bypass_spec_v1)) && !aux_data[i + 1].seen) {
-			memcpy(insn + 1, &trap, sizeof(trap));
+			err = bpf_prog_replace_insn(env->prog, i + 1, trap);
+			if (err)
+				return err;
 			aux_data[i + 1].zext_dst = false;
 			aux_data[i + 1].seen = env->check_cnt;
 		}
@@ -1298,8 +1315,11 @@ void bpf_opt_hard_wire_dead_code_branches(struct bpf_verifier_env *env)
 		/* If both edges are dead, no run gets here. The driver keeps the old target. */
 		if (!aux_data[i + 1 + ja.off].seen)
 			ja.off = -1;
-		memcpy(insn, &ja, sizeof(ja));
+		err = bpf_prog_replace_insn(env->prog, i, ja);
+		if (err)
+			return err;
 	}
+	return 0;
 }
 
 /*
@@ -1309,13 +1329,13 @@ void bpf_opt_hard_wire_dead_code_branches(struct bpf_verifier_env *env)
  * from the addresses of other functions. Make it a trap like
  * sanitize_dead_code() does.
  */
-static void keep_funcs_with_addr_taken(struct bpf_verifier_env *env)
+static int keep_funcs_with_addr_taken(struct bpf_verifier_env *env)
 {
 	struct bpf_insn_aux_data *aux_data = env->insn_aux_data;
 	struct bpf_insn trap = BPF_JMP_IMM(BPF_JA, 0, 0, -1);
 	struct bpf_insn *insn = env->prog->insnsi;
 	int insn_cnt = env->prog->len;
-	int i, t;
+	int i, t, err;
 
 	for (i = 0; i < insn_cnt; i++) {
 		if (!aux_data[i].seen || !bpf_pseudo_func(insn + i))
@@ -1323,10 +1343,13 @@ static void keep_funcs_with_addr_taken(struct bpf_verifier_env *env)
 		t = i + insn[i].imm + 1;
 		if (aux_data[t].seen)
 			continue;
-		memcpy(insn + t, &trap, sizeof(trap));
+		err = bpf_prog_replace_insn(env->prog, t, trap);
+		if (err)
+			return err;
 		aux_data[t].zext_dst = false;
 		aux_data[t].seen = env->check_cnt;
 	}
+	return 0;
 }
 
 int bpf_opt_remove_dead_code(struct bpf_verifier_env *env)
@@ -1335,7 +1358,9 @@ int bpf_opt_remove_dead_code(struct bpf_verifier_env *env)
 	int insn_cnt = env->prog->len;
 	int i, err;
 
-	keep_funcs_with_addr_taken(env);
+	err = keep_funcs_with_addr_taken(env);
+	if (err)
+		return err;
 
 	for (i = 0; i < insn_cnt; i++) {
 		if (aux_data[i].seen)
@@ -1401,23 +1426,30 @@ void bpf_mark_may_goto_nops(struct bpf_verifier_env *env)
 }
 
 /* addr_space_cast of a pointer that is not in arena is a move, see is_cast_mov() */
-void bpf_lower_cast_mov(struct bpf_verifier_env *env)
+int bpf_lower_cast_mov(struct bpf_verifier_env *env)
 {
+	struct bpf_insn_batch batch __free(bpf_insn_batch) = {};
 	struct bpf_insn_aux_data *aux = env->insn_aux_data;
 	struct bpf_insn *insn = env->prog->insnsi;
-	int i;
+	int i, err;
 
 	for (i = 0; i < env->prog->len; i++, insn++) {
+		struct bpf_insn mov;
+
 		if (!aux[i].cast_mov)
 			continue;
 		/* an address in arena has 32 bits, this pointer has 64 */
 		aux[i].zext_dst = false;
 		if (insn->dst_reg == insn->src_reg)
 			/* bpf_opt_remove_nops() removes it */
-			*insn = NOP;
+			mov = NOP;
 		else
-			*insn = BPF_MOV64_REG(insn->dst_reg, insn->src_reg);
+			mov = BPF_MOV64_REG(insn->dst_reg, insn->src_reg);
+		err = bpf_prog_queue_insns(env->prog, &batch, i, &mov, 1);
+		if (err)
+			return err;
 	}
+	return bpf_prog_flush_insns(env->prog, &batch);
 }
 
 /*
@@ -1550,13 +1582,23 @@ int bpf_insert_arena_stack(struct bpf_verifier_env *env)
 		patch = insn_buf;
 
 		if (is_arena_sp_adj(insn)) {
-			insn->code = BPF_ALU | BPF_ADD | BPF_K;
+			struct bpf_insn add = *insn;
+
+			add.code = BPF_ALU | BPF_ADD | BPF_K;
+			err = bpf_prog_replace_insn(env->prog, i, add);
+			if (err)
+				return err;
 			env->insn_aux_data[i].zext_dst = true;
 		} else if (is_arena_sp_mov(insn)) {
 			/* rX = addr_space_cast(r12, 1, 0) */
 			if (!(arena->map_flags & BPF_F_NO_USER_CONV)) {
-				insn->off = BPF_ADDR_SPACE_CAST;
-				insn->imm = 1 << 16;
+				struct bpf_insn cast = *insn;
+
+				cast.off = BPF_ADDR_SPACE_CAST;
+				cast.imm = 1 << 16;
+				err = bpf_prog_replace_insn(env->prog, i, cast);
+				if (err)
+					return err;
 			}
 		} else if (insn->code == (BPF_JMP | BPF_EXIT)) {
 			if (subprogs[cur].arena_stack_depth)
@@ -1587,9 +1629,11 @@ int bpf_insert_arena_stack(struct bpf_verifier_env *env)
 		}
 
 		if (patch != insn_buf) {
-			insn = bpf_patch_list_add(env, i, insn_buf, patch - insn_buf);
-			if (IS_ERR(insn))
-				return PTR_ERR(insn);
+			u32 len = patch - insn_buf;
+
+			err = PTR_ERR_OR_ZERO(bpf_patch_list_add(env, i, insn_buf, len));
+			if (err)
+				return err;
 		}
 		/* Not before the insn is rewritten: the list takes a copy of it. */
 		if (subprogs[cur].start == i && subprogs[cur].arena_stack_entry) {
@@ -1731,9 +1775,9 @@ apply_patch_buffer:
 				return err;
 			continue;
 		}
-		patch = bpf_patch_list_add(env, i, patch, patch_len);
-		if (IS_ERR(patch))
-			return PTR_ERR(patch);
+		err = PTR_ERR_OR_ZERO(bpf_patch_list_add(env, i, patch, patch_len));
+		if (err)
+			return err;
 	}
 
 	return bpf_patch_list_commit(env);
@@ -1811,7 +1855,11 @@ static int insert_prologue(struct bpf_verifier_env *env, int s)
 	struct bpf_insn *insn_buf = env->insn_buf;
 	int i, cnt, ret, epilogue_cnt;
 
-	prog->insnsi[0] = env->prog->insnsi[sub->start];
+	if (prog != env->prog) {
+		ret = bpf_prog_replace_insn(prog, 0, env->prog->insnsi[sub->start]);
+		if (ret)
+			return ret;
+	}
 
 	if (ops->gen_epilogue) {
 		epilogue_cnt = ops->gen_epilogue(epilogue_buf, prog, -(sub->stack_depth + 8));
@@ -1876,13 +1924,13 @@ static int insert_prologue(struct bpf_verifier_env *env, int s)
 
 int bpf_convert_ctx_accesses(struct bpf_verifier_env *env)
 {
+	struct bpf_insn_batch batch __free(bpf_insn_batch) = {};
 	struct bpf_subprog_info *subprogs = env->subprog_info;
 	const struct bpf_verifier_ops *ops = env->ops;
 	int i, s, cnt, size, ctx_field_size, ret, epilogue_cnt = 0;
 	struct bpf_insn *epilogue_buf = env->epilogue_buf;
 	struct bpf_insn *insn_buf = env->insn_buf;
 	bool nospec, nospec_next = false;
-	struct bpf_insn *insn;
 	u32 target_size, size_default, off;
 	enum bpf_access_type type;
 	struct bpf_prog *main = NULL;
@@ -1908,6 +1956,7 @@ int bpf_convert_ctx_accesses(struct bpf_verifier_env *env)
 
 	for (i = 0, s = 0; i < env->prog->len; i++) {
 		bpf_convert_ctx_access_t convert_ctx_access;
+		struct bpf_insn edited, *insn = &edited;
 		enum bpf_reg_type ptr_type;
 		u8 mode;
 
@@ -1929,7 +1978,7 @@ int bpf_convert_ctx_accesses(struct bpf_verifier_env *env)
 			s++;
 		}
 
-		insn = &env->prog->insnsi[i];
+		edited = env->prog->insnsi[i];
 
 		/* A call or an atomic gets its nospec in front of the next insn */
 		nospec = env->insn_aux_data[i].nospec;
@@ -1943,15 +1992,9 @@ int bpf_convert_ctx_accesses(struct bpf_verifier_env *env)
 			*patch++ = BPF_ST_NOSPEC();
 			*patch++ = *insn;
 			cnt = patch - insn_buf;
-			insn = bpf_patch_list_add(env, i, insn_buf, cnt);
-			if (IS_ERR(insn))
-				return PTR_ERR(insn);
-			/* This can not be easily merged with the
-			 * nospec_result-case, because an insn may require a
-			 * nospec before and after itself. Therefore also do not
-			 * 'continue' here but potentially apply further
-			 * patching to insn. *insn should equal patch[1] now.
-			 */
+			ret = PTR_ERR_OR_ZERO(bpf_patch_list_add(env, i, insn_buf, cnt));
+			if (ret)
+				return ret;
 		}
 
 		if (insn->code == (BPF_LDX | BPF_MEM | BPF_B) ||
@@ -1978,7 +2021,7 @@ int bpf_convert_ctx_accesses(struct bpf_verifier_env *env)
 			   env->insn_aux_data[i].ptr_type == PTR_TO_ARENA) {
 			insn->code = BPF_STX | BPF_PROBE_ATOMIC | BPF_SIZE(insn->code);
 			env->prog->aux->num_exentries++;
-			continue;
+			goto store_access;
 		} else if (bpf_is_pad_goto(insn)) {
 			/* jit_subprogs() counts them too, but only for a prog with subprogs */
 			env->prog->aux->num_exentries++;
@@ -1988,9 +2031,9 @@ int bpf_convert_ctx_accesses(struct bpf_verifier_env *env)
 			   env->insn_aux_data[i].arena_member) {
 			/* an acquire load of an __arena member is rewritten like a plain load */
 			cnt = arena_member_fixup(env, i, insn, insn_buf);
-			insn = bpf_patch_list_add(env, i, insn_buf, cnt);
-			if (IS_ERR(insn))
-				return PTR_ERR(insn);
+			ret = PTR_ERR_OR_ZERO(bpf_patch_list_add(env, i, insn_buf, cnt));
+			if (ret)
+				return ret;
 			continue;
 		} else if (insn->code == (BPF_JMP | BPF_EXIT) &&
 			   epilogue_cnt) {
@@ -2019,9 +2062,10 @@ int bpf_convert_ctx_accesses(struct bpf_verifier_env *env)
 			cnt = fix_main_arg(main, MAX_BPF_FUNC_REG_ARGS + insn->off / BPF_REG_SIZE - 1,
 					   insn->dst_reg, &insn_buf[1]);
 			if (cnt) {
-				insn = bpf_patch_list_add(env, i, insn_buf, cnt + 1);
-				if (IS_ERR(insn))
-					return PTR_ERR(insn);
+				cnt++;
+				ret = PTR_ERR_OR_ZERO(bpf_patch_list_add(env, i, insn_buf, cnt));
+				if (ret)
+					return ret;
 			}
 			continue;
 		}
@@ -2036,9 +2080,9 @@ int bpf_convert_ctx_accesses(struct bpf_verifier_env *env)
 			*patch++ = *insn;
 			*patch++ = BPF_ST_NOSPEC();
 			cnt = patch - insn_buf;
-			insn = bpf_patch_list_add(env, i, insn_buf, cnt);
-			if (IS_ERR(insn))
-				return PTR_ERR(insn);
+			ret = PTR_ERR_OR_ZERO(bpf_patch_list_add(env, i, insn_buf, cnt));
+			if (ret)
+				return ret;
 			nospec_next = false;
 			continue;
 		}
@@ -2071,7 +2115,7 @@ int bpf_convert_ctx_accesses(struct bpf_verifier_env *env)
 				insn->code = BPF_CLASS(insn->code) | BPF_PROBE_MEM32 | BPF_SIZE(insn->code);
 			}
 			env->prog->aux->num_exentries++;
-			continue;
+			goto store_access;
 		default:
 			/*
 			 * A pointer which may fault on a dereference must not
@@ -2098,10 +2142,10 @@ int bpf_convert_ctx_accesses(struct bpf_verifier_env *env)
 
 			cnt = arena_member_fixup(env, i, insn, insn_buf);
 			if (!cnt)
-				continue;
-			insn = bpf_patch_list_add(env, i, insn_buf, cnt);
-			if (IS_ERR(insn))
-				return PTR_ERR(insn);
+				goto store_access;
+			ret = PTR_ERR_OR_ZERO(bpf_patch_list_add(env, i, insn_buf, cnt));
+			if (ret)
+				return ret;
 			continue;
 		}
 
@@ -2173,12 +2217,23 @@ int bpf_convert_ctx_accesses(struct bpf_verifier_env *env)
 						       size * 8, 0);
 
 patch_insn_buf:
-		insn = bpf_patch_list_add(env, i, insn_buf, cnt);
-		if (IS_ERR(insn))
-			return PTR_ERR(insn);
+		ret = PTR_ERR_OR_ZERO(bpf_patch_list_add(env, i, insn_buf, cnt));
+		if (ret)
+			return ret;
+		continue;
+store_access:
+		if (!memcmp(&edited, &env->prog->insnsi[i], sizeof(edited)))
+			continue;
+		/* An in-place mode change preserves the liveness and stack analysis. */
+		if (nospec)
+			ret = PTR_ERR_OR_ZERO(bpf_patch_list_add(env, i, &edited, 1));
+		else
+			ret = bpf_prog_queue_insns(env->prog, &batch, i, &edited, 1);
+		if (ret)
+			return ret;
 	}
-
-	return bpf_patch_list_commit(env);
+	ret = bpf_prog_flush_insns(env->prog, &batch);
+	return ret ?: bpf_patch_list_commit(env);
 }
 
 static u32 *bpf_dup_subprog_starts(struct bpf_verifier_env *env)
@@ -2683,8 +2738,9 @@ int bpf_check_unwind_gotos(struct bpf_verifier_env *env)
 int bpf_fixup_call_args(struct bpf_verifier_env *env)
 {
 #ifndef CONFIG_BPF_JIT_ALWAYS_ON
+	struct bpf_insn_batch batch __free(bpf_insn_batch) = {};
 	struct bpf_prog *prog = env->prog;
-	struct bpf_insn *insn = prog->insnsi;
+	const struct bpf_insn *insn = prog->insnsi;
 	int i, depth;
 #endif
 	int err = 0;
@@ -2716,6 +2772,8 @@ int bpf_fixup_call_args(struct bpf_verifier_env *env)
 		return -EINVAL;
 	}
 	for (i = 0; i < prog->len; i++, insn++) {
+		struct bpf_insn call;
+
 		if (bpf_pseudo_func(insn)) {
 			/* When JIT fails the progs with callback calls
 			 * have to be rejected, since interpreter doesn't support them yet.
@@ -2729,14 +2787,18 @@ int bpf_fixup_call_args(struct bpf_verifier_env *env)
 		depth = get_callee_stack_depth(env, insn, i);
 		if (depth < 0)
 			return depth;
-		err = bpf_patch_call_args(insn, depth);
+		call = *insn;
+		err = bpf_patch_call_args(&call, depth);
 		if (err) {
 			verbose(env, "stack depth %d exceeds interpreter stack depth limit\n",
 				depth);
 			return err;
 		}
+		err = bpf_prog_queue_insns(prog, &batch, i, &call, 1);
+		if (err)
+			return err;
 	}
-	err = 0;
+	err = bpf_prog_flush_insns(prog, &batch);
 #endif
 	return err;
 }
@@ -3189,7 +3251,7 @@ int bpf_do_misc_fixups(struct bpf_verifier_env *env)
 	struct bpf_prog *prog = env->prog;
 	enum bpf_attach_type eatype = prog->expected_attach_type;
 	enum bpf_prog_type prog_type = resolve_prog_type(prog);
-	struct bpf_insn *insn = prog->insnsi;
+	struct bpf_insn_batch batch __free(bpf_insn_batch) = {};
 	const struct bpf_func_proto *fn;
 	const int insn_cnt = prog->len;
 	const struct bpf_map_ops *ops;
@@ -3205,6 +3267,11 @@ int bpf_do_misc_fixups(struct bpf_verifier_env *env)
 	bool may_goto_insn = timed_may_goto && bpf_jit_supports_may_goto_insn();
 
 	for (i = 0; i < insn_cnt;) {
+		struct bpf_insn edited = prog->insnsi[i];
+		struct bpf_insn *insn = &edited;
+		const struct bpf_insn *last = NULL;
+		u32 prefix = 0;
+
 		env->insn_aux_data[i].calls_sync_cb = bpf_is_sync_callback_calling_insn(insn);
 		env->insn_aux_data[i].may_dump_stack = bpf_kfunc_may_dump_stack(insn);
 
@@ -3239,11 +3306,7 @@ int bpf_do_misc_fixups(struct bpf_verifier_env *env)
 				*patch++ = BPF_MOV32_IMM(insn->dst_reg, 0);
 
 			cnt = patch - insn_buf;
-
-			insn = bpf_patch_list_add(env, i, insn_buf, cnt);
-			if (IS_ERR(insn))
-				return PTR_ERR(insn);
-			goto next_insn;
+			goto patch_insn;
 		}
 
 		/* Divide by a constant via uhmul or shmul, LLVM does the 32-bit ones */
@@ -3252,12 +3315,8 @@ int bpf_do_misc_fixups(struct bpf_verifier_env *env)
 		    prog->jit_requested && !prog->blinding_requested &&
 		    !bpf_prog_is_offloaded(prog->aux) && bpf_jit_supports_hmul()) {
 			cnt = div_by_const(insn, insn_buf);
-			if (cnt) {
-				insn = bpf_patch_list_add(env, i, insn_buf, cnt);
-				if (IS_ERR(insn))
-					return PTR_ERR(insn);
-				goto next_insn;
-			}
+			if (cnt)
+				goto patch_insn;
 		}
 
 		/* Make divide-by-zero and divide-by-minus-one exceptions impossible. */
@@ -3340,11 +3399,7 @@ int bpf_do_misc_fixups(struct bpf_verifier_env *env)
 				}
 				cnt = patch - insn_buf;
 			}
-
-			insn = bpf_patch_list_add(env, i, insn_buf, cnt);
-			if (IS_ERR(insn))
-				return PTR_ERR(insn);
-			goto next_insn;
+			goto patch_insn;
 		}
 
 		/* Make it impossible to de-reference a userspace address */
@@ -3367,10 +3422,7 @@ int bpf_do_misc_fixups(struct bpf_verifier_env *env)
 			*patch++ = BPF_MOV64_IMM(insn->dst_reg, 0);
 
 			cnt = patch - insn_buf;
-			insn = bpf_patch_list_add(env, i, insn_buf, cnt);
-			if (IS_ERR(insn))
-				return PTR_ERR(insn);
-			goto next_insn;
+			goto patch_insn;
 		}
 
 		/* Implement LD_ABS and LD_IND with a rewrite, if supported by the program type. */
@@ -3382,11 +3434,7 @@ int bpf_do_misc_fixups(struct bpf_verifier_env *env)
 				verifier_bug(env, "%d insns generated for ld_abs", cnt);
 				return -EFAULT;
 			}
-
-			insn = bpf_patch_list_add(env, i, insn_buf, cnt);
-			if (IS_ERR(insn))
-				return PTR_ERR(insn);
-			goto next_insn;
+			goto patch_insn;
 		}
 
 		/* Rewrite pointer arithmetic to mitigate speculation attacks. */
@@ -3431,11 +3479,7 @@ int bpf_do_misc_fixups(struct bpf_verifier_env *env)
 			if (issrc && isneg && !isimm)
 				*patch++ = BPF_ALU64_IMM(BPF_MUL, off_reg, -1);
 			cnt = patch - insn_buf;
-
-			insn = bpf_patch_list_add(env, i, insn_buf, cnt);
-			if (IS_ERR(insn))
-				return PTR_ERR(insn);
-			goto next_insn;
+			goto patch_insn;
 		}
 
 		if (bpf_is_may_goto_insn(insn) && may_goto_insn) {
@@ -3466,10 +3510,10 @@ int bpf_do_misc_fixups(struct bpf_verifier_env *env)
 			prog->jit_required = 1;
 			prog->aux->has_may_goto = true;
 
-			insn = bpf_patch_list_add(env, i, insn_buf, 11);
-			if (IS_ERR(insn))
-				return PTR_ERR(insn);
-			bpf_patch_list_jump(&env->patch_list, insn, to, 0);
+			last = bpf_patch_list_add(env, i, insn_buf, 11);
+			if (IS_ERR(last))
+				return PTR_ERR(last);
+			bpf_patch_list_jump(&env->patch_list, last, to, 0);
 			goto next_insn;
 		} else if (bpf_is_may_goto_insn(insn)) {
 			int stack_off = -stack_depth - 8, to = i + insn->off + 1;
@@ -3480,10 +3524,10 @@ int bpf_do_misc_fixups(struct bpf_verifier_env *env)
 			insn_buf[2] = BPF_ALU64_IMM(BPF_SUB, BPF_REG_AX, 1);
 			insn_buf[3] = BPF_STX_MEM(BPF_DW, BPF_REG_10, BPF_REG_AX, stack_off);
 
-			insn = bpf_patch_list_add(env, i, insn_buf, 4);
-			if (IS_ERR(insn))
-				return PTR_ERR(insn);
-			bpf_patch_list_jump(&env->patch_list, insn - 2, to, 0);
+			last = bpf_patch_list_add(env, i, insn_buf, 4);
+			if (IS_ERR(last))
+				return PTR_ERR(last);
+			bpf_patch_list_jump(&env->patch_list, last - 2, to, 0);
 			goto next_insn;
 		}
 
@@ -3509,15 +3553,12 @@ int bpf_do_misc_fixups(struct bpf_verifier_env *env)
 			 * well for ld_imm64 insn.
 			 */
 
-			insn_buf[0] = insn[1];
+			insn_buf[0] = prog->insnsi[i + 1];
 			insn_buf[1] = BPF_MOV64_PERCPU_REG(insn->dst_reg, insn->dst_reg);
 			cnt = 2;
 
 			i++;
-			insn = bpf_patch_list_add(env, i, insn_buf, cnt);
-			if (IS_ERR(insn))
-				return PTR_ERR(insn);
-			goto next_insn;
+			goto patch_insn;
 		}
 
 		if (insn->code != (BPF_JMP | BPF_CALL))
@@ -3538,11 +3579,7 @@ int bpf_do_misc_fixups(struct bpf_verifier_env *env)
 				return ret;
 			if (cnt == 0)
 				goto next_insn;
-
-			insn = bpf_patch_list_add(env, i, insn_buf, cnt);
-			if (IS_ERR(insn))
-				return PTR_ERR(insn);
-			goto next_insn;
+			goto patch_insn;
 		}
 
 		/* Skip inlining the helper call if the JIT does it. */
@@ -3617,10 +3654,7 @@ int bpf_do_misc_fixups(struct bpf_verifier_env *env)
 								 map)->index_mask);
 			insn_buf[2] = *insn;
 			cnt = 3;
-			insn = bpf_patch_list_add(env, i, insn_buf, cnt);
-			if (IS_ERR(insn))
-				return PTR_ERR(insn);
-			goto next_insn;
+			goto patch_insn;
 		}
 
 		aux = &env->insn_aux_data[i];
@@ -3644,12 +3678,7 @@ int bpf_do_misc_fixups(struct bpf_verifier_env *env)
 
 			insn_buf[0] = ld_addrs[0];
 			insn_buf[1] = ld_addrs[1];
-			insn_buf[2] = *insn;
-			cnt = 3;
-
-			insn = bpf_patch_list_add(env, i, insn_buf, cnt);
-			if (IS_ERR(insn))
-				return PTR_ERR(insn);
+			prefix = 2;
 			goto patch_call_imm;
 		}
 
@@ -3659,12 +3688,7 @@ int bpf_do_misc_fixups(struct bpf_verifier_env *env)
 			 * bpf_mem_alloc() returns a ptr to the percpu data ptr.
 			 */
 			insn_buf[0] = BPF_LDX_MEM(BPF_DW, BPF_REG_1, BPF_REG_1, 0);
-			insn_buf[1] = *insn;
-			cnt = 2;
-
-			insn = bpf_patch_list_add(env, i, insn_buf, cnt);
-			if (IS_ERR(insn))
-				return PTR_ERR(insn);
+			prefix = 1;
 			goto patch_call_imm;
 		}
 
@@ -3701,10 +3725,7 @@ int bpf_do_misc_fixups(struct bpf_verifier_env *env)
 				if (bpf_map_is_percpu_map(map_ptr->map_type))
 					prog->jit_required = true;
 
-				insn = bpf_patch_list_add(env, i, insn_buf, cnt);
-				if (IS_ERR(insn))
-					return PTR_ERR(insn);
-				goto next_insn;
+				goto patch_insn;
 			}
 
 			BUILD_BUG_ON(!__same_type(ops->map_lookup_elem,
@@ -3778,11 +3799,7 @@ patch_map_ops_generic:
 			insn_buf[2] = BPF_LDX_MEM(BPF_DW, BPF_REG_0,
 						  BPF_REG_0, 0);
 			cnt = 3;
-
-			insn = bpf_patch_list_add(env, i, insn_buf, cnt);
-			if (IS_ERR(insn))
-				return PTR_ERR(insn);
-			goto next_insn;
+			goto patch_insn;
 		}
 
 #if defined(CONFIG_X86_64) && !defined(CONFIG_UML)
@@ -3804,10 +3821,7 @@ patch_map_ops_generic:
 			insn_buf[0] = BPF_ALU32_REG(BPF_XOR, BPF_REG_0, BPF_REG_0);
 			cnt = 1;
 #endif
-			insn = bpf_patch_list_add(env, i, insn_buf, cnt);
-			if (IS_ERR(insn))
-				return PTR_ERR(insn);
-			goto next_insn;
+			goto patch_insn;
 		}
 
 		/* Implement bpf_get_current_task() and bpf_get_current_task_btf() inline. */
@@ -3818,11 +3832,7 @@ patch_map_ops_generic:
 			insn_buf[1] = BPF_MOV64_PERCPU_REG(BPF_REG_0, BPF_REG_0);
 			insn_buf[2] = BPF_LDX_MEM(BPF_DW, BPF_REG_0, BPF_REG_0, 0);
 			cnt = 3;
-
-			insn = bpf_patch_list_add(env, i, insn_buf, cnt);
-			if (IS_ERR(insn))
-				return PTR_ERR(insn);
-			goto next_insn;
+			goto patch_insn;
 		}
 #endif
 		/* Implement bpf_get_func_arg inline. */
@@ -3848,11 +3858,7 @@ patch_map_ops_generic:
 			insn_buf[cnt++] = BPF_MOV64_IMM(BPF_REG_0, 0);
 			insn_buf[cnt++] = BPF_JMP_A(1);
 			insn_buf[cnt++] = BPF_MOV64_IMM(BPF_REG_0, -EINVAL);
-
-			insn = bpf_patch_list_add(env, i, insn_buf, cnt);
-			if (IS_ERR(insn))
-				return PTR_ERR(insn);
-			goto next_insn;
+			goto patch_insn;
 		}
 
 		/* Implement bpf_get_func_ret inline. */
@@ -3876,11 +3882,7 @@ patch_map_ops_generic:
 				insn_buf[0] = BPF_MOV64_IMM(BPF_REG_0, -EOPNOTSUPP);
 				cnt = 1;
 			}
-
-			insn = bpf_patch_list_add(env, i, insn_buf, cnt);
-			if (IS_ERR(insn))
-				return PTR_ERR(insn);
-			goto next_insn;
+			goto patch_insn;
 		}
 
 		/* Implement get_func_arg_cnt inline. */
@@ -3898,11 +3900,7 @@ patch_map_ops_generic:
 				insn_buf[1] = BPF_ALU64_IMM(BPF_AND, BPF_REG_0, 0xFF);
 				cnt = 2;
 			}
-
-			insn = bpf_patch_list_add(env, i, insn_buf, cnt);
-			if (IS_ERR(insn))
-				return PTR_ERR(insn);
-			goto next_insn;
+			goto patch_insn;
 		}
 
 		/* Implement bpf_get_func_ip inline. */
@@ -3911,10 +3909,8 @@ patch_map_ops_generic:
 			/* Load IP address from ctx - 16 */
 			insn_buf[0] = BPF_LDX_MEM(BPF_DW, BPF_REG_0, BPF_REG_1, -16);
 
-			insn = bpf_patch_list_add(env, i, insn_buf, 1);
-			if (IS_ERR(insn))
-				return PTR_ERR(insn);
-			goto next_insn;
+			cnt = 1;
+			goto patch_insn;
 		}
 
 		/* Implement bpf_get_branch_snapshot inline. */
@@ -3962,11 +3958,7 @@ patch_map_ops_generic:
 			/* return -ENOENT; */
 			insn_buf[10] = BPF_MOV64_IMM(BPF_REG_0, -ENOENT);
 			cnt = 11;
-
-			insn = bpf_patch_list_add(env, i, insn_buf, cnt);
-			if (IS_ERR(insn))
-				return PTR_ERR(insn);
-			goto next_insn;
+			goto patch_insn;
 		}
 
 		/* Implement bpf_kptr_xchg inline */
@@ -3976,11 +3968,7 @@ patch_map_ops_generic:
 			insn_buf[0] = BPF_MOV64_REG(BPF_REG_0, BPF_REG_2);
 			insn_buf[1] = BPF_ATOMIC_OP(BPF_DW, BPF_XCHG, BPF_REG_1, BPF_REG_0, 0);
 			cnt = 2;
-
-			insn = bpf_patch_list_add(env, i, insn_buf, cnt);
-			if (IS_ERR(insn))
-				return PTR_ERR(insn);
-			goto next_insn;
+			goto patch_insn;
 		}
 patch_call_imm:
 		fn = env->ops->get_func_proto(insn->imm, env->prog);
@@ -3993,8 +3981,22 @@ patch_call_imm:
 				     func_id_name(insn->imm), insn->imm);
 			return -EFAULT;
 		}
-		insn->imm = BPF_CALL_IMM(fn->func);
+		/* Resolve the call while the instruction is still private. */
+		edited.imm = BPF_CALL_IMM(fn->func);
+		if (!prefix)
+			goto next_insn;
+		insn_buf[prefix] = edited;
+		cnt = prefix + 1;
+patch_insn:
+		last = bpf_patch_list_add(env, i, insn_buf, cnt);
+		if (IS_ERR(last))
+			return PTR_ERR(last);
 next_insn:
+		if (!last && memcmp(&edited, &prog->insnsi[i], sizeof(edited))) {
+			ret = bpf_prog_queue_insns(prog, &batch, i, &edited, 1);
+			if (ret)
+				return ret;
+		}
 		if (subprogs[cur_subprog + 1].start == i + 1) {
 			subprogs[cur_subprog].stack_depth += stack_depth_extra;
 			subprogs[cur_subprog].stack_extra = stack_depth_extra;
@@ -4010,8 +4012,10 @@ next_insn:
 			stack_depth_extra = 0;
 		}
 		i++;
-		insn = &prog->insnsi[i];
 	}
+	ret = bpf_prog_flush_insns(prog, &batch);
+	if (ret)
+		return ret;
 
 	ret = bpf_patch_list_commit(env);
 	if (ret)
@@ -4129,7 +4133,7 @@ static int inline_bpf_loop(struct bpf_verifier_env *env, int position,
 	int reg_loop_max = BPF_REG_6;
 	int reg_loop_cnt = BPF_REG_7;
 	int reg_loop_ctx = BPF_REG_8;
-	struct bpf_insn *unwind_goto = &env->prog->insnsi[position + 1], *cancel_goto;
+	const struct bpf_insn *unwind_goto = &env->prog->insnsi[position + 1], *cancel_goto;
 	bool has_unwind_goto = bpf_is_unwind_goto(unwind_goto);
 	int pad_off = bpf_jmp_offset(unwind_goto);
 	bool pad = has_unwind_goto && cb->can_unwind &&
@@ -4139,7 +4143,7 @@ static int inline_bpf_loop(struct bpf_verifier_env *env, int position,
 	int to[2], npads = 0, i, off;
 
 	struct bpf_insn *insn_buf = env->insn_buf;
-	struct bpf_insn *last;
+	const struct bpf_insn *last;
 	u32 cnt = 0, call;
 
 	cancel_goto = unwind_goto + has_unwind_goto;
@@ -4220,10 +4224,12 @@ static int inline_bpf_loop(struct bpf_verifier_env *env, int position,
 	for (i = 0; i < npads; i++)
 		bpf_patch_list_jump(&env->patch_list, last - (cnt - 1 - (6 + 4 * i)), to[i], 0);
 	/* The unwind_goto and the cancel_goto after the call of bpf_loop follow no call anymore. */
-	if (has_unwind_goto)
-		*unwind_goto = BPF_JMP_A(0);
-	if (has_cancel_goto)
-		*cancel_goto = BPF_JMP_A(0);
+	if (has_unwind_goto || has_cancel_goto) {
+		const struct bpf_insn nops[] = { BPF_JMP_A(0), BPF_JMP_A(0) };
+
+		return bpf_prog_replace_insns(env->prog, position + 1, nops,
+					      has_unwind_goto + has_cancel_goto);
+	}
 	return 0;
 }
 
@@ -4295,22 +4301,22 @@ int bpf_optimize_bpf_loop(struct bpf_verifier_env *env)
  */
 int bpf_remove_fastcall_spills_fills(struct bpf_verifier_env *env)
 {
+	struct bpf_insn_batch batch __free(bpf_insn_batch) = {};
 	struct bpf_insn_aux_data *aux = env->insn_aux_data;
-	struct bpf_insn *insn = env->prog->insnsi;
-	int insn_cnt = env->prog->len;
-	u32 spills_num;
-	int i, j;
+	const struct bpf_insn nop = NOP;
+	int i, j, err;
 
-	for (i = 0; i < insn_cnt; i++, insn++) {
-		if (aux[i].fastcall_spills_num > 0) {
-			spills_num = aux[i].fastcall_spills_num;
-			/* NOPs would be removed by opt_remove_nops() */
-			for (j = 1; j <= spills_num; ++j) {
-				*(insn - j) = NOP;
-				*(insn + j) = NOP;
-			}
+	for (i = 0; i < env->prog->len; i++) {
+		int spills = aux[i].fastcall_spills_num;
+
+		/* Visit both sides in order, preserving the call in the gap. */
+		for (j = -spills; j <= spills; j++) {
+			if (!j)
+				continue;
+			err = bpf_prog_queue_insns(env->prog, &batch, i + j, &nop, 1);
+			if (err)
+				return err;
 		}
 	}
-
-	return 0;
+	return bpf_prog_flush_insns(env->prog, &batch);
 }

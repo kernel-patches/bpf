@@ -1896,9 +1896,9 @@ static inline bool bpf_patch_image_deleted(const struct bpf_patch_image *img, u3
 	return off < img->cnt && img->new_off[off] == img->new_off[off + 1];
 }
 
-struct bpf_insn *__bpf_patch_list_add(struct bpf_patch_list *pl,
-				      const struct bpf_prog *prog, u32 off,
-				      const struct bpf_insn *patch, u32 len);
+const struct bpf_insn *__bpf_patch_list_add(struct bpf_patch_list *pl,
+					    const struct bpf_prog *prog, u32 off,
+					    const struct bpf_insn *patch, u32 len);
 int __bpf_patch_list_del(struct bpf_patch_list *pl, const struct bpf_prog *prog,
 			 u32 off);
 int __bpf_patch_list_insert(struct bpf_patch_list *pl, const struct bpf_prog *prog,
@@ -3265,10 +3265,10 @@ int bpf_check_attach_btf_id_multi(struct bpf_verifier_log *log, struct btf *btf,
 void bpf_clear_insn_aux_data(struct bpf_verifier_env *env, int start, int len);
 int bpf_remove_fastcall_spills_fills(struct bpf_verifier_env *env);
 int bpf_optimize_bpf_loop(struct bpf_verifier_env *env);
-void bpf_opt_hard_wire_dead_code_branches(struct bpf_verifier_env *env);
+int bpf_opt_hard_wire_dead_code_branches(struct bpf_verifier_env *env);
 int bpf_opt_remove_dead_code(struct bpf_verifier_env *env);
 int bpf_opt_remove_nops(struct bpf_verifier_env *env);
-void bpf_lower_cast_mov(struct bpf_verifier_env *env);
+int bpf_lower_cast_mov(struct bpf_verifier_env *env);
 int bpf_insert_arena_stack(struct bpf_verifier_env *env);
 int bpf_opt_subreg_zext_lo32_rnd_hi32(struct bpf_verifier_env *env, const union bpf_attr *attr);
 int bpf_convert_ctx_accesses(struct bpf_verifier_env *env);
@@ -3278,13 +3278,13 @@ int bpf_fixup_call_args(struct bpf_verifier_env *env);
 int bpf_do_misc_fixups(struct bpf_verifier_env *env);
 int bpf_insn_def32(struct bpf_prog *prog, struct bpf_insn *insn);
 #ifdef CONFIG_BPF_SYSCALL
-struct bpf_insn *bpf_patch_list_add(struct bpf_verifier_env *env, u32 off,
-				    const struct bpf_insn *patch, u32 len);
+const struct bpf_insn *bpf_patch_list_add(struct bpf_verifier_env *env, u32 off,
+					  const struct bpf_insn *patch, u32 len);
 int bpf_patch_list_commit(struct bpf_verifier_env *env);
 void bpf_patch_list_free(struct bpf_verifier_env *env);
 #else
-static inline struct bpf_insn *bpf_patch_list_add(struct bpf_verifier_env *env, u32 off,
-						  const struct bpf_insn *patch, u32 len)
+static inline const struct bpf_insn *bpf_patch_list_add(struct bpf_verifier_env *env, u32 off,
+							const struct bpf_insn *patch, u32 len)
 {
 	return ERR_PTR(-EOPNOTSUPP);
 }

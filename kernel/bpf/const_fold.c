@@ -365,17 +365,19 @@ static int eval_const_branch(u8 opcode, u64 dst_val, u64 src_val)
  */
 int bpf_prune_dead_branches(struct bpf_verifier_env *env)
 {
+	struct bpf_insn_batch batch __free(bpf_insn_batch) = {};
 	struct bpf_insn_aux_data *insn_aux = env->insn_aux_data;
 	struct bpf_insn *insns = env->prog->insnsi;
 	int insn_cnt = env->prog->len;
 	bool changed = false;
-	int i;
+	int i, err;
 
 	for (i = 0; i < insn_cnt; i++) {
 		struct bpf_insn_aux_data *aux = &insn_aux[i];
 		struct bpf_insn *insn = &insns[i];
 		u8 class = BPF_CLASS(insn->code);
 		u64 dst_val, src_val;
+		struct bpf_insn jump;
 		int taken;
 
 		if (!bpf_insn_is_cond_jump(insn->code))
@@ -412,12 +414,18 @@ int bpf_prune_dead_branches(struct bpf_verifier_env *env)
 			bpf_log(&env->log, "Unknown conditional jump %x\n", insn->code);
 			return -EFAULT;
 		}
-		*insn = BPF_JMP_A(taken ? insn->off : 0);
+		jump = BPF_JMP_A(taken ? insn->off : 0);
+		err = bpf_prog_queue_insns(env->prog, &batch, i, &jump, 1);
+		if (err)
+			return err;
 		changed = true;
 	}
 
 	if (!changed)
 		return 0;
+	err = bpf_prog_flush_insns(env->prog, &batch);
+	if (err)
+		return err;
 	/* recompute postorder, since CFG has changed */
 	kvfree(env->cfg.insn_postorder);
 	env->cfg.insn_postorder = NULL;

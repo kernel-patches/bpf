@@ -346,6 +346,7 @@ int bpf_check_core_relo(struct bpf_verifier_env *env,
 			bpfptr_t uattr)
 {
 	u32 i, nr_core_relo, ncopy, expected_size, rec_size;
+	struct bpf_insn_batch batch __free(bpf_insn_batch) = {};
 	struct bpf_core_relo core_relo = {};
 	struct bpf_prog *prog = env->prog;
 	const struct btf *btf = prog->aux->btf;
@@ -376,6 +377,9 @@ int bpf_check_core_relo(struct bpf_verifier_env *env,
 	 * relocation record one at a time.
 	 */
 	for (i = 0; i < nr_core_relo; i++) {
+		struct bpf_insn patch[2];
+		u32 off, cnt;
+
 		/* future proofing when sizeof(bpf_core_relo) changes */
 		err = bpf_check_uarg_tail_zero(u_core_relo, expected_size, rec_size);
 		if (err) {
@@ -401,13 +405,26 @@ int bpf_check_core_relo(struct bpf_verifier_env *env,
 			break;
 		}
 
-		err = bpf_must_abort() ? -EINTR :
-		      bpf_core_apply(&ctx, &core_relo, i, &prog->insnsi[core_relo.insn_off / 8]);
+		/* A relocation can update both halves of a 64-bit load. */
+		off = core_relo.insn_off / sizeof(*patch);
+		/* Relocations can repeat or arrive out of order. Read the latest pair. */
+		if (off < batch.start + batch.cnt) {
+			err = bpf_prog_flush_insns(prog, &batch);
+			if (err)
+				return err;
+		}
+		cnt = prog->insnsi[off].code == (BPF_LD | BPF_IMM | BPF_DW) ? 2 : 1;
+		if (cnt > prog->len - off)
+			return -EINVAL;
+		memcpy(patch, prog->insnsi + off, cnt * sizeof(*patch));
+		err = bpf_must_abort() ? -EINTR : bpf_core_apply(&ctx, &core_relo, i, patch);
+		if (!err)
+			err = bpf_prog_queue_insns(prog, &batch, off, patch, cnt);
 		if (err)
 			break;
 		bpfptr_add(&u_core_relo, rec_size);
 	}
-	return err;
+	return err ?: bpf_prog_flush_insns(prog, &batch);
 }
 
 int bpf_prepare_btf_info(struct bpf_verifier_env *env,
