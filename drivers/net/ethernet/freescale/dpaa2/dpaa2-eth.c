@@ -1546,7 +1546,9 @@ static void dpaa2_eth_tx_onestep_tstamp(struct work_struct *work)
 		 * when clean up during transmit failure.
 		 */
 		down(&priv->onestep_tstamp_lock);
+		local_bh_disable();
 		__dpaa2_eth_tx(skb, priv->net_dev);
+		local_bh_enable();
 	}
 }
 
