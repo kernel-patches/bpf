@@ -82,6 +82,13 @@ static inline bool mlx5e_ipsec_eseg_meta(struct mlx5_wqe_eth_seg *eseg)
 	return eseg->flow_table_metadata & cpu_to_be32(MLX5_ETH_WQE_FT_META_IPSEC);
 }
 
+/* An IPsec decrypted packet can reach xmit with the secpath of its RX SA */
+static inline bool mlx5e_ipsec_skb_is_offload(struct sk_buff *skb)
+{
+	return xfrm_offload(skb) &&
+	       xfrm_input_state(skb)->xso.dir != XFRM_DEV_OFFLOAD_IN;
+}
+
 void mlx5e_ipsec_tx_build_eseg(struct mlx5e_priv *priv, struct sk_buff *skb,
 			       struct mlx5_wqe_eth_seg *eseg);
 
