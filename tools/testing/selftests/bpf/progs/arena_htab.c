@@ -34,9 +34,10 @@ int arena_htab_llvm(void *ctx)
 	cast_kern(htab);
 	htab_init(htab);
 
-	/* first run. No old elems in the table */
+	/* first run. No old elems in the table. Stop when the arena is full */
 	for (i = zero; i < 100000 && can_loop; i++) {
-		htab_update_elem(htab, i, i);
+		if (htab_update_elem(htab, i, i))
+			break;
 		arr[i] = i;
 	}
 
