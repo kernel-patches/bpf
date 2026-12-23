@@ -142,6 +142,37 @@ cleanup:
 	libbpf_set_print(old_print_cb);
 }
 
+static void clear_prog_log_buf(void)
+{
+	struct test_log_buf *skel;
+	struct bpf_program *prog;
+	char buf[4096];
+	size_t size;
+	int err;
+
+	skel = test_log_buf__open();
+	if (!ASSERT_OK_PTR(skel, "skel_open"))
+		return;
+
+	prog = skel->progs.good_prog;
+	bpf_program__set_autoload(skel->progs.bad_prog, false);
+	err = bpf_program__set_log_buf(prog, buf, sizeof(buf));
+	if (!ASSERT_OK(err, "set_log_buf"))
+		goto cleanup;
+	if (!ASSERT_OK(test_log_buf__load(skel), "skel_load"))
+		goto cleanup;
+
+	err = bpf_program__set_log_buf(prog, NULL, 0);
+	ASSERT_OK(err, "clear_log_buf");
+	ASSERT_NULL(bpf_program__log_buf(prog, &size), "log_buf");
+	ASSERT_EQ(size, 0, "log_size");
+
+	err = bpf_program__set_log_buf(prog, buf, sizeof(buf));
+	ASSERT_EQ(err, -EBUSY, "reset_log_buf");
+cleanup:
+	test_log_buf__destroy(skel);
+}
+
 static void bpf_prog_load_log_buf(void)
 {
 	const struct bpf_insn good_prog_insns[] = {
@@ -271,6 +302,8 @@ void test_log_buf(void)
 {
 	if (test__start_subtest("obj_load_log_buf"))
 		obj_load_log_buf();
+	if (test__start_subtest("clear_prog_log_buf"))
+		clear_prog_log_buf();
 	if (test__start_subtest("bpf_prog_load_log_buf"))
 		bpf_prog_load_log_buf();
 	if (test__start_subtest("bpf_btf_load_log_buf"))

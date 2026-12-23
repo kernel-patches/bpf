@@ -1094,9 +1094,11 @@ LIBBPF_API const char *bpf_program__log_buf(const struct bpf_program *prog, size
  * @brief **bpf_program__set_log_buf()** sets the buffer the verifier log of
  * the BPF program is written to when it is loaded.
  *
- * Fails with -EBUSY once the enclosing bpf_object is loaded, unless the
- * program's load strategy is BPF_PROG_LOAD_STRATEGY_MANUAL, as such a program
- * can still be loaded afterwards with bpf_program__load().
+ * Passing NULL and zero clears the buffer even after the enclosing
+ * bpf_object is loaded. Setting a non-NULL buffer after loading fails
+ * with -EBUSY unless the program's load strategy is
+ * BPF_PROG_LOAD_STRATEGY_MANUAL, as such a program can still be loaded
+ * afterwards with bpf_program__load().
  *
  * @param prog BPF program to set the log buffer for
  * @param log_buf buffer for the verifier log, or NULL to use the object's
