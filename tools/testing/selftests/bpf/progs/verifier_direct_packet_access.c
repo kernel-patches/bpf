@@ -881,7 +881,7 @@ l0_%=:	/* r9 has AT_PKT_END (pkt + 256 >= pkt_end) */	\
 	if r9 < r8 goto l1_%=;				\
 	r0 = 0;						\
 	exit;						\
-l1_%=:	r0 = *(u8*)(r9 + 0);				\
+l1_%=:	r0 = *(u8*)(r9 + 1);				\
 	r0 = 0;						\
 	exit;						\
 "	:
@@ -911,7 +911,7 @@ l0_%=:	/* r9 has AT_PKT_END (pkt + 256 >= pkt_end) */	\
 	if r9 < r8 goto l1_%=;				\
 	r0 = 0;						\
 	exit;						\
-l1_%=:	r0 = *(u8*)(r9 + 0);				\
+l1_%=:	r0 = *(u8*)(r9 + 1);				\
 	r0 = 0;						\
 	exit;						\
 "	:
