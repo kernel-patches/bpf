@@ -135,7 +135,7 @@ static s64 pkt_range_falls(struct join *j, const struct bpf_reg_state *old,
 	s64 left;
 
 	/* a join at the entry of a function has call_loop, that is not on the stack */
-	if (!j->env->bypass_spec_v1 || src->type != PTR_TO_PACKET || !top ||
+	if (!bpf_pkt_len_is_tracked(j->env) || src->type != PTR_TO_PACKET || !top ||
 	    top->loop != j->leftover_loop || !j->widen || old->range < 0 || src->range < 0)
 		return 0;
 	left = pkt_bytes_left(src);

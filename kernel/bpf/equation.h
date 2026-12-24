@@ -101,6 +101,7 @@ struct bpf_equation_env {
 	/* the operand of a jump and its bounds, see refine_from_reg() */
 	struct expr jump_expr;
 	struct scalar jump_bounds;
+	struct scalar pkt_len;	/* see bpf_find_var_bounds() */
 	struct sum_form forms[MAX_REWRITES + 1];	/* each is made of the one before it */
 	/* equation_join.c */
 	struct bpf_verifier_state join_state;	/* it has equations and no frames */
