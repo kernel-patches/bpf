@@ -1707,10 +1707,8 @@ static void qlcnic_sriov_vf_attach(struct qlcnic_adapter *adapter)
 {
 	struct net_device *netdev = adapter->netdev;
 
-	if (netif_running(netdev)) {
-		if (!qlcnic_up(adapter, netdev))
-			qlcnic_restore_indev_addr(netdev, NETDEV_UP);
-	}
+	if (netif_running(netdev))
+		qlcnic_up_and_restore_addr(adapter, netdev);
 
 	netif_device_attach(netdev);
 }
@@ -2146,11 +2144,8 @@ static int qlcnic_sriov_vf_resume(struct qlcnic_adapter *adapter)
 
 	err = qlcnic_sriov_channel_cfg_cmd(adapter, QLCNIC_BC_CMD_CHANNEL_INIT);
 	if (!err) {
-		if (netif_running(netdev)) {
-			err = qlcnic_up(adapter, netdev);
-			if (!err)
-				qlcnic_restore_indev_addr(netdev, NETDEV_UP);
-		}
+		if (netif_running(netdev))
+			err = qlcnic_up_and_restore_addr(adapter, netdev);
 	}
 
 	netif_device_attach(netdev);

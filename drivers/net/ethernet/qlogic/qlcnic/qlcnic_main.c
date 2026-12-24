@@ -1904,6 +1904,22 @@ int qlcnic_up(struct qlcnic_adapter *adapter, struct net_device *netdev)
 	return err;
 }
 
+int qlcnic_up_and_restore_addr(struct qlcnic_adapter *adapter,
+			       struct net_device *netdev)
+{
+	int err = 0;
+
+	rtnl_lock();
+	if (netif_running(netdev)) {
+		err = __qlcnic_up(adapter, netdev);
+		if (!err)
+			qlcnic_restore_indev_addr(netdev, NETDEV_UP);
+	}
+	rtnl_unlock();
+
+	return err;
+}
+
 void __qlcnic_down(struct qlcnic_adapter *adapter, struct net_device *netdev)
 {
 	int ring;
@@ -3612,14 +3628,9 @@ qlcnic_attach_work(struct work_struct *work)
 attach:
 	qlcnic_dcb_get_info(adapter->dcb);
 
-	if (netif_running(netdev)) {
-		if (qlcnic_up(adapter, netdev))
-			goto done;
+	if (netif_running(netdev))
+		qlcnic_up_and_restore_addr(adapter, netdev);
 
-		qlcnic_restore_indev_addr(netdev, NETDEV_UP);
-	}
-
-done:
 	netif_device_attach(netdev);
 	adapter->fw_fail_cnt = 0;
 	adapter->flags &= ~QLCNIC_FW_HANG;
@@ -4083,16 +4094,18 @@ void qlcnic_restore_indev_addr(struct net_device *netdev, unsigned long event)
 	struct net_device *dev;
 	u16 vid;
 
+	ASSERT_RTNL();
+
 	qlcnic_config_indev_addr(adapter, netdev, event);
 
-	rcu_read_lock();
 	for_each_set_bit(vid, adapter->vlans, VLAN_N_VID) {
+		rcu_read_lock();
 		dev = __vlan_find_dev_deep_rcu(netdev, htons(ETH_P_8021Q), vid);
+		rcu_read_unlock();
 		if (!dev)
 			continue;
 		qlcnic_config_indev_addr(adapter, dev, event);
 	}
-	rcu_read_unlock();
 }
 
 static int qlcnic_netdev_event(struct notifier_block *this,
