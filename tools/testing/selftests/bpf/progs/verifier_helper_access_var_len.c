@@ -747,6 +747,110 @@ l0_%=:	exit;						\
 	: __clobber_all);
 }
 
+SEC("tc")
+__description("ARG_PTR_TO_MEM_OR_NULL: size = 0 allowed on PTR_MAYBE_NULL map value pointer")
+__success __retval(0)
+__naked void ptr_to_mem_or_null_14(void)
+{
+	asm volatile ("r1 = 0;\n"
+		      "*(u64 *)(r10 - 8) = r1;\n"
+		      "r2 = r10;\n"
+		      "r2 += -8;\n"
+		      "r1 = %[map_hash_8b] ll;\n"
+		      "call %[bpf_map_lookup_elem];\n"
+		      "r1 = r0;\n"
+		      "r2 = 0;\n"
+		      "r3 = 0;\n"
+		      "r4 = 0;\n"
+		      "r5 = 0;\n"
+		      "call %[bpf_csum_diff];\n"
+		      "exit;\n"
+		      :
+		      : __imm(bpf_csum_diff),
+			__imm(bpf_map_lookup_elem),
+			__imm_addr(map_hash_8b)
+		      : __clobber_all);
+}
+
+SEC("tc")
+__description("ARG_PTR_TO_MEM_OR_NULL: size > 0 rejected on PTR_MAYBE_NULL map value pointer")
+__failure __msg("Possibly NULL pointer passed to trusted R1")
+__naked void ptr_to_mem_or_null_15(void)
+{
+	asm volatile ("r1 = 0;\n"
+		      "*(u64 *)(r10 - 8) = r1;\n"
+		      "r2 = r10;\n"
+		      "r2 += -8;\n"
+		      "r1 = %[map_hash_8b] ll;\n"
+		      "call %[bpf_map_lookup_elem];\n"
+		      "r1 = r0;\n"
+		      "r2 = 4;\n"
+		      "r3 = 0;\n"
+		      "r4 = 0;\n"
+		      "r5 = 0;\n"
+		      "call %[bpf_csum_diff];\n"
+		      "exit;\n"
+		      :
+		      : __imm(bpf_csum_diff),
+			__imm(bpf_map_lookup_elem),
+			__imm_addr(map_hash_8b)
+		      : __clobber_all);
+}
+
+SEC("tc")
+__description("ARG_PTR_TO_MEM_OR_NULL: size [0, 4] rejected on PTR_MAYBE_NULL map value pointer")
+__failure __msg("Possibly NULL pointer passed to trusted R1")
+__naked void ptr_to_mem_or_null_16(void)
+{
+	asm volatile ("r6 = *(u32 *)(r1 + 0);\n"
+		      "r1 = 0;\n"
+		      "*(u64 *)(r10 - 8) = r1;\n"
+		      "r2 = r10;\n"
+		      "r2 += -8;\n"
+		      "r1 = %[map_hash_8b] ll;\n"
+		      "call %[bpf_map_lookup_elem];\n"
+		      "r1 = r0;\n"
+		      "r2 = r6;\n"
+		      "r2 &= 4;\n"
+		      "r3 = 0;\n"
+		      "r4 = 0;\n"
+		      "r5 = 0;\n"
+		      "call %[bpf_csum_diff];\n"
+		      "exit;\n"
+		      :
+		      : __imm(bpf_csum_diff),
+			__imm(bpf_map_lookup_elem),
+			__imm_addr(map_hash_8b)
+		      : __clobber_all);
+}
+
+SEC("perf_event")
+__description("bpf_read_branch_records: size > 0 allowed on PTR_MAYBE_NULL map value pointer")
+__success
+__naked void ptr_to_mem_or_null_17(void)
+{
+	asm volatile ("r6 = r1;\n"
+		      "r1 = 0;\n"
+		      "*(u64 *)(r10 - 8) = r1;\n"
+		      "r2 = r10;\n"
+		      "r2 += -8;\n"
+		      "r1 = %[map_hash_48b] ll;\n"
+		      "call %[bpf_map_lookup_elem];\n"
+		      "r1 = r6;\n"
+		      "r2 = r0;\n"
+		      "r3 = 24;\n"
+		      "r4 = %[flag];\n"
+		      "call %[bpf_read_branch_records];\n"
+		      "r0 = 0;\n"
+		      "exit;\n"
+		      :
+		      : __imm(bpf_map_lookup_elem),
+			__imm(bpf_read_branch_records),
+			__imm_addr(map_hash_48b),
+			__imm_const(flag, BPF_F_GET_BRANCH_RECORDS_SIZE)
+		      : __clobber_all);
+}
+
 SEC("socket")
 __description("helper access to variable memory: 8 bytes leak")
 /* in privileged mode reads from uninitialized stack locations are permitted */
