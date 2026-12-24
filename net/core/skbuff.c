@@ -6954,6 +6954,9 @@ int __skb_vlan_pop(struct sk_buff *skb, u16 *vlan_tci)
 		return -EINVAL;
 	}
 
+	if (unlikely(skb_headroom(skb) > SKB_MAX_RX_HEADROOM - VLAN_HLEN))
+		return -ERANGE;
+
 	err = skb_ensure_writable(skb, VLAN_ETH_HLEN);
 	if (unlikely(err))
 		return err;
