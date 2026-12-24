@@ -726,6 +726,7 @@ struct loop_stack_entry {
 	/* an xreg: how many times the program came back to the header */
 	struct scalar trip_index;
 	bool trip_widened;	/* it was moved to a threshold, or it does not grow */
+	u32 pkt_falls;		/* joins that left fewer checked bytes, see pkt_range_falls() */
 	/*
 	 * The trip index at which a jump that the state passed leaves the loop.
 	 * Path-sensitive run: the bound that the jump on the iv saw.
