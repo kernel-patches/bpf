@@ -154,6 +154,7 @@ TEST_PROGS_EXTENDED := \
 
 TEST_GEN_FILES := \
 	bind_bhash \
+	cbs_notifier \
 	cmsg_sender \
 	fin_ack_lat \
 	hwtstamp_config \
@@ -269,6 +270,7 @@ $(OUTPUT)/reuseport_bpf_numa: LDLIBS += -lnuma
 $(OUTPUT)/tcp_mmap: LDLIBS += -lpthread -lcrypto
 $(OUTPUT)/tcp_inq: LDLIBS += -lpthread
 $(OUTPUT)/bind_bhash: LDLIBS += -lpthread
+$(OUTPUT)/cbs_notifier: LDLIBS += -pthread
 $(OUTPUT)/io_uring_zerocopy_tx: CFLAGS += -I../../../include/
 
 include bpf.mk
