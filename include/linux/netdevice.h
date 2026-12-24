@@ -3585,6 +3585,10 @@ static inline int dev_parse_header(const struct sk_buff *skb,
 
 	if (!dev->header_ops || !dev->header_ops->parse)
 		return 0;
+
+	if (skb_mac_header_len(skb) < dev->hard_header_len)
+		return 0;
+
 	return dev->header_ops->parse(skb, dev, haddr);
 }
 
