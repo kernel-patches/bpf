@@ -285,6 +285,19 @@ static void bnge_hwrm_req_dbg(struct bnge_dev *bd, struct input *req)
 			dev_err((bd)->dev, fmt, __VA_ARGS__);       \
 	} while (0)
 
+static bool bnge_hwrm_resp_len_ok(struct bnge_dev *bd,
+				  struct bnge_hwrm_ctx *ctx,
+				  u16 len, u32 req_type)
+{
+	if (len < sizeof(struct output) || (u32)len > BNGE_HWRM_RESP_RESERVED) {
+		bnge_hwrm_err(bd, ctx, "Invalid hwrm resp len %u: 0x%x\n",
+			      len, req_type);
+		return false;
+	}
+
+	return true;
+}
+
 static int __hwrm_send_ctx(struct bnge_dev *bd, struct bnge_hwrm_ctx *ctx)
 {
 	u32 doorbell_offset = BNGE_GRCPF_REG_CHIMP_COMM_TRIGGER;
@@ -370,6 +383,10 @@ static int __hwrm_send_ctx(struct bnge_dev *bd, struct bnge_hwrm_ctx *ctx)
 			goto exit;
 		}
 		len = le16_to_cpu(READ_ONCE(ctx->resp->resp_len));
+		if (!bnge_hwrm_resp_len_ok(bd, ctx, len, req_type)) {
+			rc = -EIO;
+			goto exit;
+		}
 		valid = ((u8 *)ctx->resp) + len - 1;
 	} else {
 		__le16 seen_out_of_seq = ctx->req->seq_id; /* will never see */
@@ -411,6 +428,11 @@ static int __hwrm_send_ctx(struct bnge_dev *bd, struct bnge_hwrm_ctx *ctx)
 				      "Error (timeout: %u) msg {0x%x 0x%x} len:%d\n",
 				      bnge_hwrm_timeout(i), req_type,
 				      le16_to_cpu(ctx->req->seq_id), len);
+			goto exit;
+		}
+
+		if (!bnge_hwrm_resp_len_ok(bd, ctx, len, req_type)) {
+			rc = -EIO;
 			goto exit;
 		}
 
