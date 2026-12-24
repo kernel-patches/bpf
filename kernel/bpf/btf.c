@@ -7341,6 +7341,11 @@ static const struct bpf_raw_tp_null_args raw_tp_null_args[] = {
 	{ "afs_make_fs_call2", 0x10 },
 	{ "afs_protocol_error", 0x1 },
 	{ "afs_flock_ev", 0x10 },
+	/* btrfs */
+	{ "btrfs_log_new_name_enter", 0x100 },
+	{ "btrfs_log_new_name_exit", 0x100 },
+	{ "btrfs_prelim_ref_insert", 0x100 },
+	{ "prepare_allocation_zoned", 0x100 },
 	/* cachefiles */
 	{ "cachefiles_lookup", 0x1 | 0x200 },
 	{ "cachefiles_unlink", 0x1 },
@@ -7410,6 +7415,12 @@ static const struct bpf_raw_tp_null_args raw_tp_null_args[] = {
 	{ "tegra_dma_tx_status", 0x100 },
 	/* timer_migration */
 	{ "tmigr_update_events", 0x1 },
+	/* vmscan */
+	{ "mm_vmscan_direct_reclaim_begin", 0x10 },
+	{ "mm_vmscan_direct_reclaim_end", 0x10 },
+	{ "mm_vmscan_node_reclaim_end", 0x10 },
+	{ "mm_shrink_slab_start", 0x10000000 },
+	{ "mm_shrink_slab_end", 0x1000000 },
 	/* writeback, from writeback_folio_template event class */
 	{ "writeback_dirty_folio", 0x10 },
 	{ "folio_wait_writeback", 0x10 },
