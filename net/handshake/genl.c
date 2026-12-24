@@ -44,7 +44,7 @@ static const struct genl_split_ops handshake_nl_ops[] = {
 
 static const struct genl_multicast_group handshake_nl_mcgrps[] = {
 	[HANDSHAKE_NLGRP_NONE] = { "none", },
-	[HANDSHAKE_NLGRP_TLSHD] = { "tlshd", },
+	[HANDSHAKE_NLGRP_TLSHD] = { "tlshd", .flags = GENL_MCAST_CAP_NET_ADMIN, },
 };
 
 struct genl_family handshake_nl_family __ro_after_init = {
