@@ -2364,19 +2364,33 @@ struct bpf_session_run_ctx {
 };
 
 #ifdef CONFIG_FPROBE
+struct bpf_kprobe_multi_link;
+
+struct bpf_kprobe_multi_kprobe {
+	struct kprobe kp;
+	struct bpf_kprobe_multi_link *link;
+	unsigned long addr;
+	u64 cookie;
+};
+
 struct bpf_kprobe_multi_link {
 	struct bpf_link link;
 	struct fprobe fp;
 	unsigned long *addrs;
 	u64 *cookies;
 	u32 cnt;
+	u32 fp_cnt;
 	u32 mods_cnt;
 	struct module **mods;
+	struct bpf_kprobe_multi_kprobe *kprobes;
+	struct kprobe **kps;
+	u32 kps_cnt;
 };
 
 struct bpf_kprobe_multi_run_ctx {
 	struct bpf_session_run_ctx session_ctx;
 	struct bpf_kprobe_multi_link *link;
+	struct bpf_kprobe_multi_kprobe *kprobe;
 	unsigned long entry_ip;
 };
 
@@ -2472,6 +2486,7 @@ static void bpf_kprobe_multi_link_release(struct bpf_link *link)
 	kmulti_link = container_of(link, struct bpf_kprobe_multi_link, link);
 	/* Don't wait for RCU GP here. */
 	unregister_fprobe_async(&kmulti_link->fp);
+	unregister_kprobes(kmulti_link->kps, kmulti_link->kps_cnt);
 	kprobe_multi_put_modules(kmulti_link->mods, kmulti_link->mods_cnt);
 }
 
@@ -2480,10 +2495,22 @@ static void bpf_kprobe_multi_link_dealloc(struct bpf_link *link)
 	struct bpf_kprobe_multi_link *kmulti_link;
 
 	kmulti_link = container_of(link, struct bpf_kprobe_multi_link, link);
+	kvfree(kmulti_link->kprobes);
+	kvfree(kmulti_link->kps);
 	kvfree(kmulti_link->addrs);
 	kvfree(kmulti_link->cookies);
 	kfree(kmulti_link->mods);
 	kfree(kmulti_link);
+}
+
+static unsigned long kprobe_multi_missed(const struct bpf_kprobe_multi_link *link)
+{
+	unsigned long missed = link->fp.nmissed;
+	u32 i;
+
+	for (i = 0; i < link->kps_cnt; i++)
+		missed += link->kprobes[i].kp.nmissed;
+	return missed;
 }
 
 static int bpf_kprobe_multi_link_fill_link_info(const struct bpf_link *link,
@@ -2503,7 +2530,7 @@ static int bpf_kprobe_multi_link_fill_link_info(const struct bpf_link *link,
 	kmulti_link = container_of(link, struct bpf_kprobe_multi_link, link);
 	info->kprobe_multi.count = kmulti_link->cnt;
 	info->kprobe_multi.flags = kmulti_link->link.flags;
-	info->kprobe_multi.missed = kmulti_link->fp.nmissed;
+	info->kprobe_multi.missed = kprobe_multi_missed(kmulti_link);
 
 	if (!uaddrs)
 		return 0;
@@ -2550,7 +2577,7 @@ static void bpf_kprobe_multi_show_fdinfo(const struct bpf_link *link,
 		   "kprobe_cnt:\t%u\n"
 		   "missed:\t%lu\n",
 		   kmulti_link->cnt,
-		   kmulti_link->fp.nmissed);
+		   kprobe_multi_missed(kmulti_link));
 
 	seq_printf(seq, "%s\t %s\n", "cookie", "func");
 	for (int i = 0; i < kmulti_link->cnt; i++) {
@@ -2610,11 +2637,15 @@ static u64 bpf_kprobe_multi_cookie(struct bpf_run_ctx *ctx)
 		return 0;
 	run_ctx = container_of(current->bpf_ctx, struct bpf_kprobe_multi_run_ctx,
 			       session_ctx.run_ctx);
+	/* Each kprobe carries its own cookie, there's no need for lookup. */
+	if (run_ctx->kprobe)
+		return run_ctx->kprobe->cookie;
 	link = run_ctx->link;
 	if (!link->cookies)
 		return 0;
 	entry_ip = run_ctx->entry_ip;
-	addr = bsearch(&entry_ip, link->addrs, link->cnt, sizeof(entry_ip),
+	/* Only the fprobe addresses are sorted and searched. */
+	addr = bsearch(&entry_ip, link->addrs, link->fp_cnt, sizeof(entry_ip),
 		       bpf_kprobe_multi_addrs_cmp);
 	if (!addr)
 		return 0;
@@ -2633,8 +2664,9 @@ static u64 bpf_kprobe_multi_entry_ip(struct bpf_run_ctx *ctx)
 
 static __always_inline int
 kprobe_multi_link_prog_run(struct bpf_kprobe_multi_link *link,
+			   struct bpf_kprobe_multi_kprobe *mkp,
 			   unsigned long entry_ip, struct ftrace_regs *fregs,
-			   bool is_return, void *data)
+			   struct pt_regs *regs, bool is_return, void *data)
 {
 	struct bpf_kprobe_multi_run_ctx run_ctx = {
 		.session_ctx = {
@@ -2642,14 +2674,14 @@ kprobe_multi_link_prog_run(struct bpf_kprobe_multi_link *link,
 			.data = data,
 		},
 		.link = link,
+		.kprobe = mkp,
 		.entry_ip = entry_ip,
 	};
 	struct bpf_run_ctx *old_run_ctx;
-	struct pt_regs *regs;
 	int err;
 
 	/*
-	 * graph tracer framework ensures we won't migrate, so there is no need
+	 * fprobe and kprobe handlers don't migrate, so there is no need
 	 * to use migrate_disable for bpf_prog_run again. The check here just for
 	 * __this_cpu_inc_return.
 	 */
@@ -2662,11 +2694,14 @@ kprobe_multi_link_prog_run(struct bpf_kprobe_multi_link *link,
 	}
 
 	rcu_read_lock();
-	regs = ftrace_partial_regs(fregs, bpf_kprobe_multi_pt_regs_ptr());
+	/* fprobe has fregs, kprobe has regs */
+	if (fregs)
+		regs = ftrace_partial_regs(fregs, bpf_kprobe_multi_pt_regs_ptr());
 	old_run_ctx = bpf_set_run_ctx(&run_ctx.session_ctx.run_ctx);
 	err = bpf_prog_run(link->link.prog, regs);
 	bpf_reset_run_ctx(old_run_ctx);
-	ftrace_partial_regs_update(fregs, bpf_kprobe_multi_pt_regs_ptr());
+	if (fregs)
+		ftrace_partial_regs_update(fregs, bpf_kprobe_multi_pt_regs_ptr());
 	rcu_read_unlock();
 
  out:
@@ -2683,8 +2718,8 @@ kprobe_multi_link_handler(struct fprobe *fp, unsigned long fentry_ip,
 	int err;
 
 	link = container_of(fp, struct bpf_kprobe_multi_link, fp);
-	err = kprobe_multi_link_prog_run(link, ftrace_get_entry_ip(fentry_ip),
-					 fregs, false, data);
+	err = kprobe_multi_link_prog_run(link, NULL, ftrace_get_entry_ip(fentry_ip),
+					 fregs, NULL, false, data);
 	return is_kprobe_session(link->link.prog) ? err : 0;
 }
 
@@ -2696,9 +2731,19 @@ kprobe_multi_link_exit_handler(struct fprobe *fp, unsigned long fentry_ip,
 	struct bpf_kprobe_multi_link *link;
 
 	link = container_of(fp, struct bpf_kprobe_multi_link, fp);
-	kprobe_multi_link_prog_run(link, ftrace_get_entry_ip(fentry_ip),
-				   fregs, true, data);
+	kprobe_multi_link_prog_run(link, NULL, ftrace_get_entry_ip(fentry_ip),
+				   fregs, NULL, true, data);
 }
+
+static int kprobe_multi_kprobe_handler(struct kprobe *kp, struct pt_regs *regs)
+{
+	struct bpf_kprobe_multi_kprobe *mkp;
+
+	mkp = container_of(kp, struct bpf_kprobe_multi_kprobe, kp);
+	kprobe_multi_link_prog_run(mkp->link, mkp, mkp->addr, NULL, regs, false, NULL);
+	return 0;
+}
+NOKPROBE_SYMBOL(kprobe_multi_kprobe_handler);
 
 static int symbols_cmp_r(const void *a, const void *b, const void *priv)
 {
@@ -2820,6 +2865,159 @@ static int addrs_check_error_injection_list(unsigned long *addrs, u32 cnt)
 	return 0;
 }
 
+static void kprobe_multi_split(struct bpf_kprobe_multi_link *link)
+{
+	u32 i, fp_cnt = 0;
+
+	for (i = 0; i < link->cnt; i++) {
+		if (!ftrace_location(link->addrs[i]))
+			continue;
+		swap(link->addrs[fp_cnt], link->addrs[i]);
+		if (link->cookies)
+			swap(link->cookies[fp_cnt], link->cookies[i]);
+		fp_cnt++;
+	}
+	link->fp_cnt = fp_cnt;
+}
+
+/*
+ * Register (disabled) kprobes for link's addresses that are not ftrace
+ * locations, returns the number of registered kprobes or error.
+ *
+ * It's all or none, unless there's BPF_F_KPROBE_MULTI_SKIP flag, which
+ * skips addresses that kprobes refuse and removes them from the link.
+ */
+static int kprobe_multi_register_kprobes(struct bpf_kprobe_multi_link *link,
+					 struct bpf_verifier_log *log)
+{
+	bool skip = link->link.flags & BPF_F_KPROBE_MULTI_SKIP;
+	u32 i, idx, kp_cnt = link->cnt - link->fp_cnt, kps_cnt = 0;
+	struct bpf_kprobe_multi_kprobe *mkp;
+	bool is_notrace;
+	int err;
+
+	if (!IS_ENABLED(CONFIG_HAVE_KPROBE_MULTI_INLINE)) {
+		bpf_log(log, "%pS is not function entry, that's not supported on this architecture.\n",
+			(void *)link->addrs[link->fp_cnt]);
+		return -ENOENT;
+	}
+
+	if (link->fp.exit_handler || link->link.prog->kprobe_override) {
+		bpf_log(log, "%pS is not function entry, it can't be attached with return, session or override program.\n",
+			(void *)link->addrs[link->fp_cnt]);
+		return -ENOENT;
+	}
+
+	/* bpf_kprobe_multi_link_dealloc() frees both. */
+	link->kprobes = kvcalloc(kp_cnt, sizeof(*link->kprobes), GFP_KERNEL);
+	link->kps = kvmalloc_objs(*link->kps, kp_cnt);
+	if (!link->kprobes || !link->kps)
+		return -ENOMEM;
+
+	for (i = 0; i < kp_cnt; i++) {
+		idx = link->fp_cnt + i;
+		/*
+		 * The previous address might have been skipped. The kprobe
+		 * keeps its own address and cookie, so two entries with the
+		 * same address can have different cookies.
+		 */
+		mkp = &link->kprobes[kps_cnt];
+		mkp->link = link;
+		mkp->addr = link->addrs[idx];
+		mkp->cookie = link->cookies ? link->cookies[idx] : 0;
+		mkp->kp.addr = (kprobe_opcode_t *)mkp->addr;
+		mkp->kp.pre_handler = kprobe_multi_kprobe_handler;
+		/* Enabled all at once in kprobe_multi_register(). */
+		mkp->kp.flags = KPROBE_FLAG_DISABLED;
+
+		/*
+		 * The program can't run in function that ftrace can't
+		 * trace, same as for kprobe events.
+		 */
+		is_notrace = kprobe_within_notrace_func(mkp->addr);
+		err = is_notrace ? -EINVAL : register_kprobe(&mkp->kp);
+
+		if (err) {
+			/*
+			 * Skip only addresses that kprobes refuse, not the
+			 * failure to allocate the kprobe resources.
+			 *
+			 * The module of the skipped address stays referenced
+			 * by the link (get_modules_for_addrs).
+			 */
+			if (skip && err != -ENOMEM) {
+				/* The kprobe is reused for the next address. */
+				memset(mkp, 0, sizeof(*mkp));
+				continue;
+			}
+			if (is_notrace)
+				bpf_log(log, "Failed to attach kprobe to %pS: it is in notrace function.\n",
+					(void *)mkp->addr);
+			else
+				bpf_log(log, "Failed to attach kprobe to %pS: %d.\n",
+					(void *)mkp->addr, err);
+			unregister_kprobes(link->kps, kps_cnt);
+			return err;
+		}
+
+		/*
+		 * No kprobe is enabled yet, so it's safe to change link's
+		 * addresses. They change only when some of the previous
+		 * addresses got skipped.
+		 */
+		idx = link->fp_cnt + kps_cnt;
+		link->addrs[idx] = mkp->addr;
+		if (link->cookies)
+			link->cookies[idx] = mkp->cookie;
+		link->kps[kps_cnt++] = &mkp->kp;
+	}
+
+	link->cnt = link->fp_cnt + kps_cnt;
+	return kps_cnt;
+}
+
+static int kprobe_multi_register(struct bpf_kprobe_multi_link *link,
+				 struct bpf_verifier_log *log)
+{
+	u32 kps_cnt = 0;
+	int err;
+
+	if (link->cnt > link->fp_cnt) {
+		err = kprobe_multi_register_kprobes(link, log);
+		if (err < 0)
+			return err;
+		kps_cnt = err;
+	}
+
+	if (!kps_cnt && !link->fp_cnt) {
+		bpf_log(log, "All addresses were skipped, nothing to attach.\n");
+		return -ENOENT;
+	}
+
+	/*
+	 * Install all the breakpoints and sync other CPUs just
+	 * once, instead of once per kprobe.
+	 */
+	if (kps_cnt) {
+		err = enable_kprobes(link->kps, kps_cnt);
+		if (err)
+			goto out_unregister;
+	}
+
+	if (link->fp_cnt) {
+		err = register_fprobe_ips(&link->fp, link->addrs, link->fp_cnt);
+		if (err)
+			goto out_unregister;
+	}
+
+	link->kps_cnt = kps_cnt;
+	return 0;
+
+out_unregister:
+	unregister_kprobes(link->kps, kps_cnt);
+	return err;
+}
+
 int bpf_kprobe_multi_link_attach(const union bpf_attr *attr, struct bpf_prog *prog,
 				 struct bpf_verifier_log *log)
 {
@@ -2859,7 +3057,7 @@ int bpf_kprobe_multi_link_attach(const union bpf_attr *attr, struct bpf_prog *pr
 	}
 
 	flags = attr->link_create.kprobe_multi.flags;
-	if (flags & ~BPF_F_KPROBE_MULTI_RETURN) {
+	if (flags & ~(BPF_F_KPROBE_MULTI_RETURN | BPF_F_KPROBE_MULTI_SKIP)) {
 		bpf_log(log, "Invalid kprobe_multi.flags.\n");
 		return -EINVAL;
 	}
@@ -2959,27 +3157,33 @@ int bpf_kprobe_multi_link_attach(const union bpf_attr *attr, struct bpf_prog *pr
 	link->cnt = cnt;
 	link->link.flags = flags;
 
+	/* Move ftrace locations to the front, the rest gets kprobes. */
+	kprobe_multi_split(link);
+
 	if (cookies) {
 		/*
 		 * Sorting addresses will trigger sorting cookies as well
 		 * (check bpf_kprobe_multi_cookie_swap). This way we can
 		 * find cookie based on the address in bpf_get_attach_cookie
 		 * helper.
+		 *
+		 * Only the fprobe addresses need that, each kprobe carries
+		 * its own cookie.
 		 */
-		sort_r(addrs, cnt, sizeof(*addrs),
+		sort_r(addrs, link->fp_cnt, sizeof(*addrs),
 		       bpf_kprobe_multi_cookie_cmp,
 		       bpf_kprobe_multi_cookie_swap,
 		       link);
 	}
 
-	err = get_modules_for_addrs(&link->mods, addrs, cnt);
+	err = get_modules_for_addrs(&link->mods, addrs, link->cnt);
 	if (err < 0) {
 		bpf_link_cleanup(&link_primer);
 		return err;
 	}
 	link->mods_cnt = err;
 
-	err = register_fprobe_ips(&link->fp, addrs, cnt);
+	err = kprobe_multi_register(link, log);
 	if (err) {
 		kprobe_multi_put_modules(link->mods, link->mods_cnt);
 		bpf_link_cleanup(&link_primer);

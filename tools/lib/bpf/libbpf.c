@@ -25,6 +25,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <asm/unistd.h>
 #include <linux/err.h>
 #include <linux/kernel.h>
@@ -13660,6 +13661,179 @@ cleanup:
 	return err;
 }
 
+#define BTF_SYSFS_DIR		"/sys/kernel/btf"
+#define BTF_INLINE_SUFFIX	".extra"
+
+/*
+ * Add addresses of inlined instances of functions matching the pattern
+ * from inline.text LOCSEC of @inline_btf, the instance offsets are
+ * relative to @base, the address of the .text section.
+ */
+static int kprobe_multi_resolve_locsec(struct kprobe_multi_resolve *res,
+				       const struct btf *inline_btf,
+				       unsigned long base)
+{
+	const struct btf_type *t, *ft;
+	const struct btf_loc *loc;
+	int id, i, n, err;
+
+	id = btf__find_by_name_kind(inline_btf, "inline.text", BTF_KIND_LOCSEC);
+	if (id < 0)
+		return 0;
+
+	t = btf__type_by_id(inline_btf, id);
+	n = btf_vlen(t);
+	for (i = 0, loc = btf_locsec_locs(t); i < n; i++, loc++) {
+		ft = btf__type_by_id(inline_btf, loc->func);
+		if (!ft)
+			continue;
+		if (!glob_match(btf__name_by_offset(inline_btf, ft->name_off), res->pattern))
+			continue;
+
+		err = libbpf_ensure_mem((void **)&res->addrs, &res->cap,
+					sizeof(*res->addrs), res->cnt + 1);
+		if (err)
+			return err;
+
+		res->addrs[res->cnt++] = base + loc->offset;
+	}
+	return 0;
+}
+
+static int stext_kallsyms_cb(unsigned long long sym_addr, char sym_type,
+			     const char *sym_name, void *ctx)
+{
+	unsigned long *addr = ctx;
+
+	if (strcmp(sym_name, "_stext"))
+		return 0;
+	*addr = (unsigned long)sym_addr;
+	/* Stop the kallsyms parsing. */
+	return 1;
+}
+
+static unsigned long module_text_addr(const char *mod)
+{
+	unsigned long long addr = 0;
+	char path[PATH_MAX];
+	FILE *f;
+
+	snprintf(path, sizeof(path), "/sys/module/%s/sections/.text", mod);
+	f = fopen(path, "re");
+	if (!f)
+		return 0;
+	if (fscanf(f, "%llx", &addr) != 1)
+		addr = 0;
+	fclose(f);
+	return (unsigned long)addr;
+}
+
+static int kprobe_multi_resolve_inlined_module(struct kprobe_multi_resolve *res,
+					       struct btf *vmlinux_btf,
+					       const char *mod)
+{
+	struct btf *mod_btf, *inline_btf = NULL;
+	char path[PATH_MAX];
+	unsigned long base;
+	int err;
+
+	base = module_text_addr(mod);
+	if (!base) {
+		pr_debug("kprobe multi: no .text address for module '%s', skipping its inlined functions\n",
+			 mod);
+		return 0;
+	}
+
+	mod_btf = btf__load_module_btf(mod, vmlinux_btf);
+	err = libbpf_get_error(mod_btf);
+	if (err)
+		return err;
+
+	snprintf(path, sizeof(path), BTF_SYSFS_DIR "/%s" BTF_INLINE_SUFFIX, mod);
+	inline_btf = btf__parse_split(path, mod_btf);
+	err = libbpf_get_error(inline_btf);
+	if (err)
+		inline_btf = NULL;
+	else
+		err = kprobe_multi_resolve_locsec(res, inline_btf, base);
+
+	btf__free(inline_btf);
+	btf__free(mod_btf);
+	return err;
+}
+
+/*
+ * Add addresses of inlined instances of functions matching the pattern,
+ * they are resolved from kernel and modules inline BTF.
+ */
+static int kprobe_multi_resolve_inlined(struct kprobe_multi_resolve *res)
+{
+	const size_t sfx_len = sizeof(BTF_INLINE_SUFFIX) - 1;
+	struct btf *vmlinux_btf, *inline_btf = NULL;
+	unsigned long stext = 0;
+	char mod[NAME_MAX + 1];
+	struct dirent *ent;
+	DIR *dir = NULL;
+	size_t len;
+	int err;
+
+	vmlinux_btf = btf__load_vmlinux_btf();
+	err = libbpf_get_error(vmlinux_btf);
+	if (err)
+		return err;
+
+	inline_btf = btf__parse_split(BTF_SYSFS_DIR "/vmlinux" BTF_INLINE_SUFFIX, vmlinux_btf);
+	err = libbpf_get_error(inline_btf);
+	if (err) {
+		inline_btf = NULL;
+		pr_warn("failed to load kernel inline BTF from %s: %s\n",
+			BTF_SYSFS_DIR "/vmlinux" BTF_INLINE_SUFFIX, errstr(err));
+		goto cleanup;
+	}
+
+	/* LOCSEC offsets are relative to the .text section base. */
+	err = libbpf_kallsyms_parse(stext_kallsyms_cb, &stext);
+	if (err < 0)
+		goto cleanup;
+	if (!stext) {
+		pr_warn("failed to get _stext address from /proc/kallsyms\n");
+		err = -EPERM;
+		goto cleanup;
+	}
+
+	err = kprobe_multi_resolve_locsec(res, inline_btf, stext);
+	if (err)
+		goto cleanup;
+
+	dir = opendir(BTF_SYSFS_DIR);
+	if (!dir) {
+		err = -errno;
+		goto cleanup;
+	}
+
+	while ((ent = readdir(dir))) {
+		len = strlen(ent->d_name);
+		if (len <= sfx_len || strcmp(ent->d_name + len - sfx_len, BTF_INLINE_SUFFIX))
+			continue;
+		snprintf(mod, sizeof(mod), "%.*s", (int)(len - sfx_len), ent->d_name);
+		if (!strcmp(mod, "vmlinux"))
+			continue;
+		err = kprobe_multi_resolve_inlined_module(res, vmlinux_btf, mod);
+		/* The module might be gone by now. */
+		if (err == -ENOENT)
+			err = 0;
+		if (err)
+			goto cleanup;
+	}
+
+cleanup:
+	if (dir)
+		closedir(dir);
+	btf__free(inline_btf);
+	btf__free(vmlinux_btf);
+	return err;
+}
+
 struct bpf_link *
 bpf_program__attach_kprobe_multi_opts(const struct bpf_program *prog,
 				      const char *pattern,
@@ -13673,9 +13847,11 @@ bpf_program__attach_kprobe_multi_opts(const struct bpf_program *prog,
 	struct bpf_link *link = NULL;
 	const unsigned long *addrs;
 	int err, link_fd, prog_fd;
-	bool retprobe, session, unique_match;
+	bool retprobe, session, unique_match, skip, inlined;
+	LIBBPF_OPTS(bpf_log_opts, log_opts);
 	const __u64 *cookies;
 	const char **syms;
+	char log_buf[4096];
 	size_t cnt;
 
 	if (!OPTS_VALID(opts, bpf_kprobe_multi_opts))
@@ -13693,6 +13869,10 @@ bpf_program__attach_kprobe_multi_opts(const struct bpf_program *prog,
 	cnt     = OPTS_GET(opts, cnt, false);
 	cookies = OPTS_GET(opts, cookies, false);
 	unique_match = OPTS_GET(opts, unique_match, false);
+	retprobe = OPTS_GET(opts, retprobe, false);
+	session  = OPTS_GET(opts, session, false);
+	skip     = OPTS_GET(opts, skip, false);
+	inlined  = OPTS_GET(opts, inlined, false);
 
 	if (!pattern && !addrs && !syms)
 		return libbpf_err_ptr(-EINVAL);
@@ -13704,6 +13884,11 @@ bpf_program__attach_kprobe_multi_opts(const struct bpf_program *prog,
 		return libbpf_err_ptr(-EINVAL);
 	if (addrs && syms)
 		return libbpf_err_ptr(-EINVAL);
+	if (retprobe && session)
+		return libbpf_err_ptr(-EINVAL);
+	/* Inlined instances have no function entry or return to attach. */
+	if (inlined && (!pattern || unique_match || retprobe || session))
+		return libbpf_err_ptr(-EINVAL);
 
 	/*
 	 * Exact function name (no wildcards) without unique_match:
@@ -13711,7 +13896,7 @@ bpf_program__attach_kprobe_multi_opts(const struct bpf_program *prog,
 	 * kernel via syms[] array.  When unique_match is set, fall
 	 * through to the slow path which detects duplicate symbols.
 	 */
-	if (pattern && !strpbrk(pattern, "*?") && !unique_match) {
+	if (pattern && !strpbrk(pattern, "*?") && !unique_match && !inlined) {
 		syms = &pattern;
 		cnt = 1;
 	} else if (pattern) {
@@ -13719,8 +13904,19 @@ bpf_program__attach_kprobe_multi_opts(const struct bpf_program *prog,
 			err = libbpf_available_kprobes_parse(&res);
 		else
 			err = libbpf_available_kallsyms_parse(&res);
-		if (err)
+		/* The function might have only inlined instances. */
+		if (err && !(inlined && err == -ENOENT))
 			goto error;
+
+		if (inlined) {
+			err = kprobe_multi_resolve_inlined(&res);
+			if (err)
+				goto error;
+			if (!res.cnt) {
+				err = -ENOENT;
+				goto error;
+			}
+		}
 
 		if (unique_match && res.cnt != 1) {
 			pr_warn("prog '%s': failed to find a unique match for '%s' (%zu matches)\n",
@@ -13733,12 +13929,6 @@ bpf_program__attach_kprobe_multi_opts(const struct bpf_program *prog,
 		cnt = res.cnt;
 	}
 
-	retprobe = OPTS_GET(opts, retprobe, false);
-	session  = OPTS_GET(opts, session, false);
-
-	if (retprobe && session)
-		return libbpf_err_ptr(-EINVAL);
-
 	attach_type = session ? BPF_TRACE_KPROBE_SESSION : BPF_TRACE_KPROBE_MULTI;
 
 	lopts.kprobe_multi.syms = syms;
@@ -13746,6 +13936,14 @@ bpf_program__attach_kprobe_multi_opts(const struct bpf_program *prog,
 	lopts.kprobe_multi.cookies = cookies;
 	lopts.kprobe_multi.cnt = cnt;
 	lopts.kprobe_multi.flags = retprobe ? BPF_F_KPROBE_MULTI_RETURN : 0;
+	lopts.kprobe_multi.flags |= skip ? BPF_F_KPROBE_MULTI_SKIP : 0;
+
+	/* Get the reason of the attach failure from kernel if it's supported. */
+	log_buf[0] = '\0';
+	log_opts.buf = log_buf;
+	log_opts.size = sizeof(log_buf);
+	log_opts.level = 1;
+	lopts.log_opts = &log_opts;
 
 	link = calloc(1, sizeof(*link));
 	if (!link) {
@@ -13767,6 +13965,8 @@ bpf_program__attach_kprobe_multi_opts(const struct bpf_program *prog,
 			err = -ENOENT;
 		pr_warn("prog '%s': failed to attach: %s\n",
 			prog->name, errstr(err));
+		if (log_buf[0])
+			pr_warn("prog '%s': %s", prog->name, log_buf);
 		goto error;
 	}
 	link->fd = link_fd;
