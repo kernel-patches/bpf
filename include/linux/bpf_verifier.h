@@ -1221,7 +1221,9 @@ struct bpf_loop {
 	bool backedges_overflow;
 	/* every trip goes through an insn that stops the loop, see flow_is_bound() */
 	bool rt_bounded;
-	/* insns in the loop, nested loops included */
+	/* registers that the loop writes, and its insns. Nested loops included. */
+	u16 def_regs;
+	u16 sub_regs;		/* operands of its "r1 -= r2" */
 	u32 nr_insns;
 
 	/* What one pass gives to the next pass. Up to @steps: see flow_reset_loop() */
