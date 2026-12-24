@@ -943,7 +943,9 @@ static void refine_diff(struct bpf_verifier_env *env, struct bpf_verifier_state 
 		bpf_eval_expr(env, st, &diff, &bounds);
 		scalar_set_const(&zero, 0);
 		scalars_refine_cond_op(&bounds, &zero, op, jmp32);
-		if (!scalar_intersect(&bounds, &bounds, 64)) {
+		/* never true: one of the two is empty, for ">" and ">=" it is @zero */
+		if (cnum64_is_empty(zero.r64) || cnum32_is_empty(zero.r32) ||
+		    !scalar_intersect(&bounds, &bounds, 64)) {
 			st->equations.infeasible = true;
 			return;
 		}
