@@ -485,12 +485,7 @@ void bpf_map_free_id(struct bpf_map *map)
 #ifdef CONFIG_MEMCG
 static void bpf_map_save_memcg(struct bpf_map *map)
 {
-	/* Currently if a map is created by a process belonging to the root
-	 * memory cgroup, get_obj_cgroup_from_current() will return NULL.
-	 * So we have to check map->objcg for being NULL each time it's
-	 * being used.
-	 */
-	if (memcg_bpf_enabled())
+	if (!mem_cgroup_disabled())
 		map->objcg = get_obj_cgroup_from_current();
 }
 
@@ -502,10 +497,17 @@ static void bpf_map_release_memcg(struct bpf_map *map)
 
 static struct mem_cgroup *bpf_map_get_memcg(const struct bpf_map *map)
 {
+	if (!memcg_bpf_enabled())
+		return root_mem_cgroup;
+
 	if (map->objcg)
 		return get_mem_cgroup_from_objcg(map->objcg);
 
-	return root_mem_cgroup;
+	/*
+	 * Charge what ->map_alloc() allocates to the task creating the map,
+	 * as map_create() saves the memcg only after ->map_alloc() returns.
+	 */
+	return get_mem_cgroup_from_current();
 }
 
 void bpf_map_memcg_enter(const struct bpf_map *map, struct mem_cgroup **old_memcg,
@@ -1684,11 +1686,13 @@ static int map_create(union bpf_attr *attr, bpfptr_t uattr, struct bpf_common_at
 	if (err)
 		goto free_map;
 
-	err = bpf_map_alloc_id(map);
-	if (err)
-		goto free_map_sec;
-
 	bpf_map_save_memcg(map);
+	err = bpf_map_alloc_id(map);
+	if (err) {
+		bpf_map_release_memcg(map);
+		goto free_map_sec;
+	}
+
 	bpf_token_put(token);
 
 	err = bpf_map_new_fd(map, f_flags);
