@@ -6647,7 +6647,7 @@ static int virtnet_find_vqs(struct virtnet_info *vi)
 	struct virtqueue **vqs;
 	int ret = -ENOMEM;
 	int total_vqs;
-	bool *ctx;
+	bool use_ctx = vi->mergeable_rx_bufs || !vi->big_packets;
 	u16 i;
 
 	/* We expect 1 RX virtqueue followed by 1 TX virtqueue, followed by
@@ -6664,13 +6664,6 @@ static int virtnet_find_vqs(struct virtnet_info *vi)
 	vqs_info = kzalloc_objs(*vqs_info, total_vqs);
 	if (!vqs_info)
 		goto err_vqs_info;
-	if (vi->mergeable_rx_bufs || !vi->big_packets) {
-		ctx = kzalloc_objs(*ctx, total_vqs);
-		if (!ctx)
-			goto err_ctx;
-	} else {
-		ctx = NULL;
-	}
 
 	/* Parameters for control virtqueue, if any */
 	if (vi->has_cvq) {
@@ -6685,7 +6678,7 @@ static int virtnet_find_vqs(struct virtnet_info *vi)
 		sprintf(vi->sq[i].name, "output.%u", i);
 		vqs_info[rxq2vq(i)].name = vi->rq[i].name;
 		vqs_info[txq2vq(i)].name = vi->sq[i].name;
-		if (ctx)
+		if (use_ctx)
 			vqs_info[rxq2vq(i)].ctx = true;
 	}
 
@@ -6707,8 +6700,6 @@ static int virtnet_find_vqs(struct virtnet_info *vi)
 	/* run here: ret == 0. */
 
 err_find:
-	kfree(ctx);
-err_ctx:
 	kfree(vqs_info);
 err_vqs_info:
 	kfree(vqs);
