@@ -126,6 +126,11 @@
  *                   __skip() when the compiler does not support the arena
  *                   address space, nothing otherwise.
  *
+ * __skip_without_far_pkt_ptr
+ *                   __skip() on LoongArch, where a jump like p > data_end gives
+ *                   no equation if the offset of p can be above
+ *                   MAX_PKT_PTR_OFF, that is 64K or 8K there. Nothing otherwise.
+ *
  * __log_level       Log level to use for the program, numeric value expected.
  *
  * __flag            Adds one flag use for the program, the following values are valid:
@@ -170,6 +175,11 @@
 #define __skip_without_arena
 #else
 #define __skip_without_arena	__skip("compiler does not support the arena address space")
+#endif
+#ifdef __TARGET_ARCH_loongarch
+#define __skip_without_far_pkt_ptr	__skip("no equation for a packet offset above 64K or 8K")
+#else
+#define __skip_without_far_pkt_ptr
 #endif
 #define __msg_unpriv(msg)	__test_tag("test_expect_msg_unpriv=" msg)
 #define __not_msg_unpriv(msg)	__test_tag("test_expect_not_msg_unpriv=" msg)
