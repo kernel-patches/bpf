@@ -126,6 +126,11 @@
  *                   __skip() when the compiler does not support the arena
  *                   address space, nothing otherwise.
  *
+ * __skip_without_far_pkt_ptr
+ *                   __skip() when no jump tells anything about a packet pointer
+ *                   that can be 64K or more behind the start of the packet, see
+ *                   MAX_PKT_PTR_OFF. Nothing otherwise.
+ *
  * __log_level       Log level to use for the program, numeric value expected.
  *
  * __flag            Adds one flag use for the program, the following values are valid:
@@ -170,6 +175,11 @@
 #define __skip_without_arena
 #else
 #define __skip_without_arena	__skip("compiler does not support the arena address space")
+#endif
+#ifdef __TARGET_ARCH_loongarch
+#define __skip_without_far_pkt_ptr	__skip("a packet pointer counts only up to 64K")
+#else
+#define __skip_without_far_pkt_ptr
 #endif
 #define __msg_unpriv(msg)	__test_tag("test_expect_msg_unpriv=" msg)
 #define __not_msg_unpriv(msg)	__test_tag("test_expect_not_msg_unpriv=" msg)
