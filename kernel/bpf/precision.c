@@ -159,9 +159,10 @@ static u64 hash_type(const struct bpf_reg_state *reg, u64 hash)
  *
  * N such xregs can give 1 << N states. If a pass is over the budget, it joins from there on,
  * and so do the next passes. Then an error selects the xregs, see add_deps().
+ * @pkt_bytes: with the checked bytes, see flow_prune_with_pkt_len()
  */
 u64 bpf_hash_live_types(struct bpf_verifier_env *env, const struct bpf_verifier_state *st,
-			u64 hash)
+			u64 hash, bool pkt_bytes)
 {
 	struct bpf_precision *prec = env->precision;
 	const struct bpf_insn_aux_data *aux;
@@ -194,8 +195,8 @@ u64 bpf_hash_live_types(struct bpf_verifier_env *env, const struct bpf_verifier_
 				continue;
 			}
 			hash = hash_type(reg, hash);
-			if (type_is_pkt_pointer(reg->type) && pkt_has_bytes_left(reg) &&
-			    pkt_bytes_left(reg) > 0)
+			if (pkt_bytes && type_is_pkt_pointer(reg->type) &&
+			    pkt_has_bytes_left(reg) && pkt_bytes_left(reg) > 0)
 				hash = ~hash;
 		}
 	}
