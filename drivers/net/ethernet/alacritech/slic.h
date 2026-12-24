@@ -264,6 +264,7 @@
 
 #define SLIC_NUM_STAT_DESC_ARRAYS	4
 #define SLIC_INVALID_STAT_DESC_IDX	0xffffffff
+#define SLIC_SKIP_STAT_DESC_IDX		0xfffffffe
 
 #define SLIC_UPR_LSTAT			0
 #define SLIC_UPR_CONFIG			1
