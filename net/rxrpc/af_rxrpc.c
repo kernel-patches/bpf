@@ -386,7 +386,7 @@ struct rxrpc_call *rxrpc_kernel_begin_call(struct socket *sock,
 	/* The socket has been unlocked. */
 	if (!IS_ERR(call)) {
 		call->notify_rx = notify_rx;
-		mutex_unlock(&call->user_mutex);
+		rxrpc_unlock_user_mutex(call);
 	}
 
 	_leave(" = %p", call);
@@ -425,7 +425,7 @@ void rxrpc_kernel_shutdown_call(struct socket *sock, struct rxrpc_call *call)
 			spin_unlock_irq(&call->notify_lock);
 		}
 	}
-	mutex_unlock(&call->user_mutex);
+	rxrpc_unlock_user_mutex(call);
 }
 EXPORT_SYMBOL(rxrpc_kernel_shutdown_call);
 

@@ -62,6 +62,36 @@ void rxrpc_notify_socket(struct rxrpc_call *call)
 }
 
 /*
+ * Re-notify socket waiters after releasing call->user_mutex if a non-blocking
+ * recvmsg() hit contention on this call while it remains queued.
+ */
+void rxrpc_notify_contended_call(struct rxrpc_call *call)
+{
+	struct rxrpc_sock *rx;
+	struct sock *sk;
+	unsigned long flags;
+	bool notify = false;
+
+	rcu_read_lock();
+	if (!test_bit(RXRPC_CALL_RELEASED, &call->flags)) {
+		rx = rcu_dereference(call->socket);
+		if (rx) {
+			sk = &rx->sk;
+			spin_lock_irqsave(&rx->recvmsg_lock, flags);
+			if (sk->sk_state < RXRPC_CLOSE &&
+			    (!list_empty(&rx->recvmsg_q) ||
+			     !skb_queue_empty_lockless(&rx->recvmsg_oobq)))
+				notify = true;
+			spin_unlock_irqrestore(&rx->recvmsg_lock, flags);
+
+			if (notify && !sock_flag(sk, SOCK_DEAD))
+				sk->sk_data_ready(sk);
+		}
+	}
+	rcu_read_unlock();
+}
+
+/*
  * Pass a call terminating message to userspace.
  */
 static int rxrpc_recvmsg_term(struct rxrpc_call *call, struct msghdr *msg)
@@ -474,10 +504,10 @@ try_again:
 		goto error_trace;
 	}
 
-	/* Find the next call and dequeue it if we're not just peeking.  If we
-	 * do dequeue it, that comes with a ref that we will need to release.
-	 * We also want to weed out calls that got requeued whilst we were
-	 * shovelling data out.
+	/* Pin the front call on rx->recvmsg_q and leave it queued until we
+	 * hold call->user_mutex, so a failed trylock/wait never transiently
+	 * hides the call from poll() or other readers.  We also want to weed
+	 * out calls that got requeued whilst we were shovelling data out.
 	 */
 	spin_lock_irq(&rx->recvmsg_lock);
 	l = rx->recvmsg_q.next;
@@ -504,32 +534,52 @@ try_again:
 		rxrpc_put_call(call, rxrpc_call_put_recvmsg);
 		goto try_again;
 	}
-	if (!(flags & MSG_PEEK))
-		list_del_init(&call->recvmsg_link);
-	else
-		rxrpc_get_call(call, rxrpc_call_get_recvmsg);
+	rxrpc_get_call(call, rxrpc_call_get_recvmsg);
 	spin_unlock_irq(&rx->recvmsg_lock);
 
 	call_debug_id = call->debug_id;
-	trace_rxrpc_recvmsg(call_debug_id, rxrpc_recvmsg_dequeue, 0);
 
 	/* We're going to drop the socket lock, so we need to lock the call
 	 * against interference by sendmsg.
 	 */
 	if (!mutex_trylock(&call->user_mutex)) {
-		ret = -EWOULDBLOCK;
-		if (flags & MSG_DONTWAIT)
-			goto error_requeue_call;
-		ret = -ERESTARTSYS;
-		if (mutex_lock_interruptible(&call->user_mutex) < 0)
-			goto error_requeue_call;
+		if (flags & MSG_DONTWAIT) {
+			set_bit(RXRPC_CALL_RECVMSG_CONTENDED, &call->flags);
+			/*
+			 * Pairs with test_and_clear_bit() in
+			 * rxrpc_unlock_user_mutex().
+			 */
+			smp_mb__after_atomic();
+			if (!mutex_trylock(&call->user_mutex)) {
+				ret = -EWOULDBLOCK;
+				rxrpc_put_call(call, rxrpc_call_put_recvmsg_nowait);
+				goto error_no_call;
+			}
+			clear_bit(RXRPC_CALL_RECVMSG_CONTENDED, &call->flags);
+		} else {
+			ret = -ERESTARTSYS;
+			if (mutex_lock_interruptible(&call->user_mutex) < 0) {
+				rxrpc_put_call(call, rxrpc_call_put_recvmsg);
+				goto error_wake_next;
+			}
+		}
+	}
+
+	if (!(flags & MSG_PEEK)) {
+		spin_lock_irq(&rx->recvmsg_lock);
+		if (!list_empty(&call->recvmsg_link)) {
+			list_del_init(&call->recvmsg_link);
+			rxrpc_put_call(call, rxrpc_call_put_recvmsg);
+		}
+		spin_unlock_irq(&rx->recvmsg_lock);
+		trace_rxrpc_recvmsg(call_debug_id, rxrpc_recvmsg_dequeue, 0);
 	}
 
 	release_sock(&rx->sk);
 
 	if (test_bit(RXRPC_CALL_RELEASED, &call->flags)) {
 		rxrpc_see_call(call, rxrpc_call_see_already_released);
-		mutex_unlock(&call->user_mutex);
+		rxrpc_unlock_user_mutex(call);
 		rxrpc_put_call(call, rxrpc_call_put_recvmsg);
 		goto try_again;
 	}
@@ -584,30 +634,19 @@ not_yet_complete:
 	ret = copied;
 
 error_unlock_call:
-	mutex_unlock(&call->user_mutex);
+	rxrpc_unlock_user_mutex(call);
 	rxrpc_put_call(call, rxrpc_call_put_recvmsg);
 	trace_rxrpc_recvmsg(call_debug_id, rxrpc_recvmsg_return, ret);
 	return ret;
 
-error_requeue_call:
-	if (!(flags & MSG_PEEK)) {
-		spin_lock_irq(&rx->recvmsg_lock);
-		if (list_empty(&call->recvmsg_link)) {
-			list_add(&call->recvmsg_link, &rx->recvmsg_q);
-			rxrpc_see_call(call, rxrpc_call_see_recvmsg_requeue);
-			spin_unlock_irq(&rx->recvmsg_lock);
-		} else if (list_is_first(&call->recvmsg_link, &rx->recvmsg_q)) {
-			spin_unlock_irq(&rx->recvmsg_lock);
-			rxrpc_put_call(call, rxrpc_call_see_recvmsg_requeue_first);
-		} else {
-			list_move(&call->recvmsg_link, &rx->recvmsg_q);
-			spin_unlock_irq(&rx->recvmsg_lock);
-			rxrpc_put_call(call, rxrpc_call_see_recvmsg_requeue_move);
-		}
-		trace_rxrpc_recvmsg(call_debug_id, rxrpc_recvmsg_requeue, 0);
-	} else {
-		rxrpc_put_call(call, rxrpc_call_put_recvmsg_peek_nowait);
-	}
+error_wake_next:
+	release_sock(&rx->sk);
+	if ((!list_empty(&rx->recvmsg_q) ||
+	     !skb_queue_empty_lockless(&rx->recvmsg_oobq)) &&
+	    !sock_flag(&rx->sk, SOCK_DEAD))
+		rx->sk.sk_data_ready(&rx->sk);
+	goto error_trace;
+
 error_no_call:
 	release_sock(&rx->sk);
 error_trace:
@@ -689,7 +728,7 @@ read_phase_complete:
 out:
 	if (_service)
 		*_service = call->dest_srx.srx_service;
-	mutex_unlock(&call->user_mutex);
+	rxrpc_unlock_user_mutex(call);
 	_leave(" = %d [%zu,%d]", ret, iov_iter_count(iter), *_abort);
 	return ret;
 

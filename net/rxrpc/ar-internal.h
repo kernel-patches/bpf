@@ -652,6 +652,7 @@ enum rxrpc_call_flag {
 	RXRPC_CALL_EXCLUSIVE,		/* The call uses a once-only connection */
 	RXRPC_CALL_RX_IS_IDLE,		/* recvmsg() is idle - send an ACK */
 	RXRPC_CALL_RECVMSG_READ_ALL,	/* recvmsg() read all of the received data */
+	RXRPC_CALL_RECVMSG_CONTENDED,	/* MSG_DONTWAIT recvmsg() contended on user_mutex */
 	RXRPC_CALL_CONN_CHALLENGING,	/* The connection is being challenged */
 };
 
@@ -1442,6 +1443,21 @@ extern const struct seq_operations rxrpc_local_seq_ops;
  * recvmsg.c
  */
 void rxrpc_notify_socket(struct rxrpc_call *);
+void rxrpc_notify_contended_call(struct rxrpc_call *call);
+
+static inline void rxrpc_unlock_user_mutex(struct rxrpc_call *call)
+	__releases(&call->user_mutex)
+{
+	mutex_unlock(&call->user_mutex);
+	/*
+	 * test_and_clear_bit() implies a full memory barrier before and after,
+	 * ordering mutex_unlock() before the flag check; pairs with set_bit() +
+	 * smp_mb__after_atomic() + mutex_trylock() in rxrpc_recvmsg().
+	 */
+	if (unlikely(test_and_clear_bit(RXRPC_CALL_RECVMSG_CONTENDED,
+					&call->flags)))
+		rxrpc_notify_contended_call(call);
+}
 int rxrpc_recvmsg(struct socket *, struct msghdr *, size_t, int);
 
 /*

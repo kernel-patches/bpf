@@ -458,7 +458,7 @@ success:
 	    call->error < 0)
 		ret = call->error;
 out_unlock:
-	mutex_unlock(&call->user_mutex);
+	rxrpc_unlock_user_mutex(call);
 	_leave(" = %d", ret);
 	return ret;
 
@@ -479,7 +479,7 @@ wait_for_space:
 	ret = -EAGAIN;
 	if (msg->msg_flags & MSG_DONTWAIT)
 		goto maybe_error;
-	mutex_unlock(&call->user_mutex);
+	rxrpc_unlock_user_mutex(call);
 
 	ret = rxrpc_wait_for_tx_window(rx, call, &timeo,
 				       msg->msg_flags & MSG_WAITALL);
@@ -778,7 +778,7 @@ int rxrpc_do_sendmsg(struct rxrpc_sock *rx, struct msghdr *msg, size_t len)
 	}
 
 out_put_unlock:
-	mutex_unlock(&call->user_mutex);
+	rxrpc_unlock_user_mutex(call);
 error_put:
 	rxrpc_put_call(call, rxrpc_call_put_sendmsg);
 	_leave(" = %d", ret);
@@ -858,7 +858,7 @@ bool rxrpc_kernel_abort_call(struct socket *sock, struct rxrpc_call *call,
 
 	mutex_lock(&call->user_mutex);
 	aborted = rxrpc_propose_abort(call, abort_code, error, why);
-	mutex_unlock(&call->user_mutex);
+	rxrpc_unlock_user_mutex(call);
 	return aborted;
 }
 EXPORT_SYMBOL(rxrpc_kernel_abort_call);
