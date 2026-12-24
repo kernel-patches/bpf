@@ -10578,6 +10578,7 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 arg, u32 slot, u32 p
 	{
 		struct bpf_reg_state *buff_reg = get_func_arg_reg(caller, regs, prev_slot);
 		argno_t buff_argno = argno_from_arg(prev_slot + 1);
+		enum bpf_arg_type buff_arg_type;
 		enum bpf_mem_size_failure failure;
 		const char *buff_arg, *size_arg;
 		bool zero_size_allowed;
@@ -10586,14 +10587,26 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 arg, u32 slot, u32 p
 		if (meta->btf && bpf_register_is_null(buff_reg))
 			break;
 
-		access_type = func_arg_access_type(fn->arg_type[arg - 1]);
+		buff_arg_type = fn->arg_type[arg - 1];
+		access_type = func_arg_access_type(buff_arg_type);
 
 		zero_size_allowed = meta->btf || base_type(arg_type) == ARG_MEM_SIZE_OR_ZERO;
 
 		err = check_mem_size_reg(env, buff_reg, reg, buff_argno, argno,
 					 access_type, zero_size_allowed, meta, &failure);
-		if (!err)
+		if (!err) {
+			/* Classic helpers other than bpf_read_branch_records()
+			 * accept a NULL buffer only for size zero.
+			 */
+			if (is_helper(meta) &&
+			    !is_helper_call(meta, BPF_FUNC_read_branch_records) &&
+			    reg_umax(reg) && type_may_be_null(buff_reg->type))
+				err = check_func_arg_nullability(env, buff_reg, arg - 1,
+								 buff_argno,
+								 buff_arg_type & ~PTR_MAYBE_NULL,
+								 meta, insn_idx);
 			break;
+		}
 
 		buff_arg = bpf_diag_arg_name(env, buff_argno);
 		size_arg = bpf_diag_arg_name(env, argno);
