@@ -1381,10 +1381,13 @@ int get_registers(struct r8152 *tp, u16 value, u16 index, u16 size, void *data)
 				RTL8152_REQ_GET_REGS, RTL8152_REQT_READ,
 				value, index, tmp, size, "read");
 
+	if (ret >= 0 && ret != size)
+		ret = -EREMOTEIO;
+
 	if (ret < 0)
 		memset(data, 0xff, size);
 	else
-		memcpy(data, tmp, size);
+		memcpy(data, tmp, ret);
 
 	kfree(tmp);
 
@@ -1421,6 +1424,9 @@ static int generic_ocp_read(struct r8152 *tp, u16 index, u16 size,
 {
 	u16 limit = 64;
 	int ret = 0;
+
+	if (data)
+		memset(data, 0, size);
 
 	if (test_bit(RTL8152_INACCESSIBLE, &tp->flags))
 		return -ENODEV;
