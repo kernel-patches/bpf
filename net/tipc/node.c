@@ -1899,6 +1899,14 @@ static void tipc_node_bc_rcv(struct net *net, struct sk_buff *skb, int bearer_id
 	u32 dnode = msg_destnode(hdr);
 	struct tipc_node *n;
 
+	/* Discard messages whose source address belongs to local node
+	 * or is zero
+	 */
+	if (unlikely(in_own_node(net, msg_orignode(hdr)))) {
+		kfree_skb(skb);
+		return;
+	}
+
 	__skb_queue_head_init(&xmitq);
 
 	/* If NACK for other node, let rcv link for that node peek into it */
@@ -2150,6 +2158,18 @@ rcv:
 			return tipc_node_bc_rcv(net, skb, bearer_id);
 	}
 
+	/* Discard messages whose source address belongs to local node
+	 * or is zero, and they are not rerouted messages
+	 */
+	if (unlikely(in_own_node(net, msg_orignode(hdr)))) {
+		if (msg_isdata(hdr) && msg_named(hdr) &&
+		    !msg_errcode(hdr) && msg_reroute_cnt(hdr))
+			goto dest_check;
+
+		goto discard;
+	}
+
+dest_check:
 	/* Discard unicast link messages destined for another node */
 	if (unlikely(!msg_short(hdr) && (msg_destnode(hdr) != self)))
 		goto discard;
