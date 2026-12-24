@@ -1009,14 +1009,53 @@ int mac802154_llsec_decrypt(struct mac802154_llsec *sec, struct sk_buff *skb)
 	struct ieee802154_llsec_key_id key_id;
 	struct mac802154_llsec_device *dev;
 	struct ieee802154_llsec_seclevel seclevel;
+	u8 cmd_frame_id = 0;
 	int err;
 	__le64 dev_addr;
 	u32 frame_ctr;
 
 	if (ieee802154_hdr_peek(skb, &hdr) < 0)
 		return -EINVAL;
-	if (!hdr.fc.security_enabled)
+	if (!hdr.fc.security_enabled) {
+		/* Unsecured frames have level 0 and still need policy checks. */
+		read_lock_bh(&sec->lock);
+		if (!sec->params.enabled) {
+			read_unlock_bh(&sec->lock);
+			return 0;
+		}
+		read_unlock_bh(&sec->lock);
+
+		/* The command identifier is the first octet of an unsecured payload. */
+		if (hdr.fc.type == IEEE802154_FC_TYPE_MAC_CMD &&
+		    skb_copy_bits(skb, 0, &cmd_frame_id, sizeof(cmd_frame_id)))
+			return -EINVAL;
+
+		rcu_read_lock();
+		if (llsec_lookup_seclevel(sec, hdr.fc.type, cmd_frame_id,
+					  &seclevel) < 0) {
+			err = -EINVAL;
+			goto fail;
+		}
+
+		if (seclevel.sec_levels & BIT(IEEE802154_SCF_SECLEVEL_NONE)) {
+			rcu_read_unlock();
+			return 0;
+		}
+
+		if (!seclevel.device_override) {
+			err = -EINVAL;
+			goto fail;
+		}
+
+		dev = llsec_lookup_dev(sec, &hdr.source);
+		if (!dev || !dev->dev.seclevel_exempt) {
+			err = -EINVAL;
+			goto fail;
+		}
+
+		rcu_read_unlock();
 		return 0;
+	}
 	if (hdr.fc.version == 0)
 		return -EINVAL;
 	if (hdr.sec.level == IEEE802154_SCF_SECLEVEL_NONE)
@@ -1048,9 +1087,8 @@ int mac802154_llsec_decrypt(struct mac802154_llsec *sec, struct sk_buff *skb)
 		goto fail_dev;
 	}
 
-	if (!(seclevel.sec_levels & BIT(hdr.sec.level)) &&
-	    (hdr.sec.level == 0 && seclevel.device_override &&
-	     !dev->dev.seclevel_exempt)) {
+	/* Level 0 was rejected above; all other levels must match the policy. */
+	if (!(seclevel.sec_levels & BIT(hdr.sec.level))) {
 		err = -EINVAL;
 		goto fail_dev;
 	}
