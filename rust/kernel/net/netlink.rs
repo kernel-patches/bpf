@@ -246,7 +246,7 @@ impl Family {
     pub fn has_listeners(&self, group: u32) -> bool {
         // SAFETY: The family and init_net pointers are valid.
         unsafe {
-            bindings::genl_has_listeners(self.as_raw(), &raw mut bindings::init_net, group) != 0
+            bindings::genl_has_listeners(self.as_raw(), &raw mut bindings::init_net, group) > 0
         }
     }
 
