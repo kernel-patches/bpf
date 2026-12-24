@@ -2714,6 +2714,13 @@ ppp_receive_mp_frame(struct ppp *ppp, struct sk_buff *skb, struct channel *pch)
 	if (!pskb_may_pull(skb, mphdrlen + 1) || ppp->mrru == 0)
 		goto err;		/* no good, throw it away */
 
+	/* ppp_mp_reconstruct() chains the following fragments on the frag_list
+	 * of the first one: it must be empty and not shared with a clone.
+	 */
+	if (skb_unclone(skb, GFP_ATOMIC) ||
+	    (skb_has_frag_list(skb) && skb_linearize(skb)))
+		goto err;
+
 	/* Decode sequence number and begin/end bits */
 	if (ppp->flags & SC_MP_SHORTSEQ) {
 		seq = ((skb->data[2] & 0x0f) << 8) | skb->data[3];
