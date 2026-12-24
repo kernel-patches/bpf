@@ -1011,8 +1011,10 @@ static long __bpf_struct_ops_map_update_elem(struct bpf_map *map, void *key,
 		mname = btf_name_by_offset(st_map->btf, member->name_off);
 		ptype = btf_type_resolve_ptr(st_map->btf, member->type, NULL);
 		if (ptype == module_type) {
-			if (*(void **)(udata + moff))
+			if (*(void **)(udata + moff)) {
+				err = -EINVAL;
 				goto reset_unlock;
+			}
 			*(void **)(kdata + moff) = BPF_MODULE_OWNER;
 			continue;
 		}
