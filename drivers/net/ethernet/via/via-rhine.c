@@ -1868,7 +1868,8 @@ static netdev_tx_t rhine_start_tx(struct sk_buff *skb,
 	/* dirty_tx may be pessimistically out-of-sync. See rhine_tx. */
 	if (rhine_tx_queue_full(rp)) {
 		netif_stop_queue(dev);
-		smp_rmb();
+		/* Pairs with smp_mb() in rhine_tx(). */
+		smp_mb__after_atomic();
 		/* Rejuvenate. */
 		if (!rhine_tx_queue_full(rp))
 			netif_wake_queue(dev);
@@ -1989,8 +1990,11 @@ static void rhine_tx(struct net_device *dev)
 	}
 
 	rp->dirty_tx = dirty_tx;
-	/* Pity we can't rely on the nearby BQL completion implicit barrier. */
-	smp_wmb();
+	/*
+	 * Pity we can't rely on the nearby BQL completion implicit barrier.
+	 * Pairs with smp_mb__after_atomic() in rhine_start_tx().
+	 */
+	smp_mb();
 
 	netdev_completed_queue(dev, pkts_compl, bytes_compl);
 
