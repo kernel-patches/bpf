@@ -1083,26 +1083,211 @@ void bpf_equations_fork(struct bpf_verifier_env *env, struct bpf_verifier_state 
 	propagate_bounds(env, st, false);
 }
 
-/* The largest sum of two arguments of a call: numbers, or offsets of pointers. Modulo 2^64. */
-s64 bpf_equations_max_sum(struct bpf_verifier_env *env, int regno1, int regno2)
+/* @sum += @factor * @expr. False if it has too many terms. */
+static bool sum_add(struct sum *sum, struct expr expr, s64 factor)
+{
+	u32 i;
+
+	expr = expr_scale(expr, factor, 0);
+	sum->off += expr.off;
+	if (!expr.coef)
+		return true;
+	for (i = 0; i < sum->cnt && sum->term[i].var != expr.var; i++)
+		;
+	if (i == MAX_TERMS)
+		return false;
+	if (i == sum->cnt)
+		sum->term[sum->cnt++] = make_expr(expr.coef, expr.var, 0);
+	else if (sum->term[i].coef == -expr.coef)
+		sum->term[i] = sum->term[--sum->cnt];
+	else
+		sum->term[i].coef += expr.coef;
+	return true;
+}
+
+/* The sum stays the same: @sym_eq says that a sum of three syms is 0. Take out the sym at @pos. */
+static bool sum_rewrite(struct sum *sum, const struct bpf_sym_equation *sym_eq, int pos)
+{
+	struct expr factor;
+	u32 i, k;
+
+	for (i = 0; i < sum->cnt && sum->term[i].var != (VAR_SYM | sym_eq->sym[pos]); i++)
+		;
+	if (i == sum->cnt)
+		return false;
+	factor = make_expr(0, 0, sum->term[i].coef);
+	if (!bpf_expr_div_exact(&factor, 0, sym_eq->coef[pos]))
+		return false;
+	sum->off -= factor.off * sym_eq->off;
+	for (k = 0; k < 3; k++)
+		if (!sum_add(sum, sym_expr(sym_eq->coef[(pos + k) % 3],
+					   sym_eq->sym[(pos + k) % 3], 0), -factor.off))
+			return false;
+	return true;
+}
+
+static s64 sum_max(struct bpf_verifier_env *env, const struct bpf_verifier_state *st,
+		   const struct sum *sum)
+{
+	struct scalar bounds, term;
+	u32 i;
+
+	bpf_add_cost(env, sum->cnt + 1, BPF_COST_COPY);
+	scalar_set_const(&bounds, sum->off);
+	for (i = 0; i < sum->cnt; i++) {
+		eval_expr_nosync(env, st, &sum->term[i], &term);
+		scalar_add_scaled(&bounds, &bounds, &term, 1);
+	}
+	scalar_bounds_sync(&bounds);
+	return cnum64_smax(bounds.r64);
+}
+
+/*
+ * Make the next form of the sum at @depth, with an equation that has one of its syms: first the
+ * forms with fewer terms, and then the others, if this form can still get longer.
+ */
+static bool sum_next_form(struct bpf_verifier_env *env, const struct bpf_equations *eqs, u32 depth)
 {
 	struct bpf_equation_env *eq_env = env->eq_env;
+	struct sum_form *form = &eq_env->forms[depth], *next = form + 1;
+	u32 cnt = form->sum.cnt, link, i;
+	u64 var;
+
+	while (form->link || form->term < (form->longer ? 2 * cnt : cnt)) {
+		bpf_add_cost(env, 1, BPF_COST_COPY);
+		if (!form->link) {
+			var = form->sum.term[form->term++ % cnt].var;
+			if (var_is_sym(var))
+				form->link = eq_env->scratch[var_symno(var)].first_use;
+			continue;
+		}
+		link = form->link - 1;
+		form->link = eq_env->use_links[link];
+		/* no equation is good for two steps */
+		for (i = 1; i <= depth && eq_env->forms[i].equation != link / 3; i++)
+			;
+		if (i <= depth || is_op(&eqs->sym_equations[link / 3]))
+			continue;
+		bpf_add_cost(env, 1, BPF_COST_XREG);
+		next->sum = form->sum;
+		if (!sum_rewrite(&next->sum, &eqs->sym_equations[link / 3], link % 3) ||
+		    (next->sum.cnt >= cnt) != (form->term > cnt))
+			continue;
+		next->equation = link / 3;
+		next->longer = form->longer - (next->sum.cnt >= cnt);
+		next->term = next->link = 0;
+		return true;
+	}
+	return false;
+}
+
+static bool sum_has_sym(const struct sum *sum)
+{
+	u32 i;
+
+	for (i = 0; i < sum->cnt; i++)
+		if (var_is_sym(sum->term[i].var))
+			return true;
+	return false;
+}
+
+/*
+ * The largest value of the sum in forms[0]. An equation can replace some of its terms:
+ *
+ *	sum = off + len; if (sum > 64) return; if (i >= len) return; buf[off + i];
+ *
+ *	off + i			one term for two:	i = len + sym0		sym0 < 0
+ *	off + len + sym0				off + len = sum		sum <= 64
+ *	sum + sym0		< 64
+ *
+ * Each form is the same number mod 2^64. So the smallest bound holds, whatever the search finds.
+ * It stops at @enough. An access that the ranges prove does not get here, unless it is a call that
+ * uses the stack or a map value with a lock, a timer or a kptr.
+ */
+static s64 max_of_sum(struct bpf_verifier_env *env, const struct bpf_verifier_state *st, s64 enough)
+{
+	struct sum_form *forms = env->eq_env->forms;
+	s64 max = sum_max(env, st, &forms[0].sum);
+	int depth, cnt = 0, longer;
+
+	if (max <= enough || !sum_has_sym(&forms[0].sum) || !st->equations.sym_equation_cnt ||
+	    !link_sym_equations(env, &st->equations))
+		return max;
+	/* Few steps make a sum shorter, and each proof ends with them: the others are rare */
+	for (longer = 0; longer <= MAX_LONGER; longer++) {
+		forms[0].longer = longer;
+		forms[0].term = forms[0].link = 0;
+		depth = 0;
+		while (cnt < MAX_FORMS && depth >= 0 && max > enough && !over_limit(env)) {
+			if (depth == MAX_REWRITES || !sum_next_form(env, &st->equations, depth)) {
+				depth--;
+				continue;
+			}
+			depth++;
+			/* a round before this one had the forms with fewer long steps */
+			if (forms[depth].longer)
+				continue;
+			cnt++;
+			max = min(max, sum_max(env, st, &forms[depth].sum));
+		}
+	}
+	return max;
+}
+
+/* The number in @regno before the insn deleted its equation */
+static bool operand_number(struct bpf_verifier_env *env, int regno, struct expr *expr)
+{
 	struct bpf_verifier_state *st = env->cur_state;
-	struct equation_pos pos = {};
-	struct expr neg, sum;
+	bool is_ptr;
+
+	if (regno < 0 || regno >= MAX_BPF_REG)
+		return false;
+	if (!(env->eq_env->has_arg_expr & BIT(regno)))
+		return bpf_xreg_expr(env, st, bpf_reg_to_xreg(st, regno), expr, &is_ptr);
+	*expr = env->eq_env->arg_expr[regno];
+	return true;
+}
+
+/*
+ * An access needs that the pointer in @regno is not above @max, but its range is larger:
+ *	if (off + len > 64) return; if (i >= len) return; buf[off + i]
+ */
+void bpf_equations_refine_ptr(struct bpf_verifier_env *env, int regno, s64 max)
+{
+	struct bpf_verifier_state *st = env->cur_state;
+	struct sum *sum;
 	struct scalar bounds;
-	s64 max = S64_MAX;
+	struct expr expr;
+
+	if (!env->eq_env || !env->bypass_spec_v1 || st->speculative ||
+	    !operand_number(env, regno, &expr) || !expr.coef)
+		return;
+	sum = &env->eq_env->forms[0].sum;
+	*sum = (struct sum){};
+	sum_add(sum, expr, 1);
+	scalar_set_unknown(&bounds);
+	bounds.r64 = cnum64_from_srange(S64_MIN, max_of_sum(env, st, max));
+	scalar_bounds_sync(&bounds);
+	refine_ptr(env, st, scalar_of(&cur_regs(env)[regno]), &bounds);
+}
+
+/*
+ * The largest sum of two arguments of a call: numbers, or offsets of pointers. Modulo 2^64.
+ * The caller does not need less than @enough.
+ */
+s64 bpf_equations_max_sum(struct bpf_verifier_env *env, int regno1, int regno2, s64 enough)
+{
+	struct bpf_equation_env *eq_env = env->eq_env;
+	struct sum *sum;
 
 	if (!eq_env || regno1 < 0 || regno2 < 0 ||
 	    (~eq_env->has_arg_expr & (BIT(regno1) | BIT(regno2))))
-		return max;
-	neg = expr_scale(eq_env->arg_expr[regno2], -1, 0);
-	while (bpf_find_next_diff(env, &st->equations, &eq_env->arg_expr[regno1], &neg, &pos,
-				  &sum)) {
-		bpf_eval_expr(env, st, &sum, &bounds);
-		max = min(max, cnum64_smax(bounds.r64));
-	}
-	return max;
+		return S64_MAX;
+	sum = &eq_env->forms[0].sum;
+	*sum = (struct sum){};
+	sum_add(sum, eq_env->arg_expr[regno1], 1);
+	sum_add(sum, eq_env->arg_expr[regno2], 1);
+	return max_of_sum(env, env->cur_state, enough);
 }
 
 /* Insns write */
@@ -1322,6 +1507,12 @@ void bpf_equations_before_insn(struct bpf_verifier_env *env)
 			if (bpf_xreg_expr(env, st, bpf_xreg(fr, r), &eq_env->arg_expr[r], &is_ptr))
 				eq_env->has_arg_expr |= BIT(r);
 	}
+	/* r1 = *(u8 *)(r1 + 0): the check of the access needs the address */
+	r = insn->src_reg;
+	if (class == BPF_LDX && r < BPF_REG_FP && (def & BIT(r)) &&
+	    !tnum_is_const(cur_regs(env)[r].var_off) && eqs->xreg_equation_cnt &&
+	    bpf_xreg_expr(env, st, bpf_xreg(fr, r), &eq_env->arg_expr[r], &is_ptr))
+		eq_env->has_arg_expr |= BIT(r);
 	for (r = 0; r < BPF_REG_FP && def >> r && eqs->xreg_equation_cnt; r++) {
 		if (!(def & BIT(r)))
 			continue;
