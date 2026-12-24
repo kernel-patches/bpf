@@ -546,6 +546,9 @@ static void fq_pie_reset(struct Qdisc *sch)
 	struct fq_pie_sched_data *q = qdisc_priv(sch);
 	u32 idx;
 
+	if (!refcount_read(&sch->refcnt))
+		timer_shutdown_sync(&q->adapt_timer);
+
 	INIT_LIST_HEAD(&q->new_flows);
 	INIT_LIST_HEAD(&q->old_flows);
 	for (idx = 0; idx < q->flows_cnt; idx++) {
