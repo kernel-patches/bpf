@@ -3803,7 +3803,7 @@ static int qlcnic_attach_func(struct pci_dev *pdev)
 			return err;
 		}
 
-		err = qlcnic_up(adapter, netdev);
+		err = __qlcnic_up(adapter, netdev);
 		if (err)
 			goto done;
 
