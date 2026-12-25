@@ -692,7 +692,13 @@ tcp_in_window(struct nf_conn *ct, enum ip_conntrack_dir dir,
 		 */
 		seq = end = sender->td_end;
 
-	seq_ok = before(seq, sender->td_maxend + 1);
+	/* A FIN at sender->td_maxend begins one byte past the tracked
+	 * receive window.  Endpoints drop such segments (except bare FIN
+	 * at zero window, where td_maxend was already incremented by 1).
+	 * Route it through the overshot path instead of entering FIN_WAIT.
+	 */
+	seq_ok = before(seq, sender->td_maxend + 1) &&
+		 !(tcph->fin && seq == sender->td_maxend);
 	if (!seq_ok) {
 		u32 overshot = end - sender->td_maxend + 1;
 		bool ack_ok;
@@ -715,8 +721,10 @@ tcp_in_window(struct nf_conn *ct, enum ip_conntrack_dir dir,
 			 * Thus if only the sequence check fails then do update td_end so
 			 * possible ACK for this data can update internal state.
 			 */
-			sender->td_end = end;
-			sender->flags |= IP_CT_TCP_FLAG_DATA_UNACKNOWLEDGED;
+			if (after(end, sender->td_end)) {
+				sender->td_end = end;
+				sender->flags |= IP_CT_TCP_FLAG_DATA_UNACKNOWLEDGED;
+			}
 
 			return nf_tcp_store_invalid(ct, sender, log, NFCT_TCP_IGNORE,
 				   NF_TCP_LOG_OVERSHOT, overshot);
