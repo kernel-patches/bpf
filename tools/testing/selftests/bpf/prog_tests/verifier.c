@@ -120,6 +120,10 @@
 #include "verifier_no_limits.skel.h"
 #include "verifier_patch_list.skel.h"
 #include "verifier_percpu_addr.skel.h"
+#include "verifier_pkt_args.skel.h"
+#include "verifier_pkt_change.skel.h"
+#include "verifier_pkt_len.skel.h"
+#include "verifier_pkt_loop.skel.h"
 #include "verifier_precision.skel.h"
 #include "verifier_prevent_map_lookup.skel.h"
 #include "verifier_private_stack.skel.h"
@@ -131,6 +135,7 @@
 #include "verifier_reg_equal.skel.h"
 #include "verifier_ref_tracking.skel.h"
 #include "verifier_regalloc.skel.h"
+#include "verifier_related_sizes.skel.h"
 #include "verifier_ringbuf.skel.h"
 #include "verifier_runtime_jit.skel.h"
 #include "verifier_scalar_ids.skel.h"
@@ -383,6 +388,10 @@ void serial_test_verifier_patch_list(void)
 	sysctl_set_or_fail(harden, NULL, old);
 }
 void test_verifier_percpu_addr(void)          { RUN(verifier_percpu_addr); }
+void test_verifier_pkt_args(void)             { RUN(verifier_pkt_args); }
+void test_verifier_pkt_change(void)           { RUN(verifier_pkt_change); }
+void test_verifier_pkt_len(void)              { RUN(verifier_pkt_len); }
+void test_verifier_pkt_loop(void)             { RUN(verifier_pkt_loop); }
 void test_verifier_precision(void)            { RUN(verifier_precision); }
 void test_verifier_prevent_map_lookup(void)   { RUN(verifier_prevent_map_lookup); }
 void test_verifier_private_stack(void)        { RUN(verifier_private_stack); }
@@ -394,6 +403,7 @@ void test_verifier_raw_tp_writable(void)      { RUN(verifier_raw_tp_writable); }
 void test_verifier_reg_equal(void)            { RUN(verifier_reg_equal); }
 void test_verifier_ref_tracking(void)         { RUN(verifier_ref_tracking); }
 void test_verifier_regalloc(void)             { RUN(verifier_regalloc); }
+void test_verifier_related_sizes(void)        { RUN(verifier_related_sizes); }
 void test_verifier_ringbuf(void)              { RUN(verifier_ringbuf); }
 void test_verifier_runtime_jit(void)          { RUN(verifier_runtime_jit); }
 void test_verifier_scalar_ids(void)           { RUN(verifier_scalar_ids); }
