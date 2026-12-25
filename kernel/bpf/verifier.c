@@ -5351,8 +5351,27 @@ static s64 mem_end(const struct bpf_reg_state *reg)
 	}
 }
 
+/*
+ * The program compared a sum with the end of the packet, or it computed the size from the end:
+ *	if (p + len > data_end) return; read(p, len);		read(p, data_end - p);
+ * The range has only the bytes that are there for all values of the sum. The equations have more.
+ */
+static bool pkt_access_has_proof(struct bpf_verifier_env *env, const struct bpf_reg_state *reg,
+				 argno_t argno, int off, int size, u8 size_regno,
+				 bool zero_size_allowed)
+{
+	/* p[-4]: only "p - 4" is in the packet, p can be behind it */
+	if (reg_smin(reg) < -(s64)off || reg_umax(reg) >= BPF_MAX_VAR_OFF - min_t(s64, off, 0) ||
+	    size < 0 || (!size && !zero_size_allowed) || reg->type != PTR_TO_PACKET ||
+	    reg_umax(reg) + off + size <= reg->range)
+		return false;
+	return bpf_equations_in_pkt(env, reg_from_argno(argno), size_regno,
+				    off + (s64)(size_regno ? 0 : size));
+}
+
+/* @size_regno: the register that has the size, @size is its maximum. 0: the size is a constant. */
 static int check_packet_access(struct bpf_verifier_env *env, struct bpf_reg_state *reg, argno_t argno, int off,
-			       int size, bool zero_size_allowed)
+			       int size, u8 size_regno, bool zero_size_allowed)
 {
 	int err;
 
@@ -5361,14 +5380,19 @@ static int check_packet_access(struct bpf_verifier_env *env, struct bpf_reg_stat
 		return -EINVAL;
 	}
 
-	err = check_mem_region_access(env, reg, argno, off, size, reg->range, zero_size_allowed);
-	if (err)
-		return err;
+	if (!pkt_access_has_proof(env, reg, argno, off, size, size_regno, zero_size_allowed)) {
+		err = check_mem_region_access(env, reg, argno, off, size, reg->range,
+					      zero_size_allowed);
+		if (err)
+			return err;
+	}
 
 	/* __check_mem_access has made sure "off + size - 1" is within u16.
 	 * reg_umax(reg) can't be bigger than MAX_PACKET_OFF which is 0xffff,
 	 * otherwise find_good_pkt_pointers would have refused to set range info
 	 * that __check_mem_access would have rejected this pkt access.
+	 * With pkt_access_has_proof() reg_umax(reg), plus off if that is negative, is below
+	 * BPF_MAX_VAR_OFF, and size is an int.
 	 * Therefore, "off + reg_umax(reg) + size - 1" won't overflow u32.
 	 */
 	env->prog->aux->max_pkt_offset =
@@ -7820,12 +7844,13 @@ reg_unknown:
 }
 
 /*
- * The access ends @end bytes after the pointer. If that can be too far, ask the equations.
+ * The access ends @end bytes after the pointer. If that can be too far, ask the equations. For a
+ * packet that is only the limit for each offset. The real end is for check_packet_access().
  */
 static void refine_far_ptr(struct bpf_verifier_env *env, const struct bpf_reg_state *reg,
 			   argno_t argno, s64 end)
 {
-	s64 size = mem_end(reg);
+	s64 size = reg->type == PTR_TO_PACKET ? BPF_MAX_VAR_OFF - 1 : mem_end(reg);
 	int regno = reg_from_argno(argno);
 
 	if (size != S64_MAX && reg_smax(reg) > size - end && regno >= 0 &&
@@ -7985,7 +8010,7 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, struct b
 				value_regno);
 			return -EACCES;
 		}
-		err = check_packet_access(env, reg, argno, off, size, false);
+		err = check_packet_access(env, reg, argno, off, size, 0, false);
 		if (!err && t == BPF_READ && value_regno >= 0)
 			mark_reg_unknown(env, regs, value_regno);
 	} else if (reg->type == PTR_TO_FLOW_KEYS) {
@@ -8528,7 +8553,7 @@ static int check_helper_mem_access(struct bpf_verifier_env *env, struct bpf_reg_
 			return -EACCES;
 		}
 		return check_packet_access(env, reg, argno, 0, access_size,
-					   zero_size_allowed);
+					   meta ? meta->size_regno : 0, zero_size_allowed);
 	case PTR_TO_MAP_KEY:
 		if (access_type == BPF_WRITE) {
 			verbose(env, "%s cannot write into %s\n",
@@ -8619,7 +8644,8 @@ enum bpf_mem_size_failure {
  * The largest offset and the largest size do not have to go together:
  *	read(buf + off, 64 - off);
  * So the result is not the size of the access. It is 0 for off = 0..64.
- * The checked bytes of a packet pointer are relative to the pointer. It needs the largest size.
+ * The checked bytes of a packet pointer are relative to the pointer. It needs the largest size,
+ * or a proof, see pkt_access_has_proof().
  */
 static u32 size_at_max_offset(struct bpf_verifier_env *env, struct bpf_reg_state *mem_reg,
 			      struct bpf_reg_state *size_reg, argno_t mem_argno, argno_t size_argno)
@@ -8707,12 +8733,14 @@ static int check_mem_size_reg(struct bpf_verifier_env *env,
 	/* This can lower the maximum offset, so it goes first */
 	refine_far_ptr(env, mem_reg, mem_argno, reg_umin(size_reg));
 	size = size_at_max_offset(env, mem_reg, size_reg, mem_argno, size_argno);
+	meta->size_regno = max(reg_from_argno(size_argno), 0);
 	if (access_type & BPF_READ)
 		err = check_helper_mem_access(env, mem_reg, mem_argno, size,
 					      BPF_READ, zero_size_allowed, meta, NULL);
 	if (!err && access_type & BPF_WRITE)
 		err = check_helper_mem_access(env, mem_reg, mem_argno, size,
 					      BPF_WRITE, zero_size_allowed, meta, NULL);
+	meta->size_regno = 0;
 	if (err && failure)
 		*failure = BPF_MEM_SIZE_FAIL_MEMORY;
 

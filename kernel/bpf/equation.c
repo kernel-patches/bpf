@@ -1335,6 +1335,30 @@ static bool operand_number(struct bpf_verifier_env *env, int regno, struct expr 
 }
 
 /*
+ * Is the pointer in @regno, plus @off, plus the size in @size_regno if that is not 0, always at
+ * or before the end of the packet?
+ */
+bool bpf_equations_in_pkt(struct bpf_verifier_env *env, int regno, int size_regno, s64 off)
+{
+	struct bpf_equation_env *eq_env = env->eq_env;
+	struct expr ptr, size = make_expr(0, 0, 0), len;
+	struct sum *sum;
+	bool is_ptr;
+
+	if (!eq_env || !bpf_find_xreg_equation(&env->cur_state->equations, BPF_XREG_PKT_LEN) ||
+	    !operand_number(env, regno, &ptr) ||
+	    (size_regno && !operand_number(env, size_regno, &size)) ||
+	    !bpf_xreg_expr(env, env->cur_state, BPF_XREG_PKT_LEN, &len, &is_ptr))
+		return false;
+	sum = &eq_env->forms[0].sum;
+	*sum = (struct sum){ .off = off };
+	sum_add(sum, ptr, 1);
+	sum_add(sum, size, 1);
+	sum_add(sum, len, -1);
+	return max_of_sum(env, env->cur_state, 0) <= 0;
+}
+
+/*
  * An access needs that the pointer in @regno is not above @max, but its range is larger:
  *	if (off + len > 64) return; if (i >= len) return; buf[off + i]
  */

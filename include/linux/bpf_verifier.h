@@ -3084,6 +3084,8 @@ struct bpf_call_arg_meta {
 
 	/* Only set by helper */
 	u64 msize_max_value;
+	/* the register with the size of the memory that is checked, 0 if there is none */
+	u8 size_regno;
 	u64 max_map_key;
 	struct btf *ret_btf;
 	struct btf_field *kptr_field;
@@ -3316,6 +3318,7 @@ int bpf_equations_copy(struct bpf_verifier_env *env, struct bpf_equations *dst,
 void bpf_equations_free(struct bpf_equations *eqs);
 void bpf_equations_clean(struct bpf_verifier_env *env, struct bpf_verifier_state *st);
 s64 bpf_equations_max_sum(struct bpf_verifier_env *env, int regno1, int regno2, s64 enough);
+bool bpf_equations_in_pkt(struct bpf_verifier_env *env, int regno, int size_regno, s64 off);
 void bpf_equations_refine_ptr(struct bpf_verifier_env *env, int regno, s64 max);
 void bpf_equations_before_insn(struct bpf_verifier_env *env);
 int bpf_equations_after_insn(struct bpf_verifier_env *env);
