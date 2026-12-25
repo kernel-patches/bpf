@@ -903,7 +903,8 @@ static void refine_from_reg(struct bpf_verifier_env *env, struct bpf_verifier_st
 	if (!xreg_eq)
 		return;
 	refine_sym_from_xreg(env, st, xreg_eq);
-	if (is_plus_minus_one(xreg_eq->coef) || xreg_eq->is_ptr ||
+	if (is_plus_minus_one(xreg_eq->coef) ||
+	    (xreg_eq->is_ptr && !type_is_pkt_pointer(reg->type)) ||
 	    !equation_xreg_bounds(env, st, xreg_eq))
 		return;
 	/* the sym cannot show it if the product wraps */
@@ -1029,6 +1030,34 @@ static bool same_packet(const struct bpf_reg_state *a, const struct bpf_reg_stat
 	       (a->type == PTR_TO_PACKET_END && b->type == PTR_TO_PACKET);
 }
 
+/*
+ * A pointer that is at or before data_end is in the packet. A loop can test one pointer and
+ * load with another, then no access lowers the range of the first:
+ *	for (q = p, p += 4; p <= data_end; q = p, p += 4) *(u32 *)q
+ * If it tests p + 4 instead, p gets its limit from there.
+ */
+static void refine_ptr_by_pkt_end(struct bpf_verifier_env *env, struct bpf_verifier_state *st,
+				  const struct bpf_insn *insn, u8 op)
+{
+	struct bpf_reg_state *regs = st->frame[st->curframe]->regs;
+	struct bpf_reg_state *dst = &regs[insn->dst_reg], *src = &regs[insn->src_reg];
+	struct scalar bounds;
+	u32 regno = insn->dst_reg;
+
+	if (dst->type == PTR_TO_PACKET_END) {
+		swap(dst, src);
+		regno = insn->src_reg;
+		op = bpf_flip_opcode(op);
+	}
+	if (src->type != PTR_TO_PACKET_END || (op != BPF_JEQ && op != BPF_JSLT && op != BPF_JSLE))
+		return;
+	scalar_set_unknown(&bounds);
+	bounds.r64 = cnum64_from_srange(S64_MIN, MAX_PKT_LEN);
+	scalar_bounds_sync(&bounds);
+	if (refine_ptr(env, st, scalar_of(dst), &bounds))
+		bpf_equations_refine_by_reg(env, st, regno);
+}
+
 /* The jump compares two numbers, or the offsets of two pointers into one object */
 static bool compares_numbers(const struct bpf_verifier_state *st, const struct bpf_insn *insn)
 {
@@ -1116,6 +1145,8 @@ void bpf_equations_jump(struct bpf_verifier_env *env, struct bpf_verifier_state 
 		jmp32 = false;
 	}
 	refine_diff(env, st, &a, &b, op, jmp32);
+	if (same_packet(dst, src))
+		refine_ptr_by_pkt_end(env, st, insn, op);
 	if (op == BPF_JNE && !jmp32) {
 		refine_carry(env, st, a, b, src);
 		refine_carry(env, st, b, a, dst);
@@ -2889,8 +2920,18 @@ static void join_trip_index(struct bpf_verifier_env *env, struct bpf_verifier_st
 			if (!threshold || threshold < cnum64_umax(e->trip_index.r64))
 				continue;
 			e->trip_widened = true;
+			/*
+			 * If no jump limits the trip index k, the loop can still be one over the
+			 * packet:
+			 *	for (p = data; p + 8 <= data_end; p += 8)
+			 * A trip takes at least one byte, so the threshold of k is MAX_PKT_LEN.
+			 * With it 8 * k does not wrap, and the jump lowers k.
+			 */
 			if (threshold != S64_MAX)
 				e->loop->exit_trip = max(e->loop->exit_trip, threshold + 1);
+			else if (cnum64_umax(e->trip_index.r64) <= MAX_PKT_LEN &&
+				 bpf_find_xreg_equation(&dst->equations, BPF_XREG_PKT_LEN))
+				threshold = MAX_PKT_LEN;
 			scalar_set_unknown(&old);
 			old.r64 = cnum64_from_urange(cnum64_umin(e->trip_index.r64), threshold);
 			scalar_bounds_sync(&old);

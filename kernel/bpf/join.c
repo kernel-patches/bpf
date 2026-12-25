@@ -58,6 +58,10 @@ static void join_range(struct join *j, struct bpf_reg_state *dst, const struct b
 		if (dst->type != SCALAR_VALUE) {
 			if (reg_smax(dst) < BPF_MAX_VAR_OFF)
 				max_threshold = BPF_MAX_VAR_OFF - 1;
+			/* data_end stops a loop when the pointer is a step behind it, not before */
+			else if (type_is_pkt_pointer(dst->type) &&
+				 reg_smax(dst) <= MAX_PKT_PTR_OFF - MAX_PACKET_OFF)
+				max_threshold = MAX_PKT_PTR_OFF - MAX_PACKET_OFF;
 			if (reg_smin(dst) > -BPF_MAX_VAR_OFF)
 				min_threshold = -BPF_MAX_VAR_OFF + 1;
 		}
