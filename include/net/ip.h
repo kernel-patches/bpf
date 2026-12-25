@@ -561,10 +561,15 @@ void ip_dst_init_metrics(struct dst_entry *dst, struct dst_metrics *fib_metrics)
 static inline
 void ip_dst_metrics_put(struct dst_entry *dst)
 {
-	struct dst_metrics *p = (struct dst_metrics *)DST_METRICS_PTR(dst);
+	unsigned long val = dst->_metrics;
+	struct dst_metrics *p = (struct dst_metrics *)__DST_METRICS_PTR(val);
 
-	if (p != &dst_default_metrics && refcount_dec_and_test(&p->refcnt))
+	if ((val & DST_METRICS_FLAGS) == DST_METRICS_REFCOUNTED) {
+		dst_cow_metrics_put(p);
+	} else if (p != &dst_default_metrics &&
+		   refcount_dec_and_test(&p->refcnt)) {
 		kfree(p);
+	}
 }
 
 void __ip_select_ident(struct net *net, struct iphdr *iph, int segs);

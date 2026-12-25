@@ -188,28 +188,48 @@ void dst_release_immediate(struct dst_entry *dst)
 }
 EXPORT_SYMBOL(dst_release_immediate);
 
+struct dst_metrics_cow {
+	struct dst_metrics metrics;
+	struct dst_metrics *old;
+};
+
+void dst_cow_metrics_put(struct dst_metrics *p)
+{
+	struct dst_metrics_cow *cow = container_of(p, struct dst_metrics_cow,
+						     metrics);
+
+	if (refcount_dec_and_test(&p->refcnt)) {
+		struct dst_metrics *old = cow->old;
+
+		kfree(cow);
+		if (old && refcount_dec_and_test(&old->refcnt))
+			kfree(old);
+	}
+}
+EXPORT_SYMBOL(dst_cow_metrics_put);
+
 u32 *dst_cow_metrics_generic(struct dst_entry *dst, unsigned long old)
 {
-	struct dst_metrics *p = kmalloc_obj(*p, GFP_ATOMIC);
+	struct dst_metrics_cow *cow = kmalloc_obj(*cow, GFP_ATOMIC);
+	struct dst_metrics *p = NULL;
 
-	if (p) {
+	if (cow) {
 		struct dst_metrics *old_p = (struct dst_metrics *)__DST_METRICS_PTR(old);
 		unsigned long prev, new;
 
+		p = &cow->metrics;
 		refcount_set(&p->refcnt, 1);
+		cow->old = (old & DST_METRICS_REFCOUNTED) ? old_p : NULL;
 		memcpy(p->metrics, old_p->metrics, sizeof(p->metrics));
 
-		new = (unsigned long) p;
+		new = (unsigned long)p | DST_METRICS_REFCOUNTED;
 		prev = cmpxchg(&dst->_metrics, old, new);
 
 		if (prev != old) {
-			kfree(p);
+			kfree(cow);
 			p = (struct dst_metrics *)__DST_METRICS_PTR(prev);
 			if (prev & DST_METRICS_READ_ONLY)
 				p = NULL;
-		} else if (prev & DST_METRICS_REFCOUNTED) {
-			if (refcount_dec_and_test(&old_p->refcnt))
-				kfree(old_p);
 		}
 	}
 	BUILD_BUG_ON(offsetof(struct dst_metrics, metrics) != 0);
@@ -224,8 +244,14 @@ void __dst_destroy_metrics_generic(struct dst_entry *dst, unsigned long old)
 
 	new = ((unsigned long) &dst_default_metrics) | DST_METRICS_READ_ONLY;
 	prev = cmpxchg(&dst->_metrics, old, new);
-	if (prev == old)
-		kfree(__DST_METRICS_PTR(old));
+	if (prev == old) {
+		struct dst_metrics *p = (struct dst_metrics *)__DST_METRICS_PTR(old);
+
+		if ((old & DST_METRICS_FLAGS) == DST_METRICS_REFCOUNTED)
+			dst_cow_metrics_put(p);
+		else
+			kfree(p);
+	}
 }
 EXPORT_SYMBOL(__dst_destroy_metrics_generic);
 
