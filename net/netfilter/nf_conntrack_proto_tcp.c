@@ -1244,6 +1244,20 @@ int nf_conntrack_tcp_packet(struct nf_conn *ct,
 		    ct->proto.tcp.last_flags & IP_CT_TCP_SIMULTANEOUS_OPEN)
 			new_state = TCP_CONNTRACK_ESTABLISHED;
 		break;
+	case TCP_CONNTRACK_FIN_WAIT:
+		if (old_state == TCP_CONNTRACK_ESTABLISHED &&
+		    index == TCP_FIN_SET &&
+		    (ct->proto.tcp.seen[!dir].flags & IP_CT_TCP_FLAG_MAXACK_SET)) {
+			u32 seq = ntohl(th->seq);
+			u32 end = segment_seq_plus_len(seq, skb->len, dataoff, th);
+
+			/* Do not enter FIN_WAIT on a stale FIN whose end has
+			 * already been cumulatively acknowledged by the peer.
+			 */
+			if (!after(end, ct->proto.tcp.seen[!dir].td_maxack))
+				new_state = old_state;
+		}
+		break;
 	case TCP_CONNTRACK_CLOSE:
 		if (index != TCP_RST_SET)
 			break;
