@@ -281,6 +281,10 @@ goes with the largest offset: 82 - 60 = 22 bytes after r2 are checked::
 This holds only for offsets up to 64K (``MAX_PACKET_OFF``). A helper that can
 move the packet data makes all packet pointers unusable.
 
+``r`` goes with the largest offset. If the size of the access is the number that
+the program added, ``r`` is too small. Then the equations have the proof, see
+`A packet has a length`_.
+
 A pointer also keeps how many bytes are checked from the start of the packet.
 The log shows that as ``min_len``, if it is not ``r``. If the largest offset
 gets below ``min_len``, ``r`` is at least ``min_len``::
@@ -401,6 +405,9 @@ If the two states are joined, an error is almost sure, and it costs a pass. So
 states with two types or two objects in a live xreg stay apart already in pass
 0, see ``bpf_hash_live_types()``. The same holds for a packet pointer with and
 without checked bytes. Values of two maps that have a join to mem are joined.
+If the length of the packet is tracked, a state at a loop header that has no
+checked bytes can still prune one that has some, see
+``flow_prune_with_pkt_len()``.
 
 N such xregs can make 2^N states. So this rule has a budget. If a pass is over
 it, the pass joins from there on, and so do the next passes. The states that the
@@ -597,9 +604,21 @@ cannot wrap::
   if (len > left) goto out           len = sym1, sym2 = len - left, sym2 <= 0
                                      so off + len = 64 + sym2 <= 64
 
-An equation has a cost. So this jump makes sym2 only if left is a constant minus
-a number, and len is in data_deps. If len is not there, the pass is imprecise.
-Pass 0 has no deps, so this example needs pass 1.
+An equation has a cost. So this jump makes sym2 only if one of the operands is
+in data_deps. If none is there, the pass is imprecise. Pass 0 has no deps, so
+this example needs pass 1. If one of two numbers has only one value, there is no
+sym2: the range of the other one shows the same. There is also none if nothing
+can use one of the two after the jump. In a loop each trip would have two paths,
+so there one of two numbers must have an equation already. If the loop writes
+neither of them, another register or slot must have a copy of one. If each trip
+gets both numbers from the trip before and changes them, as a binary search
+does, the loop must subtract one of them, or one is a constant minus a number.
+Two pointers to one object need no equation before the jump and no subtraction.
+None of these limits is for packet pointers. A jump that compares them guards
+the accesses behind it, so control_deps count there too.
+
+A pointer minus a pointer to the same object is a number too: the difference of
+their offsets.
 
 A jump can compare a number with its low 32 bits. Code with no 32-bit insns does
 that to test the carry of a sum::
@@ -625,8 +644,137 @@ largest size do not have to go together::
   equations      sym0        800 - sym0    800
 
 The check asks the equations for the largest sum. It does that for map_value, fp
-and mem. It does not do that for packets: their checked bytes are relative to
-the pointer.
+and mem. A packet has no constant size, see below.
+
+One equation is not always enough. The check replaces the syms of the sum with
+the other side of the equations that have them, one after another. See
+``max_of_sum()``::
+
+  __u16 off, len, i;
+  if (off + len > 64) return;        sum = off + len, sum <= 64
+  if (i >= len) return;              sym0 = i - len,  sym0 < 0
+  buf[off + i]                       off + i = off + len + sym0
+                                             = sum + sym0        < 64
+
+Each of these forms is the same number. So the smallest bound holds, and the
+search can stop at any time. It starts with the steps that make the sum shorter.
+Then it allows one step that does not, and then two. It looks at 64 forms at
+most, and only if the ranges have no proof for an access. For the size of a call
+that gets a pointer to the stack it always runs, because the bytes that the call
+can use are marked. The same holds for a pointer to a map value with a lock, a
+timer or a kptr, because the call must not reach it. For the offset of a pointer
+it runs only if the range leaves the whole stack or the whole map value. So
+``buf[a + b]`` can still be refused if a lock is behind ``buf``.
+
+Without CAP_PERFMON only the ranges count: the CPU can go on behind a jump that
+it guessed wrong.
+
+A packet has a length
+---------------------
+
+The length of the packet is a number that no register has: ``data_end`` minus
+the start of the packet. It has its own xreg, the log shows it as ``pkt_len``.
+A compare with ``data_end`` is a compare of an offset with the length::
+
+  end = p + len                      p = 14, end = 14 + len
+  if (end > data_end) return         sym0 = 14 + len - pkt_len, sym0 <= 0
+  csum(p, len)                       14 + len - pkt_len = sym0 <= 0
+
+``data_end - p`` is the length minus the offset of p. An access is safe if its
+end minus the length is not above 0. The check asks that only if ``r`` is too
+small.
+
+The linear data of a packet is one allocation, so the length is at most
+``MAX_PKT_LEN``. It is never below 0. The verifier relies on both limits, so code
+that sets ``data`` and ``data_end`` for a program has to keep to them. Native XDP
+drivers trust the length that the device reports.
+
+The offset of a compared pointer must be in 0..2 * ``MAX_PKT_LEN``, that is less
+than 1 GB. No packet is in the last GB of the address space. So the address of
+the pointer does not wrap, and the order of the addresses is the order of the
+numbers. LoongArch can have a packet there, so its limit is 64K. A helper that
+can move the packet data deletes the equation of the length: the next
+``data_end`` is another number.
+
+A loop over a packet needs no other bound than its end::
+
+  for (p = data; p + 8 <= data_end; p += 8)
+    sum += *(u64 *)p;
+
+At the first join of the loop header p is 0 in one state and 8 in the other, and
+the smallest length is 8 larger in the second state too. So the join has
+p = 8 * k and a length of at least 8 * k, see `The trip index`_. The next join
+lets p grow to ``MAX_PKT_LEN``. Behind the jump p + 8 is not above the length,
+so p is not above ``MAX_PKT_LEN`` after the addition, and the join after that
+finds nothing new. The cost does not depend on the size of a packet.
+
+The compiler can keep p + 8 in the register. Then p is a step behind the end at
+the header, and it grows to a second threshold: 2 * ``MAX_PKT_LEN`` minus 64K.
+A step of less than 64K stays in the range where the addresses have the order of
+the offsets, so the jump against ``data_end`` still counts.
+
+A loop can test one pointer and load with another that is a step behind. Then no
+access lowers the range of the first. The jump does: a pointer at or before
+``data_end`` has an offset of at most ``MAX_PKT_LEN``. The equations give this
+limit to the pointers that it was made of, as p in ``if (p + 4 > data_end)``.
+
+The checked range of a pointer can get smaller in each trip, if the loop checks
+another pointer than the one that it moves. If it still gets smaller after 16
+trips, the join sets it to 0.
+
+A trip over the packet takes at least one byte. So if no jump limits the trip
+index k, and there is an equation for the length, the threshold of k is
+``MAX_PKT_LEN``. Then 8 * k in the first loop above does not wrap, the jump lowers
+k, and the loop has a trip count.
+
+For the compiler ``__sk_buff->data`` and ``xdp_md->data`` are 32-bit numbers. It
+can compare two of them with a 32-bit jump, and the lower halves of two pointers
+do not have the order of the pointers. The verifier makes it a 64-bit jump if
+both registers have packet pointers on every path to the jump.
+
+What it does not know:
+
+* the metadata of an XDP program, the bytes from ``data_meta`` to ``data``. There
+  a constant check has to show the bytes, as before
+* ``n = bpf_ntohs(x)``, one check of n records, and then a loop up to n. The
+  compiler tests x for 0 before the loop, and this does not show that n is not
+  0. ``barrier_var(n)`` before the check or a check in each trip works
+* a length that a function returns, if the function is checked on its own. A
+  static function that gets only the context is
+* a packet pointer after a 32-bit move, ``w2 = w1``. clang can make one for
+  ``__u32 len = data_end - data``. A 64-bit length works
+* a second check of a pointer that was behind ``data_end`` in an earlier one, as
+  after a loop with a ``break``: ``for (; p + 4 <= data_end; p += 4)`` and then
+  ``if (p + 1 <= data_end)``. Such a program can be refused
+* a sum with a large number: ``if (data + off + len > data_end)`` with any u32
+  in off. ``if (off > data_end - data - len)`` works for any u32 in off and len,
+  because the compare is signed. With an unsigned compare the program must check
+  first that len is not above the length
+* ``if (data_end - data != len) return;``. Outside of a loop only an ordered
+  compare makes an equation of two numbers. ``if (data + len != data_end)
+  return;`` works
+* the length after a call that can move the data, also if the call fails
+* the length after ``if (p == data_end) break;`` in a loop, if p can also be
+  behind data_end and no equation relates the length to a number other than a
+  trip index
+* two nested loops over the packet that start at a constant offset, if the inner
+  one starts at the pointer of the outer one and runs to ``data_end`` too, and its
+  step is not a multiple of the step of the outer one. The verifier walks it trip
+  by trip and gives up
+* two pointers with one step, if one is compared with ``data_end`` and the other
+  one starts a step or more ahead of it and loads behind itself, as ``b[-8]``. If
+  they start at a variable offset, less than a step can be enough
+* a pointer that moves by another amount in each trip, as w in
+  ``if (v & 1) *w++ = v;``, if only another one is tested. Such a loop can be
+  refused if w can move as far as the tested one in a trip, if an insn behind the
+  loop uses w, or if they start at a variable offset
+* a loop with two exits, if only the first trip can take one of them and an insn
+  behind it is safe only for this reason. If the tested pointer starts at a
+  constant offset, the verifier peels the first trip and forgets the length after
+  it. So it does not see that later trips cannot leave there. This and the two
+  above can need millions of insns before the verifier gives up
+* ``if (p + a + b > data_end || i >= b) return; p[a + i];`` if no insn uses b
+  later. An equation has three numbers, and without b this one needs four.
 
 A join guesses them
 -------------------
@@ -1597,6 +1745,8 @@ Other limits:
 ``MAX_BPF_STACK``        512 bytes of stack; 2048 if the JIT supports it
 ``BPF_MAX_VAR_OFF``      a pointer that can be 2^29 away gives no access without
                          a fault handler
+``MAX_PKT_LEN``          a packet has less than 2^29 bytes of linear data
+``MAX_FORMS``            64 forms of a sum in the search for a bound
 ``BPF_MAX_TRIPS``        a loop gets ``may_goto`` if k can be above 2^32
 =======================  =======================================================
 
