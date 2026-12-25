@@ -12002,7 +12002,8 @@ static void bnxt_tx_queue_stop(struct bnxt *bp, int idx)
 		if (!bp->tph_mode)
 			continue;
 
-		bnxt_hwrm_tx_ring_free(bp, txr, true);
+		if (bnxt_hwrm_tx_ring_free(bp, txr, true) == -EBUSY)
+			bnxt_stop_dma(bp);
 	}
 }
 
@@ -16982,7 +16983,7 @@ static int bnxt_queue_stop(struct net_device *dev, void *qmem, int idx)
 	struct bnxt_cp_ring_info *cpr;
 	struct bnxt_vnic_info *vnic;
 	struct bnxt_napi *bnapi;
-	int i;
+	int i, stuck = 0;
 
 	for (i = 0; i < bp->nr_vnics; i++) {
 		vnic = &bp->vnic_info[i];
@@ -16996,8 +16997,12 @@ static int bnxt_queue_stop(struct net_device *dev, void *qmem, int idx)
 	bnapi = rxr->bnapi;
 	cpr = &bnapi->cp_ring;
 	cancel_work_sync(&cpr->dim.work);
-	bnxt_hwrm_rx_ring_free(bp, rxr, false);
-	bnxt_hwrm_rx_agg_ring_free(bp, rxr, false);
+	if (bnxt_hwrm_rx_ring_free(bp, rxr, false) == -EBUSY)
+		stuck++;
+	if (bnxt_hwrm_rx_agg_ring_free(bp, rxr, false) == -EBUSY)
+		stuck++;
+	if (stuck)
+		bnxt_stop_dma(bp);
 	page_pool_disable_direct_recycling(rxr->page_pool);
 	if (bnxt_separate_head_pool(rxr))
 		page_pool_disable_direct_recycling(rxr->head_pool);
