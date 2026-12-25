@@ -433,9 +433,13 @@ static int bond_vlan_rx_kill_vid(struct net_device *bond_dev,
  **/
 static struct net_device *bond_ipsec_dev(struct xfrm_state *xs)
 {
-	struct net_device *bond_dev = xs->xso.dev;
+	struct net_device *bond_dev = READ_ONCE(xs->xso.dev);
 	struct bonding *bond;
 	struct slave *slave;
+
+	/* xfrm_dev_state_free() can clear it while packets still use the SA */
+	if (!bond_dev)
+		return NULL;
 
 	bond = netdev_priv(bond_dev);
 	if (BOND_MODE(bond) != BOND_MODE_ACTIVEBACKUP)
