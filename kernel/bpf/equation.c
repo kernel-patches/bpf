@@ -1181,6 +1181,28 @@ static bool sum_next_form(struct bpf_verifier_env *env, const struct bpf_equatio
 	return false;
 }
 
+/* The sum has a quotient whose range expr_low_bits() left out */
+static bool sum_lacks_range(struct bpf_verifier_env *env, const struct bpf_equations *eqs,
+			    const struct sum *sum)
+{
+	struct bpf_equation_env *eq_env = env->eq_env;
+	u32 i, link;
+	u64 var;
+
+	for (i = 0; i < sum->cnt; i++) {
+		var = sum->term[i].var;
+		if (!var_is_sym(var) || !scalar_is_unknown(&eqs->syms[var_symno(var)]))
+			continue;
+		for (link = eq_env->scratch[var_symno(var)].first_use; link;
+		     link = eq_env->use_links[link - 1]) {
+			bpf_add_cost(env, 1, BPF_COST_COPY);
+			if (abs64(eqs->sym_equations[(link - 1) / 3].coef[(link - 1) % 3]) > 1)
+				return true;
+		}
+	}
+	return false;
+}
+
 /*
  * The largest value of the sum in forms[0]. An equation can replace some of its terms:
  *
@@ -1199,10 +1221,12 @@ static s64 max_of_sum(struct bpf_verifier_env *env, const struct bpf_verifier_st
 	struct sum_form *forms = env->eq_env->forms;
 	s64 max = sum_max(env, st, &forms[0].sum);
 	int depth, cnt = 0, longer;
+	bool lacks_range;
 
 	if (max <= enough || !forms[0].sum.cnt || !st->equations.sym_equation_cnt ||
 	    !link_sym_equations(env, &st->equations))
 		return max;
+	lacks_range = sum_lacks_range(env, &st->equations, &forms[0].sum);
 	/* Few steps make a sum shorter, and each proof ends with them: the others are rare */
 	for (longer = 0; longer <= MAX_LONGER; longer++) {
 		forms[0].longer = longer;
@@ -1216,8 +1240,13 @@ static s64 max_of_sum(struct bpf_verifier_env *env, const struct bpf_verifier_st
 			depth++;
 			cnt++;
 			max = min(max, sum_max(env, st, &forms[depth].sum));
+			lacks_range = lacks_range ||
+				      sum_lacks_range(env, &st->equations, &forms[depth].sum);
 		}
 	}
+	/* The next pass knows which numbers this check needs */
+	if (max > enough && lacks_range)
+		env->imprecise |= !env->err;
 	return max;
 }
 
@@ -1707,6 +1736,22 @@ static bool take_expr_if_fits(struct bpf_verifier_env *env, const struct scalar 
 	return true;
 }
 
+/*
+ * An unproven insn needs the number that this insn makes, or a jump before it does. Then it needs
+ * the source too, and the deps are those before the insn.
+ */
+static bool result_is_needed(struct bpf_verifier_env *env)
+{
+	const struct bpf_insn *insn = &env->prog->insnsi[env->insn_idx];
+	const struct bpf_verifier_state *st = env->cur_state;
+	u64 xreg = env->eq_env->fill_xreg;
+
+	if (xreg == VAR_NONE)
+		xreg = bpf_xreg(st->curframe, BPF_OP(insn->code) == BPF_MOV &&
+				BPF_SRC(insn->code) == BPF_X ? insn->src_reg : insn->dst_reg);
+	return env->path_sensitive || bpf_xreg_in_deps(env, st, xreg >> 32, xreg);
+}
+
 /* @res is an extension of the low @bits bits of @expr. Make @expr the value of @res. */
 static bool expr_low_bits(struct bpf_verifier_env *env, struct scalar *res,
 			  struct expr *expr, u32 bits)
@@ -1734,6 +1779,20 @@ static bool expr_low_bits(struct bpf_verifier_env *env, struct scalar *res,
 			return true;
 	}
 	scalar_set_unknown(&bounds);
+	/*
+	 * The low bits are @expr - 2^bits * (@expr >> bits). With zeros above them the quotient is
+	 * not negative, so they are not above @expr. A sign extension has another quotient.
+	 * An equation with a range stays in the state longer, so do it only if a check needs it,
+	 * see sum_lacks_range().
+	 */
+	if (cnum64_umax(res->r64) <= low_bits(bits) && result_is_needed(env)) {
+		struct scalar whole;
+
+		bpf_eval_expr(env, st, expr, &whole);
+		bounds.r64 = cnum64_from_urange(cnum64_umin(whole.r64) >> bits,
+						cnum64_umax(whole.r64) >> bits);
+		scalar_bounds_sync(&bounds);
+	}
 	if (!add_divmod_equation(env, expr, BIT_ULL(bits), &bounds, res, false))
 		return false;
 	/* a number has a range for 32 bits */
