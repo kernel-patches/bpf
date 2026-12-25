@@ -423,6 +423,8 @@ static int bond_vlan_rx_kill_vid(struct net_device *bond_dev,
 /*---------------------------------- XFRM -----------------------------------*/
 
 #ifdef CONFIG_XFRM_OFFLOAD
+static const struct xfrmdev_ops bond_xfrmdev_ops;
+
 /**
  * bond_ipsec_dev - Get active device for IPsec offload
  * @xs: pointer to transformer state struct
@@ -447,6 +449,10 @@ static struct net_device *bond_ipsec_dev(struct xfrm_state *xs)
 
 	slave = rcu_dereference(bond->curr_active_slave);
 	if (!slave)
+		return NULL;
+
+	/* The callbacks of a nested bond would start again from xso.dev */
+	if (slave->dev->xfrmdev_ops == &bond_xfrmdev_ops)
 		return NULL;
 
 	if (!xs->xso.real_dev)
@@ -682,13 +688,9 @@ static bool bond_ipsec_offload_ok(struct sk_buff *skb, struct xfrm_state *xs)
 
 	rcu_read_lock();
 	real_dev = bond_ipsec_dev(xs);
-	if (!real_dev || netif_is_bond_master(real_dev)) {
-		rcu_read_unlock();
-		return false;
-	}
-
 	rcu_read_unlock();
-	return true;
+
+	return !!real_dev;
 }
 
 /**
