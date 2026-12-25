@@ -498,7 +498,7 @@ static int bond_ipsec_add_sa(struct net_device *bond_dev,
 
 	if (!real_dev->xfrmdev_ops ||
 	    !real_dev->xfrmdev_ops->xdo_dev_state_add ||
-	    netif_is_bond_master(real_dev)) {
+	    real_dev->xfrmdev_ops == &bond_xfrmdev_ops) {
 		NL_SET_ERR_MSG_MOD(extack, "Slave does not support ipsec offload");
 		err = -EOPNOTSUPP;
 		goto out;
