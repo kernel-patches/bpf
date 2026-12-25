@@ -6,9 +6,10 @@
  *	sym  = coef * sym + coef * sym + off	(sum)	sym2 = sym0 + sym1
  *	sym  = what an insn makes of two exprs	(op)	sym3 = (sym2 + 7) & 0xf8
  *
- * An xreg is a register, a stack slot or the trip index of a loop. The number in a pointer is
- * its offset. A sym is a number that the program had or could have had. The state says: there
- * are numbers for the syms, in their ranges, for which all equations hold (mod 2^64).
+ * An xreg is a register, a stack slot, the trip index of a loop or the length of the packet. The
+ * number in a pointer is its offset. A sym is a number that the program had or could have had.
+ * The state says: there are numbers for the syms, in their ranges, for which all equations hold
+ * (mod 2^64).
  *
  *	insn	deletes the equation of the xreg that it writes, the result gets a new equation
  *	jump	refines an xreg -> its sym -> the other syms -> their xregs
@@ -22,6 +23,7 @@
 #include <linux/slab.h>
 #include <linux/tnum.h>
 #include "equation.h"
+#include "precision.h"
 
 static u64 low_bits(u32 bits)
 {
@@ -514,6 +516,20 @@ static bool ptr_off_is_tracked(struct bpf_verifier_env *env, const struct bpf_re
 	       !(reg->type & PTR_UNTRUSTED);
 }
 
+/* No register has the length of the packet, so its range is made here. It is not inlined. */
+static noinline struct scalar *pkt_len_bounds(struct bpf_verifier_env *env)
+{
+	struct scalar *len = &env->eq_env->pkt_len;
+
+	/* The allocation has other data too, or a sk_msg helper checks the length */
+	BUILD_BUG_ON(MAX_PKT_LEN < KMALLOC_MAX_SIZE - 1);
+	scalar_set_unknown(len);
+	len->var_off = tnum_range(0, MAX_PKT_LEN);
+	len->r64 = cnum64_from_urange(0, MAX_PKT_LEN);
+	len->r32 = cnum32_from_urange(0, MAX_PKT_LEN);
+	return len;
+}
+
 /* The bounds of @var. NULL if there are none. */
 struct scalar *bpf_find_var_bounds(struct bpf_verifier_env *env,
 				   const struct bpf_verifier_state *st, u64 var, bool *is_ptr)
@@ -525,6 +541,8 @@ struct scalar *bpf_find_var_bounds(struct bpf_verifier_env *env,
 	*is_ptr = false;
 	if (var_is_sym(var))
 		return &st->equations.syms[idx];
+	if (var == BPF_XREG_PKT_LEN)
+		return pkt_len_bounds(env);
 	f = fr <= st->curframe ? st->frame[fr] : NULL;
 	if (!f)
 		return NULL;
@@ -543,6 +561,14 @@ struct scalar *bpf_find_var_bounds(struct bpf_verifier_env *env,
 u64 bpf_reg_to_xreg(const struct bpf_verifier_state *st, u32 regno)
 {
 	return regno <= BPF_REG_FP ? bpf_xreg(st->curframe, regno) : VAR_NONE;
+}
+
+/* The same, but the offset of the end of the packet is the length of the packet */
+static u64 bpf_reg_to_number(const struct bpf_verifier_state *st, u32 regno)
+{
+	return regno <= BPF_REG_FP &&
+	       st->frame[st->curframe]->regs[regno].type == PTR_TO_PACKET_END ?
+	       BPF_XREG_PKT_LEN : bpf_reg_to_xreg(st, regno);
 }
 
 /* A pointer that became a scalar is another number */
@@ -573,6 +599,12 @@ bool bpf_xreg_expr(struct bpf_verifier_env *env, const struct bpf_verifier_state
 	xreg_eq = bpf_find_xreg_equation(&st->equations, xreg);
 	*expr = xreg_eq && xreg_eq->is_ptr == *is_ptr ?
 		sym_expr(xreg_eq->coef, xreg_eq->sym, xreg_eq->off) : make_expr(1, xreg, 0);
+	/* only the sym shows that the packet has one length */
+	if (xreg == BPF_XREG_PKT_LEN && xreg_eq) {
+		s = &st->equations.syms[xreg_eq->sym];
+		if (tnum_is_const(s->var_off))
+			*expr = make_expr(0, 0, expr->coef * s->var_off.value + expr->off);
+	}
 	return true;
 }
 
@@ -989,6 +1021,14 @@ static void refine_carry(struct bpf_verifier_env *env, struct bpf_verifier_state
 	propagate_bounds(env, st, false);
 }
 
+/* Two pointers to the packet, one can be its end. What moves the packet makes them unusable. */
+static bool same_packet(const struct bpf_reg_state *a, const struct bpf_reg_state *b)
+{
+	return (a->type == PTR_TO_PACKET &&
+		(b->type == PTR_TO_PACKET || b->type == PTR_TO_PACKET_END)) ||
+	       (a->type == PTR_TO_PACKET_END && b->type == PTR_TO_PACKET);
+}
+
 /* The jump compares two numbers, or the offsets of two pointers into one object */
 static bool compares_numbers(const struct bpf_verifier_state *st, const struct bpf_insn *insn)
 {
@@ -997,7 +1037,24 @@ static bool compares_numbers(const struct bpf_verifier_state *st, const struct b
 
 	if (dst->type == SCALAR_VALUE)
 		return src->type == SCALAR_VALUE;
-	return BPF_CLASS(insn->code) == BPF_JMP && bpf_same_memory_origin(dst, src);
+	return BPF_CLASS(insn->code) == BPF_JMP &&
+	       (bpf_same_memory_origin(dst, src) || same_packet(dst, src));
+}
+
+/*
+ * No equation has the length of the packet, and for each offset that the pointer can have there
+ * are packets for both ways of the jump:
+ *	if (data + 14 > data_end)
+ */
+static bool pkt_jump_shows_nothing(const struct bpf_verifier_state *st,
+				   const struct bpf_reg_state *dst, const struct bpf_reg_state *src)
+{
+	const struct bpf_reg_state *ptr = dst->type == PTR_TO_PACKET_END ? src : dst;
+
+	return (dst->type == PTR_TO_PACKET_END || src->type == PTR_TO_PACKET_END) &&
+	       ptr->type == PTR_TO_PACKET &&
+	       cnum64_umin(ptr->r64) && cnum64_umax(ptr->r64) < MAX_PKT_LEN &&
+	       !bpf_find_xreg_equation(&st->equations, BPF_XREG_PKT_LEN);
 }
 
 /*
@@ -1013,28 +1070,41 @@ void bpf_equations_jump(struct bpf_verifier_env *env, struct bpf_verifier_state 
 	const struct bpf_reg_state *src = &st->frame[st->curframe]->regs[insn->src_reg];
 	u8 op = taken ? BPF_OP(insn->code) : bpf_rev_opcode(BPF_OP(insn->code));
 	bool jmp32 = BPF_CLASS(insn->code) == BPF_JMP32;
-	bool src_is_reg = BPF_SRC(insn->code) == BPF_X, is_ptr;
+	bool src_is_reg = BPF_SRC(insn->code) == BPF_X, is_ptr = dst->type != SCALAR_VALUE, tmp;
 	s64 max = jmp32 ? S32_MAX : S64_MAX / 2, min = -max - 1;
 	struct expr a, b, untruncated[2];
 	struct cnum64 lim;
 
-	if (!env->eq_env)
+	if (!env->eq_env || (src_is_reg && pkt_jump_shows_nothing(st, dst, src)))
 		return;
 	refine_from_reg(env, st, insn->dst_reg);
 	if (src_is_reg)
 		refine_from_reg(env, st, insn->src_reg);
-	if (!st->equations.xreg_equation_cnt)
+	/* two packet pointers with known offsets need no equation */
+	if (!st->equations.xreg_equation_cnt &&
+	    !(src_is_reg && dst->type == src->type && same_packet(dst, src) &&
+	      tnum_is_const(dst->var_off) && tnum_is_const(src->var_off)))
 		return;
 	propagate_bounds(env, st, false);
 	if (!src_is_reg || BPF_OP(insn->code) == BPF_JSET || !compares_numbers(st, insn) ||
-	    !bpf_xreg_expr(env, st, bpf_reg_to_xreg(st, insn->dst_reg), &a, &is_ptr) ||
-	    !bpf_xreg_expr(env, st, bpf_reg_to_xreg(st, insn->src_reg), &b, &is_ptr))
+	    !bpf_xreg_expr(env, st, bpf_reg_to_number(st, insn->dst_reg), &a, &tmp) ||
+	    !bpf_xreg_expr(env, st, bpf_reg_to_number(st, insn->src_reg), &b, &tmp))
 		return;
 	if (op == BPF_JEQ || op == BPF_JNE) {
+		/* the length of the packet fits too */
 		jmp32 |= scalars_fit_in_bits(scalar_of(dst), scalar_of(src), 32);
 	} else {
-		/* the difference does not wrap. An object is not in the first page. */
-		if (is_ptr)
+		/*
+		 * The difference does not wrap. An object is not in the first page. A program can
+		 * test a pointer that is far behind the packet:
+		 *	for (p = data; p + 8 <= data_end; p += 8)
+		 * A register minus itself is 0, wherever the pointer is.
+		 */
+		if (dst == src)
+			lim = CNUM64_UNBOUNDED;
+		else if (same_packet(dst, src))
+			lim = cnum64_from_srange(0, MAX_PKT_PTR_OFF);
+		else if (is_ptr)
 			lim = cnum64_from_srange(-SZ_4K, BPF_MAX_VAR_OFF);
 		else if (op != bpf_signed_opcode(op))
 			lim = cnum64_from_srange(0, max * 2 + 1);
@@ -1376,15 +1446,96 @@ void bpf_equations_fill(struct bpf_verifier_env *env, struct bpf_func_state *fra
 	env->eq_env->fill_bits = size * BITS_PER_BYTE;
 }
 
+/* An equation relates the length of the packet to a number that is not a trip index */
+static bool pkt_len_has_number(struct bpf_verifier_env *env)
+{
+	const struct bpf_verifier_state *st = env->cur_state;
+	const struct bpf_xreg_equation *xreg_eq, *len, *trip;
+	const struct bpf_sym_equation *sym_eq;
+
+	len = bpf_find_xreg_equation(&st->equations, BPF_XREG_PKT_LEN);
+	trip = bpf_find_xreg_equation(&st->equations,
+				      bpf_xreg(st->curframe, BPF_XREG_TRIP +
+					       st->frame[st->curframe]->loop_stack_cnt - 1));
+	if (!len)
+		return false;
+	for_each_xreg_equation(env, &st->equations, xreg_eq) {
+		if (xreg_eq->is_ptr || (u32)xreg_eq->xreg >= BPF_XREG_TRIP ||
+		    (trip && xreg_eq->sym == trip->sym))
+			continue;
+		if (xreg_eq->sym == len->sym)
+			return true;
+		for_each_sum(env, &st->equations, sym_eq)
+			if (find_sym_pos(sym_eq, len->sym) < 3 &&
+			    find_sym_pos(sym_eq, xreg_eq->sym) < 3)
+				return true;
+	}
+	return false;
+}
+
+/*
+ * The first unproven insn is in no loop. In another loop it can need what this one shows about
+ * the last bytes:
+ *	for (; p + 4 <= data_end; p += 4) ...; for (; p < data_end; p++) ...
+ */
+static bool unproven_is_outside(struct bpf_verifier_env *env)
+{
+	const struct bpf_verifier_state *st = env->cur_state;
+	const struct bpf_subprog_info *sub;
+	u32 idx = env->precision->first_unproven_insn;
+
+	sub = &env->subprog_info[st->frame[st->curframe]->subprogno];
+	return !env->path_sensitive && idx >= sub[0].start && idx < sub[1].start &&
+	       bpf_loop_at_index(env, idx) < 0;
+}
+
+/*
+ * while (p + 8 <= data_end) p += p[1];
+ * After this trip the end of the packet can be behind @p, so the distance proves no access.
+ * If no insn in the loop needs the length, the next trip does not have to pay for it.
+ */
+static void forget_pkt_len_after_trip(struct bpf_verifier_env *env, struct bpf_verifier_state *st,
+				      const struct loop_stack_entry *e)
+{
+	const struct bpf_equations *eqs = &st->equations;
+	const struct bpf_xreg_equation *xreg_eq, *len;
+	struct expr len_expr, expr, dist;
+	struct equation_pos pos;
+	struct scalar bounds;
+
+	len = bpf_find_xreg_equation(eqs, BPF_XREG_PKT_LEN);
+	if (!len || !e->peeled || st != env->cur_state || !unproven_is_outside(env) ||
+	    pkt_len_has_number(env))
+		return;
+	/* the other equations use a known length as a constant, so the search below would not find it */
+	if (tnum_is_const(eqs->syms[len->sym].var_off))
+		return;
+	len_expr = sym_expr(len->coef, len->sym, len->off);
+	for_each_xreg_equation(env, eqs, xreg_eq) {
+		if (!xreg_eq->is_ptr || xreg_eq == len)
+			continue;
+		expr = sym_expr(xreg_eq->coef, xreg_eq->sym, xreg_eq->off);
+		pos = (struct equation_pos){};
+		if (!bpf_find_next_diff(env, eqs, &len_expr, &expr, &pos, &dist))
+			continue;
+		bpf_eval_expr(env, st, &dist, &bounds);
+		if (cnum64_smin(bounds.r64) >= 0)
+			return;
+	}
+	bpf_equations_forget_xreg(env, st, BPF_XREG_PKT_LEN);
+}
+
 /*
  * The state came back to the header of the loop at @depth.
  * A trip count or may_goto ends the loop long before the trip index gets to 2^63.
  */
 void bpf_equations_next_trip(struct bpf_verifier_env *env, struct bpf_verifier_state *st, u32 depth)
 {
-	struct scalar *trip_index = &st->frame[st->curframe]->loop_stack[depth].trip_index;
+	struct loop_stack_entry *e = &st->frame[st->curframe]->loop_stack[depth];
+	struct scalar *trip_index = &e->trip_index;
 	struct bpf_xreg_equation *xreg_eq;
 
+	forget_pkt_len_after_trip(env, st, e);
 	scalar_add_const(trip_index, 1);
 	trip_index->r64 = cnum64_intersect(trip_index->r64, cnum64_from_urange(0, S64_MAX));
 	scalar_bounds_sync(trip_index);
@@ -1396,6 +1547,15 @@ void bpf_equations_next_trip(struct bpf_verifier_env *env, struct bpf_verifier_s
 	refine_sym_from_xreg(env, st, xreg_eq);
 	propagate_bounds(env, st, false);
 	bpf_equations_clean(env, st);
+}
+
+/* A jump that tests a packet pointer guards the accesses, so the control_deps count too */
+static bool pkt_guard_is_needed(struct bpf_verifier_env *env, const struct bpf_insn *insn)
+{
+	const struct bpf_verifier_state *st = env->cur_state;
+
+	return bpf_xreg_in_deps(env, st, st->curframe, insn->dst_reg) ||
+	       bpf_xreg_in_deps(env, st, st->curframe, insn->src_reg);
 }
 
 /* Another xreg has the number in @regno, or a number that is made of it */
@@ -1456,13 +1616,18 @@ static bool needs_distance(struct bpf_verifier_env *env, const struct bpf_insn *
 	const struct bpf_reg_state *dst = &regs[insn->dst_reg], *src = &regs[insn->src_reg];
 	const struct loop_stack_entry *e = bpf_top_loop(st->frame[st->curframe]);
 	u16 operands = BIT(insn->dst_reg) | BIT(insn->src_reg);
+	bool pkt = same_packet(dst, src);
 
 	/* the range of the other operand shows it all */
-	if (tnum_is_const(dst->var_off) || tnum_is_const(src->var_off))
+	if (!pkt && (tnum_is_const(dst->var_off) || tnum_is_const(src->var_off)))
 		return false;
 	/* a distance to a number that is gone shows nothing */
-	if (!(number_is_used(env, insn, insn->dst_reg) &&
-	      number_is_used(env, insn, insn->src_reg)))
+	if (!pkt && !(number_is_used(env, insn, insn->dst_reg) &&
+		      number_is_used(env, insn, insn->src_reg)))
+		return false;
+	/* see forget_pkt_len_after_trip() */
+	if (pkt && e && e->peeled && e->trip && unproven_is_outside(env) &&
+	    !bpf_find_xreg_equation(&st->equations, BPF_XREG_PKT_LEN))
 		return false;
 	/*
 	 * low and high of a binary search: each trip gets both and changes them, so no trip
@@ -1474,13 +1639,14 @@ static bool needs_distance(struct bpf_verifier_env *env, const struct bpf_insn *
 			   env->insn_aux_data[e->loop->header].live_regs_before)))
 		return false;
 	/* the loop does not write the numbers: all trips go the same way, and no copy needs it */
-	if (e && e->loop->kind == BPF_LOOP_JUMPS &&
+	if (!pkt && e && e->loop->kind == BPF_LOOP_JUMPS &&
 	    !(e->loop->def_regs & operands) &&
 	    !reg_has_copy(env, insn->dst_reg) && !reg_has_copy(env, insn->src_reg))
 		return false;
 	if (env->path_sensitive ||
 	    bpf_xreg_in_data_deps(env, st, st->curframe, insn->dst_reg) ||
-	    bpf_xreg_in_data_deps(env, st, st->curframe, insn->src_reg))
+	    bpf_xreg_in_data_deps(env, st, st->curframe, insn->src_reg) ||
+	    (pkt && pkt_guard_is_needed(env, insn)))
 		return dst->type != SCALAR_VALUE || !st->frame[st->curframe]->loop_stack_cnt ||
 		       bpf_find_xreg_equation(&st->equations,
 					      bpf_reg_to_xreg(st, insn->dst_reg)) ||
@@ -1491,10 +1657,34 @@ static bool needs_distance(struct bpf_verifier_env *env, const struct bpf_insn *
 }
 
 /*
+ * A loop tests with == or != if a packet pointer is at the end of the packet. If the pointer can
+ * be before the end and behind it, the test takes one number out of the middle:
+ *	loop { if (p == data_end) break; if (x) p += 4; }
+ */
+static bool tests_middle(struct bpf_verifier_env *env, const struct bpf_insn *insn)
+{
+	const struct bpf_verifier_state *st = env->cur_state;
+	struct equation_pos pos = {};
+	struct expr a, b, diff;
+	struct scalar bounds;
+	bool is_ptr;
+
+	if (!bpf_xreg_expr(env, st, bpf_reg_to_number(st, insn->dst_reg), &a, &is_ptr) ||
+	    !bpf_xreg_expr(env, st, bpf_reg_to_number(st, insn->src_reg), &b, &is_ptr))
+		return false;
+	if (bpf_find_next_diff(env, &st->equations, &a, &b, &pos, &diff))
+		bpf_eval_expr(env, st, &diff, &bounds);
+	else
+		bpf_eval_diff(env, st, &a, &b, &bounds);
+	return cnum64_smin(bounds.r64) < 0 && cnum64_smax(bounds.r64) > 0;
+}
+
+/*
  * The ranges of two numbers do not show how far they are from each other:
  *	for (i = 0..3; i != n; i++)		for (p = t + 0..3; p != t + n; p++)
  *	if (len > 64 - off) return; read(buf + off, len);
  *	if (off > len) return; read(buf + off, len - off);
+ *	if (p + len > data_end) return; read(p, len);
  * Give the difference a sym. bpf_equations_jump() refines it if it does not wrap.
  * For an iv and its bound the first trip makes the equation. The other trips find it.
  */
@@ -1509,14 +1699,20 @@ static void add_distance_equation(struct bpf_verifier_env *env, const struct bpf
 	bool is_ptr, is_eq = op == BPF_JEQ || op == BPF_JNE;
 	/* the first trip, or a trip that stands for all */
 	bool eq_in_loop = is_eq && e && !(e->peeled && e->trip);
+	bool pkt = same_packet(&cur_regs(env)[insn->dst_reg], &cur_regs(env)[insn->src_reg]);
 
-	if (op == BPF_JSET || !compares_numbers(st, insn))
+	if (op == BPF_JSET || !compares_numbers(st, insn) || (pkt && !env->bypass_spec_v1))
 		return;
-	if (!eq_in_loop && (is_eq || !needs_distance(env, insn)))
+	/* each trip would pay for the length, and no trip learns from it */
+	if (pkt && is_eq && e && tests_middle(env, insn) && !pkt_len_has_number(env)) {
+		bpf_equations_forget_xreg(env, st, BPF_XREG_PKT_LEN);
+		return;
+	}
+	if (!eq_in_loop && ((is_eq && !pkt) || !needs_distance(env, insn)))
 		return;
 	bpf_equations_clean(env, st);
-	if (!assign_sym(env, bpf_reg_to_xreg(st, insn->dst_reg), true, &a, &is_ptr) ||
-	    !assign_sym(env, bpf_reg_to_xreg(st, insn->src_reg), true, &b, &is_ptr) ||
+	if (!assign_sym(env, bpf_reg_to_number(st, insn->dst_reg), true, &a, &is_ptr) ||
+	    !assign_sym(env, bpf_reg_to_number(st, insn->src_reg), true, &b, &is_ptr) ||
 	    bpf_find_next_diff(env, &st->equations, &a, &b, &pos, &diff))
 		return;
 	bpf_eval_diff(env, st, &a, &b, &bounds);
@@ -1554,10 +1750,12 @@ static bool subs_ptrs(struct bpf_verifier_env *env, const struct bpf_insn *insn)
 	dst = &cur_regs(env)[insn->dst_reg];
 	src = &cur_regs(env)[insn->src_reg];
 	if (dst->type == SCALAR_VALUE ||
-	    !ptr_off_is_tracked(env, dst) || !ptr_off_is_tracked(env, src) ||
-	    !bpf_same_memory_origin(dst, src))
+	    (dst->type != PTR_TO_PACKET_END && !ptr_off_is_tracked(env, dst)) ||
+	    (src->type != PTR_TO_PACKET_END && !ptr_off_is_tracked(env, src)) ||
+	    !(bpf_same_memory_origin(dst, src) || same_packet(dst, src)))
 		return false;
-	if (env->path_sensitive ||
+	/* if (data_end - p < 8) */
+	if (env->path_sensitive || (same_packet(dst, src) && pkt_guard_is_needed(env, insn)) ||
 	    (bpf_xreg_in_data_deps(env, st, st->curframe, insn->dst_reg) &&
 	     bpf_xreg_in_data_deps(env, st, st->curframe, insn->src_reg)))
 		return true;
@@ -1596,6 +1794,15 @@ void bpf_equations_before_insn(struct bpf_verifier_env *env)
 			eq_env->operand_expr[1] = make_expr(0, 0, insn->imm);
 			scalar_set_const(&eq_env->operand_bounds[1], insn->imm);
 			eq_env->has_expr[1] = true;
+		} else if (eq_env->subs_ptrs && bpf_reg_to_number(st, r) == BPF_XREG_PKT_LEN) {
+			eq_env->has_expr[i] =
+				assign_sym(env, BPF_XREG_PKT_LEN, true, &eq_env->operand_expr[i],
+					   &eq_env->is_ptr[i]);
+			if (eq_env->has_expr[i])
+				bpf_eval_expr(env, st, &eq_env->operand_expr[i],
+					      &eq_env->operand_bounds[i]);
+			else	/* no memory */
+				scalar_set_unknown(&eq_env->operand_bounds[i]);
 		} else if (r <= BPF_REG_FP && cur_regs(env)[r].type != NOT_INIT) {
 			eq_env->operand_bounds[i] = *scalar_of(&cur_regs(env)[r]);
 			eq_env->has_expr[i] =
@@ -1763,6 +1970,11 @@ static bool expr_low_bits(struct bpf_verifier_env *env, struct scalar *res,
 
 	if (bits == 64)
 		return true;
+	/* a constant: the 32-bit difference of two pointers, or of two equal numbers */
+	if (!expr->coef) {
+		operand = make_expr(0, 0, expr->off & low_bits(bits));
+		return take_expr_if_fits(env, res, expr, operand, bits);
+	}
 	if (!(expr->coef & low_bits(bits)))
 		return false;
 	if (take_expr_if_fits(env, res, expr, *expr, bits))
@@ -2046,6 +2258,9 @@ int bpf_equations_after_insn(struct bpf_verifier_env *env)
 	eval_expr_nosync(env, st, &expr, &bounds);
 	if (!is_ptr)
 		refine_bounds(&st->equations, res, &bounds);
+	/* r1 = data + off; r2 = 64 - off; r1 += r2; Only the range can show the constant. */
+	else if (!expr.coef)
+		refine_ptr(env, st, res, &bounds);
 	bpf_set_xreg_equation(env, &st->equations, dst, &expr, is_ptr);
 out:
 	return env->no_mem ? -ENOMEM : 0;
@@ -2106,7 +2321,9 @@ static bool substitute_sym(struct bpf_verifier_env *env, struct bpf_equations *e
 	if (over_limit(env))
 		return false;
 	for_each_xreg_equation(env, eqs, xreg_eq) {
-		if (xreg_eq->sym != sym)
+		/* no register has the length of the packet, so it keeps its sym */
+		if (xreg_eq->sym != sym ||
+		    (!expr->coef && xreg_eq->xreg == BPF_XREG_PKT_LEN))
 			continue;
 		xreg_eq->off += xreg_eq->coef * expr->off;
 		xreg_eq->coef *= expr->coef;
@@ -2280,7 +2497,11 @@ static void forget_useless_equations(struct bpf_verifier_env *env, struct bpf_ve
 	forget_sym_equations(env, eqs, S32_MIN);
 	next = eqs->xreg_equations;
 	for_each_xreg_equation(env, eqs, xreg_eq) {
-		if (xreg_eq->coef && !sym_has_one_use(scratch, xreg_eq->sym))
+		/* the bounds of the packet length are only here, a register has its own */
+		if (xreg_eq->coef && (!sym_has_one_use(scratch, xreg_eq->sym) ||
+				      (xreg_eq->xreg == BPF_XREG_PKT_LEN &&
+				       (cnum64_smin(eqs->syms[xreg_eq->sym].r64) > 0 ||
+					cnum64_smax(eqs->syms[xreg_eq->sym].r64) < MAX_PKT_LEN))))
 			*next++ = *xreg_eq;
 		else if (xreg_eq->coef)
 			scratch[xreg_eq->sym].use_cnt = 0;
@@ -2654,6 +2875,23 @@ static void join_trip_index(struct bpf_verifier_env *env, struct bpf_verifier_st
 	}
 }
 
+/* Both states know the length of the packet, and it is the same. No register keeps it. */
+static void join_known_pkt_len(struct bpf_verifier_env *env, const struct bpf_verifier_state *dst,
+			       const struct bpf_verifier_state *src, struct bpf_equations *join)
+{
+	struct expr a, b;
+	struct scalar len;
+	bool is_ptr;
+
+	if (!bpf_find_xreg_equation(&dst->equations, BPF_XREG_PKT_LEN) ||
+	    !bpf_xreg_expr(env, dst, BPF_XREG_PKT_LEN, &a, &is_ptr) || a.coef ||
+	    !bpf_xreg_expr(env, src, BPF_XREG_PKT_LEN, &b, &is_ptr) || !expr_equal(&a, &b))
+		return;
+	scalar_set_const(&len, a.off);
+	a = make_expr(1, bpf_new_sym(env, join, &len), 0);
+	bpf_set_xreg_equation(env, join, BPF_XREG_PKT_LEN, &a, false);
+}
+
 /*
  * Make the equations of @dst hold for @src too. Call it before the xregs are joined.
  * @leftover_loop: the states are at its header. @widen: @src came around it.
@@ -2673,6 +2911,7 @@ void bpf_equations_pre_join(struct bpf_verifier_env *env, struct bpf_verifier_st
 		if (enters && dst->equations.needs_refine)
 			bpf_equations_refine_all(env, dst);
 		bpf_guess_equations(env, dst, src, leftover_loop, widen);
+		join_known_pkt_len(env, dst, src, eqs);
 		normalize_equations(env, &env->eq_env->join_state);
 		while (!check_equations(env, eqs, dst, eqs) || !check_equations(env, eqs, src, eqs))
 			normalize_equations(env, &env->eq_env->join_state);
@@ -2734,6 +2973,11 @@ void bpf_equations_print(struct bpf_verifier_env *env, const struct bpf_verifier
 	     xreg_eq < eqs->xreg_equations + eqs->xreg_equation_cnt;
 	     xreg_eq++) {
 		xregno = xreg_eq->xreg;
+		if (xreg_eq->xreg == BPF_XREG_PKT_LEN) {
+			bpf_log(log, " pkt_len=%lld*sym%u%+lld", xreg_eq->coef, xreg_eq->sym,
+				xreg_eq->off);
+			continue;
+		}
 		bpf_log(log,
 			xregno < MAX_BPF_REG ? " %llu:r%d" : xregno < BPF_XREG_TRIP ? " %llu:fp%d" :
 			" %llu:trip%d", xreg_eq->xreg >> 32, xregno < MAX_BPF_REG ? xregno :
