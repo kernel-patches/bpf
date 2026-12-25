@@ -104,8 +104,10 @@ void airoha_ppe_set_xmit_frame_size(struct airoha_gdm_dev *dev)
 {
 	struct airoha_gdm_port *port = dev->port;
 	struct airoha_eth *eth = dev->eth;
-	int i, ppe_id, index;
-	u32 len = 0;
+	bool ppe1_en = airoha_ppe_is_enabled(eth, 1);
+	int index = port->id == AIROHA_GDM4_IDX ? 7 : port->id;
+	u32 len[2] = {};
+	int i, ppe_id;
 
 	for (i = 0; i < ARRAY_SIZE(port->devs); i++) {
 		struct airoha_gdm_dev *d = port->devs[i];
@@ -115,16 +117,18 @@ void airoha_ppe_set_xmit_frame_size(struct airoha_gdm_dev *dev)
 			continue;
 
 		netdev = netdev_from_priv(d);
-		if (netif_running(netdev))
-			len = max_t(u32, len, netdev->mtu);
-	}
-	len += VLAN_ETH_HLEN;
+		if (!netif_running(netdev))
+			continue;
 
-	ppe_id = !airoha_is_lan_gdm_dev(dev) && airoha_ppe_is_enabled(eth, 1);
-	index = port->id == AIROHA_GDM4_IDX ? 7 : port->id;
-	airoha_fe_rmw(eth, REG_PPE_MTU(ppe_id, index),
-		      FP_EGRESS_MTU_MASK(index),
-		      __field_prep(FP_EGRESS_MTU_MASK(index), len));
+		ppe_id = !airoha_is_lan_gdm_dev(d) && ppe1_en;
+		len[ppe_id] = max_t(u32, len[ppe_id], netdev->mtu);
+	}
+
+	for (ppe_id = 0; ppe_id <= ppe1_en; ppe_id++)
+		airoha_fe_rmw(eth, REG_PPE_MTU(ppe_id, index),
+			      FP_EGRESS_MTU_MASK(index),
+			      __field_prep(FP_EGRESS_MTU_MASK(index),
+					   len[ppe_id] + VLAN_ETH_HLEN));
 }
 
 static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
