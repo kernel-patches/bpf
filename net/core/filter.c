@@ -2776,7 +2776,8 @@ BPF_CALL_4(bpf_msg_pull_data, struct sk_msg *, msg, u32, start,
 	} while (i != msg->sg.end);
 	last_sge = i;
 
-	if (unlikely(bytes_sg_total > copy))
+	/* the verifier relies on the limit */
+	if (unlikely(bytes_sg_total > copy || copy > MAX_PKT_LEN))
 		return -EINVAL;
 
 	page = alloc_pages(__GFP_NOWARN | GFP_ATOMIC | __GFP_COMP,
@@ -2908,7 +2909,8 @@ BPF_CALL_4(bpf_msg_push_data, struct sk_msg *, msg, u32, start,
 	if (!space || (space == 1 && start != offset && start < offset + l))
 		copy = msg->sg.data[i].length;
 
-	if (unlikely(copy + len < copy))
+	/* the verifier relies on the limit */
+	if (unlikely(copy + len < copy || copy + len > MAX_PKT_LEN))
 		return -EINVAL;
 
 	page = alloc_pages(__GFP_NOWARN | GFP_ATOMIC | __GFP_COMP | __GFP_ZERO,

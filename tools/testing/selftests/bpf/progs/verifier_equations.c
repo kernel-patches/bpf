@@ -1273,7 +1273,7 @@ __naked void name(void)							\
 }
 
 TWO_STRIDES(two_strides, __success __log_level(4) __msg("processed {{[0-9]{2} }}insns"), 15)
-TWO_STRIDES(two_strides_bad, BAD_PKT, 16)
+TWO_STRIDES(two_strides_bad, BAD_PKT __log_level(4) __msg("processed {{[0-9]{1,4} }}insns"), 16)
 
 #ifdef SPEC_V1
 #define BARRIER_AT_CALL __xlated_unpriv("nospec") __xlated_unpriv("call")
@@ -1584,5 +1584,28 @@ __naked void rest_of_packet_bad(void)
 	   __imm_const(data_end, offsetof(struct __sk_buff, data_end))
 	: __clobber_all);
 }
+
+/*
+ * A fill of 64 bits over a spill of 32: the half at r10 - 32 is 5, the equations show it, and the
+ * other half is unknown. So the index is not 5. A fill of 32 bits gives 5.
+ */
+#define SPILL_HALF(half)						\
+	"call %[bpf_ktime_get_ns];"					\
+	"*(u32 *)(r10 - 28) = r0;"					\
+	half
+#define SUM_IS_5							\
+	"w6 = w6; r2 = r6; r2 += 5; r3 = r6; w2 -= w3;"			\
+	"*(u32 *)(r10 - 32) = r2;"
+/* the jump is behind the spill and shows the number in the slot too */
+#define JUMP_SHOWS_5							\
+	"w6 = w6; *(u32 *)(r10 - 32) = r6; if r6 != 5 goto 9f;"
+/* a big endian kernel knows no bound of r7 here and has another message for it */
+#define BAD_SUM __failure __msg("fp pointer")
+ONE_TEST(fill_of_half, __success, 6, SPILL_HALF(SUM_IS_5) "r7 = *(u32 *)(r10 - 32);")
+ONE_TEST(fill_of_half_bad, BAD_WRITE, 5, SPILL_HALF(SUM_IS_5) "r7 = *(u32 *)(r10 - 32);")
+ONE_TEST(fill_of_both_halves_bad, BAD_SUM, 6, SPILL_HALF(SUM_IS_5) "r7 = *(u64 *)(r10 - 32);")
+ONE_TEST(late_fill_of_half, __success, 6, SPILL_HALF(JUMP_SHOWS_5) "r7 = *(u32 *)(r10 - 32);")
+ONE_TEST(late_fill_of_both_halves_bad, BAD_SUM, 6,
+	 SPILL_HALF(JUMP_SHOWS_5) "r7 = *(u64 *)(r10 - 32);")
 
 char _license[] SEC("license") = "GPL";

@@ -5336,24 +5336,64 @@ static bool may_access_direct_pkt_data(struct bpf_verifier_env *env,
 	}
 }
 
+/* Where the memory of the pointer ends, S64_MAX if that is not known here */
+static s64 mem_end(const struct bpf_reg_state *reg)
+{
+	switch (base_type(reg->type)) {
+	case PTR_TO_STACK:
+		return 0;
+	case PTR_TO_MAP_VALUE:
+		return map_mem_size(reg->map_ptr);
+	case PTR_TO_MEM:
+		return reg->mem_size;
+	default:
+		return S64_MAX;
+	}
+}
+
+/*
+ * The program compared a sum with the end of the packet, or it computed the size from the end:
+ *	if (p + len > data_end) return; read(p, len);		read(p, data_end - p);
+ * The range has only the bytes that are there for all values of the sum. The equations have more.
+ */
+static bool pkt_access_has_proof(struct bpf_verifier_env *env, const struct bpf_reg_state *reg,
+				 argno_t argno, int off, int size, u8 size_regno,
+				 bool zero_size_allowed)
+{
+	/* p[-4]: only "p - 4" is in the packet, p can be behind it */
+	if (reg_smin(reg) < -(s64)off || reg_umax(reg) >= BPF_MAX_VAR_OFF - min_t(s64, off, 0) ||
+	    size < 0 || (!size && !zero_size_allowed) || reg->type != PTR_TO_PACKET ||
+	    (reg->range >= 0 && reg_umax(reg) + off + size <= reg->range))
+		return false;
+	return bpf_equations_in_pkt(env, reg_from_argno(argno), size_regno,
+				    off + (s64)(size_regno ? 0 : size));
+}
+
+/* @size_regno: the register that has the size, @size is its maximum. 0: the size is a constant. */
 static int check_packet_access(struct bpf_verifier_env *env, struct bpf_reg_state *reg, argno_t argno, int off,
-			       int size, bool zero_size_allowed)
+			       int size, u8 size_regno, bool zero_size_allowed)
 {
 	int err;
 
-	if (reg->range < 0) {
-		verbose(env, "%s offset is outside of the packet\n", reg_arg_name(env, argno));
-		return -EINVAL;
+	if (!pkt_access_has_proof(env, reg, argno, off, size, size_regno, zero_size_allowed)) {
+		/* a jump found it at or behind data_end */
+		if (reg->range < 0) {
+			verbose(env, "%s offset is outside of the packet\n",
+				reg_arg_name(env, argno));
+			return -EINVAL;
+		}
+		err = check_mem_region_access(env, reg, argno, off, size, reg->range,
+					      zero_size_allowed);
+		if (err)
+			return err;
 	}
-
-	err = check_mem_region_access(env, reg, argno, off, size, reg->range, zero_size_allowed);
-	if (err)
-		return err;
 
 	/* __check_mem_access has made sure "off + size - 1" is within u16.
 	 * reg_umax(reg) can't be bigger than MAX_PACKET_OFF which is 0xffff,
 	 * otherwise find_good_pkt_pointers would have refused to set range info
 	 * that __check_mem_access would have rejected this pkt access.
+	 * With pkt_access_has_proof() reg_umax(reg), plus off if that is negative, is below
+	 * BPF_MAX_VAR_OFF, and size is an int.
 	 * Therefore, "off + reg_umax(reg) + size - 1" won't overflow u32.
 	 */
 	env->prog->aux->max_pkt_offset =
@@ -7804,6 +7844,21 @@ reg_unknown:
 	return 0;
 }
 
+/*
+ * The access ends @end bytes after the pointer. If that can be too far, ask the equations. For a
+ * packet that is only the limit for each offset. The real end is for check_packet_access().
+ */
+static void refine_far_ptr(struct bpf_verifier_env *env, const struct bpf_reg_state *reg,
+			   argno_t argno, s64 end)
+{
+	s64 size = reg->type == PTR_TO_PACKET ? BPF_MAX_VAR_OFF - 1 : mem_end(reg);
+	int regno = reg_from_argno(argno);
+
+	if (size != S64_MAX && reg_smax(reg) > size - end && regno >= 0 &&
+	    reg == &cur_regs(env)[regno] && !tnum_is_const(reg->var_off))
+		bpf_equations_refine_ptr(env, regno, size - end);
+}
+
 /* check whether memory at (regno + off) is accessible for t = (read | write)
  * if t==write, value_regno is a register which value is stored into memory
  * if t==read, value_regno is a register which will receive the value from memory
@@ -7827,6 +7882,7 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, struct b
 		bpf_note_needs_ptr(env, reg);
 		return err;
 	}
+	refine_far_ptr(env, reg, argno, (s64)off + size);
 
 	if (reg->type == PTR_TO_MAP_KEY) {
 		if (t == BPF_WRITE) {
@@ -7955,7 +8011,7 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, struct b
 				value_regno);
 			return -EACCES;
 		}
-		err = check_packet_access(env, reg, argno, off, size, false);
+		err = check_packet_access(env, reg, argno, off, size, 0, false);
 		if (!err && t == BPF_READ && value_regno >= 0)
 			mark_reg_unknown(env, regs, value_regno);
 	} else if (reg->type == PTR_TO_FLOW_KEYS) {
@@ -8498,7 +8554,7 @@ static int check_helper_mem_access(struct bpf_verifier_env *env, struct bpf_reg_
 			return -EACCES;
 		}
 		return check_packet_access(env, reg, argno, 0, access_size,
-					   zero_size_allowed);
+					   meta ? meta->size_regno : 0, zero_size_allowed);
 	case PTR_TO_MAP_KEY:
 		if (access_type == BPF_WRITE) {
 			verbose(env, "%s cannot write into %s\n",
@@ -8589,21 +8645,31 @@ enum bpf_mem_size_failure {
  * The largest offset and the largest size do not have to go together:
  *	read(buf + off, 64 - off);
  * So the result is not the size of the access. It is 0 for off = 0..64.
- * The checked bytes of a packet pointer are relative to the pointer. It needs the largest size.
+ * The checked bytes of a packet pointer are relative to the pointer. It needs the largest size,
+ * or a proof, see pkt_access_has_proof().
  */
 static u32 size_at_max_offset(struct bpf_verifier_env *env, struct bpf_reg_state *mem_reg,
 			      struct bpf_reg_state *size_reg, argno_t mem_argno, argno_t size_argno)
 {
-	u32 type = base_type(mem_reg->type);
-	s64 end;
+	u32 min_size = reg_umin(size_reg), max_size = reg_umax(size_reg);
+	s64 end = mem_end(mem_reg), max_off = reg_smax(mem_reg);
 
-	if ((type != PTR_TO_MAP_VALUE && type != PTR_TO_MEM && type != PTR_TO_STACK) ||
-	    reg_smin(mem_reg) <= -BPF_MAX_VAR_OFF || reg_smax(mem_reg) >= BPF_MAX_VAR_OFF)
-		return reg_umax(size_reg);
-	end = bpf_equations_max_sum(env, reg_from_argno(mem_argno), reg_from_argno(size_argno));
-	end = clamp(end, reg_smax(mem_reg) + (s64)reg_umin(size_reg),
-		    reg_smax(mem_reg) + (s64)reg_umax(size_reg));
-	return end - reg_smax(mem_reg);
+	if (end == S64_MAX || reg_smin(mem_reg) <= -BPF_MAX_VAR_OFF ||
+	    max_off >= BPF_MAX_VAR_OFF || min_size == max_size)
+		return max_size;
+	/*
+	 * The bytes of the stack that the call can use are marked, and a map value can have a lock
+	 * or a kptr behind the buffer. So there the smallest bound counts.
+	 */
+	if (base_type(mem_reg->type) == PTR_TO_STACK ||
+	    (base_type(mem_reg->type) == PTR_TO_MAP_VALUE &&
+	     !IS_ERR_OR_NULL(mem_reg->map_ptr->record)))
+		end = max_off + min_size;
+	else if (max_off + max_size <= end)
+		return max_size;
+	end = bpf_equations_max_sum(env, reg_from_argno(mem_argno), reg_from_argno(size_argno),
+				    end);
+	return clamp(end, max_off + min_size, max_off + max_size) - max_off;
 }
 
 /* verify arguments to helpers or kfuncs consisting of a pointer and an access
@@ -8664,13 +8730,17 @@ static int check_mem_size_reg(struct bpf_verifier_env *env,
 		goto size_error;
 	}
 
+	/* This can lower the maximum offset, so it goes first */
+	refine_far_ptr(env, mem_reg, mem_argno, reg_umin(size_reg));
 	size = size_at_max_offset(env, mem_reg, size_reg, mem_argno, size_argno);
+	meta->size_regno = max(reg_from_argno(size_argno), 0);
 	if (access_type & BPF_READ)
 		err = check_helper_mem_access(env, mem_reg, mem_argno, size,
 					      BPF_READ, zero_size_allowed, meta, NULL);
 	if (!err && access_type & BPF_WRITE)
 		err = check_helper_mem_access(env, mem_reg, mem_argno, size,
 					      BPF_WRITE, zero_size_allowed, meta, NULL);
+	meta->size_regno = 0;
 	if (err && failure)
 		*failure = BPF_MEM_SIZE_FAIL_MEMORY;
 
@@ -8711,6 +8781,7 @@ static int check_mem_reg(struct bpf_verifier_env *env, struct bpf_reg_state *reg
 	size = (is_subprog(meta) &&
 		base_type(reg->type) == PTR_TO_STACK) ? -(int)mem_size : mem_size;
 
+	refine_far_ptr(env, reg, argno, mem_size);
 	if (access_type & BPF_READ)
 		err = check_helper_mem_access(env, reg, argno, size, BPF_READ, true, meta,
 					      known_memory);
@@ -10341,6 +10412,7 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 arg, u32 slot, u32 p
 			return -EFAULT;
 		}
 		key_size = meta->map.ptr->key_size;
+		refine_far_ptr(env, reg, argno, key_size);
 		err = check_helper_mem_access(env, reg, argno, key_size, BPF_READ, false, meta,
 					      NULL);
 		if (err)
@@ -10370,6 +10442,7 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 arg, u32 slot, u32 p
 			return -EFAULT;
 		}
 
+		refine_far_ptr(env, reg, argno, meta->map.ptr->value_size);
 		err = check_helper_mem_access(env, reg, argno, meta->map.ptr->value_size,
 					      arg_type & MEM_WRITE ? BPF_WRITE : BPF_READ,
 					      false, meta, NULL);
@@ -11461,6 +11534,7 @@ static void clear_all_pkt_pointers(struct bpf_verifier_env *env)
 			mark_reg_invalid(env, reg);
 		}
 	}));
+	bpf_equations_forget_xreg(env, env->cur_state, BPF_XREG_PKT_LEN);
 	if (env->cur_state->instance_id)
 		env->cur_state->changed_pkt_data = true;
 }
@@ -17571,6 +17645,16 @@ static void scalar_step_lsh(struct scalar *dst, const struct scalar *src)
 		scalar_step_reset(dst);
 }
 
+/* An op on a pointer gives an unknown number. A 32-bit op clears the upper half. */
+static void mark_ptr_op_unknown(struct bpf_reg_state *dst_reg, const struct bpf_insn *insn)
+{
+	bpf_mark_reg_unknown(dst_reg);
+	if (BPF_CLASS(insn->code) == BPF_ALU) {
+		scalar_zext32(scalar_of(dst_reg));
+		reg_bounds_sync(dst_reg);
+	}
+}
+
 /* Handles arithmetic on a pointer and a scalar: computes new min/max and var_off.
  * Caller should also handle BPF_MOV case separately.
  * If we return -EACCES, caller may want to try again treating pointer as a
@@ -17613,7 +17697,7 @@ static int adjust_ptr_min_max_vals(struct bpf_verifier_env *env, struct bpf_insn
 	if (BPF_CLASS(insn->code) != BPF_ALU64 && !to_scalar) {
 		/* 32-bit ALU ops on pointers produce (meaningless) scalars */
 		if (env->allow_ptr_leaks) {
-			bpf_mark_reg_unknown(dst_reg);
+			mark_ptr_op_unknown(dst_reg, insn);
 			return 0;
 		}
 
@@ -17677,7 +17761,7 @@ static int adjust_ptr_min_max_vals(struct bpf_verifier_env *env, struct bpf_insn
 	}
 
 	if (to_scalar) {
-		bpf_mark_reg_unknown(dst_reg);
+		mark_ptr_op_unknown(dst_reg, insn);
 		return 0;
 	}
 
@@ -18864,7 +18948,7 @@ static int adjust_reg_min_max_vals(struct bpf_verifier_env *env,
 				 * an arbitrary scalar.
 				 */
 				if (env->allow_ptr_leaks) {
-					mark_reg_unknown(env, regs, insn->dst_reg);
+					mark_ptr_op_unknown(dst_reg, insn);
 					return 0;
 				}
 				verbose(env, "R%d pointer %s pointer prohibited\n",
@@ -19282,10 +19366,6 @@ static void find_good_pkt_pointers(struct bpf_verifier_state *vstate,
 	struct bpf_func_state *state;
 	struct bpf_reg_state *reg;
 	int new_range;
-
-	if (reg_umax(dst_reg) == 0 && range_right_open)
-		/* This doesn't give us any range */
-		return;
 
 	if (reg_umax(dst_reg) > MAX_PACKET_OFF)
 		/* Risk of overflow.  For instance, ptr + (1<<63) may be less
@@ -20186,6 +20266,50 @@ static int cut_range(struct bpf_verifier_env *env, const struct bpf_insn *insn, 
 	other->frame[other->curframe]->regs[regno] = back;
 	*reg = front;
 	return 1;
+}
+
+/*
+ * __sk_buff->data is a u32 for the compiler. It knows that the upper half is 0 and can use a
+ * 32-bit jump for
+ *	if (data < data_end)
+ * The registers have pointers, so make it the 64-bit jump that the program means.
+ */
+static int widen_pkt_jmp32(struct bpf_verifier_env *env, struct bpf_insn *insn)
+{
+	const struct bpf_reg_state *regs = cur_regs(env);
+	struct bpf_insn_aux_data *aux = cur_aux(env);
+	bool is_jmp32 = BPF_CLASS(insn->code) == BPF_JMP32;
+	bool pkt = BPF_SRC(insn->code) == BPF_X && BPF_OP(insn->code) != BPF_JSET &&
+		   reg_is_pkt_pointer_any(&regs[insn->dst_reg]) &&
+		   reg_is_pkt_pointer_any(&regs[insn->src_reg]);
+
+	/* a speculative state has registers that no run has here */
+	if ((!is_jmp32 && !aux->pkt_jmp) || env->cur_state->speculative)
+		return 0;
+	if (env->path_sensitive) {
+		/* The path can be false, so it changes nothing. A pass can have the other jump. */
+		env->run_has_guess |= pkt == is_jmp32;
+		return 0;
+	}
+	/* An unproven insn can have made the operand. The pass fails, the next one looks again. */
+	if (!pkt && env->err)
+		return 0;
+	aux->number_jmp32 |= !pkt;
+	if (pkt != is_jmp32 || (pkt && aux->number_jmp32))
+		return 0;
+	/* an earlier pass or main prog is proven with the jump as it is */
+	if (env->has_good_pass || aux->jmp_proven) {
+		if (pkt)
+			return 0;
+		verbose(env, "jump at insn %d compares packet pointers for some programs only\n",
+			env->insn_idx);
+		return -EINVAL;
+	}
+	/* If a path has numbers here, repeat the pass and leave the jump as it is. */
+	env->faults_late |= !pkt;
+	aux->pkt_jmp = pkt;
+	insn->code = (pkt ? BPF_JMP : BPF_JMP32) | BPF_OP(insn->code) | BPF_X;
+	return 0;
 }
 
 static int check_cond_jmp_op(struct bpf_verifier_env *env,
@@ -23286,13 +23410,15 @@ static int do_check_block(struct bpf_verifier_env *env, int prev_insn_idx)
 		if (err)
 			return err;
 
+		if (bpf_insn_is_cond_jump(insn->code))
+			err = widen_pkt_jmp32(env, insn);
 		bpf_equations_before_insn(env);
 		held = held_cnt(state);
 		from_unproven = reads_from_unproven(env);
 		fixups = insn_aux->fixups;
 		prog_requirements = get_prog_requirements(env);
 		env->no_report = state->speculative;
-		err = do_check_insn(env, &do_print_state) ?: bpf_equations_after_insn(env);
+		err = err ?: do_check_insn(env, &do_print_state) ?: bpf_equations_after_insn(env);
 		env->no_report = false;
 		new_requirements = get_prog_requirements(env);
 		/* a join adds values only to a range */
@@ -25178,10 +25304,14 @@ static int check_funcs(struct bpf_verifier_env *env, struct bpf_snapshot *initia
 static int check_pass(struct bpf_verifier_env *env, struct bpf_snapshot *initial)
 {
 	bool last = env->pass_main + 1 == env->main_cnt;
-	int ret;
+	int i, ret;
 
 	if (env->pass && (env->log.level & BPF_LOG_LEVEL2))
 		verbose(env, "pass %u\n", env->pass);
+	/* a join or a load that this pass does not make can have made the number */
+	if (!env->pass_again && !env->for_log && !env->replay)
+		bpf_for_each_pass_insn(env, i)
+			env->insn_aux_data[i].number_jmp32 = false;
 	bpf_precision_new_pass(env);
 	ret = check_funcs(env, initial);
 	/* Record why callees were cancelled, so that the next pass can keep their calls apart. */
@@ -25442,6 +25572,7 @@ static int do_check_all(struct bpf_verifier_env *env)
 	bool guess = false, real;
 	u64 max_cost = 0, load_max_cost = env->max_cost;
 
+	env->has_good_pass = false;
 	initial = save_snapshot(env, NULL);
 	if (!initial || bpf_precision_init(env)) {
 		bpf_precision_free(env);
@@ -25498,6 +25629,7 @@ static int do_check_all(struct bpf_verifier_env *env)
 			if (!replayed && !env->for_log && bpf_partition_for_pessimized(env) > 0) {
 				env->max_cost = min(env->max_cost, env->cost + BPF_MIN_BUDGET);
 				good_pass = save_snapshot(env, good_pass);
+				env->has_good_pass = good_pass;
 				if (good_pass)
 					continue;
 			}
@@ -25602,6 +25734,7 @@ static int check_proven_mains(struct bpf_verifier_env *env)
 		return -EINVAL;
 	}
 	bpf_for_each_pass_insn(env, i) {
+		aux[i].jmp_proven |= aux[i].seen || aux[i].speculative_first;
 		if (aux[i].needs_guard && aux[i].no_guard_edges) {
 			verbose(env, "loop at insn %d needs may_goto for some programs only\n", i);
 			return -EINVAL;
