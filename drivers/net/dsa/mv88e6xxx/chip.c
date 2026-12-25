@@ -3348,7 +3348,12 @@ static int mv88e6xxx_setup_upstream_port(struct mv88e6xxx_chip *chip, int port)
 			return err;
 	}
 
-	if (port == upstream_port) {
+	/* Trapped and mirrored frames go to a single, switch wide
+	 * destination. Every CPU port is its own upstream port, so with
+	 * several of them, only program the one the user ports use by
+	 * default rather than whichever CPU port is set up last.
+	 */
+	if (port == upstream_port && port == dsa_switch_upstream_port(ds)) {
 		if (chip->info->ops->set_cpu_port) {
 			err = chip->info->ops->set_cpu_port(chip,
 							    upstream_port);
