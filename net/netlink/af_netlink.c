@@ -1476,18 +1476,9 @@ static void do_one_broadcast(struct sock *sk,
 	}
 
 	sock_hold(sk);
-	if (p->skb2 == NULL) {
-		if (skb_shared(p->skb)) {
-			p->skb2 = skb_clone(p->skb, p->allocation);
-		} else {
-			p->skb2 = skb_get(p->skb);
-			/*
-			 * skb ownership may have been set when
-			 * delivered to a previous socket.
-			 */
-			skb_orphan(p->skb2);
-		}
-	}
+	/* sk_filter() may trim the skb, other sockets must not see that. */
+	if (p->skb2 == NULL)
+		p->skb2 = skb_clone(p->skb, p->allocation);
 	if (p->skb2 == NULL) {
 		netlink_overrun(sk);
 		/* Clone failed. Notify ALL listeners. */
@@ -1523,11 +1514,12 @@ static void do_one_broadcast(struct sock *sk,
 		netlink_overrun(sk);
 		if (nlk_test_bit(BROADCAST_SEND_ERROR, sk))
 			p->delivery_failure = 1;
+		kfree_skb(p->skb2);
 	} else {
 		p->congested |= val;
 		p->delivered = 1;
-		p->skb2 = NULL;
 	}
+	p->skb2 = NULL;
 out:
 	sock_put(sk);
 }
