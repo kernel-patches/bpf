@@ -20194,6 +20194,48 @@ static int cut_range(struct bpf_verifier_env *env, const struct bpf_insn *insn, 
 	return 1;
 }
 
+/*
+ * __sk_buff->data is a u32 for the compiler. It knows that the upper half is 0 and can use a
+ * 32-bit jump for
+ *	if (data < data_end)
+ * The registers have pointers, so make it the 64-bit jump that the program means.
+ */
+static int widen_pkt_jmp32(struct bpf_verifier_env *env, struct bpf_insn *insn)
+{
+	const struct bpf_subprog_info *sub = &env->subprog_info[cur_func(env)->subprogno];
+	const struct bpf_reg_state *regs = cur_regs(env);
+	struct bpf_insn_aux_data *aux = cur_aux(env);
+	bool pkt = BPF_SRC(insn->code) == BPF_X && BPF_OP(insn->code) != BPF_JSET &&
+		   reg_is_pkt_pointer_any(&regs[insn->dst_reg]) &&
+		   reg_is_pkt_pointer_any(&regs[insn->src_reg]);
+
+	/* An unproven insn can have made the operand. The pass fails, the next one looks again. */
+	if (!pkt && env->err)
+		return 0;
+	if (aux->pkt_jmp && !pkt) {
+		/* the 64-bit jump is what an earlier pass or main prog is proven with */
+		if (env->has_good_pass || sub->proven) {
+			verbose(env, "jump at insn %d compares packet pointers for some programs only\n",
+				env->insn_idx);
+			return -EINVAL;
+		}
+		/* A path has numbers here. Repeat the pass, and leave the jump as it is. */
+		aux->pkt_jmp = false;
+		aux->number_jmp32 = true;
+		insn->code = BPF_JMP32 | BPF_OP(insn->code) | BPF_X;
+		env->faults_late = true;
+		return 0;
+	}
+	if (BPF_CLASS(insn->code) != BPF_JMP32)
+		return 0;
+	aux->number_jmp32 |= !pkt;
+	if (aux->number_jmp32)
+		return 0;
+	aux->pkt_jmp = true;
+	insn->code = BPF_JMP | BPF_OP(insn->code) | BPF_X;
+	return 0;
+}
+
 static int check_cond_jmp_op(struct bpf_verifier_env *env,
 			     struct bpf_insn *insn, int *insn_idx)
 {
@@ -23292,13 +23334,15 @@ static int do_check_block(struct bpf_verifier_env *env, int prev_insn_idx)
 		if (err)
 			return err;
 
+		if (bpf_insn_is_cond_jump(insn->code))
+			err = widen_pkt_jmp32(env, insn);
 		bpf_equations_before_insn(env);
 		held = held_cnt(state);
 		from_unproven = reads_from_unproven(env);
 		fixups = insn_aux->fixups;
 		prog_requirements = get_prog_requirements(env);
 		env->no_report = state->speculative;
-		err = do_check_insn(env, &do_print_state) ?: bpf_equations_after_insn(env);
+		err = err ?: do_check_insn(env, &do_print_state) ?: bpf_equations_after_insn(env);
 		env->no_report = false;
 		new_requirements = get_prog_requirements(env);
 		/* a join adds values only to a range */
@@ -25448,6 +25492,7 @@ static int do_check_all(struct bpf_verifier_env *env)
 	bool guess = false, real;
 	u64 max_cost = 0, load_max_cost = env->max_cost;
 
+	env->has_good_pass = false;
 	initial = save_snapshot(env, NULL);
 	if (!initial || bpf_precision_init(env)) {
 		bpf_precision_free(env);
@@ -25504,6 +25549,7 @@ static int do_check_all(struct bpf_verifier_env *env)
 			if (!replayed && !env->for_log && bpf_partition_for_pessimized(env) > 0) {
 				env->max_cost = min(env->max_cost, env->cost + BPF_MIN_BUDGET);
 				good_pass = save_snapshot(env, good_pass);
+				env->has_good_pass = good_pass;
 				if (good_pass)
 					continue;
 			}

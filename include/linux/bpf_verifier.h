@@ -1366,6 +1366,9 @@ struct bpf_insn_aux_data {
 	u32 acquires:1; /* a reference or a lock */
 	u32 releases:1;
 	u32 fault_full:1; /* an access to arena: its plan records every state */
+	/* for widen_pkt_jmp32() */
+	u32 pkt_jmp:1; /* a 32-bit jump that is a 64-bit jump now */
+	u32 number_jmp32:1; /* a 32-bit jump that has to stay one */
 
 	/* below flags are initialized once */
 	u32 bb_end:1; /* last instruction of a basic block */
@@ -1943,6 +1946,7 @@ struct bpf_verifier_env {
 	bool pass_again;		/* the pass is repeated, see pass_needs_restart() */
 	bool fallthrough_first;		/* see find_failing_path() */
 	bool run_has_guess;		/* see run_path_sensitive() */
+	bool has_good_pass;		/* this main prog has a pass without errors */
 	u32 failing_path_budget_shift;	/* see func_failing_path_budget() */
 	u32 failing_path_max_trips;	/* see failing_path_trip() */
 	u32 pass;			/* number of the pass, see do_check_all() */
