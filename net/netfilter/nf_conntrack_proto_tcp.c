@@ -1261,12 +1261,15 @@ int nf_conntrack_tcp_packet(struct nf_conn *ct,
 			 */
 			new_state = old_state;
 		}
-		if (((test_bit(IPS_SEEN_REPLY_BIT, &ct->status)
-			 && ct->proto.tcp.last_index == TCP_SYN_SET
-			 && ct->proto.tcp.last_dir != dir)
-			|| (!test_bit(IPS_ASSURED_BIT, &ct->status)
-			    && ct->proto.tcp.last_index == TCP_ACK_SET))
-		    && ntohl(th->ack_seq) == ct->proto.tcp.last_end) {
+		if (th->ack &&
+		    ct->proto.tcp.last_dir != dir &&
+		    ((test_bit(IPS_SEEN_REPLY_BIT, &ct->status) &&
+		      old_state != TCP_CONNTRACK_SYN_SENT &&
+		      old_state != TCP_CONNTRACK_SYN_SENT2 &&
+		      ct->proto.tcp.last_index == TCP_SYN_SET) ||
+		     (!test_bit(IPS_ASSURED_BIT, &ct->status) &&
+		      ct->proto.tcp.last_index == TCP_ACK_SET)) &&
+		    ntohl(th->ack_seq) == ct->proto.tcp.last_end) {
 			/* RST sent to invalid SYN or ACK we had let through
 			 * at a) and c) above:
 			 *
@@ -1281,6 +1284,7 @@ int nf_conntrack_tcp_packet(struct nf_conn *ct,
 
 		/* Reset in response to a challenge-ack we let through earlier */
 		if (old_state == TCP_CONNTRACK_SYN_SENT &&
+		    dir == IP_CT_DIR_ORIGINAL &&
 		    ct->proto.tcp.last_index == TCP_ACK_SET &&
 		    ct->proto.tcp.last_dir == IP_CT_DIR_REPLY &&
 		    ntohl(th->seq) == ct->proto.tcp.last_ack)
