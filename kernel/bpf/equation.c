@@ -76,14 +76,27 @@ static void scalar_add_scaled(struct scalar *dst, const struct scalar *a,
 	scalar_add(dst, a, &tmp);
 }
 
+/*
+ * @dst += @off, like scalar_add() with a constant. Most of the equations have an offset, so the
+ * constant stays in registers.
+ */
 static void scalar_add_const(struct scalar *dst, u64 off)
 {
-	struct scalar tmp;
+	s64 tmp;
 
 	if (!off || scalar_is_unknown(dst))
 		return;
-	scalar_set_const(&tmp, off);
-	scalar_add(dst, dst, &tmp);
+	/* see scalar_step_add() */
+	if (dst->step != 1 && (check_add_overflow(cnum64_smin(dst->r64), (s64)off, &tmp) ||
+			       check_add_overflow(cnum64_smax(dst->r64), (s64)off, &tmp))) {
+		dst->base = 0;
+		dst->step = 1;
+	} else if (dst->step != 1) {
+		dst->base = (dst->base + imod(off, dst->step)) % dst->step;
+	}
+	dst->r32 = cnum32_add(dst->r32, (struct cnum32){ .base = off });
+	dst->r64 = cnum64_add(dst->r64, (struct cnum64){ .base = off });
+	dst->var_off = tnum_add(dst->var_off, (struct tnum){ .value = off });
 }
 
 static void scalar_set_below(struct scalar *dst, u64 end)
