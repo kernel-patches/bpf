@@ -487,12 +487,22 @@ enum nf_tcp_invalid_log_type {
 	NF_TCP_LOG_ACK_OVER,
 	NF_TCP_LOG_SEQ_UNDER,
 	NF_TCP_LOG_ACK_UNDER,
+	NF_TCP_LOG_SYNSENT_RST,
 };
 
 struct nf_tcp_invalid_log {
 	enum nf_tcp_invalid_log_type type;
 	u32 value;
 };
+
+static bool nf_tcp_be_liberal(const struct nf_conn *ct,
+			      const struct ip_ct_tcp_state *sender)
+{
+	const struct nf_tcp_net *tn = nf_tcp_pernet(nf_ct_net(ct));
+
+	return sender->flags & IP_CT_TCP_FLAG_BE_LIBERAL ||
+	       READ_ONCE(tn->tcp_be_liberal);
+}
 
 static enum nf_ct_tcp_action
 nf_tcp_store_invalid(const struct nf_conn *ct,
@@ -502,11 +512,7 @@ nf_tcp_store_invalid(const struct nf_conn *ct,
 		     enum nf_tcp_invalid_log_type type,
 		     u32 value)
 {
-	const struct nf_tcp_net *tn = nf_tcp_pernet(nf_ct_net(ct));
-	bool be_liberal;
-
-	be_liberal = sender->flags & IP_CT_TCP_FLAG_BE_LIBERAL || READ_ONCE(tn->tcp_be_liberal);
-	if (be_liberal)
+	if (nf_tcp_be_liberal(ct, sender))
 		return NFCT_TCP_ACCEPT;
 
 	log->type = type;
@@ -545,6 +551,11 @@ static void nf_tcp_log_invalid(const struct sk_buff *skb,
 					  "ignored ACK under lower bound %u (possible overly delayed)",
 					  log->value);
 		break;
+	case NF_TCP_LOG_SYNSENT_RST:
+		nf_ct_l4proto_log_invalid(skb, ct, state,
+					  "invalid reply RST in SYN_SENT (expected ACK <= %u)",
+					  log->value);
+		break;
 	case NF_TCP_LOG_NONE:
 		break;
 	}
@@ -581,11 +592,31 @@ tcp_in_window(struct nf_conn *ct, enum ip_conntrack_dir dir,
 	ack -= receiver_offset;
 	sack -= receiver_offset;
 
+	/* Per RFC 9293 Section 3.10.7.3, a SYN-SENT endpoint ignores reply
+	 * RST segments unless ACK is set and syn_seq < ack <= td_end.
+	 * Validate before seen[REPLY] initialization in strict mode so bad
+	 * resets cannot delete SYN_SENT or seed seen[REPLY].td_end.
+	 */
+	if (state->state == TCP_CONNTRACK_SYN_SENT &&
+	    dir == IP_CT_DIR_REPLY && tcph->rst &&
+	    receiver->td_maxwin != 0 &&
+	    (!tcph->ack ||
+	     !after(ack, state->syn_seq) ||
+	     after(ack, receiver->td_end)) &&
+	    !nf_tcp_be_liberal(ct, sender)) {
+		log->type = NF_TCP_LOG_SYNSENT_RST;
+		log->value = receiver->td_end;
+		return NFCT_TCP_INVALID;
+	}
+
 	if (sender->td_maxwin == 0) {
 		/*
 		 * Initialize sender data.
 		 */
 		if (tcph->syn) {
+			if (dir == IP_CT_DIR_ORIGINAL &&
+			    state->state == TCP_CONNTRACK_SYN_SENT)
+				state->syn_seq = seq;
 			tcp_init_sender(sender, receiver,
 					skb, dataoff, tcph,
 					end, win, dir);
@@ -629,6 +660,9 @@ tcp_in_window(struct nf_conn *ct, enum ip_conntrack_dir dir,
 		 * Re-init state for this direction, just like for the first
 		 * syn(-ack) reply, it might differ in seq, ack or tcp options.
 		 */
+		if (dir == IP_CT_DIR_ORIGINAL &&
+		    state->state == TCP_CONNTRACK_SYN_SENT)
+			state->syn_seq = seq;
 		tcp_init_sender(sender, receiver,
 				skb, dataoff, tcph,
 				end, win, dir);
@@ -894,6 +928,7 @@ static noinline bool tcp_new(struct nf_conn *ct, const struct sk_buff *skb,
 	if (new_state == TCP_CONNTRACK_SYN_SENT) {
 		memset(&ct->proto.tcp, 0, sizeof(ct->proto.tcp));
 		/* SYN packet */
+		ct->proto.tcp.syn_seq = ntohl(th->seq);
 		ct->proto.tcp.seen[0].td_end =
 			segment_seq_plus_len(ntohl(th->seq), skb->len,
 					     dataoff, th);
