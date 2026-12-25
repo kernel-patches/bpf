@@ -44,6 +44,31 @@ struct equation_pos {
 	u32 next, seen_cnt;
 };
 
+/*
+ * The limits of max_of_sum(). A sum starts with three terms at most, a rewrite can need one more
+ * for a while. The longest known proofs need three rewrites.
+ */
+#define MAX_TERMS	4
+#define MAX_REWRITES	4
+#define MAX_LONGER	2	/* rewrites that do not make the sum shorter */
+#define MAX_FORMS	64
+
+/* A sum of numbers */
+struct sum {
+	struct expr term[MAX_TERMS];	/* they have no off */
+	u32 cnt;
+	u64 off;
+};
+
+/* The sum after some rewrites, and where the search for the next one is */
+struct sum_form {
+	struct sum sum;
+	u32 equation;	/* the last rewrite used it */
+	u32 longer;	/* so many of the next rewrites may keep or raise the term count */
+	u32 term;	/* the terms that were tried: first to shorten the sum, then all */
+	u32 link;	/* the next use of the sym in the last of them, see link_sym_equations() */
+};
+
 /* Scratch data of a function about a sym */
 struct sym_scratch {
 	u32 use_cnt;		/* equations that use it */
@@ -68,14 +93,15 @@ struct bpf_equation_env {
 	struct expr operand_expr[2];
 	struct scalar operand_bounds[2];
 	bool has_expr[2], is_ptr[2], equation_added, divided;
-	/* the arguments of a call */
-	struct expr arg_expr[BPF_REG_5 + 1];
-	u8 has_arg_expr;
+	/* the arguments of a call, or the address of a load that overwrites it */
+	struct expr arg_expr[MAX_BPF_REG];
+	u16 has_arg_expr;
 	u64 fill_xreg;
 	u32 fill_bits;
 	/* the operand of a jump and its bounds, see refine_from_reg() */
 	struct expr jump_expr;
 	struct scalar jump_bounds;
+	struct sum_form forms[MAX_REWRITES + 1];	/* each is made of the one before it */
 	/* equation_join.c */
 	struct bpf_verifier_state join_state;	/* it has equations and no frames */
 	struct join_phi *phis;

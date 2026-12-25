@@ -5336,6 +5336,21 @@ static bool may_access_direct_pkt_data(struct bpf_verifier_env *env,
 	}
 }
 
+/* Where the memory of the pointer ends, S64_MAX if that is not known here */
+static s64 mem_end(const struct bpf_reg_state *reg)
+{
+	switch (base_type(reg->type)) {
+	case PTR_TO_STACK:
+		return 0;
+	case PTR_TO_MAP_VALUE:
+		return reg->map_ptr->value_size;
+	case PTR_TO_MEM:
+		return reg->mem_size;
+	default:
+		return S64_MAX;
+	}
+}
+
 static int check_packet_access(struct bpf_verifier_env *env, struct bpf_reg_state *reg, argno_t argno, int off,
 			       int size, bool zero_size_allowed)
 {
@@ -7804,6 +7819,20 @@ reg_unknown:
 	return 0;
 }
 
+/*
+ * The access ends @end bytes after the pointer. If that can be too far, ask the equations.
+ */
+static void refine_far_ptr(struct bpf_verifier_env *env, const struct bpf_reg_state *reg,
+			   argno_t argno, s64 end)
+{
+	s64 size = mem_end(reg);
+	int regno = reg_from_argno(argno);
+
+	if (size != S64_MAX && reg_smax(reg) > size - end && regno >= 0 &&
+	    reg == &cur_regs(env)[regno] && !tnum_is_const(reg->var_off))
+		bpf_equations_refine_ptr(env, regno, size - end);
+}
+
 /* check whether memory at (regno + off) is accessible for t = (read | write)
  * if t==write, value_regno is a register which value is stored into memory
  * if t==read, value_regno is a register which will receive the value from memory
@@ -7827,6 +7856,7 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, struct b
 		bpf_note_needs_ptr(env, reg);
 		return err;
 	}
+	refine_far_ptr(env, reg, argno, (s64)off + size);
 
 	if (reg->type == PTR_TO_MAP_KEY) {
 		if (t == BPF_WRITE) {
@@ -8594,13 +8624,23 @@ enum bpf_mem_size_failure {
 static u32 size_at_max_offset(struct bpf_verifier_env *env, struct bpf_reg_state *mem_reg,
 			      struct bpf_reg_state *size_reg, argno_t mem_argno, argno_t size_argno)
 {
-	u32 type = base_type(mem_reg->type);
-	s64 end;
+	s64 end = mem_end(mem_reg);
 
-	if ((type != PTR_TO_MAP_VALUE && type != PTR_TO_MEM && type != PTR_TO_STACK) ||
-	    reg_smin(mem_reg) <= -BPF_MAX_VAR_OFF || reg_smax(mem_reg) >= BPF_MAX_VAR_OFF)
+	if (end == S64_MAX || reg_smin(mem_reg) <= -BPF_MAX_VAR_OFF ||
+	    reg_smax(mem_reg) >= BPF_MAX_VAR_OFF)
 		return reg_umax(size_reg);
-	end = bpf_equations_max_sum(env, reg_from_argno(mem_argno), reg_from_argno(size_argno));
+	/*
+	 * The bytes of the stack that the call can use are marked, and a map value can have a lock
+	 * or a kptr behind the buffer. So there the smallest bound counts.
+	 */
+	if (base_type(mem_reg->type) == PTR_TO_STACK ||
+	    (base_type(mem_reg->type) == PTR_TO_MAP_VALUE &&
+	     !IS_ERR_OR_NULL(mem_reg->map_ptr->record)))
+		end = S64_MIN;
+	else if (reg_smax(mem_reg) + (s64)reg_umax(size_reg) <= end)
+		return reg_umax(size_reg);
+	end = bpf_equations_max_sum(env, reg_from_argno(mem_argno), reg_from_argno(size_argno),
+				    end);
 	end = clamp(end, reg_smax(mem_reg) + (s64)reg_umin(size_reg),
 		    reg_smax(mem_reg) + (s64)reg_umax(size_reg));
 	return end - reg_smax(mem_reg);
@@ -8664,6 +8704,8 @@ static int check_mem_size_reg(struct bpf_verifier_env *env,
 		goto size_error;
 	}
 
+	/* This can lower the maximum offset, so it goes first */
+	refine_far_ptr(env, mem_reg, mem_argno, reg_umin(size_reg));
 	size = size_at_max_offset(env, mem_reg, size_reg, mem_argno, size_argno);
 	if (access_type & BPF_READ)
 		err = check_helper_mem_access(env, mem_reg, mem_argno, size,
@@ -8711,6 +8753,7 @@ static int check_mem_reg(struct bpf_verifier_env *env, struct bpf_reg_state *reg
 	size = (is_subprog(meta) &&
 		base_type(reg->type) == PTR_TO_STACK) ? -(int)mem_size : mem_size;
 
+	refine_far_ptr(env, reg, argno, mem_size);
 	if (access_type & BPF_READ)
 		err = check_helper_mem_access(env, reg, argno, size, BPF_READ, true, meta,
 					      known_memory);
@@ -10341,6 +10384,7 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 arg, u32 slot, u32 p
 			return -EFAULT;
 		}
 		key_size = meta->map.ptr->key_size;
+		refine_far_ptr(env, reg, argno, key_size);
 		err = check_helper_mem_access(env, reg, argno, key_size, BPF_READ, false, meta,
 					      NULL);
 		if (err)
@@ -10370,6 +10414,7 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 arg, u32 slot, u32 p
 			return -EFAULT;
 		}
 
+		refine_far_ptr(env, reg, argno, meta->map.ptr->value_size);
 		err = check_helper_mem_access(env, reg, argno, meta->map.ptr->value_size,
 					      arg_type & MEM_WRITE ? BPF_WRITE : BPF_READ,
 					      false, meta, NULL);
