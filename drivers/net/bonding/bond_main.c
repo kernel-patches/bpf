@@ -504,7 +504,7 @@ static int bond_ipsec_add_sa(struct net_device *bond_dev,
 		goto out;
 	}
 
-	ipsec = kmalloc_obj(*ipsec);
+	ipsec = kzalloc_obj(*ipsec);
 	if (!ipsec) {
 		err = -ENOMEM;
 		goto out;
@@ -608,6 +608,7 @@ static void bond_ipsec_del_sa_all(struct bonding *bond)
 	struct net_device *bond_dev = bond->dev;
 	struct net_device *real_dev;
 	struct bond_ipsec *ipsec;
+	bool need_free = false;
 	struct slave *slave;
 
 	slave = rtnl_dereference(bond->curr_active_slave);
@@ -637,10 +638,27 @@ static void bond_ipsec_del_sa_all(struct bonding *bond)
 								    ipsec->xs);
 		spin_unlock_bh(&ipsec->xs->lock);
 
-		if (real_dev->xfrmdev_ops->xdo_dev_state_free)
-			real_dev->xfrmdev_ops->xdo_dev_state_free(real_dev,
-								  ipsec->xs);
+		if (real_dev->xfrmdev_ops->xdo_dev_state_free) {
+			ipsec->old_dev = real_dev;
+			need_free = true;
+		}
 	}
+
+	if (!need_free)
+		goto out;
+
+	/* Wait for the drivers' RCU readers of the deleted SAs. */
+	synchronize_net();
+
+	list_for_each_entry(ipsec, &bond->ipsec_list, list) {
+		real_dev = ipsec->old_dev;
+		if (!real_dev)
+			continue;
+
+		ipsec->old_dev = NULL;
+		real_dev->xfrmdev_ops->xdo_dev_state_free(real_dev, ipsec->xs);
+	}
+out:
 	mutex_unlock(&bond->ipsec_lock);
 }
 
