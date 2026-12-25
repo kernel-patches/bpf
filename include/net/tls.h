@@ -132,12 +132,14 @@ struct tls_sw_context_rx {
 	struct crypto_aead *aead_recv;
 	struct crypto_wait async_wait;
 	struct sk_buff_head rx_list;	/* list of decrypted 'data' records */
+	u32 rx_list_rmem;
 	void (*saved_data_ready)(struct sock *sk);
 
 	u8 reader_present;
 	u8 async_capable:1;
 	u8 zc_capable:1;
 	u8 reader_contended:1;
+	u8 rx_list_forced:1;
 	bool key_update_pending;
 	u8 empty_run;
 
