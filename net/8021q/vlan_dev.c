@@ -179,11 +179,8 @@ static netdev_tx_t vlan_dev_hard_start_xmit(struct sk_buff *skb,
 static int vlan_dev_change_mtu(struct net_device *dev, int new_mtu)
 {
 	struct net_device *real_dev = vlan_dev_priv(dev)->real_dev;
-	unsigned int max_mtu = real_dev->mtu;
 
-	if (netif_reduces_vlan_mtu(real_dev))
-		max_mtu -= VLAN_HLEN;
-	if (max_mtu < new_mtu)
+	if (vlan_max_mtu(real_dev) < new_mtu)
 		return -ERANGE;
 
 	WRITE_ONCE(dev->mtu, new_mtu);
