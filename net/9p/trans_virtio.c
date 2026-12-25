@@ -773,8 +773,29 @@ static void p9_virtio_remove(struct virtio_device *vdev)
 	kfree(chan->tag);
 	kfree(chan->vc_wq);
 	kfree(chan);
-
 }
+
+#ifdef CONFIG_PM_SLEEP
+static int p9_virtio_freeze(struct virtio_device *vdev)
+{
+	struct virtio_chan *chan = vdev->priv;
+	int ret = 0;
+
+	mutex_lock(&virtio_9p_lock);
+	if (chan->inuse) {
+		pr_warn("9pnet-virtio: suspend/resume not yet supported\n");
+		ret = -EOPNOTSUPP;
+	}
+	mutex_unlock(&virtio_9p_lock);
+
+	return ret;
+}
+
+static int p9_virtio_restore(struct virtio_device *vdev)
+{
+	return 0;
+}
+#endif
 
 static struct virtio_device_id id_table[] = {
 	{ VIRTIO_ID_9P, VIRTIO_DEV_ANY_ID },
@@ -793,6 +814,10 @@ static struct virtio_driver p9_virtio_drv = {
 	.id_table	= id_table,
 	.probe		= p9_virtio_probe,
 	.remove		= p9_virtio_remove,
+#ifdef CONFIG_PM_SLEEP
+	.freeze		= p9_virtio_freeze,
+	.restore	= p9_virtio_restore,
+#endif
 };
 
 static struct p9_trans_module p9_virtio_trans = {
