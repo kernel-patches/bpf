@@ -1527,7 +1527,9 @@ static u16 mv88e6xxx_port_vlan(struct mv88e6xxx_chip *chip, int dev, int port)
 	struct dsa_switch *ds = chip->ds;
 	struct dsa_switch_tree *dst = ds->dst;
 	struct dsa_port *dp, *other_dp;
+	unsigned int upstream_port;
 	bool found = false;
+	bool local_user;
 	u16 pvlan;
 
 	/* dev is a physical switch */
@@ -1568,18 +1570,30 @@ static u16 mv88e6xxx_port_vlan(struct mv88e6xxx_chip *chip, int dev, int port)
 
 	pvlan = 0;
 
+	/* A local user port only reaches the CPU port it is assigned to.
+	 * Other ports use the switch's upstream port.
+	 */
+	local_user = dev == ds->index && dsa_port_is_user(dp);
+	if (local_user)
+		upstream_port = dsa_upstream_port(ds, dp->index);
+	else
+		upstream_port = dsa_switch_upstream_port(ds);
+
 	/* Frames from standalone user ports can only egress on the
 	 * upstream port.
 	 */
 	if (!dsa_port_bridge_dev_get(dp))
-		return BIT(dsa_switch_upstream_port(ds));
+		return BIT(upstream_port);
 
-	/* Frames from bridged user ports can egress any local DSA
-	 * links and CPU ports, as well as any local member of their
-	 * bridge group.
+	/* Frames from bridged user ports can egress any local DSA links,
+	 * as well as any local member of their bridge group. Frames from
+	 * local user ports can only egress on their own CPU port, or
+	 * flooded frames would be received once per conduit. Frames from
+	 * other ports can egress any local CPU port.
 	 */
 	dsa_switch_for_each_port(other_dp, ds)
-		if (other_dp->type == DSA_PORT_TYPE_CPU ||
+		if ((dsa_port_is_cpu(other_dp) &&
+		     (!local_user || other_dp->index == upstream_port)) ||
 		    other_dp->type == DSA_PORT_TYPE_DSA ||
 		    dsa_port_bridge_same(dp, other_dp))
 			pvlan |= BIT(other_dp->index);
