@@ -4815,6 +4815,8 @@ void __scx_disable_and_exit_task(struct scx_sched *sch, struct task_struct *p)
 		args.cancelled = true;
 		break;
 	case SCX_TASK_READY:
+		if (!READ_ONCE(sch->enable_committed))
+			args.cancelled = true;
 		break;
 	case SCX_TASK_ENABLED:
 		scx_disable_task(sch, p);
@@ -9092,7 +9094,10 @@ static void scx_root_enable_workfn(struct kthread_work *work)
 
 	scx_bypass(sch, false);
 
+	WRITE_ONCE(sch->enable_committed, true);
+
 	if (!scx_tryset_enable_state(SCX_ENABLED, SCX_ENABLING)) {
+		WRITE_ONCE(sch->enable_committed, false);
 		WARN_ON_ONCE(atomic_read(&sch->exit_kind) == SCX_EXIT_NONE);
 		ret = -EBUSY;
 		goto err_disable;

@@ -1782,6 +1782,8 @@ struct scx_sched {
 	atomic_t		bypass_dsp_enable_depth;
 
 	bool			aborting;
+	/* enable has committed and won't be cancelled, see exit_task() */
+	bool			enable_committed;
 	bool			dump_disabled;	/* protected by scx_dump_lock */
 	u32			dsp_max_batch;
 	s32			level;
