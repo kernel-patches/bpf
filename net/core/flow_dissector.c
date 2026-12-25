@@ -1145,7 +1145,8 @@ bool __skb_flow_dissect(const struct net *net,
 			struct bpf_flow_dissector ctx = {
 				.flow_keys = &flow_keys,
 				.data = data,
-				.data_end = data + hlen,
+				/* a DSA tag can be longer than the linear part */
+				.data_end = data + max(hlen, 0),
 			};
 			__be16 n_proto = proto;
 			struct bpf_prog *prog;
