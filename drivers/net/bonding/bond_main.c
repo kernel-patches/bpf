@@ -579,6 +579,7 @@ static void bond_ipsec_add_sa_all(struct bonding *bond)
 	struct net_device *real_dev;
 	struct bond_ipsec *ipsec;
 	struct slave *slave;
+	bool dead;
 
 	slave = rtnl_dereference(bond->curr_active_slave);
 	real_dev = slave ? slave->dev : NULL;
@@ -605,9 +606,21 @@ static void bond_ipsec_add_sa_all(struct bonding *bond)
 		if (ipsec->xs->xso.real_dev == real_dev)
 			continue;
 
+		/* The keys of a dead state can be freed before
+		 * bond_ipsec_free_sa() takes it off the list.  The reference
+		 * keeps them for the driver.
+		 */
+		spin_lock_bh(&ipsec->xs->lock);
+		dead = ipsec->xs->km.state == XFRM_STATE_DEAD ||
+		       !refcount_inc_not_zero(&ipsec->xs->refcnt);
+		spin_unlock_bh(&ipsec->xs->lock);
+		if (dead)
+			continue;
+
 		if (real_dev->xfrmdev_ops->xdo_dev_state_add(real_dev,
 							     ipsec->xs, NULL)) {
 			slave_warn(bond_dev, real_dev, "%s: failed to add SA\n", __func__);
+			xfrm_state_put(ipsec->xs);
 			continue;
 		}
 
@@ -624,6 +637,7 @@ static void bond_ipsec_add_sa_all(struct bonding *bond)
 								    ipsec->xs);
 		WRITE_ONCE(ipsec->xs->xso.real_dev, real_dev);
 		spin_unlock_bh(&ipsec->xs->lock);
+		xfrm_state_put(ipsec->xs);
 	}
 out:
 	mutex_unlock(&bond->ipsec_lock);
