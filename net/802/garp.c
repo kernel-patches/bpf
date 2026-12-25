@@ -219,18 +219,20 @@ static void garp_attr_destroy_all(struct garp_applicant *app)
 
 static int garp_pdu_init(struct garp_applicant *app)
 {
+	int hlen = LL_RESERVED_SPACE(app->dev);
 	struct sk_buff *skb;
 	struct garp_pdu_hdr *gp;
 
 #define LLC_RESERVE	sizeof(struct llc_pdu_un)
-	skb = alloc_skb(app->dev->mtu + LL_RESERVED_SPACE(app->dev),
+	/* A tiny MTU must still leave room for one attribute. */
+	skb = alloc_skb(max(READ_ONCE(app->dev->mtu), ETH_ZLEN) + hlen,
 			GFP_ATOMIC);
 	if (!skb)
 		return -ENOMEM;
 
 	skb->dev = app->dev;
 	skb->protocol = htons(ETH_P_802_2);
-	skb_reserve(skb, LL_RESERVED_SPACE(app->dev) + LLC_RESERVE);
+	skb_reserve(skb, hlen + LLC_RESERVE);
 
 	gp = __skb_put(skb, sizeof(*gp));
 	put_unaligned(htons(GARP_PROTOCOL_ID), &gp->protocol);
