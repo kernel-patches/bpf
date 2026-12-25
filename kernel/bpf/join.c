@@ -107,21 +107,39 @@ static u32 join_pkt_id(struct bpf_verifier_env *env, const struct bpf_reg_state 
 	return new.id;
 }
 
+/*
+ * A loop can take from the bytes that are left in each trip, for as long as the pointer has a
+ * limit. No check in the loop is for this pointer, so there is no other end:
+ *	loop { if (p - data > 4000) break; p++; }
+ * The first trips can show what the paths of the body leave. Then do not follow it further.
+ */
+static bool pkt_range_falls(const struct join *j, const struct bpf_reg_state *old,
+			    const struct bpf_reg_state *src)
+{
+	const struct loop_stack_entry *top = bpf_top_loop(j->dst->frame[j->dst->curframe]);
+
+	/* a join at the entry of a function has call_loop, that is not on the stack */
+	return top && top->loop == j->leftover_loop && j->widen &&
+	       pkt_bytes_left(src) < pkt_bytes_left(old) && top->trip > top->loop->peel_cnt + 16;
+}
+
 /* The bytes that are left after the pointer in both states are left in the join */
 static void join_pkt(struct join *j, struct bpf_reg_state *dst, const struct bpf_reg_state *src)
 {
 	struct bpf_reg_state old = *dst;
 	struct cnum64 both = cnum64_union(old.r64, src->r64);
+	bool falls = pkt_range_falls(j, &old, src);
 
 	dst->id = join_pkt_id(j->env, &old, src);
 	join_range(j, dst, src);
 	dst->pkt_min_len = min(pkt_min_len(&old), pkt_min_len(src));
 	if (old.r64.size == dst->r64.size && src->r64.size == dst->r64.size) {
 		if (old.range != src->range)
-			dst->range = max(min(old.range, src->range), 0);
+			dst->range = falls ? 0 : max(min(old.range, src->range), 0);
 		return;
 	}
-	if (pkt_has_bytes_left(&old) && pkt_has_bytes_left(src) && pkt_has_bytes_left(dst))
+	if (!falls && pkt_has_bytes_left(&old) && pkt_has_bytes_left(src) &&
+	    pkt_has_bytes_left(dst))
 		dst->range = reg_smax(dst) + min(pkt_bytes_left(&old), pkt_bytes_left(src));
 	else
 		dst->range = 0;
