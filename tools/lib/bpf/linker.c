@@ -2209,10 +2209,110 @@ add_sym:
 	return 0;
 }
 
+static bool is_jump_table_sym(struct src_obj *obj, Elf64_Sym *sym)
+{
+	return ELF64_ST_TYPE(sym->st_info) != STT_SECTION &&
+	       sym->st_shndx != SHN_UNDEF && sym->st_shndx < SHN_LORESERVE &&
+	       strcmp(obj->secs[sym->st_shndx].sec_name, JUMPTABLES_SEC) == 0;
+}
+
+/*
+ * Whether some entry of the jump table has an R_BPF_64_ABS64 relocation
+ * against a code section. linker_append_elf_relos() adds the offset of
+ * that section to such an entry itself.
+ */
+static bool jump_table_is_relocated(struct src_obj *obj, Elf64_Sym *sym)
+{
+	struct src_sec *symtab = &obj->secs[obj->symtab_sec_idx];
+	int i, j, n;
+
+	for (i = 1; i < obj->sec_cnt; i++) {
+		struct src_sec *sec = &obj->secs[i];
+		Elf64_Rel *rel;
+
+		if (!is_relo_sec(sec) ||
+		    strcmp(obj->secs[sec->shdr->sh_info].sec_name, JUMPTABLES_SEC) != 0)
+			continue;
+		rel = sec->data->d_buf;
+		n = sec->shdr->sh_size / sec->shdr->sh_entsize;
+		for (j = 0; j < n; j++, rel++) {
+			Elf64_Sym *rsym = symtab->data->d_buf +
+					  sizeof(*rsym) * ELF64_R_SYM(rel->r_info);
+
+			if (rel->r_offset >= sym->st_value &&
+			    rel->r_offset - sym->st_value < sym->st_size &&
+			    ELF64_R_TYPE(rel->r_info) == R_BPF_64_ABS64 &&
+			    ELF64_ST_TYPE(rsym->st_info) == STT_SECTION &&
+			    rsym->st_shndx < SHN_LORESERVE &&
+			    (obj->secs[rsym->st_shndx].shdr->sh_flags & SHF_EXECINSTR))
+				return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * A jump table holds the offsets of its targets from the start of their code
+ * section. Once that section is placed after the code of other objects, add
+ * its offset in the output section to each entry. A table whose entries
+ * have R_BPF_64_ABS64 relocations against the code section gets this from
+ * them.
+ */
+static int linker_fixup_jump_table(struct bpf_linker *linker, struct src_obj *obj,
+				   struct src_sec *code_sec, Elf64_Sym *sym)
+{
+	struct src_sec *jt_sec = &obj->secs[sym->st_shndx];
+	struct dst_sec *dst_jt_sec = &linker->secs[jt_sec->dst_id];
+	size_t i, n = sym->st_size / sizeof(__u64);
+	void *ent;
+	__u64 off;
+
+	if (jt_sec->shdr->sh_type != SHT_PROGBITS || sym->st_size % sizeof(__u64) ||
+	    sym->st_size > jt_sec->shdr->sh_size ||
+	    sym->st_value > jt_sec->shdr->sh_size - sym->st_size) {
+		pr_warn("bad jump table at offset %zu of size %zu in '%s' in %s\n",
+			(size_t)sym->st_value, (size_t)sym->st_size, jt_sec->sec_name,
+			obj->filename);
+		return -EINVAL;
+	}
+	if (!code_sec->dst_off || jump_table_is_relocated(obj, sym))
+		return 0;
+
+	ent = dst_jt_sec->raw_data + jt_sec->dst_off + sym->st_value;
+	for (i = 0; i < n; i++, ent += sizeof(__u64)) {
+		memcpy(&off, ent, sizeof(off));
+		if (linker->swapped_endian)
+			off = bswap_64(off);
+		off += code_sec->dst_off;
+		if (linker->swapped_endian)
+			off = bswap_64(off);
+		memcpy(ent, &off, sizeof(off));
+	}
+	return 0;
+}
+
+static bool has_jump_tables(struct src_obj *obj)
+{
+	int i;
+
+	for (i = 1; i < obj->sec_cnt; i++)
+		if (strcmp(obj->secs[i].sec_name, JUMPTABLES_SEC) == 0)
+			return true;
+	return false;
+}
+
 static int linker_append_elf_relos(struct bpf_linker *linker, struct src_obj *obj)
 {
 	struct src_sec *src_symtab = &obj->secs[obj->symtab_sec_idx];
-	int i, err;
+	bool *jt_fixed = NULL;
+	int i, err = 0;
+
+	if (has_jump_tables(obj)) {
+		jt_fixed = calloc(src_symtab->shdr->sh_size / src_symtab->shdr->sh_entsize,
+				  sizeof(*jt_fixed));
+		if (!jt_fixed)
+			return -ENOMEM;
+	}
 
 	for (i = 1; i < obj->sec_cnt; i++) {
 		struct src_sec *src_sec, *src_linked_sec;
@@ -2232,16 +2332,19 @@ static int linker_append_elf_relos(struct bpf_linker *linker, struct src_obj *ob
 		dst_sec = find_dst_sec_by_name(linker, src_sec->sec_name);
 		if (!dst_sec) {
 			dst_sec = add_dst_sec(linker, src_sec->sec_name);
-			if (!dst_sec)
-				return -ENOMEM;
+			if (!dst_sec) {
+				err = -ENOMEM;
+				goto out;
+			}
 			err = init_sec(linker, dst_sec, src_sec);
 			if (err) {
 				pr_warn("failed to init section '%s'\n", src_sec->sec_name);
-				return err;
+				goto out;
 			}
 		} else if (!secs_match(dst_sec, src_sec)) {
 			pr_warn("sections %s are not compatible\n", src_sec->sec_name);
-			return -EINVAL;
+			err = -EINVAL;
+			goto out;
 		}
 
 		/* shdr->sh_link points to SYMTAB */
@@ -2254,7 +2357,7 @@ static int linker_append_elf_relos(struct bpf_linker *linker, struct src_obj *ob
 		src_sec->dst_id = dst_sec->id;
 		err = extend_sec(linker, dst_sec, src_sec);
 		if (err)
-			return err;
+			goto out;
 
 		src_rel = src_sec->data->d_buf;
 		dst_rel = dst_sec->raw_data + src_sec->dst_off;
@@ -2270,6 +2373,15 @@ static int linker_append_elf_relos(struct bpf_linker *linker, struct src_obj *ob
 			dst_rel->r_offset += src_linked_sec->dst_off;
 			sym_type = ELF64_R_TYPE(src_rel->r_info);
 			dst_rel->r_info = ELF64_R_INFO(dst_sym_idx, sym_type);
+
+			if (jt_fixed && !jt_fixed[src_sym_idx] &&
+			    (src_linked_sec->shdr->sh_flags & SHF_EXECINSTR) &&
+			    is_jump_table_sym(obj, src_sym)) {
+				err = linker_fixup_jump_table(linker, obj, src_linked_sec, src_sym);
+				if (err)
+					goto out;
+				jt_fixed[src_sym_idx] = true;
+			}
 
 			if (ELF64_ST_TYPE(src_sym->st_info) == STT_SECTION) {
 				struct src_sec *sec = &obj->secs[src_sym->st_shndx];
@@ -2312,14 +2424,17 @@ static int linker_append_elf_relos(struct bpf_linker *linker, struct src_obj *ob
 					memcpy(ptr, &off, sizeof(off));
 				} else {
 					pr_warn("relocation against STT_SECTION in non-exec section is not supported!\n");
-					return -EINVAL;
+					err = -EINVAL;
+					goto out;
 				}
 			}
 
 		}
 	}
 
-	return 0;
+out:
+	free(jt_fixed);
+	return err;
 }
 
 static Elf64_Sym *find_sym_by_name(struct src_obj *obj, size_t sec_idx,
