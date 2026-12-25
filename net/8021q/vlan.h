@@ -136,7 +136,7 @@ void vlan_filter_drop_vids(struct vlan_info *vlan_info, __be16 proto);
 /* netdev_work events propagated from the real device, see vlan_dev_work(). */
 enum {
 	VLAN_WORK_LINK_STATE	= BIT(0), /* sync up/down with real_dev */
-	VLAN_WORK_MTU		= BIT(1), /* clamp mtu to real_dev's */
+	VLAN_WORK_MTU		= BIT(1), /* clamp mtu to vlan_max_mtu(real_dev) */
 	VLAN_WORK_FEATURES	= BIT(2), /* re-inherit real_dev features */
 };
 
