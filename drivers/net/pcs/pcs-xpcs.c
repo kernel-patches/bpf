@@ -1386,10 +1386,30 @@ static int xpcs_read_ids(struct dw_xpcs *xpcs)
 	if (ret < 0)
 		return ret;
 
+	id |= ret;
+
+	/* If Device IDs are all zeros or ones, then PMA/PMD is not
+	 * implemented in the standard MMD.  Fall back to Vendor MMD 1,
+	 * which has the same PMA ID register layout.
+	 */
+	if (!id || id == 0xffffffff) {
+		ret = xpcs_read(xpcs, MDIO_MMD_VEND1, DW_SR_VSMMD_PMA_ID1);
+		if (ret < 0)
+			return ret;
+
+		id = ret << 16;
+
+		ret = xpcs_read(xpcs, MDIO_MMD_VEND1, DW_SR_VSMMD_PMA_ID2);
+		if (ret < 0)
+			return ret;
+
+		id |= ret;
+	}
+
 	/* For now we only record the OUI for the PMAPMD, we may want to
 	 * add the model number at some point in the future.
 	 */
-	id |= ret & MDIO_DEVID2_OUI;
+	id &= DW_PMA_ID_OUI;
 
 	/* Set the PMA ID if it hasn't been pre-initialized */
 	if (xpcs->info.pma == DW_XPCS_PMA_ID_NATIVE)

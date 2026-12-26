@@ -84,7 +84,7 @@ static int xpcs_rk_write_reg(struct dw_xpcs_rk *pxpcs, int dev, int reg, u16 val
 #define ROCKCHIP_MMD_MII1	2
 #define ROCKCHIP_MMD_MII2	3
 #define ROCKCHIP_MMD_MII3	4
-#define ROCKCHIP_MMD_PMAPMD	6
+#define ROCKCHIP_MMD_VEND1	6
 #define ROCKCHIP_MMD_MII	7
 
 static bool xpcs_rk_mdio_addr_validate(int addr)
@@ -95,8 +95,8 @@ static bool xpcs_rk_mdio_addr_validate(int addr)
 static int xpcs_rk_mdio_read_remapping(int addr, int dev)
 {
 	switch (dev) {
-	case MDIO_MMD_PMAPMD:
-		return ROCKCHIP_MMD_PMAPMD;
+	case MDIO_MMD_VEND1:
+		return ROCKCHIP_MMD_VEND1;
 	case MDIO_MMD_VEND2:
 		break;
 	default:
@@ -124,8 +124,8 @@ static int xpcs_rk_mdio_read_remapping(int addr, int dev)
 static int xpcs_rk_mdio_write_remapping(int addr, int dev, int reg)
 {
 	switch (dev) {
-	case MDIO_MMD_PMAPMD:
-		return ROCKCHIP_MMD_PMAPMD;
+	case MDIO_MMD_VEND1:
+		return ROCKCHIP_MMD_VEND1;
 	case MDIO_MMD_VEND2:
 		break;
 	default:
