@@ -29,6 +29,7 @@
 #include <linux/slab.h>
 
 #include "diagnostics.h"
+#include "equation.h"
 
 #define verbose(env, fmt, args...) bpf_verifier_log_write(env, fmt, ##args)
 
@@ -60,6 +61,7 @@ struct flow_state {
 	bool returned;			/* FLOW_FUNC_EXIT: the calls have a part of it */
 	bool late_exit_reaches;		/* a late exit state can get to it */
 	bool from_apart;		/* it comes from a state that was not alone */
+	bool no_pkt_bytes;		/* not in @hash, see flow_prune_with_pkt_len() */
 	/* it is kept until the states leave this loop, see flow_loop_is_left() */
 	u8 kept_frameno, kept_depth;
 	/* the order of pending states, see flow_set_pending() */
@@ -895,7 +897,7 @@ static struct flow_state *flow_find(struct bpf_verifier_env *env, struct flow_st
 				    s->kind == FLOW_PEELED);
 	/* the arguments are joined, else calls do not share an instance */
 	if (s->kind != FLOW_FUNC_ENTRY && s->kind != FLOW_JOINED_CALLS)
-		hash = bpf_hash_live_types(env, &s->st, hash);
+		hash = bpf_hash_live_types(env, &s->st, hash, !s->no_pkt_bytes);
 	if (s->kind == FLOW_FUNC_ENTRY && (!e || e->peeled))
 		hash = bpf_hash_args(env, &s->st, hash);
 	if (s->kind == FLOW_AT ? !aux->loop && !aux->callback_loop :
@@ -1192,6 +1194,34 @@ static bool flow_is_stale(const struct flow_state *t, const struct flow_state *s
 }
 
 /*
+ * @s came around a loop and is about to become one more state of the header. The header state
+ * that has settled can subsume it, and the search before this one did not use it. That one lost
+ * the checked bytes of a packet pointer when it was widened, @s has some, so they have different
+ * hashes, see bpf_hash_live_types(). The length of the packet proves the accesses instead. Or the
+ * hash is the same, and bpf_must_keep_apart() left it out, because the two must not be joined.
+ * Without this, @s goes on trip by trip.
+ */
+static bool flow_prune_with_pkt_len(struct bpf_verifier_env *env, struct flow_state *s)
+{
+	struct flow_state *t, *tn;
+
+	if (!bpf_find_xreg_equation(&s->st.equations, BPF_XREG_PKT_LEN))
+		return false;
+	s->no_pkt_bytes = true;
+	flow_for_each_near(env, s, t, tn) {
+		if (!flow_same_join_key(env, t, s) || !bpf_state_subsumes(env, &t->st, &s->st))
+			continue;
+		if (env->log.level & BPF_LOG_LEVEL2)
+			verbose(env, "from %d to %d: pruned\n", s->prev_insn_idx, s->st.insn_idx);
+		flow_check_trip_counts(env, t, s);
+		return true;
+	}
+	s->no_pkt_bytes = false;
+	flow_find(env, s);
+	return false;
+}
+
+/*
  * All states arrive here. @s is
  * - pruned, if a state subsumes it,
  * - joined with a state, unless the join rule keeps them apart,
@@ -1266,6 +1296,10 @@ again:
 		/* another state can subsume the join, or have a join with it */
 		goto again;
 	}
+
+	if (loop && !enters && !flow_loop_entry(&s->st, loop)->peeled &&
+	    flow_prune_with_pkt_len(env, s))
+		goto free;
 
 	/*
 	 * The state is printed when its turn comes. That says enough about a state that

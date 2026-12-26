@@ -2914,8 +2914,18 @@ static void join_trip_index(struct bpf_verifier_env *env, struct bpf_verifier_st
 			if (!threshold || threshold < cnum64_umax(e->trip_index.r64))
 				continue;
 			e->trip_widened = true;
+			/*
+			 * If no jump limits the trip index k, the loop can still be one over the
+			 * packet:
+			 *	for (p = data; p + 8 <= data_end; p += 8)
+			 * A trip takes at least one byte, so the threshold of k is MAX_PKT_LEN.
+			 * With it 8 * k does not wrap, and the jump lowers k.
+			 */
 			if (threshold != S64_MAX)
 				e->loop->exit_trip = max(e->loop->exit_trip, threshold + 1);
+			else if (cnum64_umax(e->trip_index.r64) <= MAX_PKT_LEN &&
+				 bpf_find_xreg_equation(&dst->equations, BPF_XREG_PKT_LEN))
+				threshold = MAX_PKT_LEN;
 			scalar_set_unknown(&old);
 			old.r64 = cnum64_from_urange(cnum64_umin(e->trip_index.r64), threshold);
 			scalar_bounds_sync(&old);
