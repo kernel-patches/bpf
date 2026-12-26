@@ -1328,6 +1328,8 @@ struct sock_hash_seq_info {
 	struct bpf_map *map;
 	struct bpf_shtab *htab;
 	u32 bucket_id;
+	bool has_next_key;
+	u8 next_key[MAX_BPF_STACK];
 };
 
 static void *sock_hash_seq_find_next(struct sock_hash_seq_info *info,
@@ -1364,13 +1366,23 @@ static void *sock_hash_seq_start(struct seq_file *seq, loff_t *pos)
 	__acquires(rcu)
 {
 	struct sock_hash_seq_info *info = seq->private;
+	u32 hash, key_size = info->map->key_size;
+	struct bpf_shtab_elem *elem = NULL;
+	struct bpf_shtab_bucket *bucket;
 
 	if (*pos == 0)
 		++*pos;
 
 	/* pairs with sock_hash_seq_stop */
 	rcu_read_lock();
-	return sock_hash_seq_find_next(info, NULL);
+	if (info->has_next_key) {
+		hash = sock_hash_bucket_hash(info->next_key, key_size);
+		bucket = sock_hash_select_bucket(info->htab, hash);
+		elem = sock_hash_lookup_elem_raw(&bucket->head, hash,
+						 info->next_key, key_size);
+	}
+	/* If next_key is gone, start its bucket again */
+	return elem ?: sock_hash_seq_find_next(info, NULL);
 }
 
 static void *sock_hash_seq_next(struct seq_file *seq, void *v, loff_t *pos)
@@ -1409,7 +1421,13 @@ static int sock_hash_seq_show(struct seq_file *seq, void *v)
 static void sock_hash_seq_stop(struct seq_file *seq, void *v)
 	__releases(rcu)
 {
-	if (!v)
+	struct sock_hash_seq_info *info = seq->private;
+	struct bpf_shtab_elem *elem = v;
+
+	info->has_next_key = elem;
+	if (elem)
+		memcpy(info->next_key, elem->key, info->map->key_size);
+	else
 		(void)sock_hash_seq_show(seq, NULL);
 
 	/* pairs with sock_hash_seq_start */
