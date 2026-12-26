@@ -436,6 +436,11 @@ static inline u32 bpf_xreg_to_spi(u32 xregno)
 
 /* The trip index of a loop is an xreg too. The loops of a frame come after its slots. */
 #define BPF_XREG_TRIP MAX_BPF_XREG
+/*
+ * The length of the packet, 'data_end - data', is an xreg too. It has no frame, frame 0 stands
+ * for that. A state stores only its equation, see bpf_find_var_bounds().
+ */
+#define BPF_XREG_PKT_LEN U32_MAX
 /* A loop that can make more trips gets may_goto */
 #define BPF_MAX_TRIPS BIT_ULL(32)
 
@@ -726,6 +731,7 @@ struct loop_stack_entry {
 	/* an xreg: how many times the program came back to the header */
 	struct scalar trip_index;
 	bool trip_widened;	/* it was moved to a threshold, or it does not grow */
+	u32 pkt_falls;		/* joins that left fewer checked bytes, see pkt_range_falls() */
 	/*
 	 * The trip index at which a jump that the state passed leaves the loop.
 	 * Path-sensitive run: the bound that the jump on the iv saw.
@@ -1221,7 +1227,9 @@ struct bpf_loop {
 	bool backedges_overflow;
 	/* every trip goes through an insn that stops the loop, see flow_is_bound() */
 	bool rt_bounded;
-	/* insns in the loop, nested loops included */
+	/* registers that the loop writes, and its insns. Nested loops included. */
+	u16 def_regs;
+	u16 sub_regs;		/* operands of its "r1 -= r2" */
 	u32 nr_insns;
 
 	/* What one pass gives to the next pass. Up to @steps: see flow_reset_loop() */
@@ -1366,6 +1374,10 @@ struct bpf_insn_aux_data {
 	u32 acquires:1; /* a reference or a lock */
 	u32 releases:1;
 	u32 fault_full:1; /* an access to arena: its plan records every state */
+	/* for widen_pkt_jmp32() */
+	u32 pkt_jmp:1; /* a 32-bit jump that is a 64-bit jump now */
+	u32 number_jmp32:1; /* it has to be a 32-bit jump in this pass */
+	u32 jmp_proven:1; /* a main prog that is not checked again came to it */
 
 	/* below flags are initialized once */
 	u32 bb_end:1; /* last instruction of a basic block */
@@ -1943,6 +1955,7 @@ struct bpf_verifier_env {
 	bool pass_again;		/* the pass is repeated, see pass_needs_restart() */
 	bool fallthrough_first;		/* see find_failing_path() */
 	bool run_has_guess;		/* see run_path_sensitive() */
+	bool has_good_pass;		/* this main prog has a pass without errors */
 	u32 failing_path_budget_shift;	/* see func_failing_path_budget() */
 	u32 failing_path_max_trips;	/* see failing_path_trip() */
 	u32 pass;			/* number of the pass, see do_check_all() */
@@ -2366,7 +2379,7 @@ bool bpf_must_keep_apart(struct bpf_verifier_env *env, const struct bpf_verifier
 bool bpf_values_grew_in_deps(struct bpf_verifier_env *env, const struct bpf_verifier_state *old,
 			     const struct bpf_verifier_state *new);
 u64 bpf_hash_live_types(struct bpf_verifier_env *env, const struct bpf_verifier_state *st,
-			u64 hash);
+			u64 hash, bool pkt_bytes);
 bool bpf_live_types_go_over(struct bpf_verifier_env *env, u64 apart_cost);
 u64 bpf_hash_apart_xregs(struct bpf_verifier_env *env, const struct bpf_verifier_state *st,
 			 u64 hash, bool consts);
@@ -3073,6 +3086,8 @@ struct bpf_call_arg_meta {
 
 	/* Only set by helper */
 	u64 msize_max_value;
+	/* the register with the size of the memory that is checked, 0 if there is none */
+	u8 size_regno;
 	u64 max_map_key;
 	struct btf *ret_btf;
 	struct btf_field *kptr_field;
@@ -3187,6 +3202,20 @@ static inline bool bpf_is_mem_insn(struct bpf_insn *insn)
 }
 
 #define MAX_PACKET_OFF 0xffff
+
+/*
+ * Who sets data and data_end for a program has to keep 0 <= data_end - data <= MAX_PKT_LEN.
+ * A packet is in one allocation of at most KMALLOC_MAX_SIZE bytes, with other data or room behind
+ * it. The buffer of a sockopt program and an XSk frame have at most one page.
+ */
+#define MAX_PKT_LEN	(BPF_MAX_VAR_OFF - 1)
+
+/*
+ * A packet pointer with this offset does not wrap: no packet is in the last GB of the address
+ * space. On LoongArch vmalloc() and KFENCE can have addresses close to the end.
+ */
+#define MAX_PKT_PTR_OFF	(IS_ENABLED(CONFIG_LOONGARCH) ? MAX_PACKET_OFF : 2 * MAX_PKT_LEN)
+
 #define CALLER_SAVED_REGS 6
 
 enum bpf_reg_arg_type {
@@ -3290,7 +3319,10 @@ int bpf_equations_copy(struct bpf_verifier_env *env, struct bpf_equations *dst,
 		       const struct bpf_equations *src);
 void bpf_equations_free(struct bpf_equations *eqs);
 void bpf_equations_clean(struct bpf_verifier_env *env, struct bpf_verifier_state *st);
-s64 bpf_equations_max_sum(struct bpf_verifier_env *env, int regno1, int regno2);
+s64 bpf_equations_max_sum(struct bpf_verifier_env *env, int regno1, int regno2, s64 enough);
+bool bpf_equations_in_pkt(struct bpf_verifier_env *env, int regno, int size_regno, s64 off);
+void bpf_equations_refine_ptr(struct bpf_verifier_env *env, int regno, s64 max);
+bool bpf_pkt_len_is_tracked(const struct bpf_verifier_env *env);
 void bpf_equations_before_insn(struct bpf_verifier_env *env);
 int bpf_equations_after_insn(struct bpf_verifier_env *env);
 void bpf_equations_forget_xreg(struct bpf_verifier_env *env, struct bpf_verifier_state *st,

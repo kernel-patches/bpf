@@ -588,6 +588,49 @@ nop_%=:								\
 	: __clobber_all);
 }
 
+/* Helpers can read a jump table, @size bytes in all. It has 8 bytes for each target. */
+#define READ_TABLE(name, verdict, targets, size, more)			\
+	SEC("tc")							\
+	verdict								\
+	__naked void name(void)						\
+	{								\
+		asm volatile ("						\
+		.pushsection .jumptables,\"\",@progbits;		\
+	jt0_%=:								\
+		.rept " #targets ";					\
+		.quad ret0_%= - tc;					\
+		.endr;							\
+		.size jt0_%=, " #size ";				\
+		.global jt0_%=;						\
+		.popsection;						\
+									\
+		call %[bpf_get_prandom_u32];				\
+		r6 = r0;						\
+		r6 &= 0xff;						\
+		if r6 > " #size " goto ret0_%=;				\
+		r2 = " #size ";						\
+		r2 -= r6;						\
+		r2 += " #more ";					\
+		r1 = jt0_%= ll;						\
+		r1 += r6;						\
+		r3 = 0;							\
+		r4 = 0;							\
+		r5 = 0;							\
+		call %[bpf_csum_diff];					\
+		ret0_%=:						\
+		r0 = 0;							\
+		exit;							\
+	"	:							\
+		: __imm(bpf_get_prandom_u32), __imm(bpf_csum_diff)	\
+		: __clobber_all);					\
+	}
+
+#define BAD_TABLE __failure __msg("invalid access to map value")
+READ_TABLE(read_table_of_1, __success, 1, 8, 0)
+READ_TABLE(read_table_of_1_bad, BAD_TABLE, 1, 8, 1)
+READ_TABLE(read_table_of_3, __success, 3, 24, 0)
+READ_TABLE(read_table_of_3_bad, BAD_TABLE, 3, 24, 1)
+
 #endif /* gotox: x86, arm64, powerpc, riscv64 */
 
 char _license[] SEC("license") = "GPL";

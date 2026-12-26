@@ -6,9 +6,10 @@
  *	sym  = coef * sym + coef * sym + off	(sum)	sym2 = sym0 + sym1
  *	sym  = what an insn makes of two exprs	(op)	sym3 = (sym2 + 7) & 0xf8
  *
- * An xreg is a register, a stack slot or the trip index of a loop. The number in a pointer is
- * its offset. A sym is a number that the program had or could have had. The state says: there
- * are numbers for the syms, in their ranges, for which all equations hold (mod 2^64).
+ * An xreg is a register, a stack slot, the trip index of a loop or the length of the packet. The
+ * number in a pointer is its offset. A sym is a number that the program had or could have had.
+ * The state says: there are numbers for the syms, in their ranges, for which all equations hold
+ * (mod 2^64).
  *
  *	insn	deletes the equation of the xreg that it writes, the result gets a new equation
  *	jump	refines an xreg -> its sym -> the other syms -> their xregs
@@ -22,6 +23,7 @@
 #include <linux/slab.h>
 #include <linux/tnum.h>
 #include "equation.h"
+#include "precision.h"
 
 static u64 low_bits(u32 bits)
 {
@@ -76,14 +78,27 @@ static void scalar_add_scaled(struct scalar *dst, const struct scalar *a,
 	scalar_add(dst, a, &tmp);
 }
 
+/*
+ * @dst += @off, like scalar_add() with a constant. Most of the equations have an offset, so the
+ * constant stays in registers.
+ */
 static void scalar_add_const(struct scalar *dst, u64 off)
 {
-	struct scalar tmp;
+	s64 tmp;
 
 	if (!off || scalar_is_unknown(dst))
 		return;
-	scalar_set_const(&tmp, off);
-	scalar_add(dst, dst, &tmp);
+	/* see scalar_step_add() */
+	if (dst->step != 1 && (check_add_overflow(cnum64_smin(dst->r64), (s64)off, &tmp) ||
+			       check_add_overflow(cnum64_smax(dst->r64), (s64)off, &tmp))) {
+		dst->base = 0;
+		dst->step = 1;
+	} else if (dst->step != 1) {
+		dst->base = (dst->base + imod(off, dst->step)) % dst->step;
+	}
+	dst->r32 = cnum32_add(dst->r32, (struct cnum32){ .base = off });
+	dst->r64 = cnum64_add(dst->r64, (struct cnum64){ .base = off });
+	dst->var_off = tnum_add(dst->var_off, (struct tnum){ .value = off });
 }
 
 static void scalar_set_below(struct scalar *dst, u64 end)
@@ -501,6 +516,27 @@ static bool ptr_off_is_tracked(struct bpf_verifier_env *env, const struct bpf_re
 	       !(reg->type & PTR_UNTRUSTED);
 }
 
+/*
+ * An allocation has other data than the packet too, or a sk_msg helper checks the length. With a
+ * larger ARCH_FORCE_MAX_ORDER a packet can be longer than MAX_PKT_LEN.
+ */
+bool bpf_pkt_len_is_tracked(const struct bpf_verifier_env *env)
+{
+	return env->bypass_spec_v1 && MAX_PKT_LEN >= KMALLOC_MAX_SIZE - 1;
+}
+
+/* No register has the length of the packet, so its range is made here. It is not inlined. */
+static noinline struct scalar *pkt_len_bounds(struct bpf_verifier_env *env)
+{
+	struct scalar *len = &env->eq_env->pkt_len;
+
+	scalar_set_unknown(len);
+	len->var_off = tnum_range(0, MAX_PKT_LEN);
+	len->r64 = cnum64_from_urange(0, MAX_PKT_LEN);
+	len->r32 = cnum32_from_urange(0, MAX_PKT_LEN);
+	return len;
+}
+
 /* The bounds of @var. NULL if there are none. */
 struct scalar *bpf_find_var_bounds(struct bpf_verifier_env *env,
 				   const struct bpf_verifier_state *st, u64 var, bool *is_ptr)
@@ -512,6 +548,8 @@ struct scalar *bpf_find_var_bounds(struct bpf_verifier_env *env,
 	*is_ptr = false;
 	if (var_is_sym(var))
 		return &st->equations.syms[idx];
+	if (var == BPF_XREG_PKT_LEN)
+		return bpf_pkt_len_is_tracked(env) ? pkt_len_bounds(env) : NULL;
 	f = fr <= st->curframe ? st->frame[fr] : NULL;
 	if (!f)
 		return NULL;
@@ -530,6 +568,14 @@ struct scalar *bpf_find_var_bounds(struct bpf_verifier_env *env,
 u64 bpf_reg_to_xreg(const struct bpf_verifier_state *st, u32 regno)
 {
 	return regno <= BPF_REG_FP ? bpf_xreg(st->curframe, regno) : VAR_NONE;
+}
+
+/* The same, but the offset of the end of the packet is the length of the packet */
+static u64 bpf_reg_to_number(const struct bpf_verifier_state *st, u32 regno)
+{
+	return regno <= BPF_REG_FP &&
+	       st->frame[st->curframe]->regs[regno].type == PTR_TO_PACKET_END ?
+	       BPF_XREG_PKT_LEN : bpf_reg_to_xreg(st, regno);
 }
 
 /* A pointer that became a scalar is another number */
@@ -560,6 +606,12 @@ bool bpf_xreg_expr(struct bpf_verifier_env *env, const struct bpf_verifier_state
 	xreg_eq = bpf_find_xreg_equation(&st->equations, xreg);
 	*expr = xreg_eq && xreg_eq->is_ptr == *is_ptr ?
 		sym_expr(xreg_eq->coef, xreg_eq->sym, xreg_eq->off) : make_expr(1, xreg, 0);
+	/* only the sym shows that the packet has one length */
+	if (xreg == BPF_XREG_PKT_LEN && xreg_eq) {
+		s = &st->equations.syms[xreg_eq->sym];
+		if (tnum_is_const(s->var_off))
+			*expr = make_expr(0, 0, expr->coef * s->var_off.value + expr->off);
+	}
 	return true;
 }
 
@@ -943,7 +995,9 @@ static void refine_diff(struct bpf_verifier_env *env, struct bpf_verifier_state 
 		bpf_eval_expr(env, st, &diff, &bounds);
 		scalar_set_const(&zero, 0);
 		scalars_refine_cond_op(&bounds, &zero, op, jmp32);
-		if (!scalar_intersect(&bounds, &bounds, 64)) {
+		/* never true: one of the two is empty, for ">" and ">=" it is @zero */
+		if (cnum64_is_empty(zero.r64) || cnum32_is_empty(zero.r32) ||
+		    !scalar_intersect(&bounds, &bounds, 64)) {
 			st->equations.infeasible = true;
 			return;
 		}
@@ -974,6 +1028,14 @@ static void refine_carry(struct bpf_verifier_env *env, struct bpf_verifier_state
 	propagate_bounds(env, st, false);
 }
 
+/* Two pointers to the packet, one can be its end. What moves the packet makes them unusable. */
+static bool same_packet(const struct bpf_reg_state *a, const struct bpf_reg_state *b)
+{
+	return (a->type == PTR_TO_PACKET &&
+		(b->type == PTR_TO_PACKET || b->type == PTR_TO_PACKET_END)) ||
+	       (a->type == PTR_TO_PACKET_END && b->type == PTR_TO_PACKET);
+}
+
 /* The jump compares two numbers, or the offsets of two pointers into one object */
 static bool compares_numbers(const struct bpf_verifier_state *st, const struct bpf_insn *insn)
 {
@@ -982,7 +1044,24 @@ static bool compares_numbers(const struct bpf_verifier_state *st, const struct b
 
 	if (dst->type == SCALAR_VALUE)
 		return src->type == SCALAR_VALUE;
-	return BPF_CLASS(insn->code) == BPF_JMP && bpf_same_memory_origin(dst, src);
+	return BPF_CLASS(insn->code) == BPF_JMP &&
+	       (bpf_same_memory_origin(dst, src) || same_packet(dst, src));
+}
+
+/*
+ * No equation has the length of the packet, and for each offset that the pointer can have there
+ * are packets for both ways of the jump:
+ *	if (data + 14 > data_end)
+ */
+static bool pkt_jump_shows_nothing(const struct bpf_verifier_state *st,
+				   const struct bpf_reg_state *dst, const struct bpf_reg_state *src)
+{
+	const struct bpf_reg_state *ptr = dst->type == PTR_TO_PACKET_END ? src : dst;
+
+	return (dst->type == PTR_TO_PACKET_END || src->type == PTR_TO_PACKET_END) &&
+	       ptr->type == PTR_TO_PACKET &&
+	       cnum64_umin(ptr->r64) && cnum64_umax(ptr->r64) < MAX_PKT_LEN &&
+	       !bpf_find_xreg_equation(&st->equations, BPF_XREG_PKT_LEN);
 }
 
 /*
@@ -998,28 +1077,41 @@ void bpf_equations_jump(struct bpf_verifier_env *env, struct bpf_verifier_state 
 	const struct bpf_reg_state *src = &st->frame[st->curframe]->regs[insn->src_reg];
 	u8 op = taken ? BPF_OP(insn->code) : bpf_rev_opcode(BPF_OP(insn->code));
 	bool jmp32 = BPF_CLASS(insn->code) == BPF_JMP32;
-	bool src_is_reg = BPF_SRC(insn->code) == BPF_X, is_ptr;
+	bool src_is_reg = BPF_SRC(insn->code) == BPF_X, is_ptr = dst->type != SCALAR_VALUE, tmp;
 	s64 max = jmp32 ? S32_MAX : S64_MAX / 2, min = -max - 1;
 	struct expr a, b, untruncated[2];
 	struct cnum64 lim;
 
-	if (!env->eq_env)
+	if (!env->eq_env || (src_is_reg && pkt_jump_shows_nothing(st, dst, src)))
 		return;
 	refine_from_reg(env, st, insn->dst_reg);
 	if (src_is_reg)
 		refine_from_reg(env, st, insn->src_reg);
-	if (!st->equations.xreg_equation_cnt)
+	/* two packet pointers with known offsets need no equation */
+	if (!st->equations.xreg_equation_cnt &&
+	    !(src_is_reg && dst->type == src->type && same_packet(dst, src) &&
+	      tnum_is_const(dst->var_off) && tnum_is_const(src->var_off)))
 		return;
 	propagate_bounds(env, st, false);
 	if (!src_is_reg || BPF_OP(insn->code) == BPF_JSET || !compares_numbers(st, insn) ||
-	    !bpf_xreg_expr(env, st, bpf_reg_to_xreg(st, insn->dst_reg), &a, &is_ptr) ||
-	    !bpf_xreg_expr(env, st, bpf_reg_to_xreg(st, insn->src_reg), &b, &is_ptr))
+	    !bpf_xreg_expr(env, st, bpf_reg_to_number(st, insn->dst_reg), &a, &tmp) ||
+	    !bpf_xreg_expr(env, st, bpf_reg_to_number(st, insn->src_reg), &b, &tmp))
 		return;
 	if (op == BPF_JEQ || op == BPF_JNE) {
+		/* the length of the packet fits too */
 		jmp32 |= scalars_fit_in_bits(scalar_of(dst), scalar_of(src), 32);
 	} else {
-		/* the difference does not wrap. An object is not in the first page. */
-		if (is_ptr)
+		/*
+		 * The difference does not wrap. An object is not in the first page. A program can
+		 * test a pointer that is far behind the packet:
+		 *	for (p = data; p + 8 <= data_end; p += 8)
+		 * A register minus itself is 0, wherever the pointer is.
+		 */
+		if (dst == src)
+			lim = CNUM64_UNBOUNDED;
+		else if (same_packet(dst, src))
+			lim = cnum64_from_srange(0, MAX_PKT_PTR_OFF);
+		else if (is_ptr)
 			lim = cnum64_from_srange(-SZ_4K, BPF_MAX_VAR_OFF);
 		else if (op != bpf_signed_opcode(op))
 			lim = cnum64_from_srange(0, max * 2 + 1);
@@ -1068,26 +1160,275 @@ void bpf_equations_fork(struct bpf_verifier_env *env, struct bpf_verifier_state 
 	propagate_bounds(env, st, false);
 }
 
-/* The largest sum of two arguments of a call: numbers, or offsets of pointers. Modulo 2^64. */
-s64 bpf_equations_max_sum(struct bpf_verifier_env *env, int regno1, int regno2)
+/* @sum += @factor * @expr. False if it has too many terms. */
+static bool sum_add(struct sum *sum, struct expr expr, s64 factor)
+{
+	u32 i;
+
+	expr = expr_scale(expr, factor, 0);
+	sum->off += expr.off;
+	if (!expr.coef)
+		return true;
+	for (i = 0; i < sum->cnt && sum->term[i].var != expr.var; i++)
+		;
+	if (i == MAX_TERMS)
+		return false;
+	if (i == sum->cnt)
+		sum->term[sum->cnt++] = make_expr(expr.coef, expr.var, 0);
+	else if (sum->term[i].coef == -expr.coef)
+		sum->term[i] = sum->term[--sum->cnt];
+	else
+		sum->term[i].coef += expr.coef;
+	return true;
+}
+
+/* The sum stays the same: @sym_eq says that a sum of three syms is 0. Take out the sym at @pos. */
+static bool sum_rewrite(struct sum *sum, const struct bpf_sym_equation *sym_eq, int pos)
+{
+	struct expr factor;
+	u32 i, k;
+
+	for (i = 0; i < sum->cnt && sum->term[i].var != (VAR_SYM | sym_eq->sym[pos]); i++)
+		;
+	if (i == sum->cnt)
+		return false;
+	factor = make_expr(0, 0, sum->term[i].coef);
+	if (!bpf_expr_div_exact(&factor, 0, sym_eq->coef[pos]))
+		return false;
+	sum->off -= factor.off * sym_eq->off;
+	for (k = 0; k < 3; k++)
+		if (!sum_add(sum, sym_expr(sym_eq->coef[(pos + k) % 3],
+					   sym_eq->sym[(pos + k) % 3], 0), -factor.off))
+			return false;
+	return true;
+}
+
+static s64 sum_max(struct bpf_verifier_env *env, const struct bpf_verifier_state *st,
+		   const struct sum *sum)
+{
+	struct scalar bounds, term;
+	u32 i;
+
+	bpf_add_cost(env, sum->cnt + 1, BPF_COST_COPY);
+	scalar_set_const(&bounds, sum->off);
+	for (i = 0; i < sum->cnt; i++) {
+		eval_expr_nosync(env, st, &sum->term[i], &term);
+		scalar_add_scaled(&bounds, &bounds, &term, 1);
+	}
+	scalar_bounds_sync(&bounds);
+	return cnum64_smax(bounds.r64);
+}
+
+/*
+ * Make the next form of the sum at @depth, with an equation that has one of its syms: first the
+ * forms with fewer terms, and then the others, if this form can still get longer.
+ */
+static bool sum_next_form(struct bpf_verifier_env *env, const struct bpf_equations *eqs, u32 depth)
 {
 	struct bpf_equation_env *eq_env = env->eq_env;
+	struct sum_form *form = &eq_env->forms[depth], *next = form + 1;
+	u32 cnt = form->sum.cnt, link, i;
+	u64 var;
+
+	while (form->link || form->term < (form->longer ? 2 * cnt : cnt)) {
+		bpf_add_cost(env, 1, BPF_COST_COPY);
+		if (!form->link) {
+			var = form->sum.term[form->term++ % cnt].var;
+			if (var_is_sym(var))
+				form->link = eq_env->scratch[var_symno(var)].first_use;
+			continue;
+		}
+		link = form->link - 1;
+		form->link = eq_env->use_links[link];
+		/* no equation is good for two steps */
+		for (i = 1; i <= depth && eq_env->forms[i].equation != link / 3; i++)
+			;
+		if (i <= depth || is_op(&eqs->sym_equations[link / 3]))
+			continue;
+		bpf_add_cost(env, 1, BPF_COST_XREG);
+		next->sum = form->sum;
+		if (!sum_rewrite(&next->sum, &eqs->sym_equations[link / 3], link % 3) ||
+		    (next->sum.cnt >= cnt) != (form->term > cnt))
+			continue;
+		next->equation = link / 3;
+		next->longer = form->longer - (next->sum.cnt >= cnt);
+		next->term = next->link = 0;
+		return true;
+	}
+	return false;
+}
+
+/*
+ * Is the sym at @pos the quotient in 'low bits = x - 2^n * quotient'? With zeros above the low
+ * bits it gets a range, but only if a check needs it, see expr_low_bits().
+ */
+static bool is_quotient(const struct bpf_equations *eqs, const struct bpf_sym_equation *sym_eq,
+			int pos)
+{
+	return pos == 2 && !is_op(sym_eq) && sym_eq->coef[2] < -1 &&
+	       cnum64_umax(eqs->syms[sym_eq->sym[0]].r64) < -(u64)sym_eq->coef[2];
+}
+
+/* The sum has a quotient without a range */
+static bool sum_lacks_range(struct bpf_verifier_env *env, const struct bpf_equations *eqs,
+			    const struct sum *sum)
+{
+	struct bpf_equation_env *eq_env = env->eq_env;
+	u32 i, link;
+	u64 var;
+
+	for (i = 0; i < sum->cnt; i++) {
+		var = sum->term[i].var;
+		if (!var_is_sym(var) || !scalar_is_unknown(&eqs->syms[var_symno(var)]))
+			continue;
+		for (link = eq_env->scratch[var_symno(var)].first_use; link;
+		     link = eq_env->use_links[link - 1]) {
+			bpf_add_cost(env, 1, BPF_COST_COPY);
+			if (is_quotient(eqs, &eqs->sym_equations[(link - 1) / 3], (link - 1) % 3))
+				return true;
+		}
+	}
+	return false;
+}
+
+static bool sum_has_sym(const struct sum *sum)
+{
+	u32 i;
+
+	for (i = 0; i < sum->cnt; i++)
+		if (var_is_sym(sum->term[i].var))
+			return true;
+	return false;
+}
+
+/*
+ * The largest value of the sum in forms[0]. An equation can replace some of its terms:
+ *
+ *	sum = off + len; if (sum > 64) return; if (i >= len) return; buf[off + i];
+ *
+ *	off + i			one term for two:	i = len + sym0		sym0 < 0
+ *	off + len + sym0				off + len = sum		sum <= 64
+ *	sum + sym0		< 64
+ *
+ * Each form is the same number mod 2^64. So the smallest bound holds, whatever the search finds.
+ * It stops at @enough. An access that the ranges prove does not get here, unless it is a call that
+ * uses the stack or a map value with a lock, a timer or a kptr.
+ */
+static s64 max_of_sum(struct bpf_verifier_env *env, const struct bpf_verifier_state *st, s64 enough)
+{
+	struct sum_form *forms = env->eq_env->forms;
+	s64 max = sum_max(env, st, &forms[0].sum);
+	int depth, cnt = 0, longer;
+	bool lacks_range;
+
+	if (max <= enough || !sum_has_sym(&forms[0].sum) || !st->equations.sym_equation_cnt ||
+	    !link_sym_equations(env, &st->equations))
+		return max;
+	lacks_range = sum_lacks_range(env, &st->equations, &forms[0].sum);
+	/* Few steps make a sum shorter, and each proof ends with them: the others are rare */
+	for (longer = 0; longer <= MAX_LONGER; longer++) {
+		forms[0].longer = longer;
+		forms[0].term = forms[0].link = 0;
+		depth = 0;
+		while (cnt < MAX_FORMS && depth >= 0 && max > enough && !over_limit(env)) {
+			if (depth == MAX_REWRITES || !sum_next_form(env, &st->equations, depth)) {
+				depth--;
+				continue;
+			}
+			depth++;
+			/* a round before this one had the forms with fewer long steps */
+			if (forms[depth].longer)
+				continue;
+			cnt++;
+			max = min(max, sum_max(env, st, &forms[depth].sum));
+			lacks_range = lacks_range ||
+				      sum_lacks_range(env, &st->equations, &forms[depth].sum);
+		}
+	}
+	/* The next pass knows which numbers this check needs */
+	if (max > enough && lacks_range)
+		env->imprecise |= !env->err;
+	return max;
+}
+
+/* The number in @regno before the insn deleted its equation */
+static bool operand_number(struct bpf_verifier_env *env, int regno, struct expr *expr)
+{
 	struct bpf_verifier_state *st = env->cur_state;
-	struct equation_pos pos = {};
-	struct expr neg, sum;
+	bool is_ptr;
+
+	if (regno < 0 || regno >= MAX_BPF_REG)
+		return false;
+	if (!(env->eq_env->has_arg_expr & BIT(regno)))
+		return bpf_xreg_expr(env, st, bpf_reg_to_xreg(st, regno), expr, &is_ptr);
+	*expr = env->eq_env->arg_expr[regno];
+	return true;
+}
+
+/*
+ * Is the pointer in @regno, plus @off, plus the size in @size_regno if that is not 0, always at
+ * or before the end of the packet?
+ */
+bool bpf_equations_in_pkt(struct bpf_verifier_env *env, int regno, int size_regno, s64 off)
+{
+	struct bpf_equation_env *eq_env = env->eq_env;
+	struct expr ptr, size = make_expr(0, 0, 0), len;
+	struct sum *sum;
+	bool is_ptr;
+
+	if (!eq_env || !bpf_find_xreg_equation(&env->cur_state->equations, BPF_XREG_PKT_LEN) ||
+	    !operand_number(env, regno, &ptr) ||
+	    (size_regno && !operand_number(env, size_regno, &size)) ||
+	    !bpf_xreg_expr(env, env->cur_state, BPF_XREG_PKT_LEN, &len, &is_ptr))
+		return false;
+	sum = &eq_env->forms[0].sum;
+	*sum = (struct sum){ .off = off };
+	sum_add(sum, ptr, 1);
+	sum_add(sum, size, 1);
+	sum_add(sum, len, -1);
+	return max_of_sum(env, env->cur_state, 0) <= 0;
+}
+
+/*
+ * An access needs that the pointer in @regno is not above @max, but its range is larger:
+ *	if (off + len > 64) return; if (i >= len) return; buf[off + i]
+ */
+void bpf_equations_refine_ptr(struct bpf_verifier_env *env, int regno, s64 max)
+{
+	struct bpf_verifier_state *st = env->cur_state;
+	struct sum *sum;
 	struct scalar bounds;
-	s64 max = S64_MAX;
+	struct expr expr;
+
+	if (!env->eq_env || !env->bypass_spec_v1 || st->speculative ||
+	    !operand_number(env, regno, &expr) || !expr.coef)
+		return;
+	sum = &env->eq_env->forms[0].sum;
+	*sum = (struct sum){};
+	sum_add(sum, expr, 1);
+	scalar_set_unknown(&bounds);
+	bounds.r64 = cnum64_from_srange(S64_MIN, max_of_sum(env, st, max));
+	scalar_bounds_sync(&bounds);
+	refine_ptr(env, st, scalar_of(&cur_regs(env)[regno]), &bounds);
+}
+
+/*
+ * The largest sum of two arguments of a call: numbers, or offsets of pointers. Modulo 2^64.
+ * The caller does not need less than @enough.
+ */
+s64 bpf_equations_max_sum(struct bpf_verifier_env *env, int regno1, int regno2, s64 enough)
+{
+	struct bpf_equation_env *eq_env = env->eq_env;
+	struct sum *sum;
 
 	if (!eq_env || regno1 < 0 || regno2 < 0 ||
 	    (~eq_env->has_arg_expr & (BIT(regno1) | BIT(regno2))))
-		return max;
-	neg = expr_scale(eq_env->arg_expr[regno2], -1, 0);
-	while (bpf_find_next_diff(env, &st->equations, &eq_env->arg_expr[regno1], &neg, &pos,
-				  &sum)) {
-		bpf_eval_expr(env, st, &sum, &bounds);
-		max = min(max, cnum64_smax(bounds.r64));
-	}
-	return max;
+		return S64_MAX;
+	sum = &eq_env->forms[0].sum;
+	*sum = (struct sum){};
+	sum_add(sum, eq_env->arg_expr[regno1], 1);
+	sum_add(sum, eq_env->arg_expr[regno2], 1);
+	return max_of_sum(env, env->cur_state, enough);
 }
 
 /* Insns write */
@@ -1160,15 +1501,103 @@ void bpf_equations_fill(struct bpf_verifier_env *env, struct bpf_func_state *fra
 	env->eq_env->fill_bits = size * BITS_PER_BYTE;
 }
 
+static bool is_number_of_program(const struct bpf_xreg_equation *xreg_eq,
+				 const struct bpf_xreg_equation *trip)
+{
+	return !xreg_eq->is_ptr && (u32)xreg_eq->xreg < BPF_XREG_TRIP &&
+	       !(trip && xreg_eq->sym == trip->sym);
+}
+
+/* An equation relates the length of the packet to a number that is not a trip index */
+static bool pkt_len_has_number(struct bpf_verifier_env *env)
+{
+	const struct bpf_verifier_state *st = env->cur_state;
+	const struct bpf_equations *eqs = &st->equations;
+	const struct bpf_xreg_equation *xreg_eq, *len, *trip;
+	const struct bpf_sym_equation *sym_eq;
+
+	len = bpf_find_xreg_equation(eqs, BPF_XREG_PKT_LEN);
+	trip = bpf_find_xreg_equation(eqs, bpf_xreg(st->curframe, BPF_XREG_TRIP +
+						    st->frame[st->curframe]->loop_stack_cnt - 1));
+	if (!len)
+		return false;
+	for_each_xreg_equation(env, eqs, xreg_eq)
+		if (xreg_eq->sym == len->sym && is_number_of_program(xreg_eq, trip))
+			return true;
+	for_each_sum(env, eqs, sym_eq) {
+		if (find_sym_pos(sym_eq, len->sym) == 3)
+			continue;
+		for_each_xreg_equation(env, eqs, xreg_eq)
+			if (find_sym_pos(sym_eq, xreg_eq->sym) < 3 &&
+			    is_number_of_program(xreg_eq, trip))
+				return true;
+	}
+	return false;
+}
+
+/*
+ * The first unproven insn is in no loop. In another loop it can need what this one shows about
+ * the last bytes:
+ *	for (; p + 4 <= data_end; p += 4) ...; for (; p < data_end; p++) ...
+ */
+static bool unproven_is_outside(struct bpf_verifier_env *env)
+{
+	const struct bpf_verifier_state *st = env->cur_state;
+	const struct bpf_subprog_info *sub;
+	u32 idx = env->precision->first_unproven_insn;
+
+	sub = &env->subprog_info[st->frame[st->curframe]->subprogno];
+	return !env->path_sensitive && idx >= sub[0].start && idx < sub[1].start &&
+	       bpf_loop_at_index(env, idx) < 0;
+}
+
+/*
+ * while (p + 8 <= data_end) p += p[1];
+ * After this trip the end of the packet can be behind @p, so the distance proves no access.
+ * If no insn in the loop needs the length, the next trip does not have to pay for it.
+ */
+static void forget_pkt_len_after_trip(struct bpf_verifier_env *env, struct bpf_verifier_state *st,
+				      const struct loop_stack_entry *e)
+{
+	const struct bpf_equations *eqs = &st->equations;
+	const struct bpf_xreg_equation *xreg_eq, *len;
+	struct expr len_expr, expr, dist;
+	struct equation_pos pos;
+	struct scalar bounds;
+
+	len = bpf_find_xreg_equation(eqs, BPF_XREG_PKT_LEN);
+	if (!len || !e->peeled || st != env->cur_state || !unproven_is_outside(env) ||
+	    pkt_len_has_number(env))
+		return;
+	/* the other equations use a known length as a constant, the search would not find it */
+	if (tnum_is_const(eqs->syms[len->sym].var_off))
+		return;
+	len_expr = sym_expr(len->coef, len->sym, len->off);
+	for_each_xreg_equation(env, eqs, xreg_eq) {
+		if (!xreg_eq->is_ptr || xreg_eq == len)
+			continue;
+		expr = sym_expr(xreg_eq->coef, xreg_eq->sym, xreg_eq->off);
+		pos = (struct equation_pos){};
+		if (!bpf_find_next_diff(env, eqs, &len_expr, &expr, &pos, &dist))
+			continue;
+		bpf_eval_expr(env, st, &dist, &bounds);
+		if (cnum64_smin(bounds.r64) >= 0)
+			return;
+	}
+	bpf_equations_forget_xreg(env, st, BPF_XREG_PKT_LEN);
+}
+
 /*
  * The state came back to the header of the loop at @depth.
  * A trip count or may_goto ends the loop long before the trip index gets to 2^63.
  */
 void bpf_equations_next_trip(struct bpf_verifier_env *env, struct bpf_verifier_state *st, u32 depth)
 {
-	struct scalar *trip_index = &st->frame[st->curframe]->loop_stack[depth].trip_index;
+	struct loop_stack_entry *e = &st->frame[st->curframe]->loop_stack[depth];
+	struct scalar *trip_index = &e->trip_index;
 	struct bpf_xreg_equation *xreg_eq;
 
+	forget_pkt_len_after_trip(env, st, e);
 	scalar_add_const(trip_index, 1);
 	trip_index->r64 = cnum64_intersect(trip_index->r64, cnum64_from_urange(0, S64_MAX));
 	scalar_bounds_sync(trip_index);
@@ -1182,27 +1611,113 @@ void bpf_equations_next_trip(struct bpf_verifier_env *env, struct bpf_verifier_s
 	bpf_equations_clean(env, st);
 }
 
-/*
- * @rest is a constant minus a number, and not an iv that counts down. An equation has a cost,
- * so wait until an unproven insn needs @len.
- */
-static bool tests_rest(struct bpf_verifier_env *env, u32 len, u32 rest)
+/* A jump that tests a packet pointer guards the accesses, so the control_deps count too */
+static bool pkt_guard_is_needed(struct bpf_verifier_env *env, const struct bpf_insn *insn)
 {
 	const struct bpf_verifier_state *st = env->cur_state;
-	const struct bpf_xreg_equation *xreg_eq, *trip;
-	u32 i;
 
-	xreg_eq = bpf_find_xreg_equation(&st->equations, bpf_reg_to_xreg(st, rest));
-	if (!xreg_eq || xreg_eq->is_ptr || xreg_eq->coef > 0)
+	return bpf_xreg_in_deps(env, st, st->curframe, insn->dst_reg) ||
+	       bpf_xreg_in_deps(env, st, st->curframe, insn->src_reg);
+}
+
+/* Another xreg has the number in @regno, or a number that is made of it */
+static bool reg_has_copy(struct bpf_verifier_env *env, u32 regno)
+{
+	const struct bpf_equations *eqs = &env->cur_state->equations;
+	const struct bpf_xreg_equation *xreg_eq, *own;
+
+	own = bpf_find_xreg_equation(eqs, bpf_reg_to_xreg(env->cur_state, regno));
+	if (!own)
 		return false;
-	for (i = 0; i < st->frame[st->curframe]->loop_stack_cnt; i++) {
-		trip = bpf_find_xreg_equation(&st->equations,
-					      bpf_xreg(st->curframe, BPF_XREG_TRIP + i));
-		if (trip && trip->sym == xreg_eq->sym)
-			return false;
-	}
-	if (env->path_sensitive || bpf_xreg_in_data_deps(env, st, st->curframe, len))
+	for_each_xreg_equation(env, eqs, xreg_eq)
+		if (xreg_eq != own && xreg_eq->sym == own->sym)
+			return true;
+	return false;
+}
+
+/* After the jump @insn, can the program use the number in @regno, or one that is tied to it? */
+static bool number_is_used(struct bpf_verifier_env *env, const struct bpf_insn *insn, u32 regno)
+{
+	const struct bpf_insn_aux_data *next = &env->insn_aux_data[env->insn_idx + 1];
+	const struct bpf_equations *eqs = &env->cur_state->equations;
+	const struct bpf_xreg_equation *own;
+	const struct bpf_sym_equation *sym_eq;
+	int i;
+
+	if (((next[0].live_regs_before | next[insn->off].live_regs_before) & BIT(regno)) ||
+	    reg_has_copy(env, regno))
 		return true;
+	own = bpf_find_xreg_equation(eqs, bpf_reg_to_xreg(env->cur_state, regno));
+	if (!own)
+		return false;
+	for_each_sym_equation(env, eqs, sym_eq)
+		for (i = 0; i < 3; i++)
+			if (sym_eq->coef[i] && sym_eq->sym[i] == own->sym)
+				return true;
+	return false;
+}
+
+/* len <= rest with rest = 64 - off: the distance of the two is what is left behind off + len */
+static bool is_rest(const struct bpf_verifier_state *st, u32 regno)
+{
+	const struct bpf_xreg_equation *xreg_eq;
+
+	xreg_eq = bpf_find_xreg_equation(&st->equations, bpf_reg_to_xreg(st, regno));
+	return xreg_eq && !xreg_eq->is_ptr && xreg_eq->coef < 0;
+}
+
+/*
+ * An equation has a cost, so wait until an unproven insn needs one of the operands. It also keeps
+ * the two paths apart. In a loop each trip has two paths, so one of the numbers has to be tied to
+ * something: to a trip index, or to the number it was made of.
+ */
+static bool needs_distance(struct bpf_verifier_env *env, const struct bpf_insn *insn)
+{
+	const struct bpf_verifier_state *st = env->cur_state;
+	const struct bpf_reg_state *regs = st->frame[st->curframe]->regs;
+	const struct bpf_reg_state *dst = &regs[insn->dst_reg], *src = &regs[insn->src_reg];
+	const struct loop_stack_entry *e = bpf_top_loop(st->frame[st->curframe]);
+	bool has_rest = is_rest(st, insn->dst_reg) || is_rest(st, insn->src_reg);
+	u16 operands = BIT(insn->dst_reg) | BIT(insn->src_reg);
+	bool pkt = same_packet(dst, src);
+
+	/* the range of the other operand shows it all */
+	if (!pkt && (tnum_is_const(dst->var_off) || tnum_is_const(src->var_off)))
+		return false;
+	/* a distance to a number that is gone shows nothing */
+	if (!pkt && !(number_is_used(env, insn, insn->dst_reg) &&
+		      number_is_used(env, insn, insn->src_reg)))
+		return false;
+	/* see forget_pkt_len_after_trip() */
+	if (pkt && e && e->peeled && e->trip && unproven_is_outside(env) &&
+	    !bpf_find_xreg_equation(&st->equations, BPF_XREG_PKT_LEN))
+		return false;
+	/*
+	 * low and high of a binary search: each trip gets both and changes them, so no trip
+	 * index bounds them, and nothing uses how far they are from each other.
+	 */
+	if (dst->type == SCALAR_VALUE && e && !(operands & e->loop->sub_regs) &&
+	    !has_rest &&
+	    !(operands & ~(e->loop->def_regs &
+			   env->insn_aux_data[e->loop->header].live_regs_before)))
+		return false;
+	/*
+	 * The loop does not write the numbers: all trips go the same way, and no copy needs it.
+	 * With rest = 64 - (a + b) there can be a and b and no copy.
+	 */
+	if (!pkt && e && e->loop->kind == BPF_LOOP_JUMPS &&
+	    !(e->loop->def_regs & operands) && !has_rest &&
+	    !reg_has_copy(env, insn->dst_reg) && !reg_has_copy(env, insn->src_reg))
+		return false;
+	if (env->path_sensitive ||
+	    bpf_xreg_in_data_deps(env, st, st->curframe, insn->dst_reg) ||
+	    bpf_xreg_in_data_deps(env, st, st->curframe, insn->src_reg) ||
+	    (pkt && pkt_guard_is_needed(env, insn)))
+		return dst->type != SCALAR_VALUE || !st->frame[st->curframe]->loop_stack_cnt ||
+		       bpf_find_xreg_equation(&st->equations,
+					      bpf_reg_to_xreg(st, insn->dst_reg)) ||
+		       bpf_find_xreg_equation(&st->equations,
+					      bpf_reg_to_xreg(st, insn->src_reg));
 	env->imprecise |= !env->err;
 	return false;
 }
@@ -1211,6 +1726,8 @@ static bool tests_rest(struct bpf_verifier_env *env, u32 len, u32 rest)
  * The ranges of two numbers do not show how far they are from each other:
  *	for (i = 0..3; i != n; i++)		for (p = t + 0..3; p != t + n; p++)
  *	if (len > 64 - off) return; read(buf + off, len);
+ *	if (off > len) return; read(buf + off, len - off);
+ *	if (p + len > data_end) return; read(p, len);
  * Give the difference a sym. bpf_equations_jump() refines it if it does not wrap.
  * For an iv and its bound the first trip makes the equation. The other trips find it.
  */
@@ -1223,17 +1740,17 @@ static void add_distance_equation(struct bpf_verifier_env *env, const struct bpf
 	struct equation_pos pos = {};
 	u8 op = BPF_OP(insn->code);
 	bool is_ptr, is_eq = op == BPF_JEQ || op == BPF_JNE;
+	/* the first trip, or a trip that stands for all */
+	bool eq_in_loop = is_eq && e && !(e->peeled && e->trip);
+	bool pkt = same_packet(&cur_regs(env)[insn->dst_reg], &cur_regs(env)[insn->src_reg]);
 
-	if (op == BPF_JSET || !compares_numbers(st, insn))
+	if (op == BPF_JSET || !compares_numbers(st, insn) || (pkt && !env->bypass_spec_v1))
 		return;
-	if (is_eq && (!e || (e->peeled && e->trip)))
-		return;
-	if (!is_eq && !tests_rest(env, insn->dst_reg, insn->src_reg) &&
-	    !tests_rest(env, insn->src_reg, insn->dst_reg))
+	if (!eq_in_loop && ((is_eq && !pkt) || !needs_distance(env, insn)))
 		return;
 	bpf_equations_clean(env, st);
-	if (!assign_sym(env, bpf_reg_to_xreg(st, insn->dst_reg), true, &a, &is_ptr) ||
-	    !assign_sym(env, bpf_reg_to_xreg(st, insn->src_reg), true, &b, &is_ptr) ||
+	if (!assign_sym(env, bpf_reg_to_number(st, insn->dst_reg), true, &a, &is_ptr) ||
+	    !assign_sym(env, bpf_reg_to_number(st, insn->src_reg), true, &b, &is_ptr) ||
 	    bpf_find_next_diff(env, &st->equations, &a, &b, &pos, &diff))
 		return;
 	bpf_eval_diff(env, st, &a, &b, &bounds);
@@ -1257,6 +1774,35 @@ u16 bpf_args_with_equation(const struct bpf_verifier_state *st)
 	return args;
 }
 
+/*
+ * A pointer minus a pointer to the same object: the result is a number, 'off - off'. A loop can
+ * need more trips to find its range, so wait until an unproven insn needs it. @insn is "r1 -= r2".
+ */
+static bool subs_ptrs(struct bpf_verifier_env *env, const struct bpf_insn *insn)
+{
+	const struct bpf_verifier_state *st = env->cur_state;
+	const struct bpf_reg_state *dst, *src;
+
+	if (st->speculative || insn->dst_reg >= BPF_REG_FP || insn->src_reg > BPF_REG_FP)
+		return false;
+	dst = &cur_regs(env)[insn->dst_reg];
+	src = &cur_regs(env)[insn->src_reg];
+	if (dst->type == SCALAR_VALUE ||
+	    (dst->type != PTR_TO_PACKET_END && !ptr_off_is_tracked(env, dst)) ||
+	    (src->type != PTR_TO_PACKET_END && !ptr_off_is_tracked(env, src)) ||
+	    !(bpf_same_memory_origin(dst, src) || same_packet(dst, src)))
+		return false;
+	/* the insn writes r1, so before it r1 is needed only for the result */
+	if (env->path_sensitive ||
+	    bpf_xreg_in_data_deps(env, st, st->curframe, insn->dst_reg))
+		return true;
+	/* if (data_end - p < 8) */
+	if (same_packet(dst, src) && pkt_guard_is_needed(env, insn))
+		return true;
+	env->imprecise |= !env->err;
+	return false;
+}
+
 /* Note the operands. Delete the equations of the registers that the insn writes. */
 void bpf_equations_before_insn(struct bpf_verifier_env *env)
 {
@@ -1278,6 +1824,7 @@ void bpf_equations_before_insn(struct bpf_verifier_env *env)
 	eq_env->fill_xreg = VAR_NONE;
 	eq_env->has_arg_expr = 0;
 	eq_env->equation_added = eq_env->divided = false;
+	eq_env->subs_ptrs = alu && src_is_reg && op == BPF_SUB && subs_ptrs(env, insn);
 	for (i = 0; i < 2; i++) {
 		r = i ? insn->src_reg : insn->dst_reg;
 		eq_env->has_expr[i] = eq_env->is_ptr[i] = false;
@@ -1287,10 +1834,19 @@ void bpf_equations_before_insn(struct bpf_verifier_env *env)
 			eq_env->operand_expr[1] = make_expr(0, 0, insn->imm);
 			scalar_set_const(&eq_env->operand_bounds[1], insn->imm);
 			eq_env->has_expr[1] = true;
+		} else if (eq_env->subs_ptrs && bpf_reg_to_number(st, r) == BPF_XREG_PKT_LEN) {
+			eq_env->has_expr[i] =
+				assign_sym(env, BPF_XREG_PKT_LEN, true, &eq_env->operand_expr[i],
+					   &eq_env->is_ptr[i]);
+			if (eq_env->has_expr[i])
+				bpf_eval_expr(env, st, &eq_env->operand_expr[i],
+					      &eq_env->operand_bounds[i]);
+			else	/* no memory, or the length is not tracked */
+				scalar_set_unknown(&eq_env->operand_bounds[i]);
 		} else if (r <= BPF_REG_FP && cur_regs(env)[r].type != NOT_INIT) {
 			eq_env->operand_bounds[i] = *scalar_of(&cur_regs(env)[r]);
 			eq_env->has_expr[i] =
-				assign_sym(env, bpf_reg_to_xreg(st, r), false,
+				assign_sym(env, bpf_reg_to_xreg(st, r), eq_env->subs_ptrs,
 					   &eq_env->operand_expr[i], &eq_env->is_ptr[i]);
 		}
 	}
@@ -1307,6 +1863,12 @@ void bpf_equations_before_insn(struct bpf_verifier_env *env)
 			if (bpf_xreg_expr(env, st, bpf_xreg(fr, r), &eq_env->arg_expr[r], &is_ptr))
 				eq_env->has_arg_expr |= BIT(r);
 	}
+	/* r1 = *(u8 *)(r1 + 0): the check of the access needs the address */
+	r = insn->src_reg;
+	if (class == BPF_LDX && r < BPF_REG_FP && (def & BIT(r)) &&
+	    !tnum_is_const(cur_regs(env)[r].var_off) && eqs->xreg_equation_cnt &&
+	    bpf_xreg_expr(env, st, bpf_xreg(fr, r), &eq_env->arg_expr[r], &is_ptr))
+		eq_env->has_arg_expr |= BIT(r);
 	for (r = 0; r < BPF_REG_FP && def >> r && eqs->xreg_equation_cnt; r++) {
 		if (!(def & BIT(r)))
 			continue;
@@ -1421,6 +1983,22 @@ static bool take_expr_if_fits(struct bpf_verifier_env *env, const struct scalar 
 	return true;
 }
 
+/*
+ * An unproven insn needs the number that this insn makes, or a jump before it does. Then it needs
+ * the source too, and the deps are those before the insn.
+ */
+static bool result_is_needed(struct bpf_verifier_env *env)
+{
+	const struct bpf_insn *insn = &env->prog->insnsi[env->insn_idx];
+	const struct bpf_verifier_state *st = env->cur_state;
+	u64 xreg = env->eq_env->fill_xreg;
+
+	if (xreg == VAR_NONE)
+		xreg = bpf_xreg(st->curframe, BPF_OP(insn->code) == BPF_MOV &&
+				BPF_SRC(insn->code) == BPF_X ? insn->src_reg : insn->dst_reg);
+	return env->path_sensitive || bpf_xreg_in_deps(env, st, xreg >> 32, xreg);
+}
+
 /* @res is an extension of the low @bits bits of @expr. Make @expr the value of @res. */
 static bool expr_low_bits(struct bpf_verifier_env *env, struct scalar *res,
 			  struct expr *expr, u32 bits)
@@ -1432,6 +2010,11 @@ static bool expr_low_bits(struct bpf_verifier_env *env, struct scalar *res,
 
 	if (bits == 64)
 		return true;
+	/* a constant: the 32-bit difference of two pointers, or of two equal numbers */
+	if (!expr->coef) {
+		operand = make_expr(0, 0, expr->off & low_bits(bits));
+		return take_expr_if_fits(env, res, expr, operand, bits);
+	}
 	if (!(expr->coef & low_bits(bits)))
 		return false;
 	if (take_expr_if_fits(env, res, expr, *expr, bits))
@@ -1448,6 +2031,20 @@ static bool expr_low_bits(struct bpf_verifier_env *env, struct scalar *res,
 			return true;
 	}
 	scalar_set_unknown(&bounds);
+	/*
+	 * The low bits are @expr - 2^bits * (@expr >> bits). With zeros above them the quotient is
+	 * not negative, so they are not above @expr. A sign extension has another quotient.
+	 * An equation with a range stays in the state longer, so do it only if a check needs it,
+	 * see sum_lacks_range().
+	 */
+	if (cnum64_umax(res->r64) <= low_bits(bits) && result_is_needed(env)) {
+		struct scalar whole;
+
+		bpf_eval_expr(env, st, expr, &whole);
+		bounds.r64 = cnum64_from_urange(cnum64_umin(whole.r64) >> bits,
+						cnum64_umax(whole.r64) >> bits);
+		scalar_bounds_sync(&bounds);
+	}
 	if (!add_divmod_equation(env, expr, BIT_ULL(bits), &bounds, res, false))
 		return false;
 	/* a number has a range for 32 bits */
@@ -1686,6 +2283,8 @@ int bpf_equations_after_insn(struct bpf_verifier_env *env)
 		ok = eq_env->fill_xreg != VAR_NONE &&
 		     assign_sym(env, eq_env->fill_xreg, true, &expr, &was_ptr) &&
 		     was_ptr == is_ptr && expr_low_bits(env, res, &expr, eq_env->fill_bits);
+	else if (eq_env->subs_ptrs)
+		ok = !is_ptr && alu_linear(env, insn, res, &expr);
 	else if (op == BPF_MOV ? is_ptr != eq_env->is_ptr[1] :
 		 is_ptr != eq_env->is_ptr[0] + eq_env->is_ptr[1])
 		ok = false;
@@ -1699,6 +2298,9 @@ int bpf_equations_after_insn(struct bpf_verifier_env *env)
 	eval_expr_nosync(env, st, &expr, &bounds);
 	if (!is_ptr)
 		refine_bounds(&st->equations, res, &bounds);
+	/* r1 = data + off; r2 = 64 - off; r1 += r2; Only the range can show the constant. */
+	else if (!expr.coef)
+		refine_ptr(env, st, res, &bounds);
 	bpf_set_xreg_equation(env, &st->equations, dst, &expr, is_ptr);
 out:
 	return env->no_mem ? -ENOMEM : 0;
@@ -1759,7 +2361,9 @@ static bool substitute_sym(struct bpf_verifier_env *env, struct bpf_equations *e
 	if (over_limit(env))
 		return false;
 	for_each_xreg_equation(env, eqs, xreg_eq) {
-		if (xreg_eq->sym != sym)
+		/* no register has the length of the packet, so it keeps its sym */
+		if (xreg_eq->sym != sym ||
+		    (!expr->coef && xreg_eq->xreg == BPF_XREG_PKT_LEN))
 			continue;
 		xreg_eq->off += xreg_eq->coef * expr->off;
 		xreg_eq->coef *= expr->coef;
@@ -1911,6 +2515,17 @@ static bool equation_is_useless(struct bpf_verifier_env *env, struct bpf_verifie
 	return one_use_cnt >= sym_cnt - 1;
 }
 
+/* The bounds of the packet length are only in its equation, a register has its own */
+static bool pkt_len_is_bounded(struct bpf_verifier_env *env, const struct bpf_verifier_state *st,
+			       const struct bpf_xreg_equation *len)
+{
+	struct expr expr = sym_expr(len->coef, len->sym, len->off);
+	struct scalar bounds;
+
+	bpf_eval_expr(env, st, &expr, &bounds);
+	return cnum64_smin(bounds.r64) > 0 || cnum64_smax(bounds.r64) < MAX_PKT_LEN;
+}
+
 static void forget_useless_equations(struct bpf_verifier_env *env, struct bpf_verifier_state *st)
 {
 	struct bpf_equations *eqs = &st->equations;
@@ -1933,7 +2548,9 @@ static void forget_useless_equations(struct bpf_verifier_env *env, struct bpf_ve
 	forget_sym_equations(env, eqs, S32_MIN);
 	next = eqs->xreg_equations;
 	for_each_xreg_equation(env, eqs, xreg_eq) {
-		if (xreg_eq->coef && !sym_has_one_use(scratch, xreg_eq->sym))
+		if (xreg_eq->coef && (!sym_has_one_use(scratch, xreg_eq->sym) ||
+				      (xreg_eq->xreg == BPF_XREG_PKT_LEN &&
+				       pkt_len_is_bounded(env, st, xreg_eq))))
 			*next++ = *xreg_eq;
 		else if (xreg_eq->coef)
 			scratch[xreg_eq->sym].use_cnt = 0;
@@ -2297,14 +2914,41 @@ static void join_trip_index(struct bpf_verifier_env *env, struct bpf_verifier_st
 			if (!threshold || threshold < cnum64_umax(e->trip_index.r64))
 				continue;
 			e->trip_widened = true;
+			/*
+			 * If no jump limits the trip index k, the loop can still be one over the
+			 * packet:
+			 *	for (p = data; p + 8 <= data_end; p += 8)
+			 * A trip takes at least one byte, so the threshold of k is MAX_PKT_LEN.
+			 * With it 8 * k does not wrap, and the jump lowers k.
+			 */
 			if (threshold != S64_MAX)
 				e->loop->exit_trip = max(e->loop->exit_trip, threshold + 1);
+			else if (cnum64_umax(e->trip_index.r64) <= MAX_PKT_LEN &&
+				 bpf_find_xreg_equation(&dst->equations, BPF_XREG_PKT_LEN))
+				threshold = MAX_PKT_LEN;
 			scalar_set_unknown(&old);
 			old.r64 = cnum64_from_urange(cnum64_umin(e->trip_index.r64), threshold);
 			scalar_bounds_sync(&old);
 			scalar_union(&e->trip_index, &old);
 		}
 	}
+}
+
+/* Both states know the length of the packet, and it is the same. No register keeps it. */
+static void join_known_pkt_len(struct bpf_verifier_env *env, const struct bpf_verifier_state *dst,
+			       const struct bpf_verifier_state *src, struct bpf_equations *join)
+{
+	struct expr a, b;
+	struct scalar len;
+	bool is_ptr;
+
+	if (!bpf_find_xreg_equation(&dst->equations, BPF_XREG_PKT_LEN) ||
+	    !bpf_xreg_expr(env, dst, BPF_XREG_PKT_LEN, &a, &is_ptr) || a.coef ||
+	    !bpf_xreg_expr(env, src, BPF_XREG_PKT_LEN, &b, &is_ptr) || !expr_equal(&a, &b))
+		return;
+	scalar_set_const(&len, a.off);
+	a = make_expr(1, bpf_new_sym(env, join, &len), 0);
+	bpf_set_xreg_equation(env, join, BPF_XREG_PKT_LEN, &a, false);
 }
 
 /*
@@ -2326,6 +2970,7 @@ void bpf_equations_pre_join(struct bpf_verifier_env *env, struct bpf_verifier_st
 		if (enters && dst->equations.needs_refine)
 			bpf_equations_refine_all(env, dst);
 		bpf_guess_equations(env, dst, src, leftover_loop, widen);
+		join_known_pkt_len(env, dst, src, eqs);
 		normalize_equations(env, &env->eq_env->join_state);
 		while (!check_equations(env, eqs, dst, eqs) || !check_equations(env, eqs, src, eqs))
 			normalize_equations(env, &env->eq_env->join_state);
@@ -2387,6 +3032,11 @@ void bpf_equations_print(struct bpf_verifier_env *env, const struct bpf_verifier
 	     xreg_eq < eqs->xreg_equations + eqs->xreg_equation_cnt;
 	     xreg_eq++) {
 		xregno = xreg_eq->xreg;
+		if (xreg_eq->xreg == BPF_XREG_PKT_LEN) {
+			bpf_log(log, " pkt_len=%lld*sym%u%+lld", xreg_eq->coef, xreg_eq->sym,
+				xreg_eq->off);
+			continue;
+		}
 		bpf_log(log,
 			xregno < MAX_BPF_REG ? " %llu:r%d" : xregno < BPF_XREG_TRIP ? " %llu:fp%d" :
 			" %llu:trip%d", xreg_eq->xreg >> 32, xregno < MAX_BPF_REG ? xregno :

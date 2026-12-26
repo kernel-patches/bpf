@@ -2681,6 +2681,14 @@ static int callee_subprog(struct bpf_verifier_env *env, const struct bpf_insn *i
 	return bpf_find_subprog(env, insn - env->prog->insnsi + insn->imm + 1);
 }
 
+static bool is_sub_of_regs(const struct bpf_insn *insn)
+{
+	u8 class = BPF_CLASS(insn->code);
+
+	return (class == BPF_ALU || class == BPF_ALU64) && BPF_OP(insn->code) == BPF_SUB &&
+	       BPF_SRC(insn->code) == BPF_X;
+}
+
 /* Compute info->{use,def} fields for the instruction */
 static void compute_insn_live_regs(struct bpf_verifier_env *env,
 				   struct bpf_insn *insn,
@@ -2998,6 +3006,11 @@ int bpf_compute_live_registers(struct bpf_verifier_env *env)
 		insn_aux[i].live_regs_before = mask_lo(in) | mask_hi(in);
 		insn_aux[i].use_regs = mask_lo(state[i].use) | mask_hi(state[i].use);
 		insn_aux[i].def_regs = mask_lo(state[i].def);
+		for (int h = bpf_loop_at_index(env, i); h >= 0; h = insn_aux[h].loop_header) {
+			insn_aux[h].loop->def_regs |= insn_aux[i].def_regs;
+			if (is_sub_of_regs(&insns[i]))
+				insn_aux[h].loop->sub_regs |= insn_aux[i].use_regs;
+		}
 		insn_aux[i].live_hi32_before = mask_hi(in);
 		/*
 		 * On architectures where 32-bit operations do not reset upper halves
