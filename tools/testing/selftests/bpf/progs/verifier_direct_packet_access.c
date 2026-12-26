@@ -591,7 +591,7 @@ __naked void test23_x_pkt_ptr_4(void)
 l0_%=:	r0 = 0;						\
 	exit;						\
 "	:
-	: __imm_const(__imm_0, 0xffff - 1),
+	: __imm_const(__imm_0, 7),
 	  __imm_const(__sk_buff_data, offsetof(struct __sk_buff, data)),
 	  __imm_const(__sk_buff_data_end, offsetof(struct __sk_buff, data_end)),
 	  __imm_const(__sk_buff_mark, offsetof(struct __sk_buff, mark))
@@ -1159,16 +1159,16 @@ PKT_TWO_MIN_LENS(pkt_min_len_join, __success, 54, 32, 2)
 PKT_TWO_MIN_LENS(pkt_min_len_join_bad_1, NOT_CHECKED, 54, 31, 2)
 PKT_TWO_MIN_LENS(pkt_min_len_join_bad_2, NOT_CHECKED, 31, 54, 2)
 
-/* The byte is in the packet, but a range that umax gets to is not kept */
+/* A range that umax gets to is not kept. The equations know the end, so read the byte behind it. */
 SEC("tc")
 __description("direct packet access: checked pointer plus unknown that can get to the range")
-__failure __msg("invalid access to packet, off=0 size=1, R2(id={{[0-9]+}},off=0,r=0)")
+__failure __msg("invalid access to packet, off=1 size=1, R2(id={{[0-9]+}},off=1,r=0)")
 __naked void pkt_add_up_to_range_clears_range(void)
 {
 	PKT_54_BYTES("if r4 < 1 goto l0_%=;"
 		     "if r4 > 54 goto l0_%=;"
 		     "r2 += r4;"
-		     "r0 = *(u8*)(r2 - 1);");
+		     "r0 = *(u8*)(r2 + 0);");
 }
 
 /* If r2 kept the id of r6, the check of r2 + 100 would give 107 bytes to r6 */
