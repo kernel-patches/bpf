@@ -1669,6 +1669,17 @@ static bool req_change(struct nlmsghdr *n)
 		!(n->nlmsg_flags & NLM_F_EXCL));
 }
 
+static struct netdev_queue *qdisc_select_dev_queue(struct net_device *dev,
+						   struct Qdisc *p,
+						   struct tcmsg *tcm)
+{
+	if (p && p->ops->cl_ops && p->ops->cl_ops->select_queue)
+		return p->ops->cl_ops->select_queue(p, tcm);
+	if (p)
+		return p->dev_queue;
+	return netdev_get_tx_queue(dev, 0);
+}
+
 static int __tc_modify_qdisc(struct sk_buff *skb, struct nlmsghdr *n,
 			     struct netlink_ext_ack *extack,
 			     struct net_device *dev,
@@ -1747,6 +1758,11 @@ static int __tc_modify_qdisc(struct sk_buff *skb, struct nlmsghdr *n,
 				}
 				if (clid == TC_H_INGRESS) {
 					NL_SET_ERR_MSG(extack, "Ingress cannot graft directly");
+					return -EINVAL;
+				}
+				if (q->dev_queue != qdisc_select_dev_queue(dev, p, tcm)) {
+					NL_SET_ERR_MSG(extack,
+						       "Cannot move an existing qdisc to a different TX queue");
 					return -EINVAL;
 				}
 				qdisc_refcount_inc(q);
@@ -1832,16 +1848,7 @@ create_n_graft2:
 			err = -ENOENT;
 		}
 	} else {
-		struct netdev_queue *dev_queue;
-
-		if (p && p->ops->cl_ops && p->ops->cl_ops->select_queue)
-			dev_queue = p->ops->cl_ops->select_queue(p, tcm);
-		else if (p)
-			dev_queue = p->dev_queue;
-		else
-			dev_queue = netdev_get_tx_queue(dev, 0);
-
-		q = qdisc_create(dev, dev_queue, p,
+		q = qdisc_create(dev, qdisc_select_dev_queue(dev, p, tcm), p,
 				 tcm->tcm_parent, tcm->tcm_handle,
 				 tca, &err, extack);
 	}
