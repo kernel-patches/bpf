@@ -92,7 +92,7 @@ struct bpf_equation_env {
 	s32 insn_idx;
 	struct expr operand_expr[2];
 	struct scalar operand_bounds[2];
-	bool has_expr[2], is_ptr[2], equation_added, divided;
+	bool has_expr[2], is_ptr[2], equation_added, divided, subs_ptrs;
 	/* the arguments of a call, or the address of a load that overwrites it */
 	struct expr arg_expr[MAX_BPF_REG];
 	u16 has_arg_expr;

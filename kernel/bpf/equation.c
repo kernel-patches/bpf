@@ -1528,6 +1528,31 @@ u16 bpf_args_with_equation(const struct bpf_verifier_state *st)
 	return args;
 }
 
+/*
+ * A pointer minus a pointer to the same object: the result is a number, 'off - off'. A loop can
+ * need more trips to find its range, so wait until an unproven insn needs it. @insn is "r1 -= r2".
+ */
+static bool subs_ptrs(struct bpf_verifier_env *env, const struct bpf_insn *insn)
+{
+	const struct bpf_verifier_state *st = env->cur_state;
+	const struct bpf_reg_state *dst, *src;
+
+	if (st->speculative || insn->dst_reg >= BPF_REG_FP || insn->src_reg > BPF_REG_FP)
+		return false;
+	dst = &cur_regs(env)[insn->dst_reg];
+	src = &cur_regs(env)[insn->src_reg];
+	if (dst->type == SCALAR_VALUE ||
+	    !ptr_off_is_tracked(env, dst) || !ptr_off_is_tracked(env, src) ||
+	    !bpf_same_memory_origin(dst, src))
+		return false;
+	/* the insn writes r1, so before it r1 is needed only for the result */
+	if (env->path_sensitive ||
+	    bpf_xreg_in_data_deps(env, st, st->curframe, insn->dst_reg))
+		return true;
+	env->imprecise |= !env->err;
+	return false;
+}
+
 /* Note the operands. Delete the equations of the registers that the insn writes. */
 void bpf_equations_before_insn(struct bpf_verifier_env *env)
 {
@@ -1549,6 +1574,7 @@ void bpf_equations_before_insn(struct bpf_verifier_env *env)
 	eq_env->fill_xreg = VAR_NONE;
 	eq_env->has_arg_expr = 0;
 	eq_env->equation_added = eq_env->divided = false;
+	eq_env->subs_ptrs = alu && src_is_reg && op == BPF_SUB && subs_ptrs(env, insn);
 	for (i = 0; i < 2; i++) {
 		r = i ? insn->src_reg : insn->dst_reg;
 		eq_env->has_expr[i] = eq_env->is_ptr[i] = false;
@@ -1561,7 +1587,7 @@ void bpf_equations_before_insn(struct bpf_verifier_env *env)
 		} else if (r <= BPF_REG_FP && cur_regs(env)[r].type != NOT_INIT) {
 			eq_env->operand_bounds[i] = *scalar_of(&cur_regs(env)[r]);
 			eq_env->has_expr[i] =
-				assign_sym(env, bpf_reg_to_xreg(st, r), false,
+				assign_sym(env, bpf_reg_to_xreg(st, r), eq_env->subs_ptrs,
 					   &eq_env->operand_expr[i], &eq_env->is_ptr[i]);
 		}
 	}
@@ -1963,6 +1989,8 @@ int bpf_equations_after_insn(struct bpf_verifier_env *env)
 		ok = eq_env->fill_xreg != VAR_NONE &&
 		     assign_sym(env, eq_env->fill_xreg, true, &expr, &was_ptr) &&
 		     was_ptr == is_ptr && expr_low_bits(env, res, &expr, eq_env->fill_bits);
+	else if (eq_env->subs_ptrs)
+		ok = !is_ptr && alu_linear(env, insn, res, &expr);
 	else if (op == BPF_MOV ? is_ptr != eq_env->is_ptr[1] :
 		 is_ptr != eq_env->is_ptr[0] + eq_env->is_ptr[1])
 		ok = false;
