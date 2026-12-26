@@ -436,6 +436,11 @@ static inline u32 bpf_xreg_to_spi(u32 xregno)
 
 /* The trip index of a loop is an xreg too. The loops of a frame come after its slots. */
 #define BPF_XREG_TRIP MAX_BPF_XREG
+/*
+ * The length of the packet, 'data_end - data', is an xreg too. It has no frame, frame 0 stands
+ * for that. A state stores only its equation, see bpf_find_var_bounds().
+ */
+#define BPF_XREG_PKT_LEN U32_MAX
 /* A loop that can make more trips gets may_goto */
 #define BPF_MAX_TRIPS BIT_ULL(32)
 
@@ -3203,6 +3208,12 @@ static inline bool bpf_is_mem_insn(struct bpf_insn *insn)
  */
 #define MAX_PKT_LEN	(BPF_MAX_VAR_OFF - 1)
 
+/*
+ * A packet pointer with this offset does not wrap: no packet is in the last GB of the address
+ * space. On LoongArch vmalloc() and KFENCE can have addresses close to the end.
+ */
+#define MAX_PKT_PTR_OFF	(IS_ENABLED(CONFIG_LOONGARCH) ? MAX_PACKET_OFF : 2 * MAX_PKT_LEN)
+
 #define CALLER_SAVED_REGS 6
 
 enum bpf_reg_arg_type {
@@ -3308,6 +3319,7 @@ void bpf_equations_free(struct bpf_equations *eqs);
 void bpf_equations_clean(struct bpf_verifier_env *env, struct bpf_verifier_state *st);
 s64 bpf_equations_max_sum(struct bpf_verifier_env *env, int regno1, int regno2, s64 enough);
 void bpf_equations_refine_ptr(struct bpf_verifier_env *env, int regno, s64 max);
+bool bpf_pkt_len_is_tracked(const struct bpf_verifier_env *env);
 void bpf_equations_before_insn(struct bpf_verifier_env *env);
 int bpf_equations_after_insn(struct bpf_verifier_env *env);
 void bpf_equations_forget_xreg(struct bpf_verifier_env *env, struct bpf_verifier_state *st,
