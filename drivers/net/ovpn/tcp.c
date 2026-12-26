@@ -209,7 +209,7 @@ void ovpn_tcp_socket_detach(struct ovpn_socket *ovpn_sock)
 	/* restore CBs that were saved in ovpn_sock_set_tcp_cb() */
 	sk->sk_data_ready = peer->tcp.sk_cb.sk_data_ready;
 	sk->sk_write_space = peer->tcp.sk_cb.sk_write_space;
-	sk->sk_prot = peer->tcp.sk_cb.prot;
+	WRITE_ONCE(sk->sk_prot, peer->tcp.sk_cb.prot);
 
 	/* tcp_close() may race this function and could set
 	 * sk->sk_socket to NULL. It does so by invoking
@@ -554,8 +554,8 @@ int ovpn_tcp_socket_attach(struct ovpn_socket *ovpn_sock,
 	};
 	int ret;
 
-	/* make sure no pre-existing encapsulation handler exists */
-	if (ovpn_sock->sk->sk_user_data)
+	/* make sure no pre-existing encapsulation handler or ULP exists */
+	if (ovpn_sock->sk->sk_user_data || inet_csk_has_ulp(ovpn_sock->sk))
 		return -EBUSY;
 	rcu_assign_sk_user_data(ovpn_sock->sk, ovpn_sock);
 
@@ -591,10 +591,10 @@ int ovpn_tcp_socket_attach(struct ovpn_socket *ovpn_sock,
 	ovpn_sock->sk->sk_write_space = ovpn_tcp_write_space;
 
 	if (ovpn_sock->sk->sk_family == AF_INET) {
-		ovpn_sock->sk->sk_prot = &ovpn_tcp_prot;
+		WRITE_ONCE(ovpn_sock->sk->sk_prot, &ovpn_tcp_prot);
 		ovpn_sock->sk->sk_socket->ops = &ovpn_tcp_ops;
 	} else {
-		ovpn_sock->sk->sk_prot = &ovpn_tcp6_prot;
+		WRITE_ONCE(ovpn_sock->sk->sk_prot, &ovpn_tcp6_prot);
 		ovpn_sock->sk->sk_socket->ops = &ovpn_tcp6_ops;
 	}
 
@@ -669,6 +669,15 @@ static __poll_t ovpn_tcp_poll(struct file *file, struct socket *sock,
 	return mask;
 }
 
+static int ovpn_tcp_setsockopt(struct sock *sk, int level, int optname,
+			       sockptr_t optval, unsigned int optlen)
+{
+	if (level == SOL_TCP && optname == TCP_ULP)
+		return -EBUSY;
+
+	return tcp_prot.setsockopt(sk, level, optname, optval, optlen);
+}
+
 static void ovpn_tcp_build_protos(struct proto *new_prot,
 				  struct proto_ops *new_ops,
 				  const struct proto *orig_prot,
@@ -681,6 +690,7 @@ static void ovpn_tcp_build_protos(struct proto *new_prot,
 	new_prot->disconnect = ovpn_tcp_disconnect;
 	new_prot->close = ovpn_tcp_close;
 	new_prot->release_cb = ovpn_tcp_release;
+	new_prot->setsockopt = ovpn_tcp_setsockopt;
 	new_ops->poll = ovpn_tcp_poll;
 }
 
