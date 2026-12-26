@@ -99,7 +99,8 @@ __weak int asan_test_buddy_uaf_single(size_t alloc_size)
 
 	buddy_free(&buddy, mem);
 
-	for (i = zero; i < alloc_size && can_loop; i++) {
+	/* Each write prints a slow report, so write once per granule. */
+	for (i = zero; i < alloc_size && can_loop; i += ASAN_SHADOW_SCALE) {
 		ret = asan_test_buddy_byte(mem, i, true);
 		if (ret)
 			return ret;
