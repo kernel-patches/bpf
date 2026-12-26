@@ -984,7 +984,7 @@ TC_INDIRECT_SCOPE int tcf_ct_act(struct sk_buff *skb, const struct tc_action *a,
 	struct tcf_ct *c = to_ct(a);
 	struct nf_conn *tmpl = NULL;
 	struct nf_hook_state state;
-	int nh_ofs, err, retval;
+	int nh_ofs, l2_len, err, retval;
 	struct tcf_ct_params *p;
 	bool skb_is_ours = false;
 	bool skip_add = false;
@@ -1022,6 +1022,8 @@ TC_INDIRECT_SCOPE int tcf_ct_act(struct sk_buff *skb, const struct tc_action *a,
 	 * We also try to pull the IPv4/6 header to linear area
 	 */
 	nh_ofs = skb_network_offset(skb);
+	/* The link-layer header length that tcf_mirred_to_dev() would use */
+	l2_len = skb_at_tc_ingress(skb) ? skb->mac_len : nh_ofs;
 	skb_pull_rcsum(skb, nh_ofs);
 	err = tcf_ct_handle_fragments(net, skb, family, p->zone, &defrag,
 				      &skb_is_ours);
@@ -1034,6 +1036,18 @@ TC_INDIRECT_SCOPE int tcf_ct_act(struct sk_buff *skb, const struct tc_action *a,
 		if (skb_is_ours)
 			goto drop;
 		goto out_frag;
+	}
+
+	/* Reassembly leaves the skb with the head, headroom and link-layer
+	 * header of the first fragment, which may have been queued on another
+	 * hook or device. Go on only if that header is as long as the one this
+	 * skb came with.
+	 */
+	if (defrag) {
+		if (!skb_mac_header_was_set(skb) ||
+		    skb->data - skb_mac_header(skb) != l2_len)
+			goto drop;
+		skb->mac_len = l2_len;
 	}
 
 	err = nf_ct_skb_network_trim(skb, family);
