@@ -26,6 +26,7 @@ struct join {
 	bool widen;
 	u32 fr;
 	u32 xregno;		/* see MAX_BPF_XREG, BPF_REG_FP for stack args */
+	bool pkt_fell;		/* a packet pointer has fewer checked bytes left */
 	int err;
 };
 
@@ -107,25 +108,53 @@ static u32 join_pkt_id(struct bpf_verifier_env *env, const struct bpf_reg_state 
 	return new.id;
 }
 
+/*
+ * A loop can take from the bytes that are left in each trip, for as long as the pointer has a
+ * limit. No check in the loop is for this pointer, so there is no other end:
+ *	loop { if (p - data > 4000) break; p++; }
+ * The first joins can show what the paths of the body leave. Then give up half of the bytes each
+ * time. The last ones go one by one, because a check in a loop, mostly for a few bytes, can keep
+ * them. Trips do not count: some are peeled, or widen only a number. Metadata keeps all bytes, it
+ * has no length that can prove the access instead.
+ *
+ * @return how many bytes to give up that are left in both states
+ */
+static s64 pkt_range_falls(struct join *j, const struct bpf_reg_state *old,
+			   const struct bpf_reg_state *src)
+{
+	const struct loop_stack_entry *top = bpf_top_loop(j->dst->frame[j->dst->curframe]);
+	s64 left = pkt_bytes_left(src);
+
+	/* a join at the entry of a function has call_loop, that is not on the stack */
+	if (!j->env->bypass_spec_v1 || src->type != PTR_TO_PACKET || !top ||
+	    top->loop != j->leftover_loop || !j->widen || old->range < 0 || src->range < 0 ||
+	    left >= pkt_bytes_left(old))
+		return 0;
+	j->pkt_fell = true;
+	if (top->pkt_falls < 16 || (left > 0 && left <= 64))
+		return 0;
+	return left > 0 ? min(left / 2, left - 64) : S32_MAX;
+}
+
 /* The bytes that are left after the pointer in both states are left in the join */
 static void join_pkt(struct join *j, struct bpf_reg_state *dst, const struct bpf_reg_state *src)
 {
 	struct bpf_reg_state old = *dst;
 	struct cnum64 both = cnum64_union(old.r64, src->r64);
+	s64 falls = pkt_range_falls(j, &old, src), range = 0;
 
 	dst->id = join_pkt_id(j->env, &old, src);
 	join_range(j, dst, src);
 	dst->pkt_min_len = min(pkt_min_len(&old), pkt_min_len(src));
 	if (old.r64.size == dst->r64.size && src->r64.size == dst->r64.size) {
 		if (old.range != src->range)
-			dst->range = max(min(old.range, src->range), 0);
+			dst->range = max(min(old.range, src->range) - falls,
+					 falls ? dst->pkt_min_len : 0);
 		return;
 	}
 	if (pkt_has_bytes_left(&old) && pkt_has_bytes_left(src) && pkt_has_bytes_left(dst))
-		dst->range = reg_smax(dst) + min(pkt_bytes_left(&old), pkt_bytes_left(src));
-	else
-		dst->range = 0;
-	dst->range = max(dst->range, dst->pkt_min_len);
+		range = reg_smax(dst) + min(pkt_bytes_left(&old), pkt_bytes_left(src)) - falls;
+	dst->range = max(range, dst->pkt_min_len);
 	/* pointers that share an id have ranges of the same size */
 	if (cnum64_umax(dst->r64) > MAX_PACKET_OFF || dst->r64.size != both.size)
 		dst->id = bpf_new_id(j->env);
@@ -216,6 +245,7 @@ static void join_func(struct join *j, struct bpf_func_state *dst, struct bpf_fun
 		s = &src->loop_stack[i];
 		d->trip = max(d->trip, s->trip);
 		d->held_cnt = min(d->held_cnt, s->held_cnt);
+		d->pkt_falls = max(d->pkt_falls, s->pkt_falls);
 	}
 	for (i = 0; i < BPF_REG_FP; i++) {
 		j->xregno = i;
@@ -264,6 +294,8 @@ int bpf_states_join(struct bpf_verifier_env *env, struct bpf_verifier_state *dst
 	for (j.fr = 0; j.fr <= dst->curframe; j.fr++)
 		join_func(&j, dst->frame[j.fr], src->frame[j.fr],
 			  bpf_frame_live_regs(env, dst, j.fr));
+	if (j.pkt_fell)
+		bpf_top_loop(dst->frame[dst->curframe])->pkt_falls++;
 	bpf_equations_post_join(env, dst, src);
 	dst->max_held_cnt = max(dst->max_held_cnt, src->max_held_cnt);
 	/*
