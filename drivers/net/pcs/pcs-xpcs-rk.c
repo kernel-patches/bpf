@@ -14,7 +14,6 @@
 #include <linux/clk.h>
 #include <linux/device.h>
 #include <linux/io.h>
-#include <linux/iopoll.h>
 #include <linux/math.h>
 #include <linux/mdio.h>
 #include <linux/module.h>
@@ -25,8 +24,6 @@
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
-#include <linux/pm_runtime.h>
-#include <linux/property.h>
 #include <linux/sizes.h>
 #include <linux/time.h>
 
@@ -37,48 +34,26 @@ struct dw_xpcs_rk {
 	struct mii_bus *bus;
 	void __iomem *reg_base;
 	struct phy *serdes_phy;
-	struct clk *csr_clk;
-	struct clk *eee_clk;
 	u8 eee_mult_fact;
 };
 
-static ptrdiff_t xpcs_rk_addr_format(int dev, int reg)
+static u32 xpcs_rk_addr_format(int dev, int reg)
 {
 	return FIELD_PREP(0x70000, dev) | FIELD_PREP(0xffff, reg);
 }
 
 static int xpcs_rk_read_reg(struct dw_xpcs_rk *pxpcs, int dev, int reg)
 {
-	ptrdiff_t csr;
-	int ret;
+	u32 csr = xpcs_rk_addr_format(dev, reg);
 
-	csr = xpcs_rk_addr_format(dev, reg);
-
-	ret = pm_runtime_resume_and_get(&pxpcs->pdev->dev);
-	if (ret)
-		return ret;
-
-	ret = readl(pxpcs->reg_base + (csr << 2)) & 0xffff;
-
-	pm_runtime_put(&pxpcs->pdev->dev);
-	return ret;
+	return readl(pxpcs->reg_base + (csr << 2)) & 0xffff;
 }
 
-static int xpcs_rk_write_reg(struct dw_xpcs_rk *pxpcs, int dev, int reg, u16 val)
+static void xpcs_rk_write_reg(struct dw_xpcs_rk *pxpcs, int dev, int reg, u16 val)
 {
-	ptrdiff_t csr;
-	int ret;
-
-	csr = xpcs_rk_addr_format(dev, reg);
-
-	ret = pm_runtime_resume_and_get(&pxpcs->pdev->dev);
-	if (ret)
-		return ret;
+	u32 csr = xpcs_rk_addr_format(dev, reg);
 
 	writel(val, pxpcs->reg_base + (csr << 2));
-
-	pm_runtime_put(&pxpcs->pdev->dev);
-	return 0;
 }
 
 #define ROCKCHIP_MMD_MII1	2
@@ -190,7 +165,8 @@ static int xpcs_rk_write_c22(struct mii_bus *bus, int addr, int reg, u16 val)
 	if (dev < 0)
 		return 0;
 
-	return xpcs_rk_write_reg(pxpcs, dev, reg, val);
+	xpcs_rk_write_reg(pxpcs, dev, reg, val);
+	return 0;
 }
 
 static int xpcs_rk_read_c45(struct mii_bus *bus, int addr, int dev, int reg)
@@ -218,7 +194,8 @@ static int xpcs_rk_write_c45(struct mii_bus *bus, int addr, int dev, int reg, u1
 	if (dev < 0)
 		return 0;
 
-	return xpcs_rk_write_reg(pxpcs, dev, reg, val);
+	xpcs_rk_write_reg(pxpcs, dev, reg, val);
+	return 0;
 }
 
 static struct dw_xpcs_rk *xpcs_rk_create_data(struct platform_device *pdev)
@@ -265,9 +242,10 @@ static int xpcs_rk_serdes_phy_poweron(struct dw_xpcs_rk *pxpcs)
 	int ret;
 
 	/*
-	 * The power domain is required and must be enabled, which allows us to
-	 * dynamically turn the CSR clock on/off using PM while keeping the PCS
-	 * powered on.
+	 * The XPCS lives in the PD_PIPE power domain. The domain must be
+	 * kept powered on while the driver is bound, otherwise any
+	 * register access triggers a synchronous external abort (SError)
+	 * on the SoC.  Mark it always-on for the lifetime of the device.
 	 */
 	ret = dev_pm_genpd_rpm_always_on(dev, true);
 	if (ret) {
@@ -328,46 +306,35 @@ static int xpcs_rk_init_res(struct dw_xpcs_rk *pxpcs)
 	return 0;
 }
 
-static void xpcs_rk_exit_clk(void *data)
-{
-	struct dw_xpcs_rk *pxpcs = data;
-	struct device *dev = &pxpcs->pdev->dev;
-
-	pm_runtime_force_suspend(dev);
-	clk_disable_unprepare(pxpcs->eee_clk);
-}
-
 static int xpcs_rk_init_clk(struct dw_xpcs_rk *pxpcs)
 {
 	struct device *dev = &pxpcs->pdev->dev;
+	struct clk *csr_clk, *eee_clk;
 	unsigned long rate;
 	u64 mult;
-	int ret;
 
-	pxpcs->csr_clk = devm_clk_get(dev, "csr");
-	if (IS_ERR(pxpcs->csr_clk))
-		return dev_err_probe(dev, PTR_ERR(pxpcs->csr_clk),
-					 "Failed to get CSR clock\n");
+	/*
+	 * The CSR clock (PCLK_XPCS) must stay enabled at all times.
+	 *
+	 * The XPCS AN state machine and link status registers are
+	 * refreshed by this clock.  If it is gated while the link is
+	 * up, the in-band AN result and any subsequent speed change
+	 * are not latched into AN_INTR_STS, and the driver will
+	 * report link down after a 100M <-> 1000M switch even though
+	 * the SerDes PHY has renegotiated successfully.
+	 *
+	 * Matches the Rockchip OEM driver, which keeps PCLK_XPCS on
+	 * unconditionally.  Do not switch this back to runtime PM.
+	 */
+	csr_clk = devm_clk_get_enabled(dev, "csr");
+	if (IS_ERR(csr_clk))
+		return dev_err_probe(dev, PTR_ERR(csr_clk),
+				     "Failed to get/enable CSR clock\n");
 
-	pxpcs->eee_clk = devm_clk_get(dev, "eee");
-	if (IS_ERR(pxpcs->eee_clk))
-		return dev_err_probe(dev, PTR_ERR(pxpcs->eee_clk),
-					 "Failed to get EEE clock\n");
-
-	ret = clk_prepare_enable(pxpcs->eee_clk);
-	if (ret) {
-		dev_err(dev, "Failed to enable EEE clock\n");
-		return ret;
-	}
-
-	pm_runtime_set_suspended(dev);
-	pm_runtime_enable(dev);
-
-	ret = devm_add_action_or_reset(dev, xpcs_rk_exit_clk, pxpcs);
-	if (ret) {
-		dev_err(dev, "Failed to register devm for xpcs_rk_exit_clk: %d\n", ret);
-		return ret;
-	}
+	eee_clk = devm_clk_get_enabled(dev, "eee");
+	if (IS_ERR(eee_clk))
+		return dev_err_probe(dev, PTR_ERR(eee_clk),
+				     "Failed to get/enable EEE clock\n");
 
 	/*
 	 * Compute the multiplier for the EEE clock so that
@@ -385,7 +352,7 @@ static int xpcs_rk_init_clk(struct dw_xpcs_rk *pxpcs)
 	 * threshold where DIV_ROUND_CLOSEST_ULL() would return 0 and the
 	 * subtraction below would underflow.
 	 */
-	rate = clk_get_rate(pxpcs->eee_clk);
+	rate = clk_get_rate(eee_clk);
 	if (!rate)
 		return dev_err_probe(dev, -EINVAL, "Invalid EEE clock rate\n");
 
@@ -552,22 +519,6 @@ struct dw_xpcs *xpcs_rk_create(struct device *dev, struct device_node *pcs, int 
 }
 EXPORT_SYMBOL_GPL(xpcs_rk_create);
 
-static int xpcs_rk_pm_runtime_suspend(struct device *dev)
-{
-	struct dw_xpcs_rk *pxpcs = dev_get_drvdata(dev);
-
-	clk_disable_unprepare(pxpcs->csr_clk);
-
-	return 0;
-}
-
-static int xpcs_rk_pm_runtime_resume(struct device *dev)
-{
-	struct dw_xpcs_rk *pxpcs = dev_get_drvdata(dev);
-
-	return clk_prepare_enable(pxpcs->csr_clk);
-}
-
 static int xpcs_rk_system_suspend(struct device *dev)
 {
 	/*
@@ -588,10 +539,8 @@ static int xpcs_rk_system_resume(struct device *dev)
 	return 0;
 }
 
-static _DEFINE_DEV_PM_OPS(xpcs_rk_pm_ops,
-			  xpcs_rk_system_suspend, xpcs_rk_system_resume,
-			  xpcs_rk_pm_runtime_suspend, xpcs_rk_pm_runtime_resume,
-			  NULL);
+static DEFINE_SIMPLE_DEV_PM_OPS(xpcs_rk_pm_ops,
+				xpcs_rk_system_suspend, xpcs_rk_system_resume);
 
 static struct platform_driver xpcs_rk_driver = {
 	.probe = xpcs_rk_probe,
