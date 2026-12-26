@@ -630,16 +630,22 @@ int ipc_imem_sys_devlink_read(struct iosm_devlink *devlink, u8 *data,
 			      u32 bytes_to_read, u32 *bytes_read)
 {
 	struct sk_buff *skb = NULL;
+	long time_left;
 	int rc = 0;
 
 	/* check skb is available in rx_list or wait for skb */
 	devlink->devlink_sio.devlink_read_pend = 1;
 	while (!skb && !(skb = skb_dequeue(&devlink->devlink_sio.rx_list))) {
-		if (!wait_for_completion_interruptible_timeout
+		time_left = wait_for_completion_interruptible_timeout
 				(&devlink->devlink_sio.read_sem,
-				 msecs_to_jiffies(IPC_READ_TIMEOUT))) {
+				 msecs_to_jiffies(IPC_READ_TIMEOUT));
+		if (!time_left) {
 			dev_err(devlink->dev, "Read timedout");
 			rc =  -ETIMEDOUT;
+			goto devlink_read_fail;
+		}
+		if (time_left < 0) {
+			rc = time_left;
 			goto devlink_read_fail;
 		}
 	}
