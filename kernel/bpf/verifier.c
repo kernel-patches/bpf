@@ -11505,6 +11505,7 @@ static void clear_all_pkt_pointers(struct bpf_verifier_env *env)
 			mark_reg_invalid(env, reg);
 		}
 	}));
+	bpf_equations_forget_xreg(env, env->cur_state, BPF_XREG_PKT_LEN);
 	if (env->cur_state->instance_id)
 		env->cur_state->changed_pkt_data = true;
 }
