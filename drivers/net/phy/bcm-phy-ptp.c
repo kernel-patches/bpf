@@ -133,6 +133,7 @@ struct bcm_ptp_private {
 	struct ptp_clock_info ptp_info;
 	struct ptp_pin_desc pin;
 	struct mutex mutex;
+	struct mutex pin_lock; /* Serializes pin config and pin_work cancel */
 	struct sk_buff_head tx_queue;
 	int tx_type;
 	bool hwts_rx;
@@ -526,16 +527,21 @@ static long bcm_ptp_do_aux_work(struct ptp_clock_info *info)
 
 static int bcm_ptp_cancel_func(struct bcm_ptp_private *priv)
 {
-	if (!priv->pin_active)
-		return 0;
+	bool active;
 
-	priv->pin_active = false;
+	mutex_lock(&priv->mutex);
+	active = priv->pin_active;
+	if (active) {
+		priv->pin_active = false;
 
-	priv->nse_ctrl &= ~(NSE_SYNC_OUT_MASK | NSE_SYNC1_FRAMESYNC |
-			    NSE_CAPTURE_EN);
-	bcm_phy_write_exp(priv->phydev, NSE_CTRL, priv->nse_ctrl);
+		priv->nse_ctrl &= ~(NSE_SYNC_OUT_MASK | NSE_SYNC1_FRAMESYNC |
+				    NSE_CAPTURE_EN);
+		bcm_phy_write_exp(priv->phydev, NSE_CTRL, priv->nse_ctrl);
+	}
+	mutex_unlock(&priv->mutex);
 
-	cancel_delayed_work_sync(&priv->pin_work);
+	if (active)
+		cancel_delayed_work_sync(&priv->pin_work);
 
 	return 0;
 }
@@ -582,14 +588,14 @@ static void bcm_ptp_perout_work(struct work_struct *pin_work)
 	priv->nse_ctrl |= NSE_ONESHOT_EN;
 	bcm_ptp_framesync_restore(phydev, priv->nse_ctrl);
 
-	mutex_unlock(&priv->mutex);
-
 	next = next + NSEC_PER_MSEC;
 	schedule_delayed_work(&priv->pin_work, nsecs_to_jiffies(next));
+
+	mutex_unlock(&priv->mutex);
 }
 
-static int bcm_ptp_perout_locked(struct bcm_ptp_private *priv,
-				 struct ptp_perout_request *req, int on)
+static int bcm_ptp_perout(struct bcm_ptp_private *priv,
+			  struct ptp_perout_request *req, int on)
 {
 	struct phy_device *phydev = priv->phydev;
 	u64 period, pulse;
@@ -615,6 +621,10 @@ static int bcm_ptp_perout_locked(struct bcm_ptp_private *priv,
 	if (!pulse || pulse > period || pulse > BCM_MAX_PULSE_8NS)
 		return -EINVAL;
 
+	bcm_ptp_cancel_func(priv);
+
+	mutex_lock(&priv->mutex);
+
 	bcm_phy_write_exp(phydev, SYNC_OUT_0, period);
 
 	val = ((pulse & 0x3) << 14) | ((period >> 16) & 0x3fff);
@@ -623,12 +633,11 @@ static int bcm_ptp_perout_locked(struct bcm_ptp_private *priv,
 	val = ((pulse >> 2) & 0x7f) | (pulse << 7);
 	bcm_phy_write_exp(phydev, SYNC_OUT_2, val);
 
-	if (priv->pin_active)
-		cancel_delayed_work_sync(&priv->pin_work);
-
 	priv->pin_active = true;
 	INIT_DELAYED_WORK(&priv->pin_work, bcm_ptp_perout_work);
 	schedule_delayed_work(&priv->pin_work, 0);
+
+	mutex_unlock(&priv->mutex);
 
 	return 0;
 }
@@ -662,19 +671,20 @@ static void bcm_ptp_extts_work(struct work_struct *pin_work)
 	ptp_clock_event(priv->ptp_clock, &event);
 
 out:
-	mutex_unlock(&priv->mutex);
 	schedule_delayed_work(&priv->pin_work, HZ / 4);
+	mutex_unlock(&priv->mutex);
 }
 
-static int bcm_ptp_extts_locked(struct bcm_ptp_private *priv, int on)
+static int bcm_ptp_extts(struct bcm_ptp_private *priv, int on)
 {
 	struct phy_device *phydev = priv->phydev;
 
 	if (!on)
 		return bcm_ptp_cancel_func(priv);
 
-	if (priv->pin_active)
-		cancel_delayed_work_sync(&priv->pin_work);
+	bcm_ptp_cancel_func(priv);
+
+	mutex_lock(&priv->mutex);
 
 	bcm_ptp_framesync_disable(phydev, priv->nse_ctrl);
 
@@ -686,6 +696,8 @@ static int bcm_ptp_extts_locked(struct bcm_ptp_private *priv, int on)
 	INIT_DELAYED_WORK(&priv->pin_work, bcm_ptp_extts_work);
 	schedule_delayed_work(&priv->pin_work, 0);
 
+	mutex_unlock(&priv->mutex);
+
 	return 0;
 }
 
@@ -695,23 +707,23 @@ static int bcm_ptp_enable(struct ptp_clock_info *info,
 	struct bcm_ptp_private *priv = ptp2priv(info);
 	int err = -EBUSY;
 
-	mutex_lock(&priv->mutex);
+	mutex_lock(&priv->pin_lock);
 
 	switch (rq->type) {
 	case PTP_CLK_REQ_PEROUT:
 		if (priv->pin.func == PTP_PF_PEROUT)
-			err = bcm_ptp_perout_locked(priv, &rq->perout, on);
+			err = bcm_ptp_perout(priv, &rq->perout, on);
 		break;
 	case PTP_CLK_REQ_EXTTS:
 		if (priv->pin.func == PTP_PF_EXTTS)
-			err = bcm_ptp_extts_locked(priv, on);
+			err = bcm_ptp_extts(priv, on);
 		break;
 	default:
 		err = -EOPNOTSUPP;
 		break;
 	}
 
-	mutex_unlock(&priv->mutex);
+	mutex_unlock(&priv->pin_lock);
 
 	return err;
 }
@@ -889,7 +901,9 @@ static int bcm_ptp_ts_info(struct mii_timestamper *mii_ts,
 void bcm_ptp_stop(struct bcm_ptp_private *priv)
 {
 	ptp_cancel_worker_sync(priv->ptp_clock);
+	mutex_lock(&priv->pin_lock);
 	bcm_ptp_cancel_func(priv);
+	mutex_unlock(&priv->pin_lock);
 }
 EXPORT_SYMBOL_GPL(bcm_ptp_stop);
 
@@ -919,6 +933,7 @@ static void bcm_ptp_init(struct bcm_ptp_private *priv)
 	priv->nse_ctrl = NSE_GMODE_EN;
 
 	mutex_init(&priv->mutex);
+	mutex_init(&priv->pin_lock);
 	skb_queue_head_init(&priv->tx_queue);
 
 	priv->mii_ts.rxtstamp = bcm_ptp_rxtstamp;

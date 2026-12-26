@@ -283,6 +283,44 @@ static inline void hix5hd2_mac_interface_reset(struct hix5hd2_priv *priv)
 	reset_control_deassert(priv->mac_ifc_rst);
 }
 
+static void hix5hd2_mac_core_reset(struct hix5hd2_priv *priv)
+{
+	if (!priv->mac_core_rst)
+		return;
+
+	reset_control_assert(priv->mac_core_rst);
+	reset_control_deassert(priv->mac_core_rst);
+}
+
+/* Ensure no pending DMA transactions before resetting, otherwise the
+ * interconnect bus will immediately take the whole system down.
+ */
+static void hix5hd2_wait_tx_drain(struct hix5hd2_priv *priv)
+{
+	unsigned long end = jiffies + msecs_to_jiffies(100);
+	u32 done, posted;
+
+	posted = readl_relaxed(priv->base + TX_BQ_WR_ADDR);
+	done = readl_relaxed(priv->base + TX_RQ_WR_ADDR);
+	/* done == posted also matches a full ring; consult the software table
+	 * to tell it apart from a fully drained one.
+	 */
+	while ((done != posted || priv->tx_skb[dma_cnt(done)]) &&
+	       time_before(jiffies, end)) {
+		usleep_range(50, 100);
+		done = readl_relaxed(priv->base + TX_RQ_WR_ADDR);
+	}
+
+	if (done != posted || priv->tx_skb[dma_cnt(done)])
+		dev_err(priv->dev, "TX drain timeout, done=%#x posted=%#x\n",
+			done, posted);
+
+	/* Despite the function comment, there's nothing we can do on the drain
+	 * timeout before interface down, resulting either memory corruption or
+	 * a system hang - let it be.
+	 */
+}
+
 static void hix5hd2_config_port(struct net_device *dev, u32 speed, u32 duplex)
 {
 	struct hix5hd2_priv *priv = netdev_priv(dev);
@@ -743,6 +781,12 @@ static netdev_tx_t hix5hd2_net_xmit(struct sk_buff *skb, struct net_device *dev)
 	u32 cmd;
 	int ret;
 
+#if (MAX_SKB_FRAGS > SG_MAX_SKB_FRAGS)
+	if (skb_shinfo(skb)->nr_frags > SG_MAX_SKB_FRAGS)
+		if (skb_linearize(skb))
+			goto drop;
+#endif
+
 	/* software write pointer */
 	pos = dma_cnt(readl_relaxed(priv->base + TX_BQ_WR_ADDR));
 	if (unlikely(priv->tx_skb[pos])) {
@@ -759,20 +803,14 @@ static netdev_tx_t hix5hd2_net_xmit(struct sk_buff *skb, struct net_device *dev)
 
 	if (skb_shinfo(skb)->nr_frags) {
 		ret = hix5hd2_fill_sg_desc(priv, skb, pos);
-		if (unlikely(ret)) {
-			dev_kfree_skb_any(skb);
-			dev->stats.tx_dropped++;
-			return NETDEV_TX_OK;
-		}
+		if (unlikely(ret))
+			goto drop;
 		addr = priv->tx_ring.phys_addr + pos * sizeof(struct sg_desc);
 	} else {
 		addr = dma_map_single(priv->dev, skb->data, skb->len,
 				      DMA_TO_DEVICE);
-		if (unlikely(dma_mapping_error(priv->dev, addr))) {
-			dev_kfree_skb_any(skb);
-			dev->stats.tx_dropped++;
-			return NETDEV_TX_OK;
-		}
+		if (unlikely(dma_mapping_error(priv->dev, addr)))
+			goto drop;
 	}
 	desc->buff_addr = cpu_to_le32(addr);
 
@@ -789,6 +827,11 @@ static netdev_tx_t hix5hd2_net_xmit(struct sk_buff *skb, struct net_device *dev)
 	dev->stats.tx_bytes += skb->len;
 	netdev_sent_queue(dev, skb->len);
 
+	return NETDEV_TX_OK;
+
+drop:
+	dev_kfree_skb_any(skb);
+	dev->stats.tx_dropped++;
 	return NETDEV_TX_OK;
 }
 
@@ -848,6 +891,12 @@ static int hix5hd2_net_open(struct net_device *dev)
 		return ret;
 	}
 
+	mutex_lock(&priv->bus->mdio_lock);
+	hix5hd2_mac_core_reset(priv);
+	mutex_unlock(&priv->bus->mdio_lock);
+
+	priv->speed = SPEED_UNKNOWN;
+	priv->duplex = DUPLEX_UNKNOWN;
 	phy = of_phy_connect(dev, priv->phy_node,
 			     &hix5hd2_adjust_link, 0, priv->phy_mode);
 	if (!phy) {
@@ -858,6 +907,7 @@ static int hix5hd2_net_open(struct net_device *dev)
 
 	phy_start(phy);
 	hix5hd2_hw_init(priv);
+	hix5hd2_hw_set_mac_addr(dev);
 	hix5hd2_rx_refill(priv);
 
 	netdev_reset_queue(dev);
@@ -874,10 +924,16 @@ static int hix5hd2_net_close(struct net_device *dev)
 {
 	struct hix5hd2_priv *priv = netdev_priv(dev);
 
+	hix5hd2_wait_tx_drain(priv);
 	hix5hd2_port_disable(priv);
 	hix5hd2_irq_disable(priv);
 	napi_disable(&priv->napi);
 	netif_stop_queue(dev);
+
+	/* Wait RX drained. There's no observable registers, so wait a short
+	 * period of time, as what the vendor does.
+	 */
+	msleep(30);
 	hix5hd2_free_dma_desc_rings(priv);
 
 	if (dev->phydev) {
@@ -1056,15 +1112,6 @@ static void hix5hd2_destroy_sg_desc_queue(struct hix5hd2_priv *priv)
 				  priv->tx_ring.desc, priv->tx_ring.phys_addr);
 		priv->tx_ring.desc = NULL;
 	}
-}
-
-static inline void hix5hd2_mac_core_reset(struct hix5hd2_priv *priv)
-{
-	if (!priv->mac_core_rst)
-		return;
-
-	reset_control_assert(priv->mac_core_rst);
-	reset_control_deassert(priv->mac_core_rst);
 }
 
 static void hix5hd2_sleep_us(u32 time_us)

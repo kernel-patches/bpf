@@ -1034,14 +1034,14 @@ static int cn10k_mcs_secy_rx_cfg(struct otx2_nic *pfvf,
 	struct macsec_rx_sa *sw_rx_sa;
 	u8 sa_num;
 
-	for (sw_rx_sc = rcu_dereference_bh(secy->rx_sc); sw_rx_sc && sw_rx_sc->active;
-	     sw_rx_sc = rcu_dereference_bh(sw_rx_sc->next)) {
+	for (sw_rx_sc = rtnl_dereference(secy->rx_sc); sw_rx_sc && sw_rx_sc->active;
+	     sw_rx_sc = rtnl_dereference(sw_rx_sc->next)) {
 		mcs_rx_sc = cn10k_mcs_get_rxsc(cfg, secy, sw_rx_sc);
 		if (unlikely(!mcs_rx_sc))
 			continue;
 
 		for (sa_num = 0; sa_num < CN10K_MCS_SA_PER_SC; sa_num++) {
-			sw_rx_sa = rcu_dereference_bh(sw_rx_sc->sa[sa_num]);
+			sw_rx_sa = rtnl_dereference(sw_rx_sc->sa[sa_num]);
 			if (!sw_rx_sa)
 				continue;
 
@@ -1067,8 +1067,8 @@ static int cn10k_mcs_disable_rxscs(struct otx2_nic *pfvf,
 	struct macsec_rx_sc *sw_rx_sc;
 	int ret;
 
-	for (sw_rx_sc = rcu_dereference_bh(secy->rx_sc); sw_rx_sc && sw_rx_sc->active;
-	     sw_rx_sc = rcu_dereference_bh(sw_rx_sc->next)) {
+	for (sw_rx_sc = rtnl_dereference(secy->rx_sc); sw_rx_sc && sw_rx_sc->active;
+	     sw_rx_sc = rtnl_dereference(sw_rx_sc->next)) {
 		mcs_rx_sc = cn10k_mcs_get_rxsc(cfg, secy, sw_rx_sc);
 		if (unlikely(!mcs_rx_sc))
 			continue;
@@ -1155,7 +1155,7 @@ static int cn10k_mdo_open(struct macsec_context *ctx)
 		return -ENOENT;
 
 	sa_num = txsc->encoding_sa;
-	sw_tx_sa = rcu_dereference_bh(secy->tx_sc.sa[sa_num]);
+	sw_tx_sa = rtnl_dereference(secy->tx_sc.sa[sa_num]);
 
 	err = cn10k_mcs_secy_tx_cfg(pfvf, secy, txsc, sw_tx_sa, sa_num);
 	if (err)
@@ -1229,7 +1229,7 @@ static int cn10k_mdo_upd_secy(struct macsec_context *ctx)
 	if (txsc->encoding_sa != secy->tx_sc.encoding_sa) {
 		txsc->encoding_sa = secy->tx_sc.encoding_sa;
 		sa_num = txsc->encoding_sa;
-		sw_tx_sa = rcu_dereference_bh(secy->tx_sc.sa[sa_num]);
+		sw_tx_sa = rtnl_dereference(secy->tx_sc.sa[sa_num]);
 		active = sw_tx_sa ? sw_tx_sa->active : false;
 		cn10k_mcs_link_tx_sa2sc(pfvf, secy, txsc, sa_num, active);
 	}
@@ -1722,6 +1722,8 @@ void cn10k_handle_mcs_event(struct otx2_nic *pfvf, struct mcs_intr_info *event)
 	if (!(event->intr_mask & MCS_CPM_TX_PACKET_XPN_EQ0_INT))
 		return;
 
+	rcu_read_lock_bh();
+
 	/* Find the SecY to which the expired hardware SA is mapped */
 	list_for_each_entry(txsc, &cfg->txsc_list, entry) {
 		for (an = 0; an < CN10K_MCS_SA_PER_SC; an++)
@@ -1733,6 +1735,8 @@ void cn10k_handle_mcs_event(struct otx2_nic *pfvf, struct mcs_intr_info *event)
 
 	if (secy && sw_tx_sa)
 		macsec_pn_wrapped(secy, sw_tx_sa);
+
+	rcu_read_unlock_bh();
 }
 
 int cn10k_mcs_init(struct otx2_nic *pfvf)

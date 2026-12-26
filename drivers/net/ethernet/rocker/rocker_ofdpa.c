@@ -1814,7 +1814,9 @@ static void ofdpa_port_fdb_learn_work(struct work_struct *work)
 			   SWITCHDEV_FDB_ADD_TO_BRIDGE;
 
 	rtnl_lock();
-	call_switchdev_notifiers(event, lw->ofdpa_port->dev, &info.info, NULL);
+	if (lw->ofdpa_port->dev->reg_state == NETREG_REGISTERED)
+		call_switchdev_notifiers(event, lw->ofdpa_port->dev,
+					 &info.info, NULL);
 	rtnl_unlock();
 
 	kfree(work);
@@ -1860,7 +1862,7 @@ static int ofdpa_port_fdb_learn(struct ofdpa_port *ofdpa_port,
 	ether_addr_copy(lw->addr, addr);
 	lw->vid = ofdpa_port_vlan_to_vid(ofdpa_port, vlan_id);
 
-	schedule_work(&lw->work);
+	queue_work(ofdpa_port->ofdpa->rocker->rocker_owq, &lw->work);
 	return 0;
 }
 
@@ -1972,7 +1974,7 @@ static void ofdpa_fdb_cleanup(struct timer_list *t)
 	struct ofdpa_port *ofdpa_port;
 	struct ofdpa_fdb_tbl_entry *entry;
 	struct hlist_node *tmp;
-	unsigned long next_timer = jiffies + ofdpa->ageing_time;
+	unsigned long next_timer = jiffies + READ_ONCE(ofdpa->ageing_time);
 	unsigned long expires;
 	unsigned long lock_flags;
 	int flags = OFDPA_OP_FLAG_NOWAIT | OFDPA_OP_FLAG_REMOVE |
@@ -1985,7 +1987,7 @@ static void ofdpa_fdb_cleanup(struct timer_list *t)
 		if (!entry->learned)
 			continue;
 		ofdpa_port = entry->key.ofdpa_port;
-		expires = entry->touched + ofdpa_port->ageing_time;
+		expires = entry->touched + READ_ONCE(ofdpa_port->ageing_time);
 		if (time_before_eq(expires, jiffies)) {
 			ofdpa_port_fdb_learn(ofdpa_port, flags,
 					     entry->key.addr,
@@ -2351,10 +2353,10 @@ static int ofdpa_init(struct rocker *rocker)
 	hash_init(ofdpa->neigh_tbl);
 	spin_lock_init(&ofdpa->neigh_tbl_lock);
 
+	ofdpa->ageing_time = BR_DEFAULT_AGEING_TIME;
+
 	timer_setup(&ofdpa->fdb_cleanup_timer, ofdpa_fdb_cleanup, 0);
 	mod_timer(&ofdpa->fdb_cleanup_timer, jiffies);
-
-	ofdpa->ageing_time = BR_DEFAULT_AGEING_TIME;
 
 	return 0;
 }
@@ -2372,7 +2374,7 @@ static void ofdpa_fini(struct rocker *rocker)
 	struct hlist_node *tmp;
 	int bkt;
 
-	timer_delete_sync(&ofdpa->fdb_cleanup_timer);
+	timer_shutdown_sync(&ofdpa->fdb_cleanup_timer);
 	flush_workqueue(rocker->rocker_owq);
 
 	spin_lock_irqsave(&ofdpa->flow_tbl_lock, flags);
@@ -2452,6 +2454,27 @@ static void ofdpa_port_fini(struct rocker_port *rocker_port)
 	ofdpa_port_ig_tbl(ofdpa_port, OFDPA_OP_FLAG_REMOVE);
 }
 
+static void ofdpa_port_post_fini(struct rocker_port *rocker_port)
+{
+	struct ofdpa_port *ofdpa_port = rocker_port->wpriv;
+	struct ofdpa *ofdpa = ofdpa_port->ofdpa;
+	struct ofdpa_fdb_tbl_entry *found;
+	unsigned long lock_flags;
+	struct hlist_node *tmp;
+	int bkt;
+
+	spin_lock_irqsave(&ofdpa->fdb_tbl_lock, lock_flags);
+	hash_for_each_safe(ofdpa->fdb_tbl, bkt, tmp, found, entry) {
+		if (found->key.ofdpa_port != ofdpa_port)
+			continue;
+		hash_del(&found->entry);
+		kfree(found);
+	}
+	spin_unlock_irqrestore(&ofdpa->fdb_tbl_lock, lock_flags);
+
+	flush_workqueue(ofdpa->rocker->rocker_owq);
+}
+
 static int ofdpa_port_open(struct rocker_port *rocker_port)
 {
 	struct ofdpa_port *ofdpa_port = rocker_port->wpriv;
@@ -2505,12 +2528,13 @@ static int
 ofdpa_port_attr_bridge_ageing_time_set(struct rocker_port *rocker_port,
 				       u32 ageing_time)
 {
+	unsigned long ageing = clock_t_to_jiffies(ageing_time);
 	struct ofdpa_port *ofdpa_port = rocker_port->wpriv;
 	struct ofdpa *ofdpa = ofdpa_port->ofdpa;
 
-	ofdpa_port->ageing_time = clock_t_to_jiffies(ageing_time);
-	if (ofdpa_port->ageing_time < ofdpa->ageing_time)
-		ofdpa->ageing_time = ofdpa_port->ageing_time;
+	WRITE_ONCE(ofdpa_port->ageing_time, ageing);
+	if (ageing < READ_ONCE(ofdpa->ageing_time))
+		WRITE_ONCE(ofdpa->ageing_time, ageing);
 	mod_timer(&ofdpa_port->ofdpa->fdb_cleanup_timer, jiffies);
 
 	return 0;
@@ -2752,6 +2776,8 @@ static void ofdpa_fib4_abort(struct rocker *rocker)
 	struct ofdpa_port *ofdpa_port;
 	struct ofdpa_flow_tbl_entry *flow_entry;
 	struct hlist_node *tmp;
+	HLIST_HEAD(del_list);
+	struct fib_nh *nh;
 	unsigned long flags;
 	int bkt;
 
@@ -2760,21 +2786,29 @@ static void ofdpa_fib4_abort(struct rocker *rocker)
 
 	spin_lock_irqsave(&ofdpa->flow_tbl_lock, flags);
 	hash_for_each_safe(ofdpa->flow_tbl, bkt, tmp, flow_entry, entry) {
-		struct fib_nh *nh;
-
 		if (flow_entry->key.tbl_id !=
 		    ROCKER_OF_DPA_TABLE_ID_UNICAST_ROUTING)
+			continue;
+		if (!flow_entry->fi)
 			continue;
 		nh = fib_info_nh(flow_entry->fi, 0);
 		ofdpa_port = ofdpa_port_dev_lower_find(nh->fib_nh_dev, rocker);
 		if (!ofdpa_port)
 			continue;
 		nh->fib_nh_flags &= ~RTNH_F_OFFLOAD;
-		ofdpa_flow_tbl_del(ofdpa_port,
-				   OFDPA_OP_FLAG_REMOVE | OFDPA_OP_FLAG_NOWAIT,
-				   flow_entry);
+		hash_del(&flow_entry->entry);
+		hlist_add_head(&flow_entry->entry, &del_list);
 	}
 	spin_unlock_irqrestore(&ofdpa->flow_tbl_lock, flags);
+
+	hlist_for_each_entry_safe(flow_entry, tmp, &del_list, entry) {
+		nh = fib_info_nh(flow_entry->fi, 0);
+		ofdpa_port = ofdpa_port_dev_lower_find(nh->fib_nh_dev, rocker);
+		flow_entry->cmd = ROCKER_TLV_CMD_TYPE_OF_DPA_FLOW_DEL;
+		rocker_cmd_exec(ofdpa_port->rocker_port, false,
+				ofdpa_cmd_flow_tbl_del, flow_entry, NULL, NULL);
+		kfree(flow_entry);
+	}
 	ofdpa->fib_aborted = true;
 }
 
@@ -2788,6 +2822,7 @@ struct rocker_world_ops rocker_ofdpa_ops = {
 	.port_pre_init = ofdpa_port_pre_init,
 	.port_init = ofdpa_port_init,
 	.port_fini = ofdpa_port_fini,
+	.port_post_fini = ofdpa_port_post_fini,
 	.port_open = ofdpa_port_open,
 	.port_stop = ofdpa_port_stop,
 	.port_attr_stp_state_set = ofdpa_port_attr_stp_state_set,

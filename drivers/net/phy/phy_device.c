@@ -2106,7 +2106,7 @@ error_put_device:
 }
 EXPORT_SYMBOL(phy_attach_direct);
 
-int phy_suspend(struct phy_device *phydev)
+static int phy_suspend_internal(struct phy_device *phydev, bool allow_wol)
 {
 	struct net_device *netdev = phydev->attached_dev;
 	const struct phy_driver *phydrv = phydev->drv;
@@ -2119,7 +2119,7 @@ int phy_suspend(struct phy_device *phydev)
 			      (netdev && netdev->ethtool->wol_enabled);
 	/* If the device has WOL enabled, we cannot suspend the PHY */
 	if (phydev->wol_enabled && !(phydrv->flags & PHY_ALWAYS_CALL_SUSPEND))
-		return -EBUSY;
+		return allow_wol ? 0 : -EBUSY;
 
 	if (!phydrv->suspend)
 		return 0;
@@ -2130,7 +2130,29 @@ int phy_suspend(struct phy_device *phydev)
 
 	return ret;
 }
+
+int phy_suspend(struct phy_device *phydev)
+{
+	return phy_suspend_internal(phydev, false);
+}
 EXPORT_SYMBOL(phy_suspend);
+
+/**
+ * phy_suspend_for_pm - suspend a PHY unless it must stay awake for WoL
+ * @phydev: PHY device to suspend
+ *
+ * Like phy_suspend(), but allow the system to sleep when phylib keeps
+ * the PHY awake for Wake-on-LAN. Drivers with PHY_ALWAYS_CALL_SUSPEND
+ * still get their suspend callback.
+ *
+ * Return: Zero on success or when keeping the PHY awake, or the error
+ * returned by the PHY driver, including -EBUSY.
+ */
+int phy_suspend_for_pm(struct phy_device *phydev)
+{
+	return phy_suspend_internal(phydev, true);
+}
+EXPORT_SYMBOL_GPL(phy_suspend_for_pm);
 
 int __phy_resume(struct phy_device *phydev)
 {
@@ -2161,6 +2183,44 @@ int phy_resume(struct phy_device *phydev)
 	return ret;
 }
 EXPORT_SYMBOL(phy_resume);
+
+/**
+ * phy_init_hw_and_resume - initialize and resume a stopped PHY
+ * @phydev: PHY device to bring up
+ *
+ * The caller must serialize this with other power transitions and keep
+ * the PHY state machine stopped. On failure, try to suspend the PHY again
+ * before the caller removes access to the MDIO bus.
+ *
+ * Return: Zero on success or the original setup error.
+ */
+int phy_init_hw_and_resume(struct phy_device *phydev)
+{
+	int ret, err;
+
+	ret = phy_init_hw(phydev);
+	if (!ret) {
+		mutex_lock(&phydev->lock);
+		ret = __phy_resume(phydev);
+		/* A failed resume may already have powered up the PHY. */
+		if (ret)
+			phydev->suspended = false;
+		mutex_unlock(&phydev->lock);
+	}
+
+	if (ret) {
+		/* On init failure, keep the suspend state left by reset.
+		 * Checking WoL can take phydev->lock.
+		 */
+		err = phy_suspend_for_pm(phydev);
+		if (err)
+			phydev_warn(phydev, "failed to suspend after setup error: %d\n",
+				    err);
+	}
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(phy_init_hw_and_resume);
 
 /**
  * phy_reset_after_clk_enable - perform a PHY reset if needed

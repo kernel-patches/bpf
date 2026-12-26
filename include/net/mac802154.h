@@ -134,6 +134,8 @@ enum ieee802154_hw_flags {
  *
  * start: Handler that 802.15.4 module calls for device initialization.
  *	  This function is called before the first interface is attached.
+ *	  If it fails, it must undo what it did, because stop is
+ *	  not called after a failed start.
  *
  * stop:  Handler that 802.15.4 module calls for device cleanup.
  *	  This function is called after the last interface is removed.

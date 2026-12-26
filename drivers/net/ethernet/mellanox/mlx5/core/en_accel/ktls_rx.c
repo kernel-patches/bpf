@@ -630,6 +630,21 @@ static int mlx5e_ktls_sk_get_rxq(struct sock *sk)
 	return rxq;
 }
 
+/* Call under rcu_read_lock(): the channels are replaced or freed only
+ * after MLX5E_STATE_CHANNELS_ACTIVE is cleared and RCU is synchronized.
+ */
+static struct mlx5e_channel *mlx5e_ktls_rx_get_channel(struct mlx5e_priv *priv,
+						       u32 rxq)
+{
+	if (!test_bit(MLX5E_STATE_CHANNELS_ACTIVE, &priv->state))
+		return NULL;
+
+	if (unlikely(rxq >= priv->channels.num))
+		return NULL;
+
+	return priv->channels.c[rxq];
+}
+
 int mlx5e_ktls_add_rx(struct net_device *netdev, struct sock *sk,
 		      struct tls_crypto_info *crypto_info,
 		      u32 start_offload_tcp_sn)
@@ -638,6 +653,7 @@ int mlx5e_ktls_add_rx(struct net_device *netdev, struct sock *sk,
 	struct mlx5e_ktls_rx_resync_ctx *resync;
 	struct tls_context *tls_ctx;
 	struct mlx5_crypto_dek *dek;
+	struct mlx5e_channel *c;
 	struct mlx5e_priv *priv;
 	int rxq, err;
 
@@ -673,7 +689,15 @@ int mlx5e_ktls_add_rx(struct net_device *netdev, struct sock *sk,
 	INIT_LIST_HEAD(&priv_rx->list);
 	spin_lock_init(&priv_rx->lock);
 
+	/* The RX queue of the socket is the one of its last packet, which can
+	 * belong to a channel that was removed since. It is checked again
+	 * when the channel is used.
+	 */
 	rxq = mlx5e_ktls_sk_get_rxq(sk);
+	if (unlikely(rxq >= READ_ONCE(priv->channels.num))) {
+		err = -EINVAL;
+		goto err_create_tir;
+	}
 	priv_rx->rxq = rxq;
 	priv_rx->sk = sk;
 
@@ -693,9 +717,24 @@ int mlx5e_ktls_add_rx(struct net_device *netdev, struct sock *sk,
 	tls_offload_ctx_rx(tls_ctx)->resync_async = &resync->core;
 	tls_offload_rx_resync_set_type(sk, TLS_OFFLOAD_SYNC_TYPE_DRIVER_REQ_ASYNC);
 
-	err = post_rx_param_wqes(priv->channels.c[rxq], priv_rx, start_offload_tcp_sn);
-	if (err)
+	rcu_read_lock();
+	c = mlx5e_ktls_rx_get_channel(priv, rxq);
+	if (unlikely(!c || !c->async_icosq)) {
+		rcu_read_unlock();
+		err = -EBUSY;
 		goto err_post_wqes;
+	}
+
+	/* Counted under RCU, to be seen by the check in
+	 * mlx5e_set_channels_preactivate().
+	 */
+	atomic_inc(&priv->tls->num_rx_ctx);
+	err = post_rx_param_wqes(c, priv_rx, start_offload_tcp_sn);
+	rcu_read_unlock();
+	if (err) {
+		atomic_dec(&priv->tls->num_rx_ctx);
+		goto err_post_wqes;
+	}
 
 	atomic64_inc(&priv_rx->sw_stats->rx_tls_ctx);
 
@@ -732,6 +771,7 @@ void mlx5e_ktls_del_rx(struct net_device *netdev, struct tls_context *tls_ctx)
 		mlx5e_ktls_priv_rx_put(priv_rx);
 
 	atomic64_inc(&priv_rx->sw_stats->rx_tls_del);
+	atomic_dec(&priv->tls->num_rx_ctx);
 	if (priv_rx->rule.rule)
 		mlx5e_accel_fs_del_sk(priv_rx->rule.rule);
 

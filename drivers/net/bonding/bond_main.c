@@ -423,6 +423,8 @@ static int bond_vlan_rx_kill_vid(struct net_device *bond_dev,
 /*---------------------------------- XFRM -----------------------------------*/
 
 #ifdef CONFIG_XFRM_OFFLOAD
+static const struct xfrmdev_ops bond_xfrmdev_ops;
+
 /**
  * bond_ipsec_dev - Get active device for IPsec offload
  * @xs: pointer to transformer state struct
@@ -433,9 +435,13 @@ static int bond_vlan_rx_kill_vid(struct net_device *bond_dev,
  **/
 static struct net_device *bond_ipsec_dev(struct xfrm_state *xs)
 {
-	struct net_device *bond_dev = xs->xso.dev;
+	struct net_device *bond_dev = READ_ONCE(xs->xso.dev);
 	struct bonding *bond;
 	struct slave *slave;
+
+	/* xfrm_dev_state_free() can clear it while packets still use the SA */
+	if (!bond_dev)
+		return NULL;
 
 	bond = netdev_priv(bond_dev);
 	if (BOND_MODE(bond) != BOND_MODE_ACTIVEBACKUP)
@@ -445,12 +451,13 @@ static struct net_device *bond_ipsec_dev(struct xfrm_state *xs)
 	if (!slave)
 		return NULL;
 
-	if (!xs->xso.real_dev)
+	/* The callbacks of a nested bond would start again from xso.dev */
+	if (slave->dev->xfrmdev_ops == &bond_xfrmdev_ops)
 		return NULL;
 
-	if (xs->xso.real_dev != slave->dev)
-		pr_warn_ratelimited("%s: (slave %s): not same with IPsec offload real dev %s\n",
-				    bond_dev->name, slave->dev->name, xs->xso.real_dev->name);
+	/* During a failover the SA can still be in the old slave. */
+	if (READ_ONCE(xs->xso.real_dev) != slave->dev)
+		return NULL;
 
 	return slave->dev;
 }
@@ -475,8 +482,17 @@ static int bond_ipsec_add_sa(struct net_device *bond_dev,
 	if (!bond_dev)
 		return -EINVAL;
 
-	rcu_read_lock();
+	ipsec = kzalloc_obj(*ipsec);
+	if (!ipsec)
+		return -ENOMEM;
+
 	bond = netdev_priv(bond_dev);
+
+	/* Held until the SA is on the list, so that a change of the active
+	 * slave either finds the SA or is seen here.
+	 */
+	mutex_lock(&bond->ipsec_lock);
+	rcu_read_lock();
 	slave = rcu_dereference(bond->curr_active_slave);
 	real_dev = slave ? slave->dev : NULL;
 	netdev_hold(real_dev, &tracker, GFP_ATOMIC);
@@ -488,32 +504,73 @@ static int bond_ipsec_add_sa(struct net_device *bond_dev,
 
 	if (!real_dev->xfrmdev_ops ||
 	    !real_dev->xfrmdev_ops->xdo_dev_state_add ||
-	    netif_is_bond_master(real_dev)) {
+	    !real_dev->xfrmdev_ops->xdo_dev_state_delete ||
+	    real_dev->xfrmdev_ops == &bond_xfrmdev_ops) {
 		NL_SET_ERR_MSG_MOD(extack, "Slave does not support ipsec offload");
 		err = -EOPNOTSUPP;
 		goto out;
 	}
 
-	ipsec = kmalloc_obj(*ipsec);
-	if (!ipsec) {
-		err = -ENOMEM;
-		goto out;
-	}
-
 	err = real_dev->xfrmdev_ops->xdo_dev_state_add(real_dev, xs, extack);
 	if (!err) {
-		xs->xso.real_dev = real_dev;
+		WRITE_ONCE(xs->xso.real_dev, real_dev);
 		ipsec->xs = xs;
-		INIT_LIST_HEAD(&ipsec->list);
-		mutex_lock(&bond->ipsec_lock);
 		list_add(&ipsec->list, &bond->ipsec_list);
-		mutex_unlock(&bond->ipsec_lock);
-	} else {
-		kfree(ipsec);
 	}
 out:
+	mutex_unlock(&bond->ipsec_lock);
 	netdev_put(real_dev, &tracker);
+	if (err)
+		kfree(ipsec);
 	return err;
+}
+
+/* Remove the SAs from the slaves that have them, except from @keep. */
+static void bond_ipsec_unprogram(struct bonding *bond,
+				 const struct net_device *keep)
+{
+	struct net_device *real_dev;
+	struct bond_ipsec *ipsec;
+	bool need_free = false;
+	struct xfrm_state *xs;
+
+	lockdep_assert_held(&bond->ipsec_lock);
+
+	list_for_each_entry(ipsec, &bond->ipsec_list, list) {
+		xs = ipsec->xs;
+
+		spin_lock_bh(&xs->lock);
+		real_dev = xs->xso.real_dev;
+		if (!real_dev || real_dev == keep) {
+			spin_unlock_bh(&xs->lock);
+			continue;
+		}
+		WRITE_ONCE(xs->xso.real_dev, NULL);
+		/* Don't double delete states killed by the user. */
+		if (xs->km.state != XFRM_STATE_DEAD)
+			real_dev->xfrmdev_ops->xdo_dev_state_delete(real_dev, xs);
+		spin_unlock_bh(&xs->lock);
+
+		if (real_dev->xfrmdev_ops->xdo_dev_state_free) {
+			ipsec->old_dev = real_dev;
+			need_free = true;
+		}
+	}
+
+	if (!need_free)
+		return;
+
+	/* Wait for the drivers' RCU readers of the deleted SAs. */
+	synchronize_net();
+
+	list_for_each_entry(ipsec, &bond->ipsec_list, list) {
+		real_dev = ipsec->old_dev;
+		if (!real_dev)
+			continue;
+
+		ipsec->old_dev = NULL;
+		real_dev->xfrmdev_ops->xdo_dev_state_free(real_dev, ipsec->xs);
+	}
 }
 
 static void bond_ipsec_add_sa_all(struct bonding *bond)
@@ -522,15 +579,20 @@ static void bond_ipsec_add_sa_all(struct bonding *bond)
 	struct net_device *real_dev;
 	struct bond_ipsec *ipsec;
 	struct slave *slave;
+	bool dead;
 
 	slave = rtnl_dereference(bond->curr_active_slave);
 	real_dev = slave ? slave->dev : NULL;
-	if (!real_dev)
-		return;
 
 	mutex_lock(&bond->ipsec_lock);
+	/* SAs added after bond_ipsec_del_sa_all() can be in the old slave. */
+	bond_ipsec_unprogram(bond, real_dev);
+	if (!real_dev)
+		goto out;
+
 	if (!real_dev->xfrmdev_ops ||
 	    !real_dev->xfrmdev_ops->xdo_dev_state_add ||
+	    !real_dev->xfrmdev_ops->xdo_dev_state_delete ||
 	    netif_is_bond_master(real_dev)) {
 		if (!list_empty(&bond->ipsec_list))
 			slave_warn(bond_dev, real_dev,
@@ -544,9 +606,21 @@ static void bond_ipsec_add_sa_all(struct bonding *bond)
 		if (ipsec->xs->xso.real_dev == real_dev)
 			continue;
 
+		/* The keys of a dead state can be freed before
+		 * bond_ipsec_free_sa() takes it off the list.  The reference
+		 * keeps them for the driver.
+		 */
+		spin_lock_bh(&ipsec->xs->lock);
+		dead = ipsec->xs->km.state == XFRM_STATE_DEAD ||
+		       !refcount_inc_not_zero(&ipsec->xs->refcnt);
+		spin_unlock_bh(&ipsec->xs->lock);
+		if (dead)
+			continue;
+
 		if (real_dev->xfrmdev_ops->xdo_dev_state_add(real_dev,
 							     ipsec->xs, NULL)) {
 			slave_warn(bond_dev, real_dev, "%s: failed to add SA\n", __func__);
+			xfrm_state_put(ipsec->xs);
 			continue;
 		}
 
@@ -561,8 +635,9 @@ static void bond_ipsec_add_sa_all(struct bonding *bond)
 		    real_dev->xfrmdev_ops->xdo_dev_state_delete)
 			real_dev->xfrmdev_ops->xdo_dev_state_delete(real_dev,
 								    ipsec->xs);
-		ipsec->xs->xso.real_dev = real_dev;
+		WRITE_ONCE(ipsec->xs->xso.real_dev, real_dev);
 		spin_unlock_bh(&ipsec->xs->lock);
+		xfrm_state_put(ipsec->xs);
 	}
 out:
 	mutex_unlock(&bond->ipsec_lock);
@@ -578,10 +653,9 @@ static void bond_ipsec_del_sa(struct net_device *bond_dev,
 {
 	struct net_device *real_dev;
 
-	if (!bond_dev || !xs->xso.real_dev)
+	real_dev = READ_ONCE(xs->xso.real_dev);
+	if (!bond_dev || !real_dev)
 		return;
-
-	real_dev = xs->xso.real_dev;
 
 	if (!real_dev->xfrmdev_ops ||
 	    !real_dev->xfrmdev_ops->xdo_dev_state_delete ||
@@ -595,42 +669,8 @@ static void bond_ipsec_del_sa(struct net_device *bond_dev,
 
 static void bond_ipsec_del_sa_all(struct bonding *bond)
 {
-	struct net_device *bond_dev = bond->dev;
-	struct net_device *real_dev;
-	struct bond_ipsec *ipsec;
-	struct slave *slave;
-
-	slave = rtnl_dereference(bond->curr_active_slave);
-	real_dev = slave ? slave->dev : NULL;
-	if (!real_dev)
-		return;
-
 	mutex_lock(&bond->ipsec_lock);
-	list_for_each_entry(ipsec, &bond->ipsec_list, list) {
-		if (!ipsec->xs->xso.real_dev)
-			continue;
-
-		if (!real_dev->xfrmdev_ops ||
-		    !real_dev->xfrmdev_ops->xdo_dev_state_delete ||
-		    netif_is_bond_master(real_dev)) {
-			slave_warn(bond_dev, real_dev,
-				   "%s: no slave xdo_dev_state_delete\n",
-				   __func__);
-			continue;
-		}
-
-		spin_lock_bh(&ipsec->xs->lock);
-		ipsec->xs->xso.real_dev = NULL;
-		/* Don't double delete states killed by the user. */
-		if (ipsec->xs->km.state != XFRM_STATE_DEAD)
-			real_dev->xfrmdev_ops->xdo_dev_state_delete(real_dev,
-								    ipsec->xs);
-		spin_unlock_bh(&ipsec->xs->lock);
-
-		if (real_dev->xfrmdev_ops->xdo_dev_state_free)
-			real_dev->xfrmdev_ops->xdo_dev_state_free(real_dev,
-								  ipsec->xs);
-	}
+	bond_ipsec_unprogram(bond, NULL);
 	mutex_unlock(&bond->ipsec_lock);
 }
 
@@ -652,7 +692,7 @@ static void bond_ipsec_free_sa(struct net_device *bond_dev,
 
 	real_dev = xs->xso.real_dev;
 
-	xs->xso.real_dev = NULL;
+	WRITE_ONCE(xs->xso.real_dev, NULL);
 	if (real_dev->xfrmdev_ops &&
 	    real_dev->xfrmdev_ops->xdo_dev_state_free)
 		real_dev->xfrmdev_ops->xdo_dev_state_free(real_dev, xs);
@@ -678,13 +718,9 @@ static bool bond_ipsec_offload_ok(struct sk_buff *skb, struct xfrm_state *xs)
 
 	rcu_read_lock();
 	real_dev = bond_ipsec_dev(xs);
-	if (!real_dev || netif_is_bond_master(real_dev)) {
-		rcu_read_unlock();
-		return false;
-	}
-
 	rcu_read_unlock();
-	return true;
+
+	return !!real_dev;
 }
 
 /**
@@ -1732,11 +1768,9 @@ static void bond_upper_dev_unlink(struct bonding *bond, struct slave *slave)
 static void slave_kobj_release(struct kobject *kobj)
 {
 	struct slave *slave = to_slave(kobj);
-	struct bonding *bond = bond_get_bond_by_slave(slave);
 
 	cancel_delayed_work_sync(&slave->notify_work);
-	if (BOND_MODE(bond) == BOND_MODE_8023AD)
-		kfree(SLAVE_AD_INFO(slave));
+	kfree(SLAVE_AD_INFO(slave));
 
 	kfree(slave);
 }
@@ -2478,6 +2512,7 @@ err_restore_mtu:
 	dev_set_mtu(slave_dev, new_slave->original_mtu);
 
 err_free:
+	cancel_delayed_work_sync(&new_slave->notify_work);
 	kobject_put(&new_slave->kobj);
 
 err_undo_flags:
@@ -2681,6 +2716,7 @@ static int __bond_release_one(struct net_device *bond_dev,
 		slave_dev->priv_flags &= ~IFF_BONDING;
 
 	bond_xdp_set_features(bond_dev);
+	cancel_delayed_work_sync(&slave->notify_work);
 	kobject_put(&slave->kobj);
 
 	return 0;
@@ -6082,6 +6118,10 @@ static void bond_destructor(struct net_device *bond_dev)
 {
 	struct bonding *bond = netdev_priv(bond_dev);
 
+#ifdef CONFIG_XFRM_OFFLOAD
+	mutex_destroy(&bond->ipsec_lock);
+#endif /* CONFIG_XFRM_OFFLOAD */
+
 	if (bond->wq)
 		destroy_workqueue(bond->wq);
 
@@ -6167,10 +6207,6 @@ static void bond_uninit(struct net_device *bond_dev)
 	bond_for_each_slave(bond, slave, iter)
 		__bond_release_one(bond_dev, slave->dev, true, true);
 	netdev_info(bond_dev, "Released all slaves\n");
-
-#ifdef CONFIG_XFRM_OFFLOAD
-	mutex_destroy(&bond->ipsec_lock);
-#endif /* CONFIG_XFRM_OFFLOAD */
 
 	bond_set_slave_arr(bond, NULL, NULL);
 

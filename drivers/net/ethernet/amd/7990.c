@@ -482,7 +482,7 @@ lance_interrupt(int irq, void *dev_id)
 		WRITERDP(lp, LE_C0_STRT);
 	}
 
-	if (lp->tx_full && netif_queue_stopped(dev) && (TX_BUFFS_AVAIL >= 0)) {
+	if (lp->tx_full && netif_queue_stopped(dev) && TX_BUFFS_AVAIL > 0) {
 		lp->tx_full = 0;
 		netif_wake_queue(dev);
 	}
@@ -547,6 +547,7 @@ netdev_tx_t lance_start_xmit(struct sk_buff *skb, struct net_device *dev)
 	netif_stop_queue(dev);
 
 	if (!TX_BUFFS_AVAIL) {
+		lp->tx_full = 1;
 		dev_consume_skb_any(skb);
 		return NETDEV_TX_OK;
 	}

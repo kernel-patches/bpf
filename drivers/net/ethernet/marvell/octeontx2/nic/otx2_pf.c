@@ -1246,8 +1246,11 @@ int otx2_pfaf_mbox_init(struct otx2_nic *pf)
 
 	err = otx2_mbox_init(&mbox->mbox, hwbase, pf->pdev, pf->reg_base,
 			     MBOX_DIR_PFAF, 1);
-	if (err)
+	if (err) {
+		if (!is_cn20k(pf->pdev))
+			iounmap(hwbase);
 		goto exit;
+	}
 
 	err = otx2_mbox_init(&mbox->mbox_up, hwbase, pf->pdev, pf->reg_base,
 			     MBOX_DIR_PFAF_UP, 1);
@@ -1768,6 +1771,9 @@ err_free_rq_ptrs:
 	otx2_free_aura_ptr(pf, AURA_NIX_RQ);
 	otx2_ctx_disable(mbox, NPA_AQ_CTYPE_POOL, true);
 	otx2_ctx_disable(mbox, NPA_AQ_CTYPE_AURA, true);
+	/* RQ/SQ pools use the unified Halo context on CN20K */
+	if (is_cn20k(pf->pdev))
+		otx2_ctx_disable(mbox, NPA_AQ_CTYPE_HALO, true);
 	otx2_aura_pool_free(pf);
 err_free_nix_lf:
 	mutex_lock(&mbox->lock);
@@ -1858,6 +1864,9 @@ void otx2_free_hw_resources(struct otx2_nic *pf)
 	/* Disable NPA Pool and Aura hw context */
 	otx2_ctx_disable(mbox, NPA_AQ_CTYPE_POOL, true);
 	otx2_ctx_disable(mbox, NPA_AQ_CTYPE_AURA, true);
+	/* RQ/SQ pools use the unified Halo context on CN20K */
+	if (is_cn20k(pf->pdev))
+		otx2_ctx_disable(mbox, NPA_AQ_CTYPE_HALO, true);
 	otx2_aura_pool_free(pf);
 
 	mutex_lock(&mbox->lock);
@@ -2712,7 +2721,7 @@ static int otx2_do_set_vf_vlan(struct otx2_nic *pf, int vf, u16 vlan, u8 qos,
 	config = &pf->vf_configs[vf];
 
 	if (!vlan && !config->vlan)
-		goto out;
+		return 0;
 
 	mutex_lock(&pf->mbox.lock);
 

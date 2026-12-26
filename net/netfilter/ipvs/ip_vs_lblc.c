@@ -42,7 +42,8 @@
 #include <linux/kernel.h>
 #include <linux/skbuff.h>
 #include <linux/jiffies.h>
-#include <linux/hash.h>
+#include <linux/random.h>
+#include <linux/siphash.h>
 
 /* for sysctl */
 #include <linux/fs.h>
@@ -99,6 +100,7 @@ struct ip_vs_lblc_entry {
  */
 struct ip_vs_lblc_table {
 	struct rcu_head		rcu_head;
+	siphash_key_t		hash_key;	/* hash key for bucket */
 	struct hlist_head	bucket[IP_VS_LBLC_TAB_SIZE];  /* hash bucket */
 	struct timer_list       periodic_timer; /* collect stale entries */
 	struct ip_vs_service	*svc;		/* pointer back to service */
@@ -145,16 +147,19 @@ static inline void ip_vs_lblc_del(struct ip_vs_lblc_entry *en)
  *	Returns hash value for IPVS LBLC entry
  */
 static inline unsigned int
-ip_vs_lblc_hashkey(int af, const union nf_inet_addr *addr)
+ip_vs_lblc_hashkey(const struct ip_vs_lblc_table *tbl, int af,
+		   const union nf_inet_addr *addr)
 {
-	__be32 addr_fold = addr->ip;
-
 #ifdef CONFIG_IP_VS_IPV6
 	if (af == AF_INET6)
-		addr_fold = addr->ip6[0]^addr->ip6[1]^
-			    addr->ip6[2]^addr->ip6[3];
+		return siphash_4u32((__force u32)addr->all[0],
+				     (__force u32)addr->all[1],
+				     (__force u32)addr->all[2],
+				     (__force u32)addr->all[3],
+				     &tbl->hash_key) & IP_VS_LBLC_TAB_MASK;
 #endif
-	return hash_32(ntohl(addr_fold), IP_VS_LBLC_TAB_BITS);
+	return siphash_1u32((__force u32)addr->ip, &tbl->hash_key) &
+	       IP_VS_LBLC_TAB_MASK;
 }
 
 
@@ -163,10 +168,9 @@ ip_vs_lblc_hashkey(int af, const union nf_inet_addr *addr)
  *	returns bool success.
  */
 static void
-ip_vs_lblc_hash(struct ip_vs_lblc_table *tbl, struct ip_vs_lblc_entry *en)
+ip_vs_lblc_hash(struct ip_vs_lblc_table *tbl, struct ip_vs_lblc_entry *en,
+		unsigned int hash)
 {
-	unsigned int hash = ip_vs_lblc_hashkey(en->af, &en->addr);
-
 	hlist_add_head_rcu(&en->list, &tbl->bucket[hash]);
 	atomic_inc(&tbl->entries);
 }
@@ -174,10 +178,9 @@ ip_vs_lblc_hash(struct ip_vs_lblc_table *tbl, struct ip_vs_lblc_entry *en)
 
 /* Get ip_vs_lblc_entry associated with supplied parameters. */
 static inline struct ip_vs_lblc_entry *
-ip_vs_lblc_get(int af, struct ip_vs_lblc_table *tbl,
+ip_vs_lblc_get(int af, struct ip_vs_lblc_table *tbl, unsigned int hash,
 	       const union nf_inet_addr *addr)
 {
-	unsigned int hash = ip_vs_lblc_hashkey(af, addr);
 	struct ip_vs_lblc_entry *en;
 
 	hlist_for_each_entry_rcu(en, &tbl->bucket[hash], list)
@@ -193,12 +196,13 @@ ip_vs_lblc_get(int af, struct ip_vs_lblc_table *tbl,
  * address to a server. Called under spin lock.
  */
 static inline struct ip_vs_lblc_entry *
-ip_vs_lblc_new(struct ip_vs_lblc_table *tbl, const union nf_inet_addr *daddr,
-	       u16 af, struct ip_vs_dest *dest)
+ip_vs_lblc_new(struct ip_vs_lblc_table *tbl, unsigned int hash,
+	       const union nf_inet_addr *daddr, u16 af,
+	       struct ip_vs_dest *dest)
 {
 	struct ip_vs_lblc_entry *en;
 
-	en = ip_vs_lblc_get(af, tbl, daddr);
+	en = ip_vs_lblc_get(af, tbl, hash, daddr);
 	if (en) {
 		if (en->dest == dest)
 			return en;
@@ -219,7 +223,7 @@ ip_vs_lblc_new(struct ip_vs_lblc_table *tbl, const union nf_inet_addr *daddr,
 	ip_vs_dest_hold(dest);
 	en->dest = dest;
 
-	ip_vs_lblc_hash(tbl, en);
+	ip_vs_lblc_hash(tbl, en, hash);
 
 	return en;
 }
@@ -356,6 +360,7 @@ static int ip_vs_lblc_init_svc(struct ip_vs_service *svc)
 		return -ENOMEM;
 
 	svc->sched_data = tbl;
+	get_random_bytes(&tbl->hash_key, sizeof(tbl->hash_key));
 	IP_VS_DBG(6, "LBLC hash table (memory=%zdbytes) allocated for "
 		  "current service\n", sizeof(*tbl));
 
@@ -488,11 +493,14 @@ ip_vs_lblc_schedule(struct ip_vs_service *svc, const struct sk_buff *skb,
 	struct ip_vs_lblc_table *tbl = svc->sched_data;
 	struct ip_vs_dest *dest = NULL;
 	struct ip_vs_lblc_entry *en;
+	unsigned int hash;
 
 	IP_VS_DBG(6, "%s(): Scheduling...\n", __func__);
 
+	hash = ip_vs_lblc_hashkey(tbl, svc->af, &iph->daddr);
+
 	/* First look in our cache */
-	en = ip_vs_lblc_get(svc->af, tbl, &iph->daddr);
+	en = ip_vs_lblc_get(svc->af, tbl, hash, &iph->daddr);
 	if (en) {
 		/* We only hold a read lock, but this is atomic */
 		en->lastuse = jiffies;
@@ -523,7 +531,7 @@ ip_vs_lblc_schedule(struct ip_vs_service *svc, const struct sk_buff *skb,
 	/* If we fail to create a cache entry, we'll just use the valid dest */
 	spin_lock_bh(&svc->sched_lock);
 	if (!tbl->dead)
-		ip_vs_lblc_new(tbl, &iph->daddr, svc->af, dest);
+		ip_vs_lblc_new(tbl, hash, &iph->daddr, svc->af, dest);
 	spin_unlock_bh(&svc->sched_lock);
 
 out:

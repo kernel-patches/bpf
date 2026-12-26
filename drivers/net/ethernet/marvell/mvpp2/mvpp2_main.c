@@ -2142,8 +2142,16 @@ static void mvpp2_ethtool_get_stats(struct net_device *dev,
 
 	/* Update statistics for the given port, then take the lock to avoid
 	 * concurrent accesses on the ethtool_stats structure during its copy.
+	 * Only re-arm the statistics work while the port is up: nothing
+	 * cancels it once the port is down.
 	 */
-	mvpp2_gather_hw_statistics(&port->stats_work.work);
+	if (netif_running(dev)) {
+		mvpp2_gather_hw_statistics(&port->stats_work.work);
+	} else {
+		mutex_lock(&port->gather_stats_lock);
+		mvpp2_read_stats(port);
+		mutex_unlock(&port->gather_stats_lock);
+	}
 
 	mutex_lock(&port->gather_stats_lock);
 	memcpy(data, port->ethtool_stats,
@@ -5637,13 +5645,13 @@ static int mvpp2_ethtool_get_rxnfc(struct net_device *dev,
 		break;
 	case ETHTOOL_GRXCLSRLALL:
 		for (i = 0; i < MVPP2_N_RFS_ENTRIES_PER_FLOW; i++) {
-			if (loc == info->rule_cnt) {
-				ret = -EMSGSIZE;
-				break;
-			}
-
-			if (port->rfs_rules[i])
+			if (port->rfs_rules[i]) {
+				if (loc == info->rule_cnt) {
+					ret = -EMSGSIZE;
+					break;
+				}
 				rules[loc++] = i;
+			}
 		}
 		break;
 	default:
@@ -6845,12 +6853,19 @@ static void mvpp2_acpi_start(struct mvpp2_port *port)
  */
 static bool mvpp2_use_acpi_compat_mode(struct fwnode_handle *port_fwnode)
 {
+	struct fwnode_handle *fixed_link;
+	bool has_fixed_link;
+
 	if (!is_acpi_node(port_fwnode))
 		return false;
 
+	fixed_link = fwnode_get_named_child_node(port_fwnode, "fixed-link");
+	has_fixed_link = !!fixed_link;
+	fwnode_handle_put(fixed_link);
+
 	return (!fwnode_property_present(port_fwnode, "phy-handle") &&
 		!fwnode_property_present(port_fwnode, "managed") &&
-		!fwnode_get_named_child_node(port_fwnode, "fixed-link"));
+		!has_fixed_link);
 }
 
 /* Ports initialization */

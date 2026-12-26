@@ -1214,6 +1214,78 @@ static int l2tp_build_l2tpv3_header(struct l2tp_session *session, void *buf,
 	return bufp - optr;
 }
 
+static int l2tp_xmit_ipv4(struct sock *sk, struct sk_buff *skb,
+			  struct flowi *fl)
+{
+	struct flowi4 *fl4 = &fl->u.ip4;
+	struct net *net = sock_net(sk);
+	struct rtable *rt;
+
+	/* UDP sends update sk_dst_cache without the socket lock */
+	rt = dst_rtable(sk_dst_check(sk, 0));
+	if (!rt) {
+		inet_sk_init_flowi4(inet_sk(sk), fl4);
+		rt = ip_route_output_flow(net, fl4, sk);
+		if (IS_ERR(rt)) {
+			IP_INC_STATS(net, IPSTATS_MIB_OUTNOROUTES);
+			kfree_skb_reason(skb, SKB_DROP_REASON_IP_OUTNOROUTES);
+			return PTR_ERR(rt);
+		}
+		sk_dst_set(sk, dst_clone(&rt->dst));
+	}
+	skb_dst_set(skb, &rt->dst);
+
+	return ip_queue_xmit(sk, skb, fl);
+}
+
+#if IS_ENABLED(CONFIG_IPV6)
+static int l2tp_xmit_ipv6(struct sock *sk, struct sk_buff *skb)
+{
+	struct ipv6_pinfo *np = inet6_sk(sk);
+	struct in6_addr *final_p, final;
+	struct ipv6_txoptions *opt;
+	struct dst_entry *dst;
+	struct flowi6 fl6;
+	int err;
+
+	memset(&fl6, 0, sizeof(fl6));
+	fl6.flowi6_proto = sk->sk_protocol;
+	fl6.daddr = sk->sk_v6_daddr;
+	fl6.saddr = np->saddr;
+	fl6.flowlabel = np->flow_label;
+	IP6_ECN_flow_xmit(sk, fl6.flowlabel);
+	fl6.flowi6_oif = READ_ONCE(sk->sk_bound_dev_if);
+	fl6.flowi6_mark = READ_ONCE(sk->sk_mark);
+	fl6.fl6_sport = inet_sk(sk)->inet_sport;
+	fl6.fl6_dport = inet_sk(sk)->inet_dport;
+	fl6.flowi6_uid = sk_uid(sk);
+	security_sk_classify_flow(sk, flowi6_to_flowi_common(&fl6));
+
+	rcu_read_lock();
+	opt = rcu_dereference(np->opt);
+	/* UDP sends update sk_dst_cache without the socket lock */
+	dst = sk_dst_check(sk, READ_ONCE(np->dst_cookie));
+	if (!dst) {
+		final_p = fl6_update_dst(&fl6, opt, &final);
+		dst = ip6_dst_lookup_flow(sock_net(sk), sk, &fl6, final_p);
+		if (IS_ERR(dst)) {
+			WRITE_ONCE(sk->sk_err_soft, -PTR_ERR(dst));
+			rcu_read_unlock();
+			kfree_skb_reason(skb, SKB_DROP_REASON_IP_OUTNOROUTES);
+			return PTR_ERR(dst);
+		}
+		ip6_dst_store(sk, dst_clone(dst), false, false);
+	}
+	skb_dst_set(skb, dst);
+
+	err = ip6_xmit(sk, skb, &fl6, fl6.flowi6_mark, opt, np->tclass,
+		       READ_ONCE(sk->sk_priority));
+	rcu_read_unlock();
+
+	return err;
+}
+#endif
+
 /* Queue the packet to IP for output: tunnel socket lock must be held */
 static int l2tp_xmit_queue(struct l2tp_tunnel *tunnel, struct sk_buff *skb, struct flowi *fl)
 {
@@ -1223,10 +1295,10 @@ static int l2tp_xmit_queue(struct l2tp_tunnel *tunnel, struct sk_buff *skb, stru
 	skb_dst_drop(skb);
 #if IS_ENABLED(CONFIG_IPV6)
 	if (l2tp_sk_is_v6(tunnel->sock))
-		err = inet6_csk_xmit(tunnel->sock, skb, NULL);
+		err = l2tp_xmit_ipv6(tunnel->sock, skb);
 	else
 #endif
-		err = ip_queue_xmit(tunnel->sock, skb, fl);
+		err = l2tp_xmit_ipv4(tunnel->sock, skb, fl);
 
 	return err >= 0 ? NET_XMIT_SUCCESS : NET_XMIT_DROP;
 }

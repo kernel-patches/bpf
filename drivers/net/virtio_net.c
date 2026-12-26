@@ -403,6 +403,9 @@ struct virtnet_info {
 	/* xdp_queue_pairs may be 0, when xdp is already loaded. So add this. */
 	bool xdp_enabled;
 
+	/* XDP program kept across freeze/restore */
+	struct bpf_prog *frozen_xdp_prog;
+
 	/* I like... big packets and I cannot lie! */
 	bool big_packets;
 
@@ -474,6 +477,9 @@ struct virtnet_info {
 	u64 device_stats_cap;
 
 	struct virtio_net_rss_config_hdr *rss_hdr;
+
+	/* VLAN IDs in the device filter table, added again after a reset */
+	unsigned long *active_vlans;
 
 	/* Must be last as it ends in a flexible-array member. */
 	TRAILING_OVERLAP(struct virtio_net_rss_config_trailer, rss_trailer, hash_key_data,
@@ -1685,6 +1691,16 @@ out:
 
 	virtnet_xdp_put_sq(vi, sq);
 	return ret;
+}
+
+static int virtnet_ndo_xdp_xmit(struct net_device *dev, int n,
+				struct xdp_frame **frames, u32 flags)
+{
+	/* The queues are freed while the device is suspended */
+	if (unlikely(!netif_device_present(dev)))
+		return -ENXIO;
+
+	return virtnet_xdp_xmit(dev, n, frames, flags);
 }
 
 static void put_xdp_frags(struct receive_queue *rq, struct xdp_buff *xdp)
@@ -3669,13 +3685,38 @@ static bool virtnet_send_command(struct virtnet_info *vi, u8 class, u8 cmd,
 	return virtnet_send_command_reply(vi, class, cmd, out, NULL);
 }
 
+static int virtnet_send_mac_address(struct virtnet_info *vi, const u8 *addr)
+{
+	struct virtio_device *vdev = vi->vdev;
+	struct scatterlist sg;
+
+	if (virtio_has_feature(vdev, VIRTIO_NET_F_CTRL_MAC_ADDR)) {
+		sg_init_one(&sg, addr, ETH_ALEN);
+		if (!virtnet_send_command(vi, VIRTIO_NET_CTRL_MAC,
+					  VIRTIO_NET_CTRL_MAC_ADDR_SET, &sg)) {
+			dev_warn(&vdev->dev,
+				 "Failed to set mac address by vq command.\n");
+			return -EINVAL;
+		}
+	} else if (virtio_has_feature(vdev, VIRTIO_NET_F_MAC) &&
+		   !virtio_has_feature(vdev, VIRTIO_F_VERSION_1)) {
+		unsigned int i;
+
+		/* Naturally, this has an atomicity problem. */
+		for (i = 0; i < ETH_ALEN; i++)
+			virtio_cwrite8(vdev,
+				       offsetof(struct virtio_net_config, mac) +
+				       i, addr[i]);
+	}
+
+	return 0;
+}
+
 static int virtnet_set_mac_address(struct net_device *dev, void *p)
 {
 	struct virtnet_info *vi = netdev_priv(dev);
-	struct virtio_device *vdev = vi->vdev;
 	int ret;
 	struct sockaddr *addr;
-	struct scatterlist sg;
 
 	if (virtio_has_feature(vi->vdev, VIRTIO_NET_F_STANDBY))
 		return -EOPNOTSUPP;
@@ -3688,25 +3729,9 @@ static int virtnet_set_mac_address(struct net_device *dev, void *p)
 	if (ret)
 		goto out;
 
-	if (virtio_has_feature(vdev, VIRTIO_NET_F_CTRL_MAC_ADDR)) {
-		sg_init_one(&sg, addr->sa_data, dev->addr_len);
-		if (!virtnet_send_command(vi, VIRTIO_NET_CTRL_MAC,
-					  VIRTIO_NET_CTRL_MAC_ADDR_SET, &sg)) {
-			dev_warn(&vdev->dev,
-				 "Failed to set mac address by vq command.\n");
-			ret = -EINVAL;
-			goto out;
-		}
-	} else if (virtio_has_feature(vdev, VIRTIO_NET_F_MAC) &&
-		   !virtio_has_feature(vdev, VIRTIO_F_VERSION_1)) {
-		unsigned int i;
-
-		/* Naturally, this has an atomicity problem. */
-		for (i = 0; i < dev->addr_len; i++)
-			virtio_cwrite8(vdev,
-				       offsetof(struct virtio_net_config, mac) +
-				       i, addr->sa_data[i]);
-	}
+	ret = virtnet_send_mac_address(vi, addr->sa_data);
+	if (ret)
+		goto out;
 
 	eth_commit_mac_addr_change(dev, p);
 	ret = 0;
@@ -3989,6 +4014,7 @@ static int virtnet_vlan_rx_add_vid(struct net_device *dev,
 	if (!virtnet_send_command(vi, VIRTIO_NET_CTRL_VLAN,
 				  VIRTIO_NET_CTRL_VLAN_ADD, &sg))
 		dev_warn(&dev->dev, "Failed to add VLAN ID %d.\n", vid);
+	set_bit(vid, vi->active_vlans);
 	return 0;
 }
 
@@ -3998,6 +4024,8 @@ static int virtnet_vlan_rx_kill_vid(struct net_device *dev,
 	struct virtnet_info *vi = netdev_priv(dev);
 	__virtio16 *_vid __free(kfree) = NULL;
 	struct scatterlist sg;
+
+	clear_bit(vid, vi->active_vlans);
 
 	_vid = kzalloc_obj(*_vid);
 	if (!_vid)
@@ -5814,6 +5842,63 @@ static void virtnet_freeze_down(struct virtio_device *vdev)
 }
 
 static int init_vqs(struct virtnet_info *vi);
+static int virtnet_set_guest_offloads(struct virtnet_info *vi, u64 offloads);
+static void _free_receive_bufs(struct virtnet_info *vi);
+
+static void virtnet_put_frozen_xdp(struct virtnet_info *vi)
+{
+	if (vi->frozen_xdp_prog) {
+		bpf_prog_put(vi->frozen_xdp_prog);
+		vi->frozen_xdp_prog = NULL;
+	}
+}
+
+static void virtnet_restore_xdp(struct virtnet_info *vi)
+{
+	struct bpf_prog *prog = vi->frozen_xdp_prog;
+	int i;
+
+	if (!prog)
+		return;
+
+	vi->frozen_xdp_prog = NULL;
+	bpf_prog_add(prog, vi->max_queue_pairs - 1);
+	for (i = 0; i < vi->max_queue_pairs; i++)
+		rcu_assign_pointer(vi->rq[i].xdp_prog, prog);
+
+	/* The reset turned all guest offloads back on, whatever
+	 * vi->guest_offloads says, so clear them unconditionally.
+	 */
+	if (vi->guest_offloads_capable && virtnet_set_guest_offloads(vi, 0))
+		netdev_warn(vi->dev, "Failed to disable guest offloads for XDP\n");
+}
+
+static void virtnet_restore_vlans(struct virtnet_info *vi)
+{
+	__virtio16 *_vid __free(kfree) = NULL;
+	struct scatterlist sg;
+	unsigned int vid;
+
+	if (!vi->active_vlans || bitmap_empty(vi->active_vlans, VLAN_N_VID))
+		return;
+
+	_vid = kzalloc_obj(*_vid);
+	if (!_vid) {
+		netdev_warn(vi->dev, "Failed to restore the VLAN filter table\n");
+		return;
+	}
+	sg_init_one(&sg, _vid, sizeof(*_vid));
+
+	for_each_set_bit(vid, vi->active_vlans, VLAN_N_VID) {
+		*_vid = cpu_to_virtio16(vi->vdev, vid);
+		if (virtnet_send_command(vi, VIRTIO_NET_CTRL_VLAN,
+					 VIRTIO_NET_CTRL_VLAN_ADD, &sg))
+			continue;
+		netdev_warn(vi->dev, "Failed to restore VLAN ID %u\n", vid);
+		if (virtqueue_is_broken(vi->cvq))
+			break;
+	}
+}
 
 static int virtnet_restore_up(struct virtio_device *vdev)
 {
@@ -5822,7 +5907,7 @@ static int virtnet_restore_up(struct virtio_device *vdev)
 
 	err = init_vqs(vi);
 	if (err)
-		return err;
+		goto err_put_xdp;
 
 	err = virtnet_create_page_pools(vi);
 	if (err)
@@ -5830,17 +5915,29 @@ static int virtnet_restore_up(struct virtio_device *vdev)
 
 	virtio_device_ready(vdev);
 
+	rtnl_lock();
+
+	virtnet_send_mac_address(vi, vi->dev->dev_addr);
+	virtnet_restore_vlans(vi);
+	virtnet_restore_xdp(vi);
+
 	if (netif_running(vi->dev)) {
-		rtnl_lock();
 		err = virtnet_open(vi->dev);
-		rtnl_unlock();
-		if (err)
+		if (err) {
+			/* Drop the XDP program before the queues are freed */
+			_free_receive_bufs(vi);
+			rtnl_unlock();
 			goto err_destroy_pools;
+		}
 	}
 
+	/* Attach under RTNL, so virtnet_xdp_set() never sees the device
+	 * absent while the queues are back in use.
+	 */
 	netif_tx_lock_bh(vi->dev);
 	netif_device_attach(vi->dev);
 	netif_tx_unlock_bh(vi->dev);
+	rtnl_unlock();
 
 	enable_rx_mode_work(vi);
 	return 0;
@@ -5855,6 +5952,10 @@ err_destroy_pools:
 err_del_vqs:
 	virtio_reset_device(vdev);
 	virtnet_del_vqs(vi);
+err_put_xdp:
+	rtnl_lock();
+	virtnet_put_frozen_xdp(vi);
+	rtnl_unlock();
 	return err;
 }
 
@@ -6113,6 +6214,25 @@ static int virtnet_xdp_set(struct net_device *dev, struct bpf_prog *prog,
 	u16 xdp_qp = 0, curr_qp;
 	int i, err;
 
+	/* Suspended, or the restore failed: the queues are gone, only
+	 * forget the program.
+	 */
+	if (!netif_device_present(dev)) {
+		if (prog) {
+			NL_SET_ERR_MSG_MOD(extack, "Device is suspended");
+			return -EBUSY;
+		}
+		/* Let a running ndo_xdp_xmit() finish with the old counts */
+		synchronize_net();
+		virtnet_put_frozen_xdp(vi);
+		vi->curr_queue_pairs -= vi->xdp_queue_pairs;
+		vi->xdp_queue_pairs = 0;
+		netif_set_real_num_rx_queues(dev, vi->curr_queue_pairs);
+		xdp_features_clear_redirect_target(dev);
+		vi->xdp_enabled = false;
+		return 0;
+	}
+
 	if (!virtio_has_feature(vi->vdev, VIRTIO_NET_F_CTRL_GUEST_OFFLOADS)
 	    && (virtio_has_feature(vi->vdev, VIRTIO_NET_F_GUEST_TSO4) ||
 	        virtio_has_feature(vi->vdev, VIRTIO_NET_F_GUEST_TSO6) ||
@@ -6351,7 +6471,7 @@ static const struct net_device_ops virtnet_netdev = {
 	.ndo_vlan_rx_add_vid = virtnet_vlan_rx_add_vid,
 	.ndo_vlan_rx_kill_vid = virtnet_vlan_rx_kill_vid,
 	.ndo_bpf		= virtnet_xdp,
-	.ndo_xdp_xmit		= virtnet_xdp_xmit,
+	.ndo_xdp_xmit		= virtnet_ndo_xdp_xmit,
 	.ndo_xsk_wakeup         = virtnet_xsk_wakeup,
 	.ndo_features_check	= virtnet_features_check,
 	.ndo_get_phys_port_name	= virtnet_get_phys_port_name,
@@ -6369,7 +6489,8 @@ static void virtnet_config_changed_work(struct work_struct *work)
 				 struct virtio_net_config, status, &v) < 0)
 		return;
 
-	if (v & VIRTIO_NET_S_ANNOUNCE) {
+	if ((v & VIRTIO_NET_S_ANNOUNCE) &&
+	    virtio_has_feature(vi->vdev, VIRTIO_NET_F_GUEST_ANNOUNCE)) {
 		netdev_notify_peers(vi->dev);
 		virtnet_ack_link_announce(vi);
 	}
@@ -6527,7 +6648,7 @@ static int virtnet_find_vqs(struct virtnet_info *vi)
 	struct virtqueue **vqs;
 	int ret = -ENOMEM;
 	int total_vqs;
-	bool *ctx;
+	bool use_ctx = vi->mergeable_rx_bufs || !vi->big_packets;
 	u16 i;
 
 	/* We expect 1 RX virtqueue followed by 1 TX virtqueue, followed by
@@ -6544,13 +6665,6 @@ static int virtnet_find_vqs(struct virtnet_info *vi)
 	vqs_info = kzalloc_objs(*vqs_info, total_vqs);
 	if (!vqs_info)
 		goto err_vqs_info;
-	if (vi->mergeable_rx_bufs || !vi->big_packets) {
-		ctx = kzalloc_objs(*ctx, total_vqs);
-		if (!ctx)
-			goto err_ctx;
-	} else {
-		ctx = NULL;
-	}
 
 	/* Parameters for control virtqueue, if any */
 	if (vi->has_cvq) {
@@ -6565,7 +6679,7 @@ static int virtnet_find_vqs(struct virtnet_info *vi)
 		sprintf(vi->sq[i].name, "output.%u", i);
 		vqs_info[rxq2vq(i)].name = vi->rq[i].name;
 		vqs_info[txq2vq(i)].name = vi->sq[i].name;
-		if (ctx)
+		if (use_ctx)
 			vqs_info[rxq2vq(i)].ctx = true;
 	}
 
@@ -6587,8 +6701,6 @@ static int virtnet_find_vqs(struct virtnet_info *vi)
 	/* run here: ret == 0. */
 
 err_find:
-	kfree(ctx);
-err_ctx:
 	kfree(vqs_info);
 err_vqs_info:
 	kfree(vqs);
@@ -7056,6 +7168,15 @@ static int virtnet_probe(struct virtio_device *vdev)
 		vi->curr_queue_pairs = num_online_cpus();
 	vi->max_queue_pairs = max_queue_pairs;
 
+	if (virtio_has_feature(vdev, VIRTIO_NET_F_CTRL_VLAN)) {
+		vi->active_vlans = devm_bitmap_zalloc(&vdev->dev, VLAN_N_VID,
+						      GFP_KERNEL);
+		if (!vi->active_vlans) {
+			err = -ENOMEM;
+			goto free;
+		}
+	}
+
 	/* Allocate/initialize the rx/tx queues, and invoke find_vqs */
 	err = init_vqs(vi);
 	if (err)
@@ -7279,6 +7400,7 @@ static void virtnet_remove(struct virtio_device *vdev)
 	net_failover_destroy(vi->failover);
 
 	remove_vq_common(vi);
+	virtnet_put_frozen_xdp(vi);
 
 	free_netdev(vi->dev);
 }
@@ -7289,6 +7411,18 @@ static __maybe_unused int virtnet_freeze(struct virtio_device *vdev)
 
 	virtnet_cpu_notif_remove(vi);
 	virtnet_freeze_down(vdev);
+
+	/* remove_vq_common() drops the XDP program, keep it for restore,
+	 * unless it was detached after the device was detached above.
+	 */
+	rtnl_lock();
+	if (vi->xdp_enabled) {
+		vi->frozen_xdp_prog = rtnl_dereference(vi->rq[0].xdp_prog);
+		if (vi->frozen_xdp_prog)
+			bpf_prog_inc(vi->frozen_xdp_prog);
+	}
+	rtnl_unlock();
+
 	remove_vq_common(vi);
 
 	return 0;

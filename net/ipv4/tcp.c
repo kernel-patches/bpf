@@ -925,6 +925,7 @@ void sk_forced_mem_schedule(struct sock *sk, int size)
 
 	sk_memory_allocated_add(sk, amt);
 }
+EXPORT_SYMBOL_GPL(sk_forced_mem_schedule);
 
 struct sk_buff *tcp_stream_alloc_skb(struct sock *sk, gfp_t gfp,
 				     bool force_schedule)
@@ -1623,6 +1624,7 @@ void __tcp_cleanup_rbuf(struct sock *sk, int copied)
 		tcp_send_ack(sk);
 	}
 }
+EXPORT_SYMBOL_GPL(__tcp_cleanup_rbuf);
 
 void tcp_cleanup_rbuf(struct sock *sk, int copied)
 {
@@ -2765,13 +2767,20 @@ static int tcp_recvmsg_locked(struct sock *sk, struct msghdr *msg, size_t len,
 		skb_queue_walk(&sk->sk_receive_queue, skb) {
 			last = skb;
 			/* Now that we have two receive queues this
-			 * shouldn't happen.
+			 * shouldn't happen, unless MSG_PEEK is used
+			 * with a huge sk_peek_off.
 			 */
-			if (WARN(before(*seq, TCP_SKB_CB(skb)->seq),
-				 "TCP recvmsg seq # bug: copied %X, seq %X, rcvnxt %X, fl %X\n",
-				 *seq, TCP_SKB_CB(skb)->seq, tp->rcv_nxt,
-				 flags))
+			if (unlikely(before(*seq, TCP_SKB_CB(skb)->seq))) {
+				/* Keep walking so that @last is the tail,
+				 * as sk_wait_data() expects.
+				 */
+				if (flags & MSG_PEEK)
+					continue;
+				WARN(1, "TCP recvmsg seq # bug: copied %X, seq %X, rcvnxt %X, fl %X\n",
+				     *seq, TCP_SKB_CB(skb)->seq, tp->rcv_nxt,
+				     flags);
 				break;
+			}
 
 			offset = *seq - TCP_SKB_CB(skb)->seq;
 			if (unlikely(TCP_SKB_CB(skb)->tcp_flags & TCPHDR_SYN)) {
@@ -3637,19 +3646,30 @@ static int tcp_repair_options_est(struct sock *sk, sockptr_t optbuf,
 
 DEFINE_STATIC_KEY_FALSE(tcp_tx_delay_enabled);
 
-static void tcp_enable_tx_delay(struct sock *sk, int val)
+/* static_branch_enable() takes cpus_read_lock(), so this must not be
+ * called with the socket lock held. Otherwise sk_lock -> cpu_hotplug_lock
+ * gets recorded, and for sockets that sit in a block device's I/O path
+ * (nbd, iSCSI, NVMe/TCP, ...) this closes a lock cycle through
+ * cgroup_attach_lock().
+ */
+static void tcp_enable_tx_delay_key(void)
+{
+	static int __tcp_tx_delay_enabled;
+
+	if (static_branch_unlikely(&tcp_tx_delay_enabled))
+		return;
+
+	if (cmpxchg(&__tcp_tx_delay_enabled, 0, 1) == 0) {
+		static_branch_enable(&tcp_tx_delay_enabled);
+		pr_info("TCP_TX_DELAY enabled\n");
+	}
+}
+
+static void tcp_set_tx_delay(struct sock *sk, int val)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
 	s32 delta = (val - tp->tcp_tx_delay) << 3;
 
-	if (val && !static_branch_unlikely(&tcp_tx_delay_enabled)) {
-		static int __tcp_tx_delay_enabled = 0;
-
-		if (cmpxchg(&__tcp_tx_delay_enabled, 0, 1) == 0) {
-			static_branch_enable(&tcp_tx_delay_enabled);
-			pr_info("TCP_TX_DELAY enabled\n");
-		}
-	}
 	/* If we change tcp_tx_delay on a live flow, adjust tp->srtt_us,
 	 * tp->rtt_min, icsk_rto and sk->sk_pacing_rate.
 	 * This is best effort.
@@ -4000,6 +4020,11 @@ int do_tcp_setsockopt(struct sock *sk, int level, int optname,
 	}
 	case TCP_MAXSEG:
 		return tcp_sock_set_maxseg(sk, val);
+	case TCP_TX_DELAY:
+		/* Flip the static key before taking the socket lock. */
+		if (val > 0 && val < (1U << (31 - 3)))
+			tcp_enable_tx_delay_key();
+		break;
 	}
 
 	sockopt_lock_sock(sk);
@@ -4198,7 +4223,7 @@ ao_parse:
 			err = -EINVAL;
 			break;
 		}
-		tcp_enable_tx_delay(sk, val);
+		tcp_set_tx_delay(sk, val);
 		WRITE_ONCE(tp->tcp_tx_delay, val);
 		break;
 	default:
@@ -5194,7 +5219,9 @@ int tcp_abort(struct sock *sk, int err)
 
 	if (sk->sk_state == TCP_LISTEN) {
 		tcp_set_state(sk, TCP_CLOSE);
-		inet_csk_listen_stop(sk);
+		/* bpf_iter_tcp_seq_show() does it after the prog */
+		if (!has_current_bpf_ctx())
+			inet_csk_listen_stop(sk);
 		listener = true;
 	}
 

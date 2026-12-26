@@ -9,6 +9,9 @@
 #ifndef RTASE_H
 #define RTASE_H
 
+#include <linux/atomic.h>
+#include <linux/workqueue.h>
+
 #define RTASE_HW_VER_MASK     0x7C800000
 #define RTASE_HW_VER_906X_7XA 0x00800000
 #define RTASE_HW_VER_906X_7XC 0x04000000
@@ -334,6 +337,8 @@ struct rtase_private {
 
 	struct pci_dev *pdev;
 	struct net_device *dev;
+	struct work_struct tx_timeout_work;
+	atomic_t tx_timeout_pending;
 	u32 rx_buf_sz;
 
 	struct page_pool *page_pool;

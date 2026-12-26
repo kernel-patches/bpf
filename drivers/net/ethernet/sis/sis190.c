@@ -1242,7 +1242,7 @@ static netdev_tx_t sis190_start_xmit(struct sk_buff *skb,
 	dirty_tx = tp->dirty_tx;
 	if ((tp->cur_tx - NUM_TX_DESC) == dirty_tx) {
 		netif_stop_queue(dev);
-		smp_rmb();
+		smp_mb__after_atomic();
 		if (dirty_tx != tp->dirty_tx)
 			netif_wake_queue(dev);
 	}

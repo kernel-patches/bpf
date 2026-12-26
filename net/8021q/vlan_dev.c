@@ -179,11 +179,8 @@ static netdev_tx_t vlan_dev_hard_start_xmit(struct sk_buff *skb,
 static int vlan_dev_change_mtu(struct net_device *dev, int new_mtu)
 {
 	struct net_device *real_dev = vlan_dev_priv(dev)->real_dev;
-	unsigned int max_mtu = real_dev->mtu;
 
-	if (netif_reduces_vlan_mtu(real_dev))
-		max_mtu -= VLAN_HLEN;
-	if (max_mtu < new_mtu)
+	if (vlan_max_mtu(real_dev) < new_mtu)
 		return -ERANGE;
 
 	WRITE_ONCE(dev->mtu, new_mtu);
@@ -1115,8 +1112,12 @@ static void vlan_dev_work(struct net_device *vlandev, unsigned long events)
 		}
 	}
 
-	if ((events & VLAN_WORK_MTU) && vlandev->mtu > real_dev->mtu)
-		netif_set_mtu(vlandev, real_dev->mtu);
+	if (events & VLAN_WORK_MTU) {
+		unsigned int max_mtu = vlan_max_mtu(real_dev);
+
+		if (vlandev->mtu > max_mtu)
+			netif_set_mtu(vlandev, max_mtu);
+	}
 
 	if (events & VLAN_WORK_FEATURES)
 		vlan_transfer_features(real_dev, vlandev);

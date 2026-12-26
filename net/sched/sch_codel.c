@@ -116,15 +116,17 @@ static struct sk_buff *codel_peek(struct Qdisc *sch)
 static int codel_qdisc_enqueue(struct sk_buff *skb, struct Qdisc *sch,
 			       struct sk_buff **to_free)
 {
-	struct codel_sched_data *q;
+	struct codel_sched_data *q = qdisc_priv(sch);
 
-	if (likely(qdisc_qlen(sch) < sch->limit)) {
-		codel_set_enqueue_time(skb);
-		return qdisc_enqueue_tail(skb, sch);
+	if (unlikely(qdisc_qlen(sch) >= sch->limit) ||
+	    unlikely(qdisc_backlog_overflow(sch, skb))) {
+		WRITE_ONCE(q->drop_overlimit, q->drop_overlimit + 1);
+		return qdisc_drop_reason(skb, sch, to_free,
+					 QDISC_DROP_OVERLIMIT);
 	}
-	q = qdisc_priv(sch);
-	WRITE_ONCE(q->drop_overlimit, q->drop_overlimit + 1);
-	return qdisc_drop_reason(skb, sch, to_free, QDISC_DROP_OVERLIMIT);
+
+	codel_set_enqueue_time(skb);
+	return qdisc_enqueue_tail(skb, sch);
 }
 
 static const struct nla_policy codel_policy[TCA_CODEL_MAX + 1] = {
@@ -215,11 +217,11 @@ static int codel_init(struct Qdisc *sch, struct nlattr *opt,
 	}
 
 	if (sch->limit >= 1)
-		sch->flags |= TCQ_F_CAN_BYPASS;
+		qdisc_flag_set(sch, TCQ_F_CAN_BYPASS);
 	else
-		sch->flags &= ~TCQ_F_CAN_BYPASS;
+		qdisc_flag_clear(sch, TCQ_F_CAN_BYPASS);
 
-	sch->flags |= TCQ_F_DEQUEUE_DROPS;
+	qdisc_flag_set(sch, TCQ_F_DEQUEUE_DROPS);
 
 	return 0;
 }

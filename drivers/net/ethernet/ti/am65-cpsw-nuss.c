@@ -2407,6 +2407,9 @@ static void am65_cpsw_nuss_free_rx_chns(void *data)
 
 	if (!IS_ERR_OR_NULL(rx_chn->rx_chn))
 		k3_udma_glue_release_rx_chn(rx_chn->rx_chn);
+
+	rx_chn->desc_pool = NULL;
+	rx_chn->rx_chn = NULL;
 }
 
 static void am65_cpsw_nuss_remove_rx_chns(struct am65_cpsw_common *common)

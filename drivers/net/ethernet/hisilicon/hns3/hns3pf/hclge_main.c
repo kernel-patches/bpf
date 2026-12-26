@@ -9472,20 +9472,46 @@ static int hclge_set_wol(struct hnae3_handle *handle,
 
 static int hclge_set_autoneg_speed_dup(struct hclge_dev *hdev)
 {
+	struct hclge_mac *mac = &hdev->hw.mac;
+	u32 speed_fw;
+	u8 duplex;
 	int ret;
 
-	if (hdev->hw.mac.support_autoneg) {
-		ret = hclge_set_autoneg_en(hdev, hdev->hw.mac.req_autoneg);
+	if (mac->support_autoneg) {
+		ret = hclge_set_autoneg_en(hdev, mac->req_autoneg);
 		if (ret)
 			return ret;
 	}
 
-	if (!hdev->hw.mac.req_autoneg) {
-		ret = hclge_cfg_mac_speed_dup_hw(hdev, hdev->hw.mac.req_speed,
-						 hdev->hw.mac.req_duplex,
-						 hdev->hw.mac.req_lane_num);
+	/* A kernel-managed PHY does the autoneg on copper, so
+	 * support_autoneg stays 0 while req_autoneg remains
+	 * AUTONEG_ENABLE. The MAC speed/duplex must then be programmed
+	 * explicitly, otherwise the firmware reports the port link down
+	 * and tx_timeout storms follow. Ports with an IMP-managed PHY are
+	 * left to the firmware.
+	 */
+	if (!mac->req_autoneg ||
+	    (!mac->support_autoneg && !hnae3_dev_phy_imp_supported(hdev))) {
+		if (hclge_convert_to_fw_speed(mac->req_speed, &speed_fw)) {
+			dev_warn(&hdev->pdev->dev,
+				 "invalid MAC speed %u, skipping config\n",
+				 mac->req_speed);
+			return 0;
+		}
+
+		duplex = hclge_check_speed_dup(mac->req_duplex,
+					       mac->req_speed);
+		ret = hclge_cfg_mac_speed_dup_hw(hdev, mac->req_speed,
+						 duplex, mac->req_lane_num);
 		if (ret)
 			return ret;
+
+		/* Keep the cache in sync, otherwise a later
+		 * hclge_cfg_mac_speed_dup() may skip the command and leave
+		 * the MAC at the wrong rate.
+		 */
+		mac->speed = mac->req_speed;
+		mac->duplex = duplex;
 	}
 
 	return 0;

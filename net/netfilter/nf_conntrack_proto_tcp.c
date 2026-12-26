@@ -487,12 +487,22 @@ enum nf_tcp_invalid_log_type {
 	NF_TCP_LOG_ACK_OVER,
 	NF_TCP_LOG_SEQ_UNDER,
 	NF_TCP_LOG_ACK_UNDER,
+	NF_TCP_LOG_SYNSENT_RST,
 };
 
 struct nf_tcp_invalid_log {
 	enum nf_tcp_invalid_log_type type;
 	u32 value;
 };
+
+static bool nf_tcp_be_liberal(const struct nf_conn *ct,
+			      const struct ip_ct_tcp_state *sender)
+{
+	const struct nf_tcp_net *tn = nf_tcp_pernet(nf_ct_net(ct));
+
+	return sender->flags & IP_CT_TCP_FLAG_BE_LIBERAL ||
+	       READ_ONCE(tn->tcp_be_liberal);
+}
 
 static enum nf_ct_tcp_action
 nf_tcp_store_invalid(const struct nf_conn *ct,
@@ -502,11 +512,7 @@ nf_tcp_store_invalid(const struct nf_conn *ct,
 		     enum nf_tcp_invalid_log_type type,
 		     u32 value)
 {
-	const struct nf_tcp_net *tn = nf_tcp_pernet(nf_ct_net(ct));
-	bool be_liberal;
-
-	be_liberal = sender->flags & IP_CT_TCP_FLAG_BE_LIBERAL || READ_ONCE(tn->tcp_be_liberal);
-	if (be_liberal)
+	if (nf_tcp_be_liberal(ct, sender))
 		return NFCT_TCP_ACCEPT;
 
 	log->type = type;
@@ -545,6 +551,11 @@ static void nf_tcp_log_invalid(const struct sk_buff *skb,
 					  "ignored ACK under lower bound %u (possible overly delayed)",
 					  log->value);
 		break;
+	case NF_TCP_LOG_SYNSENT_RST:
+		nf_ct_l4proto_log_invalid(skb, ct, state,
+					  "invalid reply RST in SYN_SENT (expected ACK <= %u)",
+					  log->value);
+		break;
 	case NF_TCP_LOG_NONE:
 		break;
 	}
@@ -581,11 +592,31 @@ tcp_in_window(struct nf_conn *ct, enum ip_conntrack_dir dir,
 	ack -= receiver_offset;
 	sack -= receiver_offset;
 
+	/* Per RFC 9293 Section 3.10.7.3, a SYN-SENT endpoint ignores reply
+	 * RST segments unless ACK is set and syn_seq < ack <= td_end.
+	 * Validate before seen[REPLY] initialization in strict mode so bad
+	 * resets cannot delete SYN_SENT or seed seen[REPLY].td_end.
+	 */
+	if (state->state == TCP_CONNTRACK_SYN_SENT &&
+	    dir == IP_CT_DIR_REPLY && tcph->rst &&
+	    receiver->td_maxwin != 0 &&
+	    (!tcph->ack ||
+	     !after(ack, state->syn_seq) ||
+	     after(ack, receiver->td_end)) &&
+	    !nf_tcp_be_liberal(ct, sender)) {
+		log->type = NF_TCP_LOG_SYNSENT_RST;
+		log->value = receiver->td_end;
+		return NFCT_TCP_INVALID;
+	}
+
 	if (sender->td_maxwin == 0) {
 		/*
 		 * Initialize sender data.
 		 */
 		if (tcph->syn) {
+			if (dir == IP_CT_DIR_ORIGINAL &&
+			    state->state == TCP_CONNTRACK_SYN_SENT)
+				state->syn_seq = seq;
 			tcp_init_sender(sender, receiver,
 					skb, dataoff, tcph,
 					end, win, dir);
@@ -629,6 +660,9 @@ tcp_in_window(struct nf_conn *ct, enum ip_conntrack_dir dir,
 		 * Re-init state for this direction, just like for the first
 		 * syn(-ack) reply, it might differ in seq, ack or tcp options.
 		 */
+		if (dir == IP_CT_DIR_ORIGINAL &&
+		    state->state == TCP_CONNTRACK_SYN_SENT)
+			state->syn_seq = seq;
 		tcp_init_sender(sender, receiver,
 				skb, dataoff, tcph,
 				end, win, dir);
@@ -658,7 +692,13 @@ tcp_in_window(struct nf_conn *ct, enum ip_conntrack_dir dir,
 		 */
 		seq = end = sender->td_end;
 
-	seq_ok = before(seq, sender->td_maxend + 1);
+	/* A FIN at sender->td_maxend begins one byte past the tracked
+	 * receive window.  Endpoints drop such segments (except bare FIN
+	 * at zero window, where td_maxend was already incremented by 1).
+	 * Route it through the overshot path instead of entering FIN_WAIT.
+	 */
+	seq_ok = before(seq, sender->td_maxend + 1) &&
+		 !(tcph->fin && seq == sender->td_maxend);
 	if (!seq_ok) {
 		u32 overshot = end - sender->td_maxend + 1;
 		bool ack_ok;
@@ -681,8 +721,10 @@ tcp_in_window(struct nf_conn *ct, enum ip_conntrack_dir dir,
 			 * Thus if only the sequence check fails then do update td_end so
 			 * possible ACK for this data can update internal state.
 			 */
-			sender->td_end = end;
-			sender->flags |= IP_CT_TCP_FLAG_DATA_UNACKNOWLEDGED;
+			if (after(end, sender->td_end)) {
+				sender->td_end = end;
+				sender->flags |= IP_CT_TCP_FLAG_DATA_UNACKNOWLEDGED;
+			}
 
 			return nf_tcp_store_invalid(ct, sender, log, NFCT_TCP_IGNORE,
 				   NF_TCP_LOG_OVERSHOT, overshot);
@@ -894,6 +936,7 @@ static noinline bool tcp_new(struct nf_conn *ct, const struct sk_buff *skb,
 	if (new_state == TCP_CONNTRACK_SYN_SENT) {
 		memset(&ct->proto.tcp, 0, sizeof(ct->proto.tcp));
 		/* SYN packet */
+		ct->proto.tcp.syn_seq = ntohl(th->seq);
 		ct->proto.tcp.seen[0].td_end =
 			segment_seq_plus_len(ntohl(th->seq), skb->len,
 					     dataoff, th);
@@ -1209,6 +1252,20 @@ int nf_conntrack_tcp_packet(struct nf_conn *ct,
 		    ct->proto.tcp.last_flags & IP_CT_TCP_SIMULTANEOUS_OPEN)
 			new_state = TCP_CONNTRACK_ESTABLISHED;
 		break;
+	case TCP_CONNTRACK_FIN_WAIT:
+		if (old_state == TCP_CONNTRACK_ESTABLISHED &&
+		    index == TCP_FIN_SET &&
+		    (ct->proto.tcp.seen[!dir].flags & IP_CT_TCP_FLAG_MAXACK_SET)) {
+			u32 seq = ntohl(th->seq);
+			u32 end = segment_seq_plus_len(seq, skb->len, dataoff, th);
+
+			/* Do not enter FIN_WAIT on a stale FIN whose end has
+			 * already been cumulatively acknowledged by the peer.
+			 */
+			if (!after(end, ct->proto.tcp.seen[!dir].td_maxack))
+				new_state = old_state;
+		}
+		break;
 	case TCP_CONNTRACK_CLOSE:
 		if (index != TCP_RST_SET)
 			break;
@@ -1261,12 +1318,15 @@ int nf_conntrack_tcp_packet(struct nf_conn *ct,
 			 */
 			new_state = old_state;
 		}
-		if (((test_bit(IPS_SEEN_REPLY_BIT, &ct->status)
-			 && ct->proto.tcp.last_index == TCP_SYN_SET
-			 && ct->proto.tcp.last_dir != dir)
-			|| (!test_bit(IPS_ASSURED_BIT, &ct->status)
-			    && ct->proto.tcp.last_index == TCP_ACK_SET))
-		    && ntohl(th->ack_seq) == ct->proto.tcp.last_end) {
+		if (th->ack &&
+		    ct->proto.tcp.last_dir != dir &&
+		    ((test_bit(IPS_SEEN_REPLY_BIT, &ct->status) &&
+		      old_state != TCP_CONNTRACK_SYN_SENT &&
+		      old_state != TCP_CONNTRACK_SYN_SENT2 &&
+		      ct->proto.tcp.last_index == TCP_SYN_SET) ||
+		     (!test_bit(IPS_ASSURED_BIT, &ct->status) &&
+		      ct->proto.tcp.last_index == TCP_ACK_SET)) &&
+		    ntohl(th->ack_seq) == ct->proto.tcp.last_end) {
 			/* RST sent to invalid SYN or ACK we had let through
 			 * at a) and c) above:
 			 *
@@ -1281,6 +1341,7 @@ int nf_conntrack_tcp_packet(struct nf_conn *ct,
 
 		/* Reset in response to a challenge-ack we let through earlier */
 		if (old_state == TCP_CONNTRACK_SYN_SENT &&
+		    dir == IP_CT_DIR_ORIGINAL &&
 		    ct->proto.tcp.last_index == TCP_ACK_SET &&
 		    ct->proto.tcp.last_dir == IP_CT_DIR_REPLY &&
 		    ntohl(th->seq) == ct->proto.tcp.last_ack)

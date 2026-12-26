@@ -11,6 +11,7 @@
 #include <linux/if_vlan.h>
 #include <linux/fsl/mc.h>
 #include <linux/net_tstamp.h>
+#include <linux/semaphore.h>
 #include <net/devlink.h>
 #include <net/xdp.h>
 
@@ -371,7 +372,7 @@ static inline struct dpaa2_faead *dpaa2_get_faead(void *buf_addr, bool swa)
  * hardware becomes unresponsive, but not give up too easily if
  * the portal really is busy for valid reasons
  */
-#define DPAA2_ETH_SWP_BUSY_RETRIES	1000
+#define DPAA2_ETH_SWP_BUSY_RETRIES	10000
 
 /* Driver statistics, other than those in struct rtnl_link_stats64.
  * These are usually collected per-CPU and aggregated by ethtool.
@@ -623,12 +624,12 @@ struct dpaa2_eth_priv {
 	struct sk_buff_head	tx_skbs;
 	/* The one-step timestamping configuration on hardware
 	 * registers could only be done when no one-step
-	 * timestamping frames are in flight. So we use a mutex
-	 * lock here to make sure the lock is released by last
+	 * timestamping frames are in flight. So we use a semaphore
+	 * here to make sure the lock is released by last
 	 * one-step timestamping packet through TX confirmation
 	 * queue before transmit current packet.
 	 */
-	struct mutex		onestep_tstamp_lock;
+	struct semaphore	onestep_tstamp_lock;
 	struct devlink *devlink;
 	struct dpaa2_eth_trap_data *trap_data;
 	struct devlink_port devlink_port;

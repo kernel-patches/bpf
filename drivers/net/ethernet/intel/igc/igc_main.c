@@ -384,6 +384,7 @@ int igc_setup_tx_resources(struct igc_ring *tx_ring)
 
 err:
 	vfree(tx_ring->tx_buffer_info);
+	tx_ring->tx_buffer_info = NULL;
 	netdev_err(ndev, "Unable to allocate memory for Tx descriptor ring\n");
 	return -ENOMEM;
 }
@@ -6137,22 +6138,8 @@ static int igc_request_irq(struct igc_adapter *adapter)
 	struct pci_dev *pdev = adapter->pdev;
 	int err = 0;
 
-	if (adapter->flags & IGC_FLAG_HAS_MSIX) {
-		err = igc_request_msix(adapter);
-		if (!err)
-			goto request_done;
-		/* fall back to MSI */
-		igc_free_all_tx_resources(adapter);
-		igc_free_all_rx_resources(adapter);
-
-		igc_clear_interrupt_scheme(adapter);
-		err = igc_init_interrupt_scheme(adapter, false);
-		if (err)
-			goto request_done;
-		igc_setup_all_tx_resources(adapter);
-		igc_setup_all_rx_resources(adapter);
-		igc_configure(adapter);
-	}
+	if (adapter->flags & IGC_FLAG_HAS_MSIX)
+		return igc_request_msix(adapter);
 
 	igc_assign_vector(adapter->q_vector[0], 0);
 
@@ -6226,6 +6213,28 @@ static int __igc_open(struct net_device *netdev, bool resuming)
 	igc_configure(adapter);
 
 	err = igc_request_irq(adapter);
+	if (err && (adapter->flags & IGC_FLAG_HAS_MSIX)) {
+		/* fall back to MSI */
+		igc_free_all_rx_resources(adapter);
+		igc_free_all_tx_resources(adapter);
+
+		igc_clear_interrupt_scheme(adapter);
+		err = igc_init_interrupt_scheme(adapter, false);
+		if (err)
+			goto err_hw_ctrl;
+
+		err = igc_setup_all_tx_resources(adapter);
+		if (err)
+			goto err_hw_ctrl;
+
+		err = igc_setup_all_rx_resources(adapter);
+		if (err)
+			goto err_setup_rx_fallback;
+
+		igc_configure(adapter);
+
+		err = igc_request_irq(adapter);
+	}
 	if (err)
 		goto err_req_irq;
 
@@ -6253,9 +6262,13 @@ static int __igc_open(struct net_device *netdev, bool resuming)
 	return IGC_SUCCESS;
 
 err_req_irq:
+	igc_free_all_rx_resources(adapter);
+err_setup_rx_fallback:
+	igc_free_all_tx_resources(adapter);
+err_hw_ctrl:
 	igc_release_hw_control(adapter);
 	igc_power_down_phy_copper_base(&adapter->hw);
-	igc_free_all_rx_resources(adapter);
+	goto err_setup_tx;
 err_setup_rx:
 	igc_free_all_tx_resources(adapter);
 err_setup_tx:

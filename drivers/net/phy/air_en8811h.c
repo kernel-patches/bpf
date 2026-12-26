@@ -12,7 +12,6 @@
  * Copyright (C) 2023, 2026 Airoha Technology Corp.
  */
 
-#include <linux/clk.h>
 #include <linux/clk-provider.h>
 #include <linux/phy.h>
 #include <linux/phy/phy-common-props.h>
@@ -926,16 +925,25 @@ static int an8811hb_clk_enable(struct clk_hw *hw)
 {
 	struct en8811h_priv *priv = clk_hw_to_en8811h_priv(hw);
 	struct phy_device *phydev = priv->phydev;
+	int ret;
 
-	return air_phy_buckpbus_reg_modify(phydev, AN8811HB_CLK_DRV,
-					   AN8811HB_CLK_DRV_CKO_MASK,
-					   AN8811HB_CLK_DRV_CKO_MASK);
+	ret = air_phy_buckpbus_reg_modify(phydev, AN8811HB_CLK_DRV,
+					  AN8811HB_CLK_DRV_CKO_MASK,
+					  AN8811HB_CLK_DRV_CKO_MASK);
+	if (ret < 0)
+		return ret;
+
+	WRITE_ONCE(priv->cko_is_enabled, 1);
+
+	return 0;
 }
 
 static void an8811hb_clk_disable(struct clk_hw *hw)
 {
 	struct en8811h_priv *priv = clk_hw_to_en8811h_priv(hw);
 	struct phy_device *phydev = priv->phydev;
+
+	WRITE_ONCE(priv->cko_is_enabled, 0);
 
 	air_phy_buckpbus_reg_modify(phydev, AN8811HB_CLK_DRV,
 				    AN8811HB_CLK_DRV_CKO_MASK, 0);
@@ -955,34 +963,16 @@ static int an8811hb_clk_is_enabled(struct clk_hw *hw)
 	return (pbus_value & AN8811HB_CLK_DRV_CKO_MASK);
 }
 
-static int an8811hb_clk_save_context(struct clk_hw *hw)
-{
-	struct en8811h_priv *priv = clk_hw_to_en8811h_priv(hw);
-
-	priv->cko_is_enabled = an8811hb_clk_is_enabled(hw);
-
-	return 0;
-}
-
-static void an8811hb_clk_restore_context(struct clk_hw *hw)
-{
-	struct en8811h_priv *priv = clk_hw_to_en8811h_priv(hw);
-
-	if (!priv->cko_is_enabled)
-		an8811hb_clk_disable(hw);
-}
-
 static const struct clk_ops an8811hb_clk_ops = {
 	.recalc_rate		= an8811hb_clk_recalc_rate,
 	.enable			= an8811hb_clk_enable,
 	.disable		= an8811hb_clk_disable,
 	.is_enabled		= an8811hb_clk_is_enabled,
-	.save_context		= an8811hb_clk_save_context,
-	.restore_context	= an8811hb_clk_restore_context,
 };
 
 static int an8811hb_clk_provider_setup(struct device *dev, struct clk_hw *hw)
 {
+	struct en8811h_priv *priv = clk_hw_to_en8811h_priv(hw);
 	struct clk_init_data init = {};
 	int ret;
 
@@ -998,6 +988,9 @@ static int an8811hb_clk_provider_setup(struct device *dev, struct clk_hw *hw)
 	init.flags = 0;
 	init.num_parents = 0;
 	hw->init = &init;
+
+	/* Start from the state the bootloader left CKO in. */
+	priv->cko_is_enabled = an8811hb_clk_is_enabled(hw) != 0;
 
 	ret = devm_clk_hw_register(dev, hw);
 	if (ret)
@@ -1025,16 +1018,25 @@ static int en8811h_clk_enable(struct clk_hw *hw)
 {
 	struct en8811h_priv *priv = clk_hw_to_en8811h_priv(hw);
 	struct phy_device *phydev = priv->phydev;
+	int ret;
 
-	return air_phy_buckpbus_reg_modify(phydev, EN8811H_CLK_CGM,
-					   EN8811H_CLK_CGM_CKO,
-					   EN8811H_CLK_CGM_CKO);
+	ret = air_phy_buckpbus_reg_modify(phydev, EN8811H_CLK_CGM,
+					  EN8811H_CLK_CGM_CKO,
+					  EN8811H_CLK_CGM_CKO);
+	if (ret < 0)
+		return ret;
+
+	WRITE_ONCE(priv->cko_is_enabled, 1);
+
+	return 0;
 }
 
 static void en8811h_clk_disable(struct clk_hw *hw)
 {
 	struct en8811h_priv *priv = clk_hw_to_en8811h_priv(hw);
 	struct phy_device *phydev = priv->phydev;
+
+	WRITE_ONCE(priv->cko_is_enabled, 0);
 
 	air_phy_buckpbus_reg_modify(phydev, EN8811H_CLK_CGM,
 				    EN8811H_CLK_CGM_CKO, 0);
@@ -1054,34 +1056,16 @@ static int en8811h_clk_is_enabled(struct clk_hw *hw)
 	return (pbus_value & EN8811H_CLK_CGM_CKO);
 }
 
-static int en8811h_clk_save_context(struct clk_hw *hw)
-{
-	struct en8811h_priv *priv = clk_hw_to_en8811h_priv(hw);
-
-	priv->cko_is_enabled = en8811h_clk_is_enabled(hw);
-
-	return 0;
-}
-
-static void en8811h_clk_restore_context(struct clk_hw *hw)
-{
-	struct en8811h_priv *priv = clk_hw_to_en8811h_priv(hw);
-
-	if (!priv->cko_is_enabled)
-		en8811h_clk_disable(hw);
-}
-
 static const struct clk_ops en8811h_clk_ops = {
 	.recalc_rate		= en8811h_clk_recalc_rate,
 	.enable			= en8811h_clk_enable,
 	.disable		= en8811h_clk_disable,
 	.is_enabled		= en8811h_clk_is_enabled,
-	.save_context		= en8811h_clk_save_context,
-	.restore_context	= en8811h_clk_restore_context,
 };
 
 static int en8811h_clk_provider_setup(struct device *dev, struct clk_hw *hw)
 {
+	struct en8811h_priv *priv = clk_hw_to_en8811h_priv(hw);
 	struct clk_init_data init = {};
 	int ret;
 
@@ -1097,6 +1081,9 @@ static int en8811h_clk_provider_setup(struct device *dev, struct clk_hw *hw)
 	init.flags = 0;
 	init.num_parents = 0;
 	hw->init = &init;
+
+	/* Start from the state the bootloader left CKO in. */
+	priv->cko_is_enabled = en8811h_clk_is_enabled(hw) != 0;
 
 	ret = devm_clk_hw_register(dev, hw);
 	if (ret)
@@ -1348,6 +1335,12 @@ static int an8811hb_config_init(struct phy_device *phydev)
 		priv->mcu_needs_restart = true;
 	}
 
+	/* Restarting the MCU turns CKO back on. Keep it off if the clock
+	 * framework has disabled it.
+	 */
+	if (IS_ENABLED(CONFIG_COMMON_CLK) && !READ_ONCE(priv->cko_is_enabled))
+		an8811hb_clk_disable(&priv->hw);
+
 	ret = an8811hb_config_serdes_polarity(phydev);
 	if (ret < 0)
 		return ret;
@@ -1381,6 +1374,12 @@ static int en8811h_config_init(struct phy_device *phydev)
 		/* Next calls to .config_init() mcu needs to restart */
 		priv->mcu_needs_restart = true;
 	}
+
+	/* Restarting the MCU turns CKO back on. Keep it off if the clock
+	 * framework has disabled it.
+	 */
+	if (IS_ENABLED(CONFIG_COMMON_CLK) && !READ_ONCE(priv->cko_is_enabled))
+		en8811h_clk_disable(&priv->hw);
 
 	/* Select mode 1, the only mode supported.
 	 * Configures the SerDes for 2500Base-X with rate adaptation
@@ -1581,20 +1580,6 @@ static irqreturn_t en8811h_handle_interrupt(struct phy_device *phydev)
 	return IRQ_HANDLED;
 }
 
-static int en8811h_resume(struct phy_device *phydev)
-{
-	clk_restore_context();
-
-	return genphy_resume(phydev);
-}
-
-static int en8811h_suspend(struct phy_device *phydev)
-{
-	clk_save_context();
-
-	return genphy_suspend(phydev);
-}
-
 static void an8811hb_remove(struct phy_device *phydev)
 {
 	struct en8811h_priv *priv = phydev->priv;
@@ -1615,8 +1600,8 @@ static struct phy_driver en8811h_driver[] = {
 	.get_rate_matching	= en8811h_get_rate_matching,
 	.config_aneg		= en8811h_config_aneg,
 	.read_status		= en8811h_read_status,
-	.resume			= en8811h_resume,
-	.suspend		= en8811h_suspend,
+	.resume			= genphy_resume,
+	.suspend		= genphy_suspend,
 	.config_intr		= en8811h_clear_intr,
 	.handle_interrupt	= en8811h_handle_interrupt,
 	.led_hw_is_supported	= en8811h_led_hw_is_supported,
@@ -1637,8 +1622,8 @@ static struct phy_driver en8811h_driver[] = {
 	.get_rate_matching	= en8811h_get_rate_matching,
 	.config_aneg		= en8811h_config_aneg,
 	.read_status		= en8811h_read_status,
-	.resume			= en8811h_resume,
-	.suspend		= en8811h_suspend,
+	.resume			= genphy_resume,
+	.suspend		= genphy_suspend,
 	.config_intr		= en8811h_clear_intr,
 	.handle_interrupt	= en8811h_handle_interrupt,
 	.led_hw_is_supported	= en8811h_led_hw_is_supported,

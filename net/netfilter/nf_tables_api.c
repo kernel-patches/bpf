@@ -5051,7 +5051,13 @@ nf_tables_fill_set_info(struct sk_buff *skb, const struct nft_set *set)
 	 */
 	DEBUG_NET_WARN_ON_ONCE(ret >= sizeof(str));
 
-	if (nla_put_string(skb, NFTA_SET_TYPE, str))
+	/* %ps prints the raw address when the symbol cannot be resolved,
+	 * which is the case for a .rodata symbol unless CONFIG_KALLSYMS_ALL
+	 * is set, and for every symbol if CONFIG_KALLSYMS is unset. Omit the
+	 * attribute rather than disclose a kernel address.
+	 */
+	if (strncmp(str, "0x", 2) &&
+	    nla_put_string(skb, NFTA_SET_TYPE, str))
 		return -EMSGSIZE;
 
 	nelems = nft_set_userspace_size(set->ops, atomic_read(&set->nelems));

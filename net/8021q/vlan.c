@@ -415,14 +415,17 @@ static int vlan_device_event(struct notifier_block *unused, unsigned long event,
 		}
 		break;
 
-	case NETDEV_CHANGEMTU:
+	case NETDEV_CHANGEMTU: {
+		unsigned int max_mtu = vlan_max_mtu(dev);
+
 		vlan_group_for_each_dev(grp, i, vlandev) {
-			if (vlandev->mtu <= dev->mtu)
+			if (vlandev->mtu <= max_mtu)
 				continue;
 
 			netdev_work_sched(vlandev, VLAN_WORK_MTU);
 		}
 		break;
+	}
 
 	case NETDEV_FEAT_CHANGE:
 		vlan_group_for_each_dev(grp, i, vlandev)

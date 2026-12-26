@@ -14,12 +14,14 @@
 #include <linux/tls.h>
 #include <linux/tcp.h>
 #include <linux/socket.h>
+#include <linux/sock_diag.h>
 
 #include <sys/epoll.h>
 #include <sys/types.h>
 #include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 
 #include "kselftest_harness.h"
 
@@ -107,6 +109,15 @@ static void memrnd(void *s, size_t n)
 	byte = (void *)dword;
 	while (n--)
 		*byte++ = rand();
+}
+
+static __u32 tls_rmem(struct __test_metadata *_metadata, int fd)
+{
+	__u32 meminfo[SK_MEMINFO_VARS] = {};
+	socklen_t len = sizeof(meminfo);
+
+	EXPECT_EQ(getsockopt(fd, SOL_SOCKET, SO_MEMINFO, meminfo, &len), 0);
+	return meminfo[SK_MEMINFO_RMEM_ALLOC];
 }
 
 static void ulp_sock_pair(struct __test_metadata *_metadata,
@@ -887,6 +898,39 @@ TEST_F(tls, splice_to_pipe)
 	EXPECT_EQ(splice(self->cfd, NULL, p[1], NULL, send_len, 0), send_len);
 	EXPECT_EQ(read(p[0], mem_recv, send_len), send_len);
 	EXPECT_EQ(memcmp(mem_send, mem_recv, send_len), 0);
+}
+
+TEST_F(tls, peek_rmem)
+{
+	char buf[TLS_PAYLOAD_MAX_LEN] = {};
+	struct timeval tv = { .tv_sec = 30 };
+	__u32 before, retained;
+	int rcvbuf = TLS_PAYLOAD_MAX_LEN;
+	int i;
+
+	if (self->notls)
+		SKIP(return, "no TLS support");
+
+	ASSERT_EQ(setsockopt(self->cfd, SOL_SOCKET, SO_RCVBUF,
+			     &rcvbuf, sizeof(rcvbuf)), 0);
+	ASSERT_EQ(setsockopt(self->cfd, SOL_SOCKET, SO_RCVTIMEO,
+			     &tv, sizeof(tv)), 0);
+	before = tls_rmem(_metadata, self->cfd);
+	ASSERT_EQ(send(self->fd, buf, sizeof(buf), MSG_DONTWAIT), sizeof(buf));
+	ASSERT_EQ(recv(self->cfd, buf, 1, MSG_PEEK), 1);
+	retained = tls_rmem(_metadata, self->cfd);
+	EXPECT_GE(retained, before + sizeof(buf));
+
+	for (i = 0; i < 8; i++) {
+		ASSERT_EQ(recv(self->cfd, buf, 1,
+			       MSG_PEEK | MSG_DONTWAIT), 1);
+		EXPECT_EQ(tls_rmem(_metadata, self->cfd), retained);
+	}
+	ASSERT_EQ(recv(self->cfd, buf, 1, MSG_DONTWAIT), 1);
+	EXPECT_EQ(tls_rmem(_metadata, self->cfd), retained);
+	ASSERT_EQ(recv(self->cfd, buf, sizeof(buf) - 1, MSG_DONTWAIT),
+		  sizeof(buf) - 1);
+	EXPECT_EQ(tls_rmem(_metadata, self->cfd), before);
 }
 
 /* The socket's O_NONBLOCK governs the record wait, as on a plain TCP

@@ -1843,10 +1843,10 @@ static u8 smp_cmd_pairing_req(struct l2cap_conn *conn, struct sk_buff *skb)
 
 	clear_bit(SMP_FLAG_INITIATOR, &smp->flags);
 
-	/* Strictly speaking we shouldn't allow Pairing Confirm for the
-	 * SC case, however some implementations incorrectly copy RFU auth
-	 * req bits from our security request, which may create a false
-	 * positive SC enablement.
+	/* Pairing Confirm is only in order for a legacy pairing, but keep
+	 * accepting it for the SC case as well so that a peer sending it
+	 * out of order is answered with a Pairing Failed instead of having
+	 * the PDU silently dropped by smp_sig_channel().
 	 */
 	SMP_ALLOW_CMD(smp, SMP_CMD_PAIRING_CONFIRM);
 
@@ -2048,47 +2048,6 @@ static u8 sc_check_confirm(struct smp_chan *smp)
 	return 0;
 }
 
-/* Work-around for some implementations that incorrectly copy RFU bits
- * from our security request and thereby create the impression that
- * we're doing SC when in fact the remote doesn't support it.
- */
-static int fixup_sc_false_positive(struct smp_chan *smp)
-{
-	struct l2cap_conn *conn = smp->conn;
-	struct hci_conn *hcon = conn->hcon;
-	struct hci_dev *hdev = hcon->hdev;
-	struct smp_cmd_pairing *req, *rsp;
-	u8 auth;
-
-	/* The issue is only observed when we're in responder role */
-	if (test_bit(SMP_FLAG_INITIATOR, &smp->flags))
-		return SMP_UNSPECIFIED;
-
-	if (hci_dev_test_flag(hdev, HCI_SC_ONLY)) {
-		bt_dev_err(hdev, "refusing legacy fallback in SC-only mode");
-		return SMP_UNSPECIFIED;
-	}
-
-	bt_dev_err(hdev, "trying to fall back to legacy SMP");
-
-	req = (void *) &smp->preq[1];
-	rsp = (void *) &smp->prsp[1];
-
-	/* Rebuild key dist flags which may have been cleared for SC */
-	smp->remote_key_dist = (req->init_key_dist & rsp->resp_key_dist);
-
-	auth = req->auth_req & AUTH_REQ_MASK(hdev);
-
-	if (tk_request(conn, 0, auth, rsp->io_capability, req->io_capability)) {
-		bt_dev_err(hdev, "failed to fall back to legacy SMP");
-		return SMP_UNSPECIFIED;
-	}
-
-	clear_bit(SMP_FLAG_SC, &smp->flags);
-
-	return 0;
-}
-
 static u8 smp_cmd_pairing_confirm(struct l2cap_conn *conn, struct sk_buff *skb)
 {
 	struct l2cap_chan *chan = conn->smp;
@@ -2107,17 +2066,22 @@ static u8 smp_cmd_pairing_confirm(struct l2cap_conn *conn, struct sk_buff *skb)
 	skb_pull(skb, sizeof(smp->pcnf));
 
 	if (test_bit(SMP_FLAG_SC, &smp->flags)) {
-		int ret;
-
 		/* Public Key exchange must happen before any other steps */
 		if (test_bit(SMP_FLAG_REMOTE_PK, &smp->flags))
 			return sc_check_confirm(smp);
 
+		/* A Pairing Confirm before the Public Key means the peer is
+		 * not following the SC procedure it asked for. Fail the
+		 * pairing rather than clearing SMP_FLAG_SC and restarting as
+		 * legacy: nothing about the peer is authenticated yet, and
+		 * the only legacy method such a restart could complete is
+		 * zero-TK Just Works, so the SC protection being negotiated
+		 * would be surrendered on the say-so of an unauthenticated
+		 * PDU.
+		 */
 		bt_dev_err(hdev, "Unexpected SMP Pairing Confirm");
 
-		ret = fixup_sc_false_positive(smp);
-		if (ret)
-			return ret;
+		return SMP_UNSPECIFIED;
 	}
 
 	if (test_bit(SMP_FLAG_INITIATOR, &smp->flags)) {

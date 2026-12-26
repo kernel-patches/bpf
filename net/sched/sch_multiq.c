@@ -255,6 +255,8 @@ static int multiq_init(struct Qdisc *sch, struct nlattr *opt,
 	for (i = 0; i < q->max_bands; i++)
 		q->queues[i] = &noop_qdisc;
 
+	sch->flags |= TCQ_F_NO_BACKLOG;
+
 	return multiq_tune(sch, opt, extack);
 }
 

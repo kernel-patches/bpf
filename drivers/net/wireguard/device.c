@@ -419,7 +419,11 @@ static void __net_exit wg_netns_exit_rtnl(struct net *net, struct list_head *dev
 	list_for_each_entry(wg, &device_list, device_list) {
 		if (rcu_access_pointer(wg->creating_net) == net) {
 			pr_debug("%s: Creating namespace exiting\n", wg->dev->name);
-			netif_carrier_off(wg->dev);
+			/* Once unregistration starts, linkwatch could take
+			 * a reference after netdev_run_todo()'s final check.
+			 */
+			if (READ_ONCE(wg->dev->reg_state) == NETREG_REGISTERED)
+				netif_carrier_off(wg->dev);
 			mutex_lock(&wg->device_update_lock);
 			rcu_assign_pointer(wg->creating_net, NULL);
 			wg_socket_reinit(wg, NULL, NULL);

@@ -1393,6 +1393,20 @@ void tcp_mark_skb_lost(struct sock *sk, struct sk_buff *skb)
 	} else {
 		tp->lost_out += tcp_skb_pcount(skb);
 		TCP_SKB_CB(skb)->sacked |= TCPCB_LOST;
+		if (sacked & TCPCB_SACKED_RETRANS) {
+			/* A (spurious) undo cleared TCPCB_LOST but left this
+			 * skb accounted in tp->retrans_out. Drop that stale
+			 * retransmit accounting before the skb is retransmitted
+			 * again, otherwise tcp_retransmit_skb() doubles
+			 * tp->retrans_out, the leak keeps
+			 * tcp_any_retrans_done() true and tp->retrans_stamp is
+			 * never cleared, causing a premature RTO timeout.
+			 */
+			TCP_SKB_CB(skb)->sacked &= ~TCPCB_SACKED_RETRANS;
+			tp->retrans_out -= tcp_skb_pcount(skb);
+			NET_ADD_STATS(sock_net(sk), LINUX_MIB_TCPLOSTRETRANSMIT,
+				      tcp_skb_pcount(skb));
+		}
 		tcp_notify_skb_loss_event(tp, skb);
 	}
 }

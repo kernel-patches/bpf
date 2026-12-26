@@ -396,6 +396,24 @@ static void *uprobe_producer_ret(void *input)
 }
 
 #ifdef __x86_64__
+/*
+ * Function entry as emitted with -fcf-protection: it starts with ENDBR64.
+ * Naked, so that no frame setup is placed in front of it, and nocf_check,
+ * so that the compiler does not add a second ENDBR64.
+ */
+__nocf_check __weak __naked void uprobe_target_endbr(void)
+{
+	asm volatile (".byte 0xf3, 0x0f, 0x1e, 0xfa\n\t"
+		      "ret");
+}
+
+static void *uprobe_producer_endbr(void *input)
+{
+	while (true)
+		uprobe_target_endbr();
+	return NULL;
+}
+
 __nocf_check __weak void uprobe_target_nop10(void)
 {
 	asm volatile (".byte 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00");
@@ -562,6 +580,16 @@ static void uretprobe_multi_nop10_setup(void)
 	usetup(true, true /* use_multi */, &uprobe_target_nop10);
 }
 
+static void uprobe_endbr_setup(void)
+{
+	usetup(false, false /* !use_multi */, &uprobe_target_endbr);
+}
+
+static void uretprobe_endbr_setup(void)
+{
+	usetup(true, false /* !use_multi */, &uprobe_target_endbr);
+}
+
 static void usdt_setup(const char *name)
 {
 	struct bpf_link *link;
@@ -671,4 +699,6 @@ BENCH_TRIG_USERMODE(uprobe_multi_nop10, nop10, "uprobe-multi-nop10");
 BENCH_TRIG_USERMODE(uretprobe_multi_nop10, nop10, "uretprobe-multi-nop10");
 BENCH_TRIG_USERMODE(usdt_nop, usdt_nop, "usdt-nop");
 BENCH_TRIG_USERMODE(usdt_nop10, usdt_nop10, "usdt-nop10");
+BENCH_TRIG_USERMODE(uprobe_endbr, endbr, "uprobe-endbr");
+BENCH_TRIG_USERMODE(uretprobe_endbr, endbr, "uretprobe-endbr");
 #endif

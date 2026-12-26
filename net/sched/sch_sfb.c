@@ -327,6 +327,8 @@ static int sfb_enqueue(struct sk_buff *skb, struct Qdisc *sch,
 		sfbhash = skb_get_hash_perturb(skb, &q->bins[slot].perturbation);
 	}
 
+	if (unlikely(qdisc_backlog_overflow(sch, skb)))
+		return qdisc_drop_overlimit(skb, sch, to_free);
 
 	if (!sfbhash)
 		sfbhash = 1;

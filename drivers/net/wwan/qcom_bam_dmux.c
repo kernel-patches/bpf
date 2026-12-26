@@ -78,6 +78,7 @@ struct bam_dmux {
 	struct completion pc_ack_completion;
 
 	struct dma_chan *rx, *tx;
+	spinlock_t rx_lock; /* Protect RX DMA channel */
 	phys_addr_t dma_pool_base;
 	size_t dma_pool_size;
 	u64 dma_pool_perms;
@@ -487,7 +488,7 @@ static bool bam_dmux_skb_dma_submit_rx(struct bam_dmux_skb_dma *skb_dma)
 	return true;
 }
 
-static bool bam_dmux_skb_dma_queue_rx(struct bam_dmux_skb_dma *skb_dma, gfp_t gfp)
+static bool bam_dmux_skb_dma_prepare_rx(struct bam_dmux_skb_dma *skb_dma, gfp_t gfp)
 {
 	if (!skb_dma->skb) {
 		skb_dma->skb = __netdev_alloc_skb(NULL, BAM_DMUX_BUFFER_SIZE, gfp);
@@ -496,7 +497,12 @@ static bool bam_dmux_skb_dma_queue_rx(struct bam_dmux_skb_dma *skb_dma, gfp_t gf
 		skb_put(skb_dma->skb, BAM_DMUX_BUFFER_SIZE);
 	}
 
-	return bam_dmux_skb_dma_map(skb_dma, DMA_FROM_DEVICE) &&
+	return bam_dmux_skb_dma_map(skb_dma, DMA_FROM_DEVICE);
+}
+
+static bool bam_dmux_skb_dma_queue_rx(struct bam_dmux_skb_dma *skb_dma, gfp_t gfp)
+{
+	return bam_dmux_skb_dma_prepare_rx(skb_dma, gfp) &&
 	       bam_dmux_skb_dma_submit_rx(skb_dma);
 }
 
@@ -580,6 +586,7 @@ static void bam_dmux_rx_callback(void *data)
 	struct bam_dmux *dmux = skb_dma->dmux;
 	struct sk_buff *skb = skb_dma->skb;
 	struct bam_dmux_hdr *hdr = (struct bam_dmux_hdr *)skb->data;
+	unsigned long flags;
 
 	bam_dmux_skb_dma_unmap(skb_dma, DMA_FROM_DEVICE);
 
@@ -610,8 +617,14 @@ static void bam_dmux_rx_callback(void *data)
 	}
 
 out:
-	if (bam_dmux_skb_dma_queue_rx(skb_dma, GFP_ATOMIC))
+	if (!bam_dmux_skb_dma_prepare_rx(skb_dma, GFP_ATOMIC))
+		return;
+
+	/* Do not resubmit the buffer if the RX channel is being torn down */
+	spin_lock_irqsave(&dmux->rx_lock, flags);
+	if (dmux->rx && bam_dmux_skb_dma_submit_rx(skb_dma))
 		dma_async_issue_pending(dmux->rx);
+	spin_unlock_irqrestore(&dmux->rx_lock, flags);
 }
 
 static bool bam_dmux_power_on(struct bam_dmux *dmux)
@@ -659,16 +672,22 @@ static void bam_dmux_free_skbs(struct bam_dmux_skb_dma skbs[],
 
 static void bam_dmux_power_off(struct bam_dmux *dmux)
 {
+	struct dma_chan *rx = dmux->rx;
+	unsigned long flags;
+
 	if (dmux->tx) {
 		dmaengine_terminate_sync(dmux->tx);
 		dma_release_channel(dmux->tx);
 		dmux->tx = NULL;
 	}
 
-	if (dmux->rx) {
-		dmaengine_terminate_sync(dmux->rx);
-		dma_release_channel(dmux->rx);
+	if (rx) {
+		spin_lock_irqsave(&dmux->rx_lock, flags);
 		dmux->rx = NULL;
+		spin_unlock_irqrestore(&dmux->rx_lock, flags);
+
+		dmaengine_terminate_sync(rx);
+		dma_release_channel(rx);
 	}
 
 	bam_dmux_free_skbs(dmux->rx_skbs, DMA_FROM_DEVICE);
@@ -890,6 +909,7 @@ static int bam_dmux_probe(struct platform_device *pdev)
 	init_completion(&dmux->pc_ack_completion);
 	complete_all(&dmux->pc_ack_completion);
 
+	spin_lock_init(&dmux->rx_lock);
 	spin_lock_init(&dmux->tx_lock);
 	INIT_WORK(&dmux->tx_wakeup_work, bam_dmux_tx_wakeup_work);
 	INIT_WORK(&dmux->register_netdev_work, bam_dmux_register_netdev_work);

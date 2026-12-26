@@ -216,6 +216,9 @@ static inline void dev_requeue_skb(struct sk_buff *skb, struct Qdisc *q)
 			qdisc_qstats_cpu_qlen_inc(q);
 		} else {
 			q->qstats.requeues++;
+			/* Each segment carries its share, so re-book adds
+			 * exactly what dequeue removed.
+			 */
 			qdisc_qstats_backlog_inc(q, skb);
 			qdisc_qlen_inc(q);
 		}
@@ -236,12 +239,18 @@ static inline void dev_requeue_skb(struct sk_buff *skb, struct Qdisc *q)
 	}
 }
 
+static bool qdisc_shared_backlog(const struct Qdisc *q)
+{
+	return !(READ_ONCE(q->flags) & (TCQ_F_CPUSTATS | TCQ_F_OFFLOADED));
+}
+
 static void try_bulk_dequeue_skb(struct Qdisc *q,
 				 struct sk_buff *skb,
 				 const struct netdev_queue *txq,
 				 int *packets, int budget)
 {
 	int bytelimit = qdisc_avail_bulklimit(txq) - skb->len;
+	u64 accounted = qdisc_pkt_len(skb);
 	int cnt = 0;
 
 	while (bytelimit > 0) {
@@ -250,9 +259,19 @@ static void try_bulk_dequeue_skb(struct Qdisc *q,
 		if (!nskb)
 			break;
 
+		/* dev_requeue_skb() re-books each element unguarded; cap the
+		 * chain on shared-backlog qdiscs.
+		 */
+		if (qdisc_shared_backlog(q) &&
+		    accounted + qdisc_pkt_len(nskb) > QDISC_BULK_MAX) {
+			qdisc_enqueue_skb_bad_txq(q, nskb);
+			break;
+		}
+
 		/* Every element of an ONETXQUEUE qdisc is pinned to q->dev_queue. */
 		qdisc_cap_skb_tx_queue(q, nskb);
 		bytelimit -= nskb->len; /* covers GSO len */
+		accounted += qdisc_pkt_len(nskb);
 		skb->next = nskb;
 		skb = nskb;
 		if (++cnt >= budget)
@@ -269,6 +288,7 @@ static void try_bulk_dequeue_skb_slow(struct Qdisc *q,
 				      struct sk_buff *skb,
 				      int *packets)
 {
+	u64 accounted = qdisc_pkt_len(skb);
 	struct sk_buff *nskb;
 	int cnt = 0;
 
@@ -276,12 +296,19 @@ static void try_bulk_dequeue_skb_slow(struct Qdisc *q,
 		nskb = q->dequeue(q);
 		if (!nskb)
 			break;
+		/* Same chain bound as the ONETXQUEUE variant. */
+		if (qdisc_shared_backlog(q) &&
+		    accounted + qdisc_pkt_len(nskb) > QDISC_BULK_MAX) {
+			qdisc_enqueue_skb_bad_txq(q, nskb);
+			break;
+		}
 		/* A tc BPF store may have changed the mapping; cap it. */
 		if (unlikely(qdisc_cap_skb_tx_queue(q, nskb) !=
 			     skb_get_queue_mapping(skb))) {
 			qdisc_enqueue_skb_bad_txq(q, nskb);
 			break;
 		}
+		accounted += qdisc_pkt_len(nskb);
 		skb->next = nskb;
 		skb = nskb;
 	} while (++cnt < 8);
@@ -824,6 +851,12 @@ static int pfifo_fast_enqueue(struct sk_buff *skb, struct Qdisc *qdisc,
 	struct skb_array *q = band2list(priv, band);
 	unsigned int pkt_len = qdisc_pkt_len(skb);
 	int err;
+
+	/* Graft can strip TCQ_F_CPUSTATS, making this book the shared
+	 * backlog.
+	 */
+	if (unlikely(qdisc_backlog_overflow(qdisc, skb)))
+		return qdisc_drop_overlimit(skb, qdisc, to_free);
 
 	err = skb_array_produce(q, skb);
 
@@ -1627,8 +1660,10 @@ EXPORT_SYMBOL(psched_ppscfg_precompute);
 void mini_qdisc_pair_swap(struct mini_Qdisc_pair *miniqp,
 			  struct tcf_proto *tp_head)
 {
-	/* Protected with chain0->filter_chain_lock.
-	 * Can't access chain directly because tp_head can be NULL.
+	/* Initial cb_add runs under chain0->filter_chain_lock before attach;
+	 * subsequent swaps and cb_del hold block->lock, which also serializes
+	 * mini_qdisc_pair_attach().  Can't access chain directly because
+	 * tp_head can be NULL.
 	 */
 	struct mini_Qdisc *miniq_old =
 		rcu_dereference_protected(*miniqp->p_miniq, 1);
@@ -1680,6 +1715,27 @@ void mini_qdisc_pair_init(struct mini_Qdisc_pair *miniqp, struct Qdisc *qdisc,
 	miniqp->miniq2.cpu_qstats = qdisc->cpu_qstats;
 	miniqp->miniq1.rcu_state = get_state_synchronize_rcu();
 	miniqp->miniq2.rcu_state = miniqp->miniq1.rcu_state;
-	miniqp->p_miniq = p_miniq;
+	RCU_INIT_POINTER(miniqp->miniq_staging, NULL);
+	miniqp->p_miniq = &miniqp->miniq_staging;
+	miniqp->p_miniq_live = p_miniq;
 }
 EXPORT_SYMBOL(mini_qdisc_pair_init);
+
+/* Redirect an initialized mini_Qdisc_pair from its private staging slot to the
+ * live destination slot once the caller exclusively owns *p_miniq_live.
+ */
+void mini_qdisc_pair_attach(struct mini_Qdisc_pair *miniqp,
+			    struct tcf_block *block)
+{
+	struct mini_Qdisc *miniq;
+
+	mutex_lock(&block->lock);
+	miniq = rcu_dereference_protected(miniqp->miniq_staging,
+					  lockdep_is_held(&block->lock));
+	RCU_INIT_POINTER(miniqp->miniq_staging, NULL);
+	miniqp->p_miniq = miniqp->p_miniq_live;
+	if (miniq)
+		rcu_assign_pointer(*miniqp->p_miniq, miniq);
+	mutex_unlock(&block->lock);
+}
+EXPORT_SYMBOL(mini_qdisc_pair_attach);

@@ -423,7 +423,8 @@ static int tls_strp_read_copy(struct tls_strparser *strp, bool qshort)
 
 	strp->anchor->len = 0;
 	strp->anchor->data_len = 0;
-	strp->anchor->truesize = round_up(need_spc, PAGE_SIZE);
+	strp->anchor->truesize = SKB_TRUESIZE(0) +
+				 round_up(need_spc, PAGE_SIZE);
 
 	tls_strp_read_copyin(strp);
 

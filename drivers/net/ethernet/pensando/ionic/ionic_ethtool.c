@@ -91,6 +91,7 @@ static int ionic_get_regs_len(struct net_device *netdev)
 static void ionic_get_regs(struct net_device *netdev, struct ethtool_regs *regs,
 			   void *p)
 {
+	union ionic_dev_info_regs __iomem *info_regs;
 	struct ionic_lif *lif = netdev_priv(netdev);
 	struct ionic_dev *idev;
 	unsigned int offset;
@@ -99,16 +100,24 @@ static void ionic_get_regs(struct net_device *netdev, struct ethtool_regs *regs,
 	regs->version = IONIC_DEV_CMD_REG_VERSION;
 
 	idev = &lif->ionic->idev;
-	if (!idev->dev_info_regs)
+	rcu_read_lock();
+	info_regs = READ_ONCE(idev->dev_info_regs);
+	if (!info_regs) {
+		rcu_read_unlock();
 		return;
+	}
 
 	offset = 0;
 	size = IONIC_DEV_INFO_REG_COUNT * sizeof(u32);
-	memcpy_fromio(p + offset, lif->ionic->idev.dev_info_regs->words, size);
+	memcpy_fromio(p + offset, info_regs->words, size);
+	rcu_read_unlock();
 
 	offset += size;
 	size = IONIC_DEV_CMD_REG_COUNT * sizeof(u32);
-	memcpy_fromio(p + offset, idev->dev_cmd_regs->words, size);
+	mutex_lock(&lif->ionic->dev_cmd_lock);
+	if (idev->dev_cmd_regs)
+		memcpy_fromio(p + offset, idev->dev_cmd_regs->words, size);
+	mutex_unlock(&lif->ionic->dev_cmd_lock);
 }
 
 static void ionic_get_link_ext_stats(struct net_device *netdev,
@@ -625,12 +634,24 @@ static int ionic_set_coalesce(struct net_device *netdev,
 	u32 rx_coal, rx_dim;
 	u32 tx_coal, tx_dim;
 	unsigned int i;
+	int err = 0;
+
+	if (test_bit(IONIC_LIF_F_FW_RESET, lif->state))
+		return -EBUSY;
+
+	mutex_lock(&lif->queue_lock);
+
+	if (test_bit(IONIC_LIF_F_FW_RESET, lif->state)) {
+		err = -EBUSY;
+		goto out_unlock;
+	}
 
 	ident = &lif->ionic->ident;
 	if (ident->dev.intr_coal_div == 0) {
 		netdev_warn(netdev, "bad HW value in dev.intr_coal_div = %d\n",
 			    ident->dev.intr_coal_div);
-		return -EIO;
+		err = -EIO;
+		goto out_unlock;
 	}
 
 	/* Tx normally shares Rx interrupt, so only change Rx if not split */
@@ -638,7 +659,8 @@ static int ionic_set_coalesce(struct net_device *netdev,
 	    (coalesce->tx_coalesce_usecs != lif->rx_coalesce_usecs ||
 	     coalesce->use_adaptive_tx_coalesce)) {
 		netdev_warn(netdev, "only rx parameters can be changed\n");
-		return -EINVAL;
+		err = -EINVAL;
+		goto out_unlock;
 	}
 
 	/* Convert the usec request to a HW usable value.  If they asked
@@ -652,8 +674,10 @@ static int ionic_set_coalesce(struct net_device *netdev,
 		tx_coal = 1;
 
 	if (rx_coal > IONIC_INTR_CTRL_COAL_MAX ||
-	    tx_coal > IONIC_INTR_CTRL_COAL_MAX)
-		return -ERANGE;
+	    tx_coal > IONIC_INTR_CTRL_COAL_MAX) {
+		err = -ERANGE;
+		goto out_unlock;
+	}
 
 	/* Save the new values */
 	lif->rx_coalesce_usecs = coalesce->rx_coalesce_usecs;
@@ -699,7 +723,10 @@ static int ionic_set_coalesce(struct net_device *netdev,
 		}
 	}
 
-	return 0;
+out_unlock:
+	mutex_unlock(&lif->queue_lock);
+
+	return err;
 }
 
 static int ionic_validate_cmb_config(struct ionic_lif *lif,

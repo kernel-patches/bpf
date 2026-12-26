@@ -606,6 +606,18 @@ void *inet_frag_reasm_prepare(struct inet_frag_queue *q, struct sk_buff *skb,
 			skb->destructor = NULL;
 		}
 		skb_morph(skb, head);
+		/* Where the packet is in the tc and netfilter hooks is a
+		 * property of the skb that completes the datagram, which fp is
+		 * a clone of, not of the first fragment.
+		 */
+#ifdef CONFIG_NET_XGRESS
+		skb->tc_at_ingress = fp->tc_at_ingress;
+		skb->tc_skip_classify = fp->tc_skip_classify;
+#endif
+#ifdef CONFIG_NET_EGRESS
+		skb->nf_skip_egress = fp->nf_skip_egress;
+#endif
+		skb->tc_depth = fp->tc_depth;
 		rb_replace_node(&head->rbnode, &skb->rbnode,
 				&q->rb_fragments);
 		consume_skb(head);

@@ -369,6 +369,7 @@ __must_hold(&net->mctp.keys_lock)
 	trace_mctp_key_release(key, reason);
 	skb = key->reasm_head;
 	key->reasm_head = NULL;
+	mctp_key_reasm_uncharge(key);
 	key->reasm_dead = true;
 	key->valid = false;
 	mctp_dev_release_key(key->dev, key);
@@ -699,6 +700,7 @@ static int mctp_sk_init(struct sock *sk)
 	INIT_HLIST_HEAD(&msk->keys);
 	timer_setup(&msk->key_expiry, mctp_sk_expire_keys, 0);
 	msk->bind_peer_set = false;
+	atomic_long_set(&msk->reasm_mem, 0);
 	return 0;
 }
 

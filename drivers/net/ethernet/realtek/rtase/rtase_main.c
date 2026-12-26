@@ -274,6 +274,9 @@ static int tx_handler(struct rtase_ring *ring, int budget)
 	dirty_tx = ring->dirty_idx;
 	tx_left = READ_ONCE(ring->cur_idx) - dirty_tx;
 
+	/* Pairs with smp_wmb() in rtase_start_xmit() */
+	smp_rmb();
+
 	while (tx_left > 0) {
 		u32 entry = dirty_tx % RTASE_NUM_DESC;
 		struct rtase_tx_desc *desc = ring->desc +
@@ -1216,6 +1219,8 @@ static int rtase_close(struct net_device *dev)
 	const struct pci_dev *pdev = tp->pdev;
 	u32 i;
 
+	cancel_work_sync(&tp->tx_timeout_work);
+	atomic_set(&tp->tx_timeout_pending, 0);
 	rtase_down(dev);
 
 	if (tp->sw_flag & RTASE_SWF_MSIX_ENABLED) {
@@ -1760,6 +1765,21 @@ static void rtase_sw_reset(struct net_device *dev)
 	netif_wake_queue(dev);
 }
 
+static void rtase_reset_work(struct work_struct *work)
+{
+	struct rtase_private *tp =
+		container_of(work, struct rtase_private, tx_timeout_work);
+
+	if (!netif_device_present(tp->dev)) {
+		atomic_set(&tp->tx_timeout_pending, 0);
+		return;
+	}
+
+	netif_tx_disable(tp->dev);
+	rtase_sw_reset(tp->dev);
+	atomic_set(&tp->tx_timeout_pending, 0);
+}
+
 static void rtase_dump_tally_counter(const struct rtase_private *tp)
 {
 	dma_addr_t paddr = tp->tally_paddr;
@@ -1859,8 +1879,16 @@ static void rtase_dump_state(const struct net_device *dev)
 
 static void rtase_tx_timeout(struct net_device *dev, unsigned int txqueue)
 {
+	struct rtase_private *tp = netdev_priv(dev);
+
+	if (!netif_device_present(dev))
+		return;
+
+	if (atomic_cmpxchg(&tp->tx_timeout_pending, 0, 1))
+		return;
+
 	rtase_dump_state(dev);
-	rtase_sw_reset(dev);
+	schedule_work(&tp->tx_timeout_work);
 }
 
 static void rtase_get_stats64(struct net_device *dev,
@@ -2417,6 +2445,8 @@ static int rtase_init_one(struct pci_dev *pdev,
 	tp->mmio_addr = ioaddr;
 	tp->dev = dev;
 	tp->pdev = pdev;
+	INIT_WORK(&tp->tx_timeout_work, rtase_reset_work);
+	atomic_set(&tp->tx_timeout_pending, 0);
 
 	/* identify chip attached to board */
 	ret = rtase_check_mac_version_valid(tp);
@@ -2550,9 +2580,14 @@ static void rtase_shutdown(struct pci_dev *pdev)
 static int rtase_suspend(struct device *device)
 {
 	struct net_device *dev = dev_get_drvdata(device);
+	struct rtase_private *tp = netdev_priv(dev);
 
 	if (netif_running(dev)) {
 		netif_device_detach(dev);
+		netif_tx_disable(dev);
+		cancel_work_sync(&tp->tx_timeout_work);
+		netif_tx_disable(dev);
+		atomic_set(&tp->tx_timeout_pending, 0);
 		rtase_hw_reset(dev);
 	}
 

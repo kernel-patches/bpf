@@ -1769,6 +1769,7 @@ static int ipip6_changelink(struct net_device *dev, struct nlattr *tb[],
 #ifdef CONFIG_IPV6_SIT_6RD
 	struct ip_tunnel_6rd ip6rd;
 #endif
+	bool have_encap, rebind;
 	__u32 fwmark = t->fwmark;
 	int err;
 
@@ -1778,8 +1779,9 @@ static int ipip6_changelink(struct net_device *dev, struct nlattr *tb[],
 	if (dev == sitn->fb_tunnel_dev)
 		return -EINVAL;
 
-	if (ip_tunnel_netlink_encap_parms(data, &ipencap)) {
-		err = ip_tunnel_encap_setup(t, &ipencap);
+	have_encap = ip_tunnel_netlink_encap_parms(data, &ipencap);
+	if (have_encap) {
+		err = ip_encap_hlen(&ipencap);
 		if (err < 0)
 			return err;
 	}
@@ -1798,14 +1800,28 @@ static int ipip6_changelink(struct net_device *dev, struct nlattr *tb[],
 	} else
 		t = netdev_priv(dev);
 
+	rebind = rtnl_dereference(t->sit_parms)->link != p.link ||
+		 t->fwmark != fwmark;
+
 	err = ipip6_tunnel_update(t, &p, fwmark);
 	if (err)
 		return err;
 
 #ifdef CONFIG_IPV6_SIT_6RD
-	if (ipip6_netlink_6rd_parms(data, &ip6rd))
-		return ipip6_tunnel_update_6rd(t, &ip6rd);
+	if (ipip6_netlink_6rd_parms(data, &ip6rd)) {
+		err = ipip6_tunnel_update_6rd(t, &ip6rd);
+		if (err)
+			return err;
+	}
 #endif
+
+	if (have_encap) {
+		err = ip_tunnel_encap_setup(t, &ipencap);
+		if (err < 0)
+			return err;
+		if (rebind)
+			ipip6_tunnel_bind_dev(t->dev);
+	}
 
 	return 0;
 }

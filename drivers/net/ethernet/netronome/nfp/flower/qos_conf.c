@@ -599,7 +599,7 @@ nfp_flower_add_meter_entry(struct nfp_app *app, u32 meter_id)
 	return meter_entry;
 }
 
-static void nfp_flower_del_meter_entry(struct nfp_app *app, u32 meter_id)
+static bool nfp_flower_del_meter_entry(struct nfp_app *app, u32 meter_id)
 {
 	struct nfp_meter_entry *meter_entry = NULL;
 	struct nfp_flower_priv *priv = app->priv;
@@ -607,15 +607,14 @@ static void nfp_flower_del_meter_entry(struct nfp_app *app, u32 meter_id)
 	meter_entry = rhashtable_lookup_fast(&priv->meter_table, &meter_id,
 					     stats_meter_table_params);
 	if (!meter_entry)
-		return;
+		return false;
 
 	rhashtable_remove_fast(&priv->meter_table,
 			       &meter_entry->ht_node,
 			       stats_meter_table_params);
 	kfree(meter_entry);
 	priv->qos_rate_limiters--;
-	if (!priv->qos_rate_limiters)
-		cancel_delayed_work_sync(&priv->qos_stats_work);
+	return !priv->qos_rate_limiters;
 }
 
 int nfp_flower_setup_meter_entry(struct nfp_app *app,
@@ -625,13 +624,14 @@ int nfp_flower_setup_meter_entry(struct nfp_app *app,
 {
 	struct nfp_flower_priv *fl_priv = app->priv;
 	struct nfp_meter_entry *meter_entry = NULL;
+	bool cancel_stats = false;
 	int err = 0;
 
 	mutex_lock(&fl_priv->meter_stats_lock);
 
 	switch (op) {
 	case NFP_METER_DEL:
-		nfp_flower_del_meter_entry(app, meter_id);
+		cancel_stats = nfp_flower_del_meter_entry(app, meter_id);
 		goto exit_unlock;
 	case NFP_METER_ADD:
 		meter_entry = nfp_flower_add_meter_entry(app, meter_id);
@@ -658,6 +658,15 @@ int nfp_flower_setup_meter_entry(struct nfp_app *app,
 
 exit_unlock:
 	mutex_unlock(&fl_priv->meter_stats_lock);
+	if (cancel_stats) {
+		cancel_delayed_work_sync(&fl_priv->qos_stats_work);
+		mutex_lock(&fl_priv->meter_stats_lock);
+		if (fl_priv->qos_rate_limiters)
+			schedule_delayed_work(&fl_priv->qos_stats_work,
+					      NFP_FL_QOS_UPDATE);
+		mutex_unlock(&fl_priv->meter_stats_lock);
+	}
+
 	return err;
 }
 

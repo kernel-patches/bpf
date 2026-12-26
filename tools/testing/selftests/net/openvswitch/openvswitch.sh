@@ -24,6 +24,9 @@ tests="
 	nat_connect_v4				ip4-nat-xon: Basic ipv4 tcp connection via NAT
 	nat_related_v4				ip4-nat-related: ICMP related matches work with SNAT
 	netlink_checks				ovsnl: validate netlink attrs and settings
+	runner_helpers				ovs: test runner helper failures
+	dp_features				ovsdp: failed set keeps bits
+	dp_features_recirc			ovsdp: recirc bit survives
 	upcall_interfaces			ovs: test the upcall interfaces
 	tunnel_metadata				ovs: test extraction of tunnel metadata
 	drop_reason				drop: test drop reasons are emitted
@@ -97,22 +100,22 @@ sbx_add () {
 
 	# Create sandbox.
 	local d="$ovs_base"/$1
-	if [ -e $d ]; then
+	if [ -e "$d" ]; then
 		info "removing $d"
-		rm -rf "$d"
+		rm -rf -- "$d"
 	fi
 	mkdir "$d" || return 1
-	ovs_setenv $1
+	ovs_setenv "$1"
 }
 
 ovs_exit_sig() {
-	[ -e ${ovs_dir}/cleanup ] && . "$ovs_dir/cleanup"
+	[ ! -e "${ovs_dir}/cleanup" ] || . "${ovs_dir}/cleanup"
 }
 
 on_exit() {
-	echo "$1" > ${ovs_dir}/cleanup.tmp
-	cat ${ovs_dir}/cleanup >> ${ovs_dir}/cleanup.tmp
-	mv ${ovs_dir}/cleanup.tmp ${ovs_dir}/cleanup
+	echo "$1" > "${ovs_dir}/cleanup.tmp"
+	cat "${ovs_dir}/cleanup" >> "${ovs_dir}/cleanup.tmp"
+	mv "${ovs_dir}/cleanup.tmp" "${ovs_dir}/cleanup"
 }
 
 ovs_setenv() {
@@ -120,7 +123,21 @@ ovs_setenv() {
 
 	ovs_dir=$ovs_base${1:+/$1}; export ovs_dir
 
-	test -e ${ovs_dir}/cleanup || : > ${ovs_dir}/cleanup
+	test -e "${ovs_dir}/cleanup" || : > "${ovs_dir}/cleanup"
+}
+
+ovs_cleanup_sandbox() {
+	local sbx rc=0
+	local -a sandbox_names=()
+
+	IFS=' ' read -r -a sandbox_names <<< "$sbxs"
+	for sbx in "${sandbox_names[@]}"; do
+		ovs_dir="$ovs_base/$sbx"
+		export ovs_dir
+		ovs_exit_sig || rc=1
+		rm -rf -- "$ovs_dir" || rc=1
+	done
+	return "$rc"
 }
 
 ovs_sbx() {
@@ -133,11 +150,21 @@ ovs_sbx() {
 }
 
 ovs_add_dp () {
+	local rc cleanup_rc=0
+	local del_dp_cmd
+
 	info "Adding DP/Bridge IF: sbx:$1 dp:$2 {$3, $4, $5}"
 	sbxname="$1"
 	shift
 	ovs_sbx "$sbxname" python3 $ovs_base/ovs-dpctl.py add-dp $*
-	on_exit "ovs_sbx $sbxname python3 $ovs_base/ovs-dpctl.py del-dp $1;"
+	rc=$?
+	if [ "$rc" -ne 0 ]; then
+		return "$rc"
+	fi
+	del_dp_cmd="ovs_sbx $sbxname python3 $ovs_base/ovs-dpctl.py"
+	del_dp_cmd="$del_dp_cmd del-dp $1;"
+	on_exit "$del_dp_cmd" || cleanup_rc=$?
+	return "$cleanup_rc"
 }
 
 ovs_add_if () {
@@ -310,7 +337,6 @@ test_dec_ttl() {
 		'dec_ttl(le_1())' &>/dev/null
 	if [ $? -ne 0 ]; then
 		info "no support for dec_ttl - skipping"
-		ovs_exit_sig
 		return $ksft_skip
 	fi
 
@@ -595,7 +621,6 @@ test_icmpv6() {
 	    '2' &>/dev/null
 	if [ $? -ne 0 ]; then
 		info "no support for icmpv6 key - skipping"
-		ovs_exit_sig
 		return $ksft_skip
 	fi
 	ovs_del_flows "$t" icmpv6
@@ -849,7 +874,6 @@ test_psample() {
 	'in_port(1),eth(),eth_type(0x0806),arp()' 'psample(group=1)' &> /dev/null
 	if [ $? == 1 ]; then
 		info "no support for psample - skipping"
-		ovs_exit_sig
 		return $ksft_skip
 	fi
 
@@ -953,7 +977,6 @@ test_drop_reason() {
 		'in_port(1),eth(),eth_type(0x0806),arp()' 'drop(10)' 2>/dev/null
 	if [ $? == 1 ]; then
 		info "no support for drop reasons - skipping"
-		ovs_exit_sig
 		return $ksft_skip
 	fi
 
@@ -1262,7 +1285,6 @@ test_sctp_nat_connect_v4 () {
 		&> /dev/null
 	if [ $? == 1 ]; then
 		info "no support for ct/nat actions - skipping"
-		ovs_exit_sig
 		return $ksft_skip
 	fi
 
@@ -1426,6 +1448,399 @@ test_netlink_checks () {
 		info "failed - error not generated"
 		return 1
 	fi
+	return 0
+}
+
+ovs_dp_features_set() {
+	python3 "$ovs_base"/ovs-dpctl.py set-dp "$@"
+}
+
+ovs_fail() {
+	printf '# %s\n' "$*" >&2
+	return 1
+}
+
+ovs_dp_features_expect() {
+	local out
+
+	out=$(python3 "$ovs_base"/ovs-dpctl.py show "$1") ||
+		{ ovs_fail "could not read datapath $1"; return 1; }
+	case $out in
+	*"No DP found"*)
+		ovs_fail "the datapath $1 does not exist"
+		return 1
+		;;
+	*"features: 0x"*) ;;
+	*)
+		ovs_fail "the datapath $1 reports no features"
+		return 1
+		;;
+	esac
+	printf '%s\n' "$out" |
+		grep -q "features: 0x$(printf '%X' "$2")$" || {
+		ovs_fail "$3"
+		return 1
+	}
+}
+
+# EOPNOTSUPP is not in the base errno list and its number differs by
+# architecture, so ask python instead of hard-coding one.
+ovs_errno() {
+	local n
+
+	n=$(python3 -c "import errno; print(errno.$1)" 2>/dev/null)
+	if [ -z "$n" ]; then
+		printf '# could not read errno.%s from python\n' "$1" >&2
+		return 1
+	fi
+	printf '%s\n' "$n"
+}
+
+test_dp_features() {
+	local t="test_dp_features"
+	local dp="dpfeat0"
+	local einval rc
+
+	sbx_add "$t" || return $?
+	ovs_add_dp "$t" "$dp" ||
+	    { ovs_fail "the datapath was not created"; return 1; }
+
+	info "clear the datapath features before testing failed sets"
+	ovs_sbx "$t" ovs_dp_features_set "$dp" --features 0 ||
+	    { ovs_fail "the datapath features could not be cleared"; return 1; }
+	ovs_sbx "$t" ovs_dp_features_expect "$dp" 0 \
+	    "features were not cleared" || return 1
+
+	info "a set with the dispatch bit and pids is accepted"
+	ovs_sbx "$t" ovs_dp_features_set "$dp" --features 8 \
+	    --per-cpu-pids 1,2 ||
+	    { ovs_fail "the set with dispatch and pids failed"; return 1; }
+	ovs_sbx "$t" ovs_dp_features_expect "$dp" 8 \
+	    "the accepted set was not applied" || return 1
+
+	ovs_sbx "$t" ovs_dp_features_set "$dp" --features 0 ||
+	    { ovs_fail "the features could not be cleared"; return 1; }
+
+	info "a set with an empty per-cpu-pids is rejected"
+	einval=$(ovs_errno EINVAL) || return 1
+	ovs_sbx "$t" ovs_dp_features_set "$dp" --features 8 \
+	    --per-cpu-pids "" &> /dev/null
+	rc=$?
+	[ "$rc" -eq "$einval" ] || {
+		ovs_fail "the empty per-cpu-pids set failed with $rc"
+		return 1
+	}
+	ovs_sbx "$t" ovs_dp_features_expect "$dp" 0 \
+	    "the rejected set changed the features" || return 1
+
+	info "an outdated new request drops the features"
+	ovs_sbx "$t" ovs_dp_features_set "$dp" --features 8 ||
+	    { ovs_fail "the datapath rejected the dispatch bit"; return 1; }
+	ovs_sbx "$t" python3 "$ovs_base"/ovs-dpctl.py add-dp "$dp" -V 1:0 || {
+		ovs_fail "the outdated add request did not run"
+		return 1
+	}
+	ovs_sbx "$t" ovs_dp_features_expect "$dp" 0 \
+	    "the outdated new request did not drop the features" || return 1
+	ovs_sbx "$t" ovs_dp_features_set "$dp" --features 8 || {
+		ovs_fail "the datapath stopped accepting sets"
+		return 1
+	}
+	ovs_sbx "$t" ovs_dp_features_expect "$dp" 8 \
+	    "the reset datapath took no features" || return 1
+
+	return 0
+}
+
+test_runner_helpers() (
+	local tmp space_base rc out cleanup_registered registered_cmd on_exit_rc
+	local fail_rm_target fake_cleanup_fail ovs_base
+
+	tmp=$(mktemp -d "${TMPDIR:-/tmp}/ovs-runner.XXXXXX") || return 1
+	trap 'rm -rf -- "$tmp"' EXIT
+
+	info() { :; }
+	rm() {
+		if [ -n "$fail_rm_target" ] &&
+		   [ "$3" = "$fail_rm_target" ]; then
+			return 1
+		fi
+		command rm "$@"
+	}
+	ovs_base="$tmp"
+	on_exit() {
+		cleanup_registered=1
+		registered_cmd="$1"
+		return "$on_exit_rc"
+	}
+
+	ovs_sbx() { return 7; }
+	cleanup_registered=0
+	ovs_add_dp box dp
+	rc=$?
+	[ "$rc" -eq 7 ] && [ "$cleanup_registered" -eq 0 ] || return 1
+
+	ovs_sbx() { return 0; }
+	on_exit_rc=9
+	cleanup_registered=0
+	ovs_add_dp box dp
+	rc=$?
+	[ "$rc" -eq 9 ] && [ "$cleanup_registered" -eq 1 ] || return 1
+
+	on_exit_rc=0
+	cleanup_registered=0
+	ovs_add_dp box dp
+	rc=$?
+	[ "$rc" -eq 0 ] && [ "$cleanup_registered" -eq 1 ] || return 1
+	[ "$registered_cmd" = \
+	    "ovs_sbx box python3 $tmp/ovs-dpctl.py del-dp dp;" ] || return 1
+
+	mkdir "$tmp/box" || return 1
+	printf 'true\n' > "$tmp/box/cleanup" || return 1
+	sbxs="box"
+	ovs_cleanup_sandbox || return 1
+	[ ! -e "$tmp/box" ] || return 1
+
+	mkdir "$tmp/box" || return 1
+	ovs_cleanup_sandbox || return 1
+	[ ! -e "$tmp/box" ] || return 1
+
+	mkdir "$tmp/box" || return 1
+	printf 'true\n' > "$tmp/box/cleanup" || return 1
+	fail_rm_target="$tmp/box"
+	ovs_cleanup_sandbox
+	rc=$?
+	[ "$rc" -ne 0 ] || return 1
+	[ -e "$tmp/box" ] || return 1
+	fail_rm_target=
+	command rm -rf -- "$tmp/box"
+
+	mkdir "$tmp/box" || return 1
+	printf 'false\n' > "$tmp/box/cleanup" || return 1
+	ovs_cleanup_sandbox
+	rc=$?
+	[ "$rc" -ne 0 ] || return 1
+	[ ! -e "$tmp/box" ] || return 1
+
+	mkdir -p "$tmp/box1" "$tmp/box2" || return 1
+	printf 'true\n' > "$tmp/box1/cleanup" || return 1
+	printf 'true\n' > "$tmp/box2/cleanup" || return 1
+	fail_rm_target="$tmp/box1"
+	sbxs="box1 box2"
+	ovs_cleanup_sandbox
+	rc=$?
+	[ "$rc" -ne 0 ] || return 1
+	[ -e "$tmp/box1" ] && [ ! -e "$tmp/box2" ] || return 1
+	fail_rm_target=
+
+	space_base="$tmp/space dir"
+	mkdir -p "$space_base/box" || return 1
+	printf 'touch "%s"\n' "$space_base/ran" > "$space_base/box/cleanup" ||
+	    return 1
+	ovs_base="$space_base"
+	sbxs="box"
+	ovs_cleanup_sandbox || return 1
+	[ -e "$space_base/ran" ] && [ ! -e "$space_base/box" ] || return 1
+
+	# Exercise run_test branches with only external commands stubbed.
+	python3() { return 0; }
+	lsmod() { echo openvswitch; }
+	# Invoked indirectly via eval in run_test.
+	# shellcheck disable=SC2329
+	test_fake_skip() {
+		[ ! -e "$tmp/skipbox" ] || return 99
+		mkdir "$tmp/skipbox" || return 99
+		ovs_base="$tmp"
+		ovs_setenv skipbox || return 99
+		if [ "$fake_cleanup_fail" = yes ]; then
+			printf 'false\n' > "$tmp/skipbox/cleanup" || return 99
+		else
+			printf 'true\n' > "$tmp/skipbox/cleanup" || return 99
+		fi
+		sbxs="skipbox"
+		return "$ksft_skip"
+	}
+	# Invoked indirectly via eval in run_test.
+	# shellcheck disable=SC2329
+	test_fake_fail() {
+		[ ! -e "$tmp/failbox" ] || return 99
+		mkdir "$tmp/failbox" || return 99
+		ovs_base="$tmp"
+		ovs_setenv failbox || return 99
+		printf 'touch "%s"\n' "$tmp/failbox-ran" \
+		    > "$tmp/failbox/cleanup" || return 99
+		sbxs="failbox"
+		return 1
+	}
+
+	out=$(run_test fake_skip "fake skip")
+	rc=$?
+	[ "$rc" -eq "$ksft_skip" ] && [ ! -e "$tmp/skipbox" ] || return 1
+	case "$out" in
+	*"[SKIP]"*) ;;
+	*) return 1 ;;
+	esac
+	case "$out" in
+	*"[FAIL]"*) return 1 ;;
+	*) ;;
+	esac
+
+	fake_cleanup_fail=yes
+	out=$(run_test fake_skip "fake skip")
+	rc=$?
+	[ "$rc" -eq 1 ] && [ ! -e "$tmp/skipbox" ] || return 1
+	case "$out" in
+	*"[FAIL]"*) ;;
+	*) return 1 ;;
+	esac
+	case "$out" in
+	*"[SKIP]"*) return 1 ;;
+	*) ;;
+	esac
+
+	fake_cleanup_fail=
+	fail_rm_target="$tmp/skipbox"
+	out=$(run_test fake_skip "fake skip")
+	rc=$?
+	fail_rm_target=
+	command rm -rf -- "$tmp/skipbox"
+	[ "$rc" -eq 1 ] || return 1
+	case "$out" in
+	*"[FAIL]"*) ;;
+	*) return 1 ;;
+	esac
+	case "$out" in
+	*"[SKIP]"*) return 1 ;;
+	*) ;;
+	esac
+
+	out=$(run_test fake_fail "fake fail")
+	rc=$?
+	[ "$rc" -eq 1 ] && [ ! -e "$tmp/failbox" ] &&
+		[ -e "$tmp/failbox-ran" ] || return 1
+	case "$out" in
+	*"[FAIL]"*) ;;
+	*) return 1 ;;
+	esac
+	case "$out" in
+	*"[SKIP]"*) return 1 ;;
+	*) ;;
+	esac
+
+	mkdir "$tmp/runnerbox" || return 1
+	printf 'touch "%s"\n' "$tmp/runnerbox/ran" > "$tmp/runnerbox/cleanup" ||
+	    return 1
+	out=$(
+		test_runner_helpers() { return 1; }
+		ovs_dir="$tmp/runnerbox"
+		run_test runner_helpers "fake runner fail"
+	)
+	rc=$?
+	[ "$rc" -eq 1 ] && [ -d "$tmp/runnerbox" ] &&
+		[ ! -e "$tmp/runnerbox/ran" ] || return 1
+	case "$out" in
+	*"[FAIL]"*) ;;
+	*) return 1 ;;
+	esac
+	case "$out" in
+	*"[SKIP]"*) return 1 ;;
+	*) ;;
+	esac
+	command rm -rf -- "$tmp/runnerbox"
+
+	# runner_helpers must not change all-kernel-tests-skip exit aggregation.
+	out=$(
+		exitcode="$ksft_skip"
+		all_skipped=true
+		test_runner_helpers() { return 0; }
+		run_test runner_helpers t >/dev/null
+		echo "$exitcode $all_skipped"
+	)
+	[ "$out" = "$ksft_skip true" ] || return 1
+
+	out=$(
+		exitcode=0
+		all_skipped=true
+		test_runner_helpers() { return 0; }
+		run_test runner_helpers t >/dev/null
+		echo "$exitcode $all_skipped"
+	)
+	[ "$out" = "0 true" ] || return 1
+
+	out=$(
+		exitcode=0
+		all_skipped=true
+		test_runner_helpers() { return 1; }
+		run_test runner_helpers t >/dev/null
+		echo "$exitcode $all_skipped"
+	)
+	[ "$out" = "1 false" ] || return 1
+)
+
+test_dp_features_recirc() {
+	local t="test_dp_features_recirc"
+	local dp="dpfeat1"
+	local rc eopnotsupp einval
+
+	sbx_add "$t" || return $?
+	ovs_add_dp "$t" "$dp" ||
+	    { ovs_fail "the datapath was not created"; return 1; }
+
+	ovs_sbx "$t" ovs_dp_features_set "$dp" --features 0 ||
+	    { ovs_fail "the datapath features could not be cleared"; return 1; }
+
+	ovs_sbx "$t" ovs_dp_features_set "$dp" --features 4 &> /dev/null
+	rc=$?
+	if [ "$rc" -ne 0 ]; then
+		eopnotsupp=$(ovs_errno EOPNOTSUPP) || return 1
+		if [ "$rc" -eq "$eopnotsupp" ]; then
+			printf '# no tc skb extension, skipping recirc\n' >&2
+			return "$ksft_skip"
+		fi
+		ovs_fail "the recirc set failed with $rc"
+		return 1
+	fi
+	ovs_sbx "$t" ovs_dp_features_expect "$dp" 4 \
+	    "the accepted recirc set was not applied" || return 1
+
+	ovs_sbx "$t" ovs_dp_features_set "$dp" --features 0 ||
+	    { ovs_fail "the recirc feature could not be cleared"; return 1; }
+	ovs_sbx "$t" ovs_dp_features_expect "$dp" 0 \
+	    "the recirc feature was not cleared" || return 1
+
+	info "a rejected set from zero keeps recirc disabled"
+	einval=$(ovs_errno EINVAL) || return 1
+	ovs_sbx "$t" ovs_dp_features_set "$dp" --features 0xc \
+	    --per-cpu-pids "" &> /dev/null
+	rc=$?
+	[ "$rc" -eq "$einval" ] || {
+		ovs_fail "the failed set from zero returned $rc"
+		return 1
+	}
+	ovs_sbx "$t" ovs_dp_features_expect "$dp" 0 \
+	    "the rejected set enabled recirc sharing" || return 1
+
+	ovs_sbx "$t" ovs_dp_features_set "$dp" --features 4 ||
+	    { ovs_fail "the recirc feature could not be enabled"; return 1; }
+	info "a rejected set keeps an existing recirc bit"
+	ovs_sbx "$t" ovs_dp_features_set "$dp" --features 0xc \
+	    --per-cpu-pids "" &> /dev/null
+	rc=$?
+	[ "$rc" -eq "$einval" ] || {
+		ovs_fail "the rejected set failed with $rc"
+		return 1
+	}
+	ovs_sbx "$t" ovs_dp_features_expect "$dp" 4 \
+	    "the rejected set dropped the recirc bit" || return 1
+
+	info "an outdated new request drops the features"
+	ovs_sbx "$t" python3 "$ovs_base"/ovs-dpctl.py add-dp "$dp" -V 1:0 || {
+		ovs_fail "the outdated add request did not run"
+		return 1
+	}
+	ovs_sbx "$t" ovs_dp_features_expect "$dp" 0 \
+	    "the outdated new request did not drop the features" || return 1
+
 	return 0
 }
 
@@ -1602,18 +2017,21 @@ run_test() {
 	tname="$1"
 	tdesc="$2"
 
-	if python3 ovs-dpctl.py -h 2>&1 | \
-	     grep -E "Need to (install|upgrade) the python" >/dev/null 2>&1; then
-		stdbuf -o0 printf "TEST: %-60s  [PYLIB]\n" "${tdesc}"
-		return $ksft_skip
-	fi
+	if [ "$tname" != "runner_helpers" ]; then
+		if python3 ovs-dpctl.py -h 2>&1 | \
+		     grep -E "Need to (install|upgrade) the python" \
+		     >/dev/null 2>&1; then
+			stdbuf -o0 printf "TEST: %-60s  [PYLIB]\n" "${tdesc}"
+			return $ksft_skip
+		fi
 
-	python3 ovs-dpctl.py show >/dev/null 2>&1 || \
-		echo "[DPCTL] show exception."
+		python3 ovs-dpctl.py show >/dev/null 2>&1 || \
+			echo "[DPCTL] show exception."
 
-	if ! lsmod | grep openvswitch >/dev/null 2>&1; then
-		stdbuf -o0 printf "TEST: %-60s  [NOMOD]\n" "${tdesc}"
-		return $ksft_skip
+		if ! lsmod | grep openvswitch >/dev/null 2>&1; then
+			stdbuf -o0 printf "TEST: %-60s  [NOMOD]\n" "${tdesc}"
+			return $ksft_skip
+		fi
 	fi
 
 	printf "TEST: %-60s  [START]\n" "${tname}"
@@ -1625,20 +2043,32 @@ run_test() {
 
 	if [ $ret -eq 0 ]; then
 		printf "TEST: %-60s  [ OK ]\n" "${tdesc}"
-		ovs_exit_sig
-		rm -rf "$ovs_dir"
+		if [ "$tname" != "runner_helpers" ]; then
+			ovs_exit_sig
+			rm -rf "$ovs_dir"
+		fi
 	elif [ $ret -eq 1 ]; then
 		printf "TEST: %-60s  [FAIL]\n" "${tdesc}"
-		if [ "${PAUSE_ON_FAIL}" = "yes" ]; then
+		if [ "$tname" != "runner_helpers" ] &&
+		    [ "${PAUSE_ON_FAIL}" = "yes" ]; then
 			echo
 			echo "Pausing. Logs in $ovs_dir/. Hit enter to continue"
 			read a
 		fi
-		ovs_exit_sig
-		[ "${PAUSE_ON_FAIL}" = "yes" ] || rm -rf "$ovs_dir"
+		if [ "$tname" != "runner_helpers" ]; then
+			ovs_exit_sig
+			[ "${PAUSE_ON_FAIL}" = "yes" ] || rm -rf "$ovs_dir"
+		fi
 		exit 1
 	elif [ $ret -eq $ksft_skip ]; then
-		printf "TEST: %-60s  [SKIP]\n" "${tdesc}"
+		# Capability checks may skip after sbx_add() registered cleanup.
+		# A non-zero cleanup status is a test failure, not a SKIP.
+		if ovs_cleanup_sandbox; then
+			printf "TEST: %-60s  [SKIP]\n" "${tdesc}"
+		else
+			printf "TEST: %-60s  [FAIL]\n" "${tdesc}"
+			ret=1
+		fi
 	elif [ $ret -eq 2 ]; then
 		rm -rf test_${tname}
 		run_test "$1" "$2"
@@ -1647,6 +2077,13 @@ run_test() {
 	return $ret
 	)
 	ret=$?
+	if [ "$1" = "runner_helpers" ]; then
+		if [ $ret -ne 0 ]; then
+			all_skipped=false
+			exitcode=1
+		fi
+		return $ret
+	fi
 	case $ret in
 		0)
 			[ $all_skipped = true ] && [ $exitcode=$ksft_skip ] && exitcode=0

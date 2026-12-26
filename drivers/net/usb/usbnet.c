@@ -1150,6 +1150,12 @@ static void __handle_link_change(struct usbnet *dev)
 	if (!test_bit(EVENT_DEV_OPEN, &dev->flags))
 		return;
 
+	clear_bit(EVENT_LINK_CHANGE, &dev->flags);
+	/* Order clearing EVENT_LINK_CHANGE before reading carrier state;
+	 * pairs with smp_mb__before_atomic() in usbnet_link_change().
+	 */
+	smp_mb__after_atomic();
+
 	if (test_and_clear_bit(EVENT_LINK_CARRIER_ON, &dev->flags))
 		netif_carrier_on(dev->net);
 
@@ -1168,8 +1174,6 @@ static void __handle_link_change(struct usbnet *dev)
 
 	/* hard_mtu or rx_urb_size may change during link change */
 	usbnet_update_max_qlen(dev);
-
-	clear_bit(EVENT_LINK_CHANGE, &dev->flags);
 }
 
 void usbnet_set_rx_mode(struct net_device *net)
@@ -1493,13 +1497,14 @@ netdev_tx_t usbnet_start_xmit(struct sk_buff *skb, struct net_device *net)
 	}
 
 	spin_lock_irqsave(&dev->txq.lock, flags);
-	retval = usb_autopm_get_interface_async(dev->intf);
-	if (retval < 0) {
+	if (netif_queue_stopped(net) ||
+	    !test_bit(EVENT_DEV_OPEN, &dev->flags) ||
+	    usbnet_going_away(dev)) {
 		spin_unlock_irqrestore(&dev->txq.lock, flags);
 		goto drop;
 	}
-	if (netif_queue_stopped(net)) {
-		usb_autopm_put_interface_async(dev->intf);
+	retval = usb_autopm_get_interface_async(dev->intf);
+	if (retval < 0) {
 		spin_unlock_irqrestore(&dev->txq.lock, flags);
 		goto drop;
 	}
@@ -1959,6 +1964,8 @@ int usbnet_suspend(struct usb_interface *intf, pm_message_t message)
 	struct usbnet		*dev = usb_get_intfdata(intf);
 
 	if (!dev->suspend_count++) {
+		bool open;
+
 		spin_lock_irq(&dev->txq.lock);
 		/* don't autosuspend while transmitting */
 		if (dev->txq.qlen && PMSG_IS_AUTO(message)) {
@@ -1969,11 +1976,21 @@ int usbnet_suspend(struct usb_interface *intf, pm_message_t message)
 			set_bit(EVENT_DEV_ASLEEP, &dev->flags);
 			spin_unlock_irq(&dev->txq.lock);
 		}
+
+		/*
+		 * Only detach/reattach an interface that usbnet_open() has
+		 * fully opened: netif_device_attach() arms the TX watchdog
+		 * whenever netif_running() is true, which is already the case
+		 * while __dev_open() is still calling usbnet_open().
+		 */
+		open = test_bit(EVENT_DEV_OPEN, &dev->flags);
+
 		/*
 		 * accelerate emptying of the rx and queues, to avoid
 		 * having everything error out.
 		 */
-		netif_device_detach(dev->net);
+		if (open)
+			netif_device_detach(dev->net);
 		usbnet_terminate_urbs(dev);
 		__usbnet_status_stop_force(dev);
 
@@ -1981,7 +1998,8 @@ int usbnet_suspend(struct usb_interface *intf, pm_message_t message)
 		 * reattach so runtime management can use and
 		 * wake the device
 		 */
-		netif_device_attach(dev->net);
+		if (open)
+			netif_device_attach(dev->net);
 	}
 	return 0;
 }
@@ -2075,6 +2093,10 @@ void usbnet_link_change(struct usbnet *dev, bool link, bool need_reset)
 		netif_carrier_off(dev->net);
 	}
 
+	/* Order carrier state updates before the event bit; pairs with
+	 * smp_mb__after_atomic() in __handle_link_change().
+	 */
+	smp_mb__before_atomic();
 	if (need_reset && link)
 		usbnet_defer_kevent(dev, EVENT_LINK_RESET);
 	else

@@ -469,6 +469,14 @@ ax88796c_rx_fixup(struct ax88796c_device *ax_local, struct sk_buff *rx_skb)
 	}
 
 	len = rxhdr->flags_len & RX_HDR1_PKT_LEN;
+	if (unlikely(len + sizeof(*rxhdr) > rx_skb->len)) {
+		netif_err(ax_local, rx_err, ndev,
+			  "Invalid packet length %d\n", len);
+		this_cpu_inc(ax_local->stats->rx_frame_errors);
+		kfree_skb(rx_skb);
+		return;
+	}
+
 	if (netif_msg_pktdata(ax_local)) {
 		char pfx[IFNAMSIZ + 7];
 

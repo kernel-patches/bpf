@@ -3784,7 +3784,19 @@ int enetc_pci_probe(struct pci_dev *pdev, const char *name, int sizeof_priv)
 	size_t alloc_size;
 	int err, len;
 
-	pcie_flr(pdev);
+	if (pdev->revision == ENETC_REV4 &&
+	    pdev->device == NXP_ENETC_VF_DEV_ID) {
+		/* Reset through the PCI core, so that the device specific
+		 * reset method applies the ERR053454 workaround.
+		 */
+		err = pci_reset_function_locked(pdev);
+		if (err)
+			return dev_err_probe(&pdev->dev, err,
+					     "VF reset failed\n");
+	} else {
+		pcie_flr(pdev);
+	}
+
 	err = pci_enable_device_mem(pdev);
 	if (err)
 		return dev_err_probe(&pdev->dev, err, "device enable failed\n");

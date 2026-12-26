@@ -81,6 +81,9 @@ struct mctp_sock {
 	/* sendmsg()/recvmsg() uses struct sockaddr_mctp_ext */
 	bool		addr_ext;
 
+	/* incomplete-message memory, capped by sk_rcvbuf */
+	atomic_long_t	reasm_mem;
+
 	/* list of mctp_sk_key, for incoming tag lookup. updates protected
 	 * by sk->net->keys_lock
 	 */
@@ -164,6 +167,8 @@ struct mctp_sk_key {
 	/* incoming fragment reassembly context */
 	struct sk_buff	*reasm_head;
 	struct sk_buff	**reasm_tailp;
+	/* socket-accounted bytes retained by this reassembly */
+	unsigned long	reasm_mem;
 	bool		reasm_dead;
 	u8		last_seq;
 
@@ -296,6 +301,7 @@ int mctp_local_output(struct sock *sk, struct mctp_dst *dst,
 		      struct sk_buff *skb, mctp_eid_t daddr, u8 req_tag);
 
 void mctp_key_unref(struct mctp_sk_key *key);
+void mctp_key_reasm_uncharge(struct mctp_sk_key *key);
 struct mctp_sk_key *mctp_alloc_local_tag(struct mctp_sock *msk,
 					 unsigned int netid,
 					 mctp_eid_t local, mctp_eid_t peer,
@@ -304,7 +310,9 @@ struct mctp_sk_key *mctp_alloc_local_tag(struct mctp_sock *msk,
 /* routing <--> device interface */
 unsigned int mctp_default_net(struct net *net);
 int mctp_default_net_set(struct net *net, unsigned int index);
-int mctp_route_add_local(struct mctp_dev *mdev, mctp_eid_t addr);
+int mctp_route_prepare_local(struct mctp_dev *mdev, mctp_eid_t addr,
+			     struct mctp_route **rtp);
+void mctp_route_publish(struct net *net, struct mctp_route *rt);
 int mctp_route_remove_local(struct mctp_dev *mdev, mctp_eid_t addr);
 void mctp_route_remove_dev(struct mctp_dev *mdev);
 

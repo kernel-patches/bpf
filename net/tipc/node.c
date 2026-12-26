@@ -92,6 +92,7 @@ struct tipc_bclink_entry {
  * @action_flags: bit mask of different types of node actions
  * @state: connectivity state vs peer node
  * @preliminary: a preliminary node or not
+ * @deleted: node has been deleted from node list
  * @failover_sent: failover sent or not
  * @sync_point: sequence number where synch/failover is finished
  * @list: links to adjacent nodes in sorted list of cluster's nodes
@@ -125,6 +126,7 @@ struct tipc_node {
 	struct list_head list;
 	int state;
 	bool preliminary;
+	bool deleted;
 	bool failover_sent;
 	u16 sync_point;
 	int link_cnt;
@@ -636,9 +638,12 @@ static void tipc_node_delete_from_list(struct tipc_node *node)
 static void tipc_node_delete(struct tipc_node *node)
 {
 	trace_tipc_node_delete(node, true, " ");
+	tipc_node_write_lock(node);
+	node->deleted = true;
+	tipc_node_write_unlock_fast(node);
 	tipc_node_delete_from_list(node);
 
-	timer_delete_sync(&node->timer);
+	timer_shutdown_sync(&node->timer);
 	tipc_node_put(node);
 }
 
@@ -773,7 +778,9 @@ static bool tipc_node_cleanup(struct tipc_node *peer)
 
 	tipc_node_write_lock(peer);
 
-	if (!node_is_up(peer) && time_after(jiffies, peer->delete_at)) {
+	if (!peer->deleted && !node_is_up(peer) &&
+	    time_after(jiffies, peer->delete_at)) {
+		peer->deleted = true;
 		tipc_node_clear_links(peer);
 		tipc_node_delete_from_list(peer);
 		deleted = true;
@@ -1198,6 +1205,8 @@ void tipc_node_check_dest(struct net *net, u32 addr,
 		return;
 
 	tipc_node_write_lock(n);
+	if (unlikely(n->deleted))
+		goto exit;
 
 	le = &n->links[b->identity];
 
@@ -1890,6 +1899,14 @@ static void tipc_node_bc_rcv(struct net *net, struct sk_buff *skb, int bearer_id
 	u32 dnode = msg_destnode(hdr);
 	struct tipc_node *n;
 
+	/* Discard messages whose source address belongs to local node
+	 * or is zero
+	 */
+	if (unlikely(in_own_node(net, msg_orignode(hdr)))) {
+		kfree_skb(skb);
+		return;
+	}
+
 	__skb_queue_head_init(&xmitq);
 
 	/* If NACK for other node, let rcv link for that node peek into it */
@@ -2141,6 +2158,18 @@ rcv:
 			return tipc_node_bc_rcv(net, skb, bearer_id);
 	}
 
+	/* Discard messages whose source address belongs to local node
+	 * or is zero, and they are not rerouted messages
+	 */
+	if (unlikely(in_own_node(net, msg_orignode(hdr)))) {
+		if (msg_isdata(hdr) && msg_named(hdr) &&
+		    !msg_errcode(hdr) && msg_reroute_cnt(hdr))
+			goto dest_check;
+
+		goto discard;
+	}
+
+dest_check:
 	/* Discard unicast link messages destined for another node */
 	if (unlikely(!msg_short(hdr) && (msg_destnode(hdr) != self)))
 		goto discard;
@@ -2315,6 +2344,7 @@ int tipc_nl_peer_rm(struct sk_buff *skb, struct genl_info *info)
 		goto err_out;
 	}
 
+	peer->deleted = true;
 	tipc_node_clear_links(peer);
 	tipc_node_write_unlock(peer);
 	tipc_node_delete(peer);

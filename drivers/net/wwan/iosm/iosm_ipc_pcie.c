@@ -203,6 +203,9 @@ void ipc_pcie_config_aspm(struct iosm_pcie *ipc_pcie)
 {
 	bool parent_aspm_enabled, dev_aspm_enabled;
 
+	if (!ipc_pcie->pci->bus->self)
+		return;
+
 	/* check if both root port and child supports ASPM L1 */
 	if (!ipc_pcie_check_aspm_supported(ipc_pcie, true) ||
 	    !ipc_pcie_check_aspm_supported(ipc_pcie, false))

@@ -54,6 +54,9 @@ static struct sk_buff *gre_gso_segment(struct sk_buff *skb,
 	offload_csum = !!(need_csum && !need_ipsec &&
 			  (skb->dev->features & NETIF_F_HW_CSUM));
 
+	outer_hlen = skb->mac_header - mac_offset;
+	gre_offset = outer_hlen - tnl_hlen;
+
 	/* segment inner packet. */
 	segs = skb_mac_gso_segment(skb, features);
 	if (IS_ERR_OR_NULL(segs)) {
@@ -64,8 +67,6 @@ static struct sk_buff *gre_gso_segment(struct sk_buff *skb,
 
 	gso_partial = !!(skb_shinfo(segs)->gso_type & SKB_GSO_PARTIAL);
 
-	outer_hlen = skb_tnl_header_len(skb);
-	gre_offset = outer_hlen - tnl_hlen;
 	skb = segs;
 	do {
 		struct gre_base_hdr *greh;
@@ -242,7 +243,11 @@ static int gre_gro_complete(struct sk_buff *skb, int nhoff)
 	__be16 type;
 
 	skb->encapsulation = 1;
-	skb_shinfo(skb)->gso_type |= SKB_GSO_GRE;
+	/* gre_gso_segment() only updates the GRE checksum of the segments
+	 * if SKB_GSO_GRE_CSUM is set.
+	 */
+	skb_shinfo(skb)->gso_type |= (greh->flags & GRE_CSUM) ?
+				     SKB_GSO_GRE_CSUM : SKB_GSO_GRE;
 
 	type = greh->protocol;
 	if (greh->flags & GRE_KEY)

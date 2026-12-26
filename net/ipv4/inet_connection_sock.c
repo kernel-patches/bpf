@@ -1374,6 +1374,10 @@ int inet_csk_listen_start(struct sock *sk)
 	sk->sk_ack_backlog = 0;
 	inet_csk_delack_init(sk);
 
+	if (unlikely(icsk->unhashed_state &&
+		     icsk->unhashed_state != TCP_LISTEN))
+		return -EINVAL;
+
 	/* There is race window here: we announce ourselves listening,
 	 * but this transition is still not validated by get_port().
 	 * This socket enters to hash table only after validation is
@@ -1504,6 +1508,12 @@ child_put:
 	return NULL;
 }
 
+/* MPTCP locks the listener subflow with SINGLE_DEPTH_NESTING */
+#define INET_CSK_CHILD_DEPTH_NESTING	2
+#if INET_CSK_CHILD_DEPTH_NESTING == SINGLE_DEPTH_NESTING
+#error "The child requires its own lockdep subclass"
+#endif
+
 /*
  *	This routine closes sockets which have been at least partially
  *	opened, but not yet accepted.
@@ -1526,10 +1536,11 @@ void inet_csk_listen_stop(struct sock *sk)
 		struct sock *child = req->sk, *nsk;
 		struct request_sock *nreq;
 
+		sock_hold(child);
+		/* The child is in ehash and can have an owner, wait for it */
+		lock_sock_nested(child, INET_CSK_CHILD_DEPTH_NESTING);
 		local_bh_disable();
 		bh_lock_sock(child);
-		WARN_ON(sock_owned_by_user(child));
-		sock_hold(child);
 
 		nsk = reuseport_migrate_sock(sk, child, NULL);
 		if (nsk) {
@@ -1563,6 +1574,7 @@ skip_child_forget:
 		reqsk_put(req);
 		bh_unlock_sock(child);
 		local_bh_enable();
+		release_sock(child);
 		sock_put(child);
 
 		if (!has_current_bpf_ctx())

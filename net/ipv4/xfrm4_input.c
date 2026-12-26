@@ -55,7 +55,7 @@ int xfrm4_transport_finish(struct sk_buff *skb, int async)
 	iph->protocol = XFRM_MODE_SKB_CB(skb)->protocol;
 
 #ifndef CONFIG_NETFILTER
-	if (!async)
+	if (!async && -iph->protocol != -EINVAL)
 		return -iph->protocol;
 #endif
 

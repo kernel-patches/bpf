@@ -21,6 +21,7 @@
 #include <linux/rtnetlink.h>
 #include <linux/module.h>
 #include <linux/init.h>
+#include <net/dst_metadata.h>
 #include <net/net_namespace.h>
 #include <net/netlink.h>
 #include <net/pkt_sched.h>
@@ -770,6 +771,7 @@ static int tcf_ife_decode(struct sk_buff *skb, const struct tc_action *a,
 	}
 
 	skb->protocol = eth_type_trans(skb, skb->dev);
+	skb_dst_drop_wrong_family(skb);
 	skb_reset_network_header(skb);
 	if (!skb_at_tc_ingress(skb)) {
 		skb_push(skb, ETH_HLEN);

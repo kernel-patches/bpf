@@ -283,7 +283,7 @@ void failover_unregister(struct failover *failover)
 {
 	struct net_device *failover_dev;
 
-	failover_dev = rcu_dereference(failover->failover_dev);
+	failover_dev = rtnl_dereference(failover->failover_dev);
 
 	netdev_info(failover_dev, "failover master:%s unregistered\n",
 		    failover_dev->name);

@@ -201,7 +201,9 @@ static int check_iphdr(struct sk_buff *skb)
 		     skb->len < nh_ofs + ip_len))
 		return -EINVAL;
 
-	skb_set_transport_header(skb, nh_ofs + ip_len);
+	if (unlikely(!skb_set_transport_header_careful(skb, nh_ofs + ip_len)))
+		return -EPROTO;
+
 	return 0;
 }
 
@@ -970,6 +972,7 @@ static int key_extract(struct sk_buff *skb, struct sw_flow_key *key)
 			skb->protocol = key->eth.cvlan.tpid;
 		else
 			skb->protocol = key->eth.type;
+		skb_dst_drop_wrong_family(skb);
 
 		skb_reset_network_header(skb);
 		__skb_push(skb, skb->data - skb_mac_header(skb));

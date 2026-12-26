@@ -1681,6 +1681,8 @@ void qlcnic_set_eswitch_port_features(struct qlcnic_adapter *,
 int qlcnic_setup_tss_rss_intr(struct qlcnic_adapter  *);
 void qlcnic_down(struct qlcnic_adapter *, struct net_device *);
 int qlcnic_up(struct qlcnic_adapter *, struct net_device *);
+int qlcnic_up_and_restore_addr(struct qlcnic_adapter *adapter,
+			       struct net_device *netdev);
 void __qlcnic_down(struct qlcnic_adapter *, struct net_device *);
 void qlcnic_detach(struct qlcnic_adapter *);
 void qlcnic_teardown_intr(struct qlcnic_adapter *);

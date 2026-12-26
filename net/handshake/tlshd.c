@@ -32,7 +32,7 @@ struct tls_handshake_req {
 	int			th_type;
 	unsigned int		th_timeout_ms;
 	int			th_auth_mode;
-	const char		*th_peername;
+	char			*th_peername;
 	key_serial_t		th_keyring;
 	key_serial_t		th_certificate;
 	key_serial_t		th_privkey;
@@ -43,14 +43,22 @@ struct tls_handshake_req {
 
 static struct tls_handshake_req *
 tls_handshake_req_init(struct handshake_req *req,
-		       const struct tls_handshake_args *args)
+		       const struct tls_handshake_args *args, gfp_t flags)
 {
 	struct tls_handshake_req *treq = handshake_req_private(req);
+
+	/* The consumer may free its copy while the agent still uses ours. */
+	if (args->ta_peername) {
+		treq->th_peername = kstrdup(args->ta_peername, flags);
+		if (!treq->th_peername) {
+			kfree(req);
+			return NULL;
+		}
+	}
 
 	treq->th_timeout_ms = args->ta_timeout_ms;
 	treq->th_consumer_done = args->ta_done;
 	treq->th_consumer_data = args->ta_data;
-	treq->th_peername = args->ta_peername;
 	treq->th_keyring = args->ta_keyring;
 	treq->th_num_peerids = 0;
 	treq->th_certificate = TLS_NO_CERT;
@@ -264,6 +272,13 @@ out:
 	return ret;
 }
 
+static void tls_handshake_destroy(struct handshake_req *req)
+{
+	struct tls_handshake_req *treq = handshake_req_private(req);
+
+	kfree(treq->th_peername);
+}
+
 static const struct handshake_proto tls_handshake_proto = {
 	.hp_handler_class	= HANDSHAKE_HANDLER_CLASS_TLSHD,
 	.hp_privsize		= sizeof(struct tls_handshake_req),
@@ -271,6 +286,7 @@ static const struct handshake_proto tls_handshake_proto = {
 
 	.hp_accept		= tls_handshake_accept,
 	.hp_done		= tls_handshake_done,
+	.hp_destroy		= tls_handshake_destroy,
 };
 
 /**
@@ -291,7 +307,9 @@ int tls_client_hello_anon(const struct tls_handshake_args *args, gfp_t flags)
 	req = handshake_req_alloc(&tls_handshake_proto, flags);
 	if (!req)
 		return -ENOMEM;
-	treq = tls_handshake_req_init(req, args);
+	treq = tls_handshake_req_init(req, args, flags);
+	if (!treq)
+		return -ENOMEM;
 	treq->th_type = HANDSHAKE_MSG_TYPE_CLIENTHELLO;
 	treq->th_auth_mode = HANDSHAKE_AUTH_UNAUTH;
 
@@ -317,7 +335,9 @@ int tls_client_hello_x509(const struct tls_handshake_args *args, gfp_t flags)
 	req = handshake_req_alloc(&tls_handshake_proto, flags);
 	if (!req)
 		return -ENOMEM;
-	treq = tls_handshake_req_init(req, args);
+	treq = tls_handshake_req_init(req, args, flags);
+	if (!treq)
+		return -ENOMEM;
 	treq->th_type = HANDSHAKE_MSG_TYPE_CLIENTHELLO;
 	treq->th_auth_mode = HANDSHAKE_AUTH_X509;
 	treq->th_certificate = args->ta_my_cert;
@@ -351,7 +371,9 @@ int tls_client_hello_psk(const struct tls_handshake_args *args, gfp_t flags)
 	req = handshake_req_alloc(&tls_handshake_proto, flags);
 	if (!req)
 		return -ENOMEM;
-	treq = tls_handshake_req_init(req, args);
+	treq = tls_handshake_req_init(req, args, flags);
+	if (!treq)
+		return -ENOMEM;
 	treq->th_type = HANDSHAKE_MSG_TYPE_CLIENTHELLO;
 	treq->th_auth_mode = HANDSHAKE_AUTH_PSK;
 	treq->th_num_peerids = args->ta_num_peerids;
@@ -380,7 +402,9 @@ int tls_server_hello_x509(const struct tls_handshake_args *args, gfp_t flags)
 	req = handshake_req_alloc(&tls_handshake_proto, flags);
 	if (!req)
 		return -ENOMEM;
-	treq = tls_handshake_req_init(req, args);
+	treq = tls_handshake_req_init(req, args, flags);
+	if (!treq)
+		return -ENOMEM;
 	treq->th_type = HANDSHAKE_MSG_TYPE_SERVERHELLO;
 	treq->th_auth_mode = HANDSHAKE_AUTH_X509;
 	treq->th_certificate = args->ta_my_cert;
@@ -408,7 +432,9 @@ int tls_server_hello_psk(const struct tls_handshake_args *args, gfp_t flags)
 	req = handshake_req_alloc(&tls_handshake_proto, flags);
 	if (!req)
 		return -ENOMEM;
-	treq = tls_handshake_req_init(req, args);
+	treq = tls_handshake_req_init(req, args, flags);
+	if (!treq)
+		return -ENOMEM;
 	treq->th_type = HANDSHAKE_MSG_TYPE_SERVERHELLO;
 	treq->th_auth_mode = HANDSHAKE_AUTH_PSK;
 	treq->th_num_peerids = 1;

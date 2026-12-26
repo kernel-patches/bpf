@@ -276,5 +276,77 @@
         "teardown": [
             "$TC qdisc del dev $DUMMY handle 1: root qfq"
         ]
+    },
+    {
+        "id": "7e31",
+        "name": "QFQ dequeue handles reentrant qlen_notify with one remaining aggregate",
+        "category": [
+            "qdisc",
+            "qfq"
+        ],
+        "plugins": {
+            "requires": "nsPlugin"
+        },
+        "setup": [
+            "$IP link set dev $DUMMY up || true",
+            "$IP addr add 10.10.11.10/24 dev $DUMMY || true",
+            "$TC qdisc add dev $DUMMY handle 1: root qfq",
+            "$TC class add dev $DUMMY parent 1: classid 1:1 qfq weight 100 maxpkt 512",
+            "$TC class add dev $DUMMY parent 1: classid 1:2 qfq weight 1 maxpkt 1000",
+            "$TC qdisc add dev $DUMMY parent 1:1 handle 10: netem delay 200ms",
+            "$TC qdisc add dev $DUMMY parent 10:1 handle 11: pfifo limit 0",
+            "$TC qdisc add dev $DUMMY parent 1:2 handle 20: netem delay 10000ms",
+            "$TC filter add dev $DUMMY parent 1: protocol ip flower dst_ip 10.10.11.1/32 classid 1:1",
+            "$TC filter add dev $DUMMY parent 1: protocol ip flower dst_ip 10.10.11.2/32 classid 1:2",
+            "ping -c 1 -W 1 10.10.11.2 -I $DUMMY > /dev/null 2>&1 || true",
+            "ping -c 1 -W 1 10.10.11.1 -I $DUMMY > /dev/null 2>&1 || true"
+        ],
+        "cmdUnderTest": "$TC qdisc del dev $DUMMY parent 1:2",
+        "expExitCode": "0",
+        "verifyCmd": "$TC -s qdisc show dev $DUMMY",
+        "matchPattern": "qdisc pfifo 11: parent 10:1 limit 0p\\s+Sent 0 bytes 0 pkt \\(dropped 1,",
+        "matchCount": "1",
+        "teardown": [
+            "$TC qdisc del dev $DUMMY handle 1: root",
+            "$IP addr del 10.10.11.10/24 dev $DUMMY || true"
+        ]
+    },
+    {
+        "id": "7e32",
+        "name": "QFQ dequeue handles reentrant qlen_notify with multiple remaining aggregates",
+        "category": [
+            "qdisc",
+            "qfq"
+        ],
+        "plugins": {
+            "requires": "nsPlugin"
+        },
+        "setup": [
+            "$IP link set dev $DUMMY up || true",
+            "$IP addr add 10.10.11.10/24 dev $DUMMY || true",
+            "$TC qdisc add dev $DUMMY handle 1: root qfq",
+            "$TC class add dev $DUMMY parent 1: classid 1:1 qfq weight 100 maxpkt 512",
+            "$TC class add dev $DUMMY parent 1: classid 1:2 qfq weight 1 maxpkt 1000",
+            "$TC class add dev $DUMMY parent 1: classid 1:3 qfq weight 1 maxpkt 2000",
+            "$TC qdisc add dev $DUMMY parent 1:1 handle 10: netem delay 200ms",
+            "$TC qdisc add dev $DUMMY parent 10:1 handle 11: pfifo limit 0",
+            "$TC qdisc add dev $DUMMY parent 1:2 handle 20: netem delay 10000ms",
+            "$TC qdisc add dev $DUMMY parent 1:3 handle 30: netem delay 10000ms",
+            "$TC filter add dev $DUMMY parent 1: protocol ip flower dst_ip 10.10.11.1/32 classid 1:1",
+            "$TC filter add dev $DUMMY parent 1: protocol ip flower dst_ip 10.10.11.2/32 classid 1:2",
+            "$TC filter add dev $DUMMY parent 1: protocol ip flower dst_ip 10.10.11.3/32 classid 1:3",
+            "ping -c 1 -W 1 10.10.11.2 -I $DUMMY > /dev/null 2>&1 || true",
+            "ping -c 1 -W 1 10.10.11.3 -I $DUMMY > /dev/null 2>&1 || true",
+            "ping -c 1 -W 1 10.10.11.1 -I $DUMMY > /dev/null 2>&1 || true"
+        ],
+        "cmdUnderTest": "$TC qdisc del dev $DUMMY parent 1:2",
+        "expExitCode": "0",
+        "verifyCmd": "$TC -s qdisc show dev $DUMMY",
+        "matchPattern": "qdisc pfifo 11: parent 10:1 limit 0p\\s+Sent 0 bytes 0 pkt \\(dropped 1,",
+        "matchCount": "1",
+        "teardown": [
+            "$TC qdisc del dev $DUMMY handle 1: root",
+            "$IP addr del 10.10.11.10/24 dev $DUMMY || true"
+        ]
     }
 ]

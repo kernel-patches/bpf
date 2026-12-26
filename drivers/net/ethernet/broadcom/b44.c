@@ -790,12 +790,15 @@ static int b44_rx(struct b44 *bp, int budget)
 				barrier();
 				len = le16_to_cpu(rh->len);
 			} while (len == 0 && i++ < 5);
-			if (len == 0)
+			if (len == 0 ||
+			    len > (RX_PKT_BUF_SZ - RX_PKT_OFFSET))
 				goto drop_it;
 		}
 
 		/* Omit CRC. */
-		len -= 4;
+		if (len <= ETH_FCS_LEN)
+			goto drop_it;
+		len -= ETH_FCS_LEN;
 
 		if (!bp->force_copybreak && len > RX_COPY_THRESHOLD) {
 			int skb_size;

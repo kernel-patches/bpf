@@ -61,11 +61,32 @@ static u32 cube_rtt_scale __read_mostly;
 static u32 beta_scale __read_mostly;
 static u64 cube_factor __read_mostly;
 
+static int beta_param_set(const char *val, const struct kernel_param *kp)
+{
+	int new_beta;
+	int err;
+
+	err = kstrtoint(val, 0, &new_beta);
+	if (err)
+		return err;
+
+	if (new_beta < 0 || new_beta >= BICTCP_BETA_SCALE)
+		return -EINVAL;
+
+	WRITE_ONCE(beta, new_beta);
+	return 0;
+}
+
+static const struct kernel_param_ops beta_param_ops = {
+	.set = beta_param_set,
+	.get = param_get_int,
+};
+
 /* Note parameters that are used for precomputing scale factors are read-only */
 module_param(fast_convergence, int, 0644);
 MODULE_PARM_DESC(fast_convergence, "turn on/off fast convergence");
-module_param(beta, int, 0644);
-MODULE_PARM_DESC(beta, "beta for multiplicative increase");
+module_param_cb(beta, &beta_param_ops, &beta, 0644);
+MODULE_PARM_DESC(beta, "beta for multiplicative decrease (0..1023)");
 module_param(initial_ssthresh, int, 0644);
 MODULE_PARM_DESC(initial_ssthresh, "initial value of slow start threshold");
 module_param(bic_scale, int, 0444);
@@ -339,17 +360,19 @@ __bpf_kfunc static u32 cubictcp_recalc_ssthresh(struct sock *sk)
 {
 	const struct tcp_sock *tp = tcp_sk(sk);
 	struct bictcp *ca = inet_csk_ca(sk);
+	int beta_val = READ_ONCE(beta);
 
 	ca->epoch_start = 0;	/* end of epoch */
 
 	/* Wmax and fast convergence */
 	if (tcp_snd_cwnd(tp) < ca->last_max_cwnd && fast_convergence)
-		ca->last_max_cwnd = (tcp_snd_cwnd(tp) * (BICTCP_BETA_SCALE + beta))
+		ca->last_max_cwnd = (tcp_snd_cwnd(tp) *
+				    (BICTCP_BETA_SCALE + beta_val))
 			/ (2 * BICTCP_BETA_SCALE);
 	else
 		ca->last_max_cwnd = tcp_snd_cwnd(tp);
 
-	return max((tcp_snd_cwnd(tp) * beta) / BICTCP_BETA_SCALE, 2U);
+	return max((tcp_snd_cwnd(tp) * beta_val) / BICTCP_BETA_SCALE, 2U);
 }
 
 __bpf_kfunc static void cubictcp_state(struct sock *sk, u8 new_state)

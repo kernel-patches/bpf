@@ -913,11 +913,16 @@ static int
 at86rf230_start(struct ieee802154_hw *hw)
 {
 	struct at86rf230_local *lp = hw->priv;
+	int ret;
 
 	at86rf230_awake(lp);
 	enable_irq(lp->spi->irq);
 
-	return at86rf230_sync_state_change(lp, STATE_RX_AACK_ON);
+	ret = at86rf230_sync_state_change(lp, STATE_RX_AACK_ON);
+	if (ret)
+		disable_irq(lp->spi->irq);
+
+	return ret;
 }
 
 static void

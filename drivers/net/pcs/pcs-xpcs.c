@@ -361,7 +361,7 @@ static int xpcs_read_fault_c73(struct dw_xpcs *xpcs,
 
 static void xpcs_link_up_usxgmii(struct dw_xpcs *xpcs, int speed)
 {
-	int ret, speed_sel;
+	int ret, speed_sel, val;
 
 	switch (speed) {
 	case SPEED_10:
@@ -398,6 +398,16 @@ static void xpcs_link_up_usxgmii(struct dw_xpcs *xpcs, int speed)
 
 	ret = xpcs_modify_vpcs(xpcs, MDIO_CTRL1, DW_USXGMII_RST,
 			       DW_USXGMII_RST);
+	if (ret < 0)
+		goto out;
+
+	ret = read_poll_timeout(xpcs_read_vpcs, val,
+				val < 0 || !(val & DW_USXGMII_RST),
+				1000, 100000, true, xpcs, MDIO_CTRL1);
+	if (val < 0) {
+		ret = val;
+		goto out;
+	}
 	if (ret < 0)
 		goto out;
 
@@ -765,9 +775,7 @@ static int xpcs_config_aneg_c37_sgmii(struct dw_xpcs *xpcs,
 	 *    DW xPCS used with DW EQoS MAC is always MAC side SGMII.
 	 * 4) VR_MII_DIG_CTRL1 Bit(9) [MAC_AUTO_SW] = 1b (Automatic
 	 *    speed/duplex mode change by HW after SGMII AN complete)
-	 * 5) VR_MII_AN_INTR_STS = 0x0 (Clear CL37 AN complete status)
-	 * 6) VR_MII_MMD_CTRL Bit(12) [AN_ENABLE] = 1b (Enable SGMII AN)
-	 *    VR_MII_MMD_CTRL Bit(9) [AN_RESTART] = 1b (Restart SGMII AN)
+	 * 5) VR_MII_MMD_CTRL Bit(12) [AN_ENABLE] = 1b (Enable SGMII AN)
 	 *
 	 * Note that VR_MII_MMD_CTRL is MII_BMCR.
 	 *
@@ -775,14 +783,7 @@ static int xpcs_config_aneg_c37_sgmii(struct dw_xpcs *xpcs,
 	 *	 SR_MII_AN_ADV. MAC side SGMII receives AN Tx Config from
 	 *	 PHY about the link state change after C28 AN is completed
 	 *	 between PHY and Link Partner. There is also no need to
-	 *	 trigger AN restart for MAC-side SGMII on most devices.
-	 *
-	 * Note: While the DesignWare databook states that AN restart is
-	 *	 not needed for MAC side SGMII, some implementations (e.g.
-	 *	 Rockchip RK3568) exhibit a timing quirk when integrated with
-	 *	 phylink and do not restart AN automatically when the link
-	 *	 comes back up. An explicit AN restart is required on those
-	 *	 parts to recover the link after a disconnect.
+	 *	 trigger AN restart for MAC-side SGMII.
 	 */
 	mdio_ctrl = xpcs_read(xpcs, MDIO_MMD_VEND2, MII_BMCR);
 	if (mdio_ctrl < 0)
@@ -829,14 +830,9 @@ static int xpcs_config_aneg_c37_sgmii(struct dw_xpcs *xpcs,
 	if (ret < 0)
 		return ret;
 
-	/* Clear CL37 AN complete status */
-	ret = xpcs_write(xpcs, MDIO_MMD_VEND2, DW_VR_MII_AN_INTR_STS, 0);
-	if (ret < 0)
-		return ret;
-
 	if (neg_mode == PHYLINK_PCS_NEG_INBAND_ENABLED)
 		ret = xpcs_write(xpcs, MDIO_MMD_VEND2, MII_BMCR,
-				 mdio_ctrl | BMCR_ANENABLE | BMCR_ANRESTART);
+				 mdio_ctrl | BMCR_ANENABLE);
 
 	return ret;
 }
@@ -1111,18 +1107,9 @@ static int xpcs_get_state_c37_sgmii(struct dw_xpcs *xpcs,
 		return 0;
 	}
 
-	if (state->an_complete) {
-		/* Clear AN complete status or interrupt */
-		ret = xpcs_write(xpcs, MDIO_MMD_VEND2, DW_VR_MII_AN_INTR_STS, 0);
-		if (ret < 0)
-			return ret;
-
-		/* Initiate the next round of AN */
-		ret = xpcs_modify(xpcs, MDIO_MMD_VEND2, MII_BMCR, BMCR_ANRESTART,
-				  BMCR_ANRESTART);
-		if (ret < 0)
-			return ret;
-	}
+	/* Clear AN complete status or interrupt */
+	if (state->an_complete)
+		xpcs_write(xpcs, MDIO_MMD_VEND2, DW_VR_MII_AN_INTR_STS, 0);
 
 	return 0;
 }
@@ -1399,10 +1386,30 @@ static int xpcs_read_ids(struct dw_xpcs *xpcs)
 	if (ret < 0)
 		return ret;
 
+	id |= ret;
+
+	/* If Device IDs are all zeros or ones, then PMA/PMD is not
+	 * implemented in the standard MMD.  Fall back to Vendor MMD 1,
+	 * which has the same PMA ID register layout.
+	 */
+	if (!id || id == 0xffffffff) {
+		ret = xpcs_read(xpcs, MDIO_MMD_VEND1, DW_SR_VSMMD_PMA_ID1);
+		if (ret < 0)
+			return ret;
+
+		id = ret << 16;
+
+		ret = xpcs_read(xpcs, MDIO_MMD_VEND1, DW_SR_VSMMD_PMA_ID2);
+		if (ret < 0)
+			return ret;
+
+		id |= ret;
+	}
+
 	/* For now we only record the OUI for the PMAPMD, we may want to
 	 * add the model number at some point in the future.
 	 */
-	id |= ret & MDIO_DEVID2_OUI;
+	id &= DW_PMA_ID_OUI;
 
 	/* Set the PMA ID if it hasn't been pre-initialized */
 	if (xpcs->info.pma == DW_XPCS_PMA_ID_NATIVE)

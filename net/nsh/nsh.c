@@ -8,6 +8,7 @@
 #include <linux/module.h>
 #include <linux/netdevice.h>
 #include <linux/skbuff.h>
+#include <net/dst_metadata.h>
 #include <net/gso.h>
 #include <net/ip_tunnels.h>
 #include <net/nsh.h>
@@ -70,6 +71,7 @@ int nsh_pop(struct sk_buff *skb)
 	skb_reset_network_header(skb);
 	skb_reset_mac_len(skb);
 	skb->protocol = inner_proto;
+	skb_dst_drop_wrong_family(skb);
 
 	return 0;
 }

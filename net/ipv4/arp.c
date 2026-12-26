@@ -699,6 +699,22 @@ static bool arp_is_garp(struct net *net, struct net_device *dev,
 }
 
 /*
+ * An ARP reply received as link-layer broadcast may answer the request of
+ * another host, so it does not show that the sender receives our packets.
+ * It does when its target hardware address, copied from the sender
+ * hardware address of the request, is the address of this device: then it
+ * answers a request sent from here.  RFC 3927 section 2.5 requires such
+ * replies to be broadcast for link-local addresses.
+ */
+static bool arp_bcast_reply_for_dev(const struct net_device *dev,
+				    const struct sk_buff *skb,
+				    const unsigned char *tha)
+{
+	return skb->pkt_type == PACKET_BROADCAST && tha &&
+	       !memcmp(tha, dev->dev_addr, dev->addr_len);
+}
+
+/*
  *	Process an arp request.
  */
 
@@ -935,11 +951,13 @@ static int arp_process(struct net *net, struct sock *sk, struct sk_buff *skb)
 				      NEIGH_VAR(n->parms, LOCKTIME)) ||
 			   is_garp;
 
-		/* Broadcast replies and request packets
-		   do not assert neighbour reachability.
+		/* Broadcast replies and request packets do not assert
+		 * neighbour reachability, unless the broadcast reply
+		 * answers a request sent from this device.
 		 */
 		if (arp->ar_op != htons(ARPOP_REPLY) ||
-		    skb->pkt_type != PACKET_HOST)
+		    (skb->pkt_type != PACKET_HOST &&
+		     !arp_bcast_reply_for_dev(dev, skb, tha)))
 			state = NUD_STALE;
 		neigh_update(n, sha, state,
 			     override ? NEIGH_UPDATE_F_OVERRIDE : 0, 0);

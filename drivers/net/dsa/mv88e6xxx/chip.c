@@ -1527,7 +1527,9 @@ static u16 mv88e6xxx_port_vlan(struct mv88e6xxx_chip *chip, int dev, int port)
 	struct dsa_switch *ds = chip->ds;
 	struct dsa_switch_tree *dst = ds->dst;
 	struct dsa_port *dp, *other_dp;
+	unsigned int upstream_port;
 	bool found = false;
+	bool local_user;
 	u16 pvlan;
 
 	/* dev is a physical switch */
@@ -1568,18 +1570,30 @@ static u16 mv88e6xxx_port_vlan(struct mv88e6xxx_chip *chip, int dev, int port)
 
 	pvlan = 0;
 
+	/* A local user port only reaches the CPU port it is assigned to.
+	 * Other ports use the switch's upstream port.
+	 */
+	local_user = dev == ds->index && dsa_port_is_user(dp);
+	if (local_user)
+		upstream_port = dsa_upstream_port(ds, dp->index);
+	else
+		upstream_port = dsa_switch_upstream_port(ds);
+
 	/* Frames from standalone user ports can only egress on the
 	 * upstream port.
 	 */
 	if (!dsa_port_bridge_dev_get(dp))
-		return BIT(dsa_switch_upstream_port(ds));
+		return BIT(upstream_port);
 
-	/* Frames from bridged user ports can egress any local DSA
-	 * links and CPU ports, as well as any local member of their
-	 * bridge group.
+	/* Frames from bridged user ports can egress any local DSA links,
+	 * as well as any local member of their bridge group. Frames from
+	 * local user ports can only egress on their own CPU port, or
+	 * flooded frames would be received once per conduit. Frames from
+	 * other ports can egress any local CPU port.
 	 */
 	dsa_switch_for_each_port(other_dp, ds)
-		if (other_dp->type == DSA_PORT_TYPE_CPU ||
+		if ((dsa_port_is_cpu(other_dp) &&
+		     (!local_user || other_dp->index == upstream_port)) ||
 		    other_dp->type == DSA_PORT_TYPE_DSA ||
 		    dsa_port_bridge_same(dp, other_dp))
 			pvlan |= BIT(other_dp->index);
@@ -2293,10 +2307,12 @@ static int mv88e6xxx_port_db_load_purge(struct mv88e6xxx_chip *chip, int port,
 		if (!entry.portvec)
 			entry.state = 0;
 	} else {
-		if (state == MV88E6XXX_G1_ATU_DATA_STATE_UC_STATIC)
+		if (state == MV88E6XXX_G1_ATU_DATA_STATE_UC_STATIC) {
 			entry.portvec = BIT(port);
-		else
+			entry.trunk = false;
+		} else {
 			entry.portvec |= BIT(port);
+		}
 
 		entry.state = state;
 	}
@@ -3348,7 +3364,12 @@ static int mv88e6xxx_setup_upstream_port(struct mv88e6xxx_chip *chip, int port)
 			return err;
 	}
 
-	if (port == upstream_port) {
+	/* Trapped and mirrored frames go to a single, switch wide
+	 * destination. Every CPU port is its own upstream port, so with
+	 * several of them, only program the one the user ports use by
+	 * default rather than whichever CPU port is set up last.
+	 */
+	if (port == upstream_port && port == dsa_switch_upstream_port(ds)) {
 		if (chip->info->ops->set_cpu_port) {
 			err = chip->info->ops->set_cpu_port(chip,
 							    upstream_port);

@@ -303,6 +303,7 @@ static void mctp_test_route_input_sk_reasm(struct kunit *test)
 	const struct mctp_route_input_sk_reasm_test *params;
 	struct sk_buff *skb, *skb2;
 	struct mctp_test_dev *dev;
+	struct mctp_sock *msk;
 	struct mctp_dst dst;
 	struct socket *sock;
 	int i, rc;
@@ -311,6 +312,7 @@ static void mctp_test_route_input_sk_reasm(struct kunit *test)
 	params = test->param_value;
 
 	__mctp_route_test_init(test, &dev, &dst, &sock, MCTP_NET_ANY);
+	msk = container_of(sock->sk, struct mctp_sock, sk);
 
 	for (i = 0; i < params->n_hdrs; i++) {
 		c = i;
@@ -328,6 +330,7 @@ static void mctp_test_route_input_sk_reasm(struct kunit *test)
 		KUNIT_EXPECT_NOT_ERR_OR_NULL(test, skb2);
 		KUNIT_EXPECT_EQ(test, skb2->len, params->rx_len);
 		skb_free_datagram(sock->sk, skb2);
+		KUNIT_EXPECT_EQ(test, atomic_long_read(&msk->reasm_mem), 0L);
 
 	} else {
 		KUNIT_EXPECT_NULL(test, skb2);
@@ -776,10 +779,6 @@ static void mctp_test_route_input_sk_fail_frag(struct kunit *test)
 
 	__mctp_route_test_init(test, &dev, &dst, &sock, MCTP_NET_ANY);
 
-	lock_sock(sock->sk);
-	WRITE_ONCE(sock->sk->sk_rcvbuf, 0);
-	release_sock(sock->sk);
-
 	for (i = 0; i < ARRAY_SIZE(skbs); i++) {
 		skbs[i] = mctp_test_create_skb(&hdrs[i], 10);
 		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, skbs[i]);
@@ -794,9 +793,13 @@ static void mctp_test_route_input_sk_fail_frag(struct kunit *test)
 	rc = mctp_dst_input(&dst, skbs[0]);
 	KUNIT_EXPECT_EQ(test, rc, 0);
 
+	/* Force socket delivery to fail while keeping reassembly within budget. */
+	atomic_set(&sock->sk->sk_rmem_alloc, sock->sk->sk_rcvbuf);
+
 	/* final route input should fail to deliver to the socket */
 	rc = mctp_dst_input(&dst, skbs[1]);
 	KUNIT_EXPECT_NE(test, rc, 0);
+	atomic_set(&sock->sk->sk_rmem_alloc, 0);
 
 	/* we should hold the only reference to both skbs */
 	KUNIT_EXPECT_EQ(test, refcount_read(&skbs[0]->users), 1);
@@ -806,6 +809,100 @@ static void mctp_test_route_input_sk_fail_frag(struct kunit *test)
 	kfree_skb(skbs[1]);
 
 	__mctp_route_test_fini(test, dev, &dst, sock);
+}
+
+/* Incomplete reassembly must stay within the socket receive-buffer budget. */
+static void mctp_test_route_input_sk_reasm_rcvbuf(struct kunit *test)
+{
+	struct mctp_test_dev *dev;
+	struct netns_mctp *mns;
+	struct mctp_sk_key *key;
+	struct mctp_sock *msk;
+	struct sock *sk;
+	struct mctp_dst dst;
+	struct socket *sock;
+	unsigned int nr_keys = 0;
+	unsigned int nr_dropped = 0;
+	unsigned int src, tag;
+	unsigned long flags;
+	unsigned long bytes = 0;
+	unsigned long charged = 0;
+	int rc;
+
+	__mctp_route_test_init(test, &dev, &dst, &sock, MCTP_NET_ANY);
+	msk = container_of(sock->sk, struct mctp_sock, sk);
+	mns = &sock_net(sock->sk)->mctp;
+
+	/* One incomplete SOM for each valid source EID and tag. */
+	for (src = 1; src < MCTP_ADDR_ANY; src++) {
+		for (tag = 0; tag <= MCTP_HDR_TAG_MASK; tag++) {
+			struct mctp_hdr hdr = RX_HDR(1, src, 8,
+						     FL_S | FL_TO | tag);
+			struct sk_buff *skb;
+
+			skb = mctp_test_create_skb(&hdr, 1);
+			KUNIT_ASSERT_NOT_ERR_OR_NULL(test, skb);
+			mctp_test_skb_set_dev(skb, dev);
+
+			rc = mctp_dst_input(&dst, skb);
+			if (rc == -ENOBUFS) {
+				nr_dropped++;
+				continue;
+			}
+			KUNIT_ASSERT_EQ(test, rc, 0);
+		}
+	}
+
+	spin_lock_irqsave(&mns->keys_lock, flags);
+	hlist_for_each_entry(key, &mns->keys, hlist) {
+		if (key->sk != sock->sk || !key->reasm_head)
+			continue;
+		nr_keys++;
+		bytes += key->reasm_head->truesize;
+		charged += key->reasm_mem;
+	}
+	spin_unlock_irqrestore(&mns->keys_lock, flags);
+
+	kunit_info(test, "%u incomplete messages retain %lu bytes; %u rejected",
+		   nr_keys, bytes, nr_dropped);
+	KUNIT_EXPECT_GT(test, nr_keys, 0U);
+	KUNIT_EXPECT_LT(test, nr_keys, (unsigned int)(254 * 8));
+	KUNIT_EXPECT_GT(test, nr_dropped, 0U);
+	KUNIT_EXPECT_LE(test, charged, (unsigned long)sock->sk->sk_rcvbuf);
+	KUNIT_EXPECT_EQ(test, charged,
+			(unsigned long)atomic_long_read(&msk->reasm_mem));
+	KUNIT_EXPECT_EQ(test, atomic_read(&sock->sk->sk_rmem_alloc), 0);
+
+	/* A complete message releases its reassembly charge. */
+	{
+		struct mctp_hdr hdr = RX_HDR(1, 1, 8,
+					     FL_E | FL_TO |
+					     (1 << MCTP_HDR_SEQ_SHIFT));
+		struct sk_buff *skb;
+
+		lock_sock(sock->sk);
+		WRITE_ONCE(sock->sk->sk_rcvbuf,
+			   2 * READ_ONCE(sock->sk->sk_rcvbuf));
+		release_sock(sock->sk);
+
+		skb = mctp_test_create_skb(&hdr, 1);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, skb);
+		mctp_test_skb_set_dev(skb, dev);
+
+		rc = mctp_dst_input(&dst, skb);
+		KUNIT_ASSERT_EQ(test, rc, 0);
+		KUNIT_EXPECT_LT(test, atomic_long_read(&msk->reasm_mem),
+				(long)charged);
+	}
+
+	/* Closing a socket releases every remaining incomplete message. */
+	sk = sock->sk;
+	sock_hold(sk);
+	sock_release(sock);
+	KUNIT_EXPECT_EQ(test, atomic_long_read(&msk->reasm_mem), 0L);
+	sock_put(sk);
+	mctp_dst_release(&dst);
+	mctp_test_destroy_dev(dev);
 }
 
 /* Input route to socket, using a fragmented message created from clones.
@@ -1778,6 +1875,7 @@ static struct kunit_case mctp_test_cases[] = {
 			 mctp_route_input_sk_keys_gen_params),
 	KUNIT_CASE(mctp_test_route_input_sk_fail_single),
 	KUNIT_CASE(mctp_test_route_input_sk_fail_frag),
+	KUNIT_CASE(mctp_test_route_input_sk_reasm_rcvbuf),
 	KUNIT_CASE(mctp_test_route_input_multiple_nets_bind),
 	KUNIT_CASE(mctp_test_route_input_multiple_nets_key),
 	KUNIT_CASE(mctp_test_route_input_null_eid),

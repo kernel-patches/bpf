@@ -1241,7 +1241,7 @@ void dpaa2_eth_free_tx_fd(struct dpaa2_eth_priv *priv,
 			shhwtstamps.hwtstamp = ns_to_ktime(ns);
 			skb_tstamp_tx(skb, &shhwtstamps);
 		} else if (skb->cb[0] == TX_TSTAMP_ONESTEP_SYNC) {
-			mutex_unlock(&priv->onestep_tstamp_lock);
+			up(&priv->onestep_tstamp_lock);
 		}
 	}
 
@@ -1400,6 +1400,7 @@ err_sgt_get:
 static netdev_tx_t __dpaa2_eth_tx(struct sk_buff *skb,
 				  struct net_device *net_dev)
 {
+	bool onestep = skb->cb[0] == TX_TSTAMP_ONESTEP_SYNC;
 	struct dpaa2_eth_priv *priv = netdev_priv(net_dev);
 	int total_enqueued = 0, retries = 0, enqueued;
 	struct dpaa2_eth_drv_stats *percpu_extras;
@@ -1419,8 +1420,6 @@ static netdev_tx_t __dpaa2_eth_tx(struct sk_buff *skb,
 	percpu_extras = this_cpu_ptr(priv->percpu_extras);
 	fd = (this_cpu_ptr(priv->fd))->array;
 
-	needed_headroom = dpaa2_eth_needed_headroom(skb);
-
 	/* We'll be holding a back-reference to the skb until Tx Confirmation;
 	 * we don't want that overwritten by a concurrent Tx with a cloned skb.
 	 */
@@ -1428,8 +1427,10 @@ static netdev_tx_t __dpaa2_eth_tx(struct sk_buff *skb,
 	if (unlikely(!skb)) {
 		/* skb_unclone_full() has already freed the skb */
 		percpu_stats->tx_dropped++;
-		return NETDEV_TX_OK;
+		goto err_unclone;
 	}
+
+	needed_headroom = dpaa2_eth_needed_headroom(skb);
 
 	/* Setup the FD fields */
 
@@ -1521,6 +1522,9 @@ static netdev_tx_t __dpaa2_eth_tx(struct sk_buff *skb,
 
 err_build_fd:
 	dev_kfree_skb(skb);
+err_unclone:
+	if (onestep)
+		up(&priv->onestep_tstamp_lock);
 
 	return NETDEV_TX_OK;
 }
@@ -1541,8 +1545,10 @@ static void dpaa2_eth_tx_onestep_tstamp(struct work_struct *work)
 		 * confirm the packet has been sent on hardware, or
 		 * when clean up during transmit failure.
 		 */
-		mutex_lock(&priv->onestep_tstamp_lock);
+		down(&priv->onestep_tstamp_lock);
+		local_bh_disable();
 		__dpaa2_eth_tx(skb, priv->net_dev);
+		local_bh_enable();
 	}
 }
 
@@ -4897,7 +4903,7 @@ static int dpaa2_eth_probe(struct fsl_mc_device *dpni_dev)
 	}
 
 	INIT_WORK(&priv->tx_onestep_tstamp, dpaa2_eth_tx_onestep_tstamp);
-	mutex_init(&priv->onestep_tstamp_lock);
+	sema_init(&priv->onestep_tstamp_lock, 1);
 	skb_queue_head_init(&priv->tx_skbs);
 
 	priv->rx_copybreak = DPAA2_ETH_DEFAULT_COPYBREAK;

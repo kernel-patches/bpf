@@ -1522,7 +1522,9 @@ static int ipgre_changelink(struct net_device *dev, struct nlattr *tb[],
 			    struct netlink_ext_ack *extack)
 {
 	struct ip_tunnel *t = netdev_priv(dev);
+	struct ip_tunnel_encap ipencap;
 	struct ip_tunnel_parm_kern p;
+	bool have_encap;
 	__u32 fwmark = t->fwmark;
 	int err;
 
@@ -1535,15 +1537,19 @@ static int ipgre_changelink(struct net_device *dev, struct nlattr *tb[],
 		return -EOPNOTSUPP;
 	}
 
-	err = ipgre_newlink_encap_setup(dev, data);
-	if (err)
-		return err;
+	have_encap = ipgre_netlink_encap_parms(data, &ipencap);
+	if (have_encap) {
+		err = ip_encap_hlen(&ipencap);
+		if (err < 0)
+			return err;
+	}
 
 	err = ipgre_netlink_parms(dev, data, tb, &p, &fwmark);
 	if (err < 0)
 		return err;
 
-	err = ip_tunnel_changelink(dev, tb, &p, fwmark);
+	err = ip_tunnel_changelink_encap(dev, tb, &p, fwmark,
+					 have_encap ? &ipencap : NULL);
 	if (err < 0)
 		return err;
 
@@ -1560,7 +1566,9 @@ static int erspan_changelink(struct net_device *dev, struct nlattr *tb[],
 			     struct netlink_ext_ack *extack)
 {
 	struct ip_tunnel *t = netdev_priv(dev);
+	struct ip_tunnel_encap ipencap;
 	struct ip_tunnel_parm_kern p;
+	bool have_encap;
 	__u32 fwmark = t->fwmark;
 	int err;
 
@@ -1573,15 +1581,19 @@ static int erspan_changelink(struct net_device *dev, struct nlattr *tb[],
 		return -EOPNOTSUPP;
 	}
 
-	err = ipgre_newlink_encap_setup(dev, data);
-	if (err)
-		return err;
+	have_encap = ipgre_netlink_encap_parms(data, &ipencap);
+	if (have_encap) {
+		err = ip_encap_hlen(&ipencap);
+		if (err < 0)
+			return err;
+	}
 
 	err = erspan_netlink_parms(dev, data, tb, &p, &fwmark);
 	if (err < 0)
 		return err;
 
-	err = ip_tunnel_changelink(dev, tb, &p, fwmark);
+	err = ip_tunnel_changelink_encap(dev, tb, &p, fwmark,
+					 have_encap ? &ipencap : NULL);
 	if (err < 0)
 		return err;
 

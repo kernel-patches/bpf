@@ -296,6 +296,17 @@ static inline bool i40e_vc_isvalid_vector_id(struct i40e_vf *vf, u32 vector_id)
 	return vector_id < pf->hw.func_caps.num_msix_vectors_vf;
 }
 
+static u32 i40e_vc_vpint_lnklist_reg(struct i40e_vf *vf, u32 vector_id)
+{
+	struct i40e_pf *pf = vf->pf;
+	u32 msix_vf = pf->hw.func_caps.num_msix_vectors_vf;
+
+	if (!vector_id)
+		return I40E_VPINT_LNKLST0(vf->vf_id);
+
+	return I40E_VPINT_LNKLSTN((msix_vf - 1) * vf->vf_id + vector_id - 1);
+}
+
 /***********************vf resource mgmt routines*****************/
 
 /**
@@ -503,13 +514,13 @@ static void i40e_release_rdma_qvlist(struct i40e_vf *vf)
 			next_q_type = FIELD_GET(I40E_VPINT_CEQCTL_NEXTQ_TYPE_MASK,
 						reg);
 
-			reg_idx = ((msix_vf - 1) * vf->vf_id) + (v_idx - 1);
+			reg_idx = i40e_vc_vpint_lnklist_reg(vf, v_idx);
 			reg = (next_q_index &
 			       I40E_VPINT_LNKLSTN_FIRSTQ_INDX_MASK) |
 			       (next_q_type <<
 			       I40E_VPINT_LNKLSTN_FIRSTQ_TYPE_SHIFT);
 
-			wr32(hw, I40E_VPINT_LNKLSTN(reg_idx), reg);
+			wr32(hw, reg_idx, reg);
 		}
 	}
 	kfree(vf->qvlist_info);
@@ -571,12 +582,12 @@ i40e_config_rdma_qvlist(struct i40e_vf *vf,
 
 		vf->qvlist_info->qv_info[i] = *qv_info;
 
-		reg_idx = ((msix_vf - 1) * vf->vf_id) + (v_idx - 1);
+		reg_idx = i40e_vc_vpint_lnklist_reg(vf, v_idx);
 		/* We might be sharing the interrupt, so get the first queue
 		 * index and type, push it down the list by adding the new
 		 * queue on top. Also link it with the new queue in CEQCTL.
 		 */
-		reg = rd32(hw, I40E_VPINT_LNKLSTN(reg_idx));
+		reg = rd32(hw, reg_idx);
 		next_q_idx = FIELD_GET(I40E_VPINT_LNKLSTN_FIRSTQ_INDX_MASK,
 				       reg);
 		next_q_type = FIELD_GET(I40E_VPINT_LNKLSTN_FIRSTQ_TYPE_MASK,
@@ -591,12 +602,12 @@ i40e_config_rdma_qvlist(struct i40e_vf *vf,
 			(next_q_idx << I40E_VPINT_CEQCTL_NEXTQ_INDX_SHIFT));
 			wr32(hw, I40E_VPINT_CEQCTL(reg_idx), reg);
 
-			reg_idx = ((msix_vf - 1) * vf->vf_id) + (v_idx - 1);
+			reg_idx = i40e_vc_vpint_lnklist_reg(vf, v_idx);
 			reg = (qv_info->ceq_idx &
 			       I40E_VPINT_LNKLSTN_FIRSTQ_INDX_MASK) |
 			       (I40E_QUEUE_TYPE_PE_CEQ <<
 			       I40E_VPINT_LNKLSTN_FIRSTQ_TYPE_SHIFT);
-			wr32(hw, I40E_VPINT_LNKLSTN(reg_idx), reg);
+			wr32(hw, reg_idx, reg);
 		}
 
 		if (qv_info->aeq_idx != I40E_QUEUE_INVALID_IDX) {
