@@ -952,7 +952,7 @@ static int tse_open(struct net_device *dev)
 	ret = phylink_of_phy_connect(priv->phylink, priv->device->of_node, 0);
 	if (ret) {
 		netdev_err(dev, "could not connect phylink (%d)\n", ret);
-		goto tx_request_irq_error;
+		goto phy_connect_error;
 	}
 	phylink_start(priv->phylink);
 
@@ -968,11 +968,19 @@ static int tse_open(struct net_device *dev)
 
 	return 0;
 
+phy_connect_error:
+	spin_lock_irqsave(&priv->rxdma_irq_lock, flags);
+	priv->dmaops->disable_rxirq(priv);
+	priv->dmaops->disable_txirq(priv);
+	spin_unlock_irqrestore(&priv->rxdma_irq_lock, flags);
+	free_irq(priv->tx_irq, dev);
+	priv->dmaops->reset_dma(priv);
 tx_request_irq_error:
 	free_irq(priv->rx_irq, dev);
 init_error:
 	free_skbufs(dev);
 alloc_skbuf_error:
+	priv->dmaops->uninit_dma(priv);
 phy_error:
 	return ret;
 }

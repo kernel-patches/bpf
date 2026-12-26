@@ -209,12 +209,20 @@ static inline int drv_start(struct ieee802154_local *local,
 	smp_mb();
 	ret = local->ops->start(&local->hw);
 	trace_802154_drv_return_int(local, ret);
+	/* A failed start() cleans up after itself, do not call stop() for it */
+	if (ret)
+		local->started = false;
+
 	return ret;
 }
 
 static inline void drv_stop(struct ieee802154_local *local)
 {
 	might_sleep();
+
+	/* The scan code may stop a device that is already stopped */
+	if (!local->started)
+		return;
 
 	trace_802154_drv_stop(local);
 	local->ops->stop(&local->hw);

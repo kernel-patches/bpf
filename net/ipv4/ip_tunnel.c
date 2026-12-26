@@ -1311,8 +1311,11 @@ err_register_netdevice:
 }
 EXPORT_SYMBOL_GPL(ip_tunnel_newlink);
 
-int ip_tunnel_changelink(struct net_device *dev, struct nlattr *tb[],
-			 struct ip_tunnel_parm_kern *p, __u32 fwmark)
+static int __ip_tunnel_changelink(struct net_device *dev,
+				  struct nlattr *tb[],
+				  struct ip_tunnel_parm_kern *p,
+				  __u32 fwmark,
+				  struct ip_tunnel_encap *encap)
 {
 	struct ip_tunnel *tunnel = netdev_priv(dev);
 	struct net *net = tunnel->net;
@@ -1358,13 +1361,33 @@ int ip_tunnel_changelink(struct net_device *dev, struct nlattr *tb[],
 		goto out;
 	}
 
+	if (encap) {
+		err = ip_tunnel_encap_setup(t, encap);
+		if (err < 0)
+			goto out;
+	}
+
 	ip_tunnel_update(itn, t, dev, p, !tb[IFLA_MTU], fwmark);
 out:
 	mutex_unlock(&itn->tunnels_lock);
 
 	return err;
 }
+
+int ip_tunnel_changelink(struct net_device *dev, struct nlattr *tb[],
+			 struct ip_tunnel_parm_kern *p, __u32 fwmark)
+{
+	return __ip_tunnel_changelink(dev, tb, p, fwmark, NULL);
+}
 EXPORT_SYMBOL_GPL(ip_tunnel_changelink);
+
+int ip_tunnel_changelink_encap(struct net_device *dev, struct nlattr *tb[],
+			       struct ip_tunnel_parm_kern *p, __u32 fwmark,
+			       struct ip_tunnel_encap *encap)
+{
+	return __ip_tunnel_changelink(dev, tb, p, fwmark, encap);
+}
+EXPORT_SYMBOL_GPL(ip_tunnel_changelink_encap);
 
 int __ip_tunnel_init(struct net_device *dev)
 {

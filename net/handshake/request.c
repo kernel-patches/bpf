@@ -255,16 +255,14 @@ int handshake_req_submit(struct socket *sock, struct handshake_req *req,
 	struct net *net;
 	int ret;
 
-	if (!sock || !req || !sock->file) {
-		kfree(req);
+	if (!req)
 		return -EINVAL;
-	}
+	if (!sock || !sock->file)
+		goto out_free;
 
 	req->hr_sk = sock->sk;
-	if (!req->hr_sk) {
-		kfree(req);
-		return -EINVAL;
-	}
+	if (!req->hr_sk)
+		goto out_free;
 
 	/*
 	 * Pin sock->file for the lifetime of the request so the
@@ -318,6 +316,12 @@ out_err:
 		handshake_req_destroy(req);
 	}
 	return ret;
+
+out_free:
+	if (req->hr_proto->hp_destroy)
+		req->hr_proto->hp_destroy(req);
+	kfree(req);
+	return -EINVAL;
 }
 EXPORT_SYMBOL(handshake_req_submit);
 

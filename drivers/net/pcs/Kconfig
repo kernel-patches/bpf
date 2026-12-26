@@ -27,7 +27,6 @@ config PCS_XPCS_ROCKCHIP
 	tristate "Rockchip XPCS controller support"
 	depends on OF && (ARCH_ROCKCHIP || COMPILE_TEST)
 	select GENERIC_PHY
-	select PM_GENERIC_DOMAINS if PM
 	help
 	  Support for XPCS controller on Rockchip RK356x SoC.
 

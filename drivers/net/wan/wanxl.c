@@ -488,10 +488,8 @@ static void wanxl_pci_remove_one(struct pci_dev *pdev)
 	struct card *card = pci_get_drvdata(pdev);
 	int i;
 
-	for (i = 0; i < card->n_ports; i++) {
+	for (i = 0; i < card->n_ports; i++)
 		unregister_hdlc_device(card->ports[i].dev);
-		free_netdev(card->ports[i].dev);
-	}
 
 	/* unregister and free all host resources */
 	if (card->irq)
@@ -499,6 +497,9 @@ static void wanxl_pci_remove_one(struct pci_dev *pdev)
 
 	if (card->plx)
 		wanxl_reset(card);
+
+	for (i = 0; i < card->n_ports; i++)
+		free_netdev(card->ports[i].dev);
 
 	for (i = 0; i < RX_QUEUE_LENGTH; i++)
 		if (card->rx_skbs[i]) {

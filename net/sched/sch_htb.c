@@ -625,10 +625,26 @@ static inline void htb_deactivate(struct htb_sched *q, struct htb_class *cl)
 static int htb_enqueue(struct sk_buff *skb, struct Qdisc *sch,
 		       struct sk_buff **to_free)
 {
-	int ret;
-	unsigned int len = qdisc_pkt_len(skb);
 	struct htb_sched *q = qdisc_priv(sch);
-	struct htb_class *cl = htb_classify(skb, sch, &ret);
+	unsigned int len = qdisc_pkt_len(skb);
+	struct htb_class *cl;
+	int ret;
+
+	cl = htb_classify(skb, sch, &ret);
+
+	if (!cl) {
+		if (ret & __NET_XMIT_BYPASS)
+			qdisc_qstats_drop(sch);
+		__qdisc_drop(skb, to_free);
+		return ret;
+	}
+
+	if (unlikely(qdisc_backlog_overflow(sch, skb))) {
+		/* htb_dump() copies this over sch->qstats.overlimits. */
+		WRITE_ONCE(q->overlimits, q->overlimits + 1);
+		return qdisc_drop_reason(skb, sch, to_free,
+					 QDISC_DROP_OVERLIMIT);
+	}
 
 	if (cl == HTB_DIRECT) {
 		/* enqueue to helper queue */
@@ -638,11 +654,6 @@ static int htb_enqueue(struct sk_buff *skb, struct Qdisc *sch,
 		} else {
 			return qdisc_drop(skb, sch, to_free);
 		}
-	} else if (!cl) {
-		if (ret & __NET_XMIT_BYPASS)
-			qdisc_qstats_drop(sch);
-		__qdisc_drop(skb, to_free);
-		return ret;
 	} else if ((ret = qdisc_enqueue(skb, cl->leaf.q,
 					to_free)) != NET_XMIT_SUCCESS) {
 		if (net_xmit_drop_count(ret)) {
@@ -934,13 +945,16 @@ next:
 	} while (cl != start);
 
 	if (likely(skb != NULL)) {
+		s64 deficit;
+
 		bstats_update(&cl->bstats, skb);
-		cl->leaf.deficit[level] -= qdisc_pkt_len(skb);
-		if (cl->leaf.deficit[level] < 0) {
-			cl->leaf.deficit[level] += cl->quantum;
+		deficit = (s64)cl->leaf.deficit[level] - qdisc_pkt_len(skb);
+		if (deficit < 0) {
+			deficit = max_t(s64, deficit + cl->quantum, INT_MIN);
 			htb_next_rb_node(level ? &cl->parent->inner.clprio[prio].ptr :
 						 &q->hlevel[0].hprio[prio].ptr);
 		}
+		cl->leaf.deficit[level] = deficit;
 		/* this used to be after charge_class but this constelation
 		 * gives us slightly better performance
 		 */
@@ -1161,7 +1175,7 @@ static int htb_init(struct Qdisc *sch, struct nlattr *opt,
 	 * parts (especially calling ndo_setup_tc) on errors.
 	 */
 	q->offload = true;
-	sch->flags |= TCQ_F_OFFLOADED;
+	qdisc_flag_set(sch, TCQ_F_OFFLOADED);
 
 	return 0;
 }
@@ -1805,6 +1819,11 @@ static int htb_change_class(struct Qdisc *sch, u32 classid,
 	hopt = nla_data(tb[TCA_HTB_PARMS]);
 	if (!hopt->rate.rate || !hopt->ceil.rate)
 		goto failure;
+
+	if (hopt->quantum > INT_MAX) {
+		NL_SET_ERR_MSG_MOD(extack, "quantum exceeds INT_MAX");
+		goto failure;
+	}
 
 	if (q->offload) {
 		/* Options not supported by the offload. */

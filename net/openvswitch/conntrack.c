@@ -1077,6 +1077,17 @@ int ovs_ct_execute(struct net *net, struct sk_buff *skb,
 					      info->family, skb);
 		if (err)
 			return err;
+
+		/* Reassembly took the first fragment's geometry, and that
+		 * fragment may not have gone through the datapath: it may
+		 * have no MAC header at all, which later actions cannot work
+		 * with, or one of another length than the one the key was
+		 * extracted from.
+		 */
+		if (!skb_mac_header_was_set(skb) ||
+		    skb->data - skb_mac_header(skb) != nh_ofs)
+			goto frag_bad_mac;
+		skb->mac_len = nh_ofs;
 	}
 
 	if (info->commit)
@@ -1092,6 +1103,10 @@ int ovs_ct_execute(struct net *net, struct sk_buff *skb,
 	if (err)
 		ovs_kfree_skb_reason(skb, OVS_DROP_CONNTRACK);
 	return err;
+
+frag_bad_mac:
+	ovs_kfree_skb_reason(skb, OVS_DROP_FRAG_INVALID_MAC_HEADER);
+	return -EINVAL;
 }
 
 int ovs_ct_clear(struct sk_buff *skb, struct sw_flow_key *key)

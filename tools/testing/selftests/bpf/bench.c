@@ -549,6 +549,8 @@ extern const struct bench bench_trig_uprobe_multi_nop10;
 extern const struct bench bench_trig_uretprobe_multi_nop10;
 extern const struct bench bench_trig_usdt_nop;
 extern const struct bench bench_trig_usdt_nop10;
+extern const struct bench bench_trig_uprobe_endbr;
+extern const struct bench bench_trig_uretprobe_endbr;
 #endif
 
 extern const struct bench bench_rb_libbpf;
@@ -637,6 +639,8 @@ static const struct bench *benchs[] = {
 	&bench_trig_uretprobe_multi_nop10,
 	&bench_trig_usdt_nop,
 	&bench_trig_usdt_nop10,
+	&bench_trig_uprobe_endbr,
+	&bench_trig_uretprobe_endbr,
 #endif
 	/* ringbuf/perfbuf benchmarks */
 	&bench_rb_libbpf,

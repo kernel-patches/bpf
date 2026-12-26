@@ -89,7 +89,8 @@ static int pie_qdisc_enqueue(struct sk_buff *skb, struct Qdisc *sch,
 	struct pie_sched_data *q = qdisc_priv(sch);
 	bool enqueue = false;
 
-	if (unlikely(qdisc_qlen(sch) >= sch->limit)) {
+	if (unlikely(qdisc_qlen(sch) >= sch->limit) ||
+	    unlikely(qdisc_backlog_overflow(sch, skb))) {
 		WRITE_ONCE(q->stats.overlimit, q->stats.overlimit + 1);
 		goto out;
 	}
@@ -378,7 +379,7 @@ void pie_calculate_probability(struct pie_params *params, struct pie_vars *vars,
 
 	if (delta > 0) {
 		/* prevent overflow */
-		if (vars->prob < oldprob) {
+		if (vars->prob > MAX_PROB) {
 			WRITE_ONCE(vars->prob, MAX_PROB);
 			/* Prevent normalization error. If probability is at
 			 * maximum value already, we normalize it here, and
@@ -535,6 +536,9 @@ static struct sk_buff *pie_qdisc_dequeue(struct Qdisc *sch)
 static void pie_reset(struct Qdisc *sch)
 {
 	struct pie_sched_data *q = qdisc_priv(sch);
+
+	if (!refcount_read(&sch->refcnt))
+		timer_shutdown_sync(&q->adapt_timer);
 
 	qdisc_reset_queue(sch);
 	pie_vars_reset(&q->vars);

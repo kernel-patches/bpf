@@ -59,6 +59,7 @@ static const char version[] =
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
+#include <linux/iopoll.h>
 #include <linux/irq.h>
 #include <linux/errno.h>
 #include <linux/ioport.h>
@@ -216,20 +217,19 @@ static inline void PRINT_PKT(u_char *buf, int length) { }
 /*
  * Wait while MMU is busy.  This is usually in the order of a few nanosecs
  * if at all, but let's avoid deadlocking the system if the hardware
- * decides to go south.
+ * decides to go south.  This runs with interrupts disabled, so the
+ * timeout must not rely on jiffies.
  */
+#define SMC_MMU_BUSY_TIMEOUT_US	20000
+
 #define SMC_WAIT_MMU_BUSY(lp) do {					\
-	if (unlikely(SMC_GET_MMU_CMD(lp) & MC_BUSY)) {		\
-		unsigned long timeout = jiffies + 2;			\
-		while (SMC_GET_MMU_CMD(lp) & MC_BUSY) {		\
-			if (time_after(jiffies, timeout)) {		\
-				netdev_dbg(dev, "timeout %s line %d\n",	\
-					   __FILE__, __LINE__);		\
-				break;					\
-			}						\
-			cpu_relax();					\
-		}							\
-	}								\
+	unsigned int smc_mmu_cmd;					\
+									\
+	if (read_poll_timeout_atomic(SMC_GET_MMU_CMD, smc_mmu_cmd,	\
+				     !(smc_mmu_cmd & MC_BUSY), 1,	\
+				     SMC_MMU_BUSY_TIMEOUT_US, false, lp)) \
+		netdev_dbg(dev, "timeout %s line %d\n",		\
+			   __FILE__, __LINE__);				\
 } while (0)
 
 

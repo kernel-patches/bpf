@@ -40,12 +40,18 @@ static void rxrpc_activate_bundle(struct rxrpc_bundle *bundle)
 }
 
 /*
- * Release a connection ID for a client connection.
+ * Release a connection ID for a client connection.  This may be called more
+ * than once for a conn, so don't remove an ID that has since been reused.
  */
 static void rxrpc_put_client_connection_id(struct rxrpc_local *local,
 					   struct rxrpc_connection *conn)
 {
-	idr_remove(&local->conn_ids, conn->proto.cid >> RXRPC_CIDSHIFT);
+	unsigned int id = conn->proto.cid >> RXRPC_CIDSHIFT;
+
+	rcu_read_lock();
+	if (idr_find(&local->conn_ids, id) == conn)
+		idr_remove(&local->conn_ids, id);
+	rcu_read_unlock();
 }
 
 /*
@@ -692,6 +698,13 @@ static void rxrpc_unbundle_conn(struct rxrpc_connection *conn)
 		rxrpc_put_client_connection_id(bundle->local, conn);
 		rxrpc_deactivate_bundle(bundle);
 		rxrpc_put_connection(conn, rxrpc_conn_put_unbundle);
+	} else {
+		/* The conn was displaced from the bundle by
+		 * rxrpc_add_conn_to_bundle(), but still has its ID.  Release
+		 * that now rather than when the last ref is put as a dead call
+		 * may hold a ref beyond the destruction of the local endpoint.
+		 */
+		rxrpc_put_client_connection_id(bundle->local, conn);
 	}
 }
 

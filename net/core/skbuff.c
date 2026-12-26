@@ -69,12 +69,14 @@
 
 #include <net/protocol.h>
 #include <net/dst.h>
+#include <net/dst_metadata.h>
 #include <net/sock.h>
 #include <net/checksum.h>
 #include <net/gro.h>
 #include <net/gso.h>
 #include <net/hotdata.h>
 #include <net/ip6_checksum.h>
+#include <net/ipv6.h>
 #include <net/xfrm.h>
 #include <net/mpls.h>
 #include <net/mptcp.h>
@@ -1663,19 +1665,28 @@ static struct sk_buff *__skb_clone(struct sk_buff *n, struct sk_buff *skb)
  */
 struct sk_buff *alloc_skb_for_msg(struct sk_buff *first)
 {
+	unsigned int headroom = skb_headroom(first);
 	struct sk_buff *n;
 
-	n = alloc_skb(0, GFP_ATOMIC);
+	n = alloc_skb(headroom, GFP_ATOMIC);
 	if (!n)
 		return NULL;
 
+	/* __copy_skb_header() copies the header offsets of @first, which
+	 * point into its headroom.  Copy the headroom as well, so that the
+	 * offsets still lead to its headers.
+	 */
+	skb_reserve(n, headroom);
+	memcpy(n->head, first->head, headroom);
+
 	n->len = first->len;
 	n->data_len = first->len;
-	n->truesize = first->truesize;
+	n->truesize += first->truesize;
 
 	skb_shinfo(n)->frag_list = first;
 
 	__copy_skb_header(n, first);
+	n->mac_len = first->mac_len;
 	n->destructor = NULL;
 
 	return n;
@@ -4543,6 +4554,7 @@ static inline void skb_split_inside_header(struct sk_buff *skb,
 
 	skb_shinfo(skb1)->nr_frags = skb_shinfo(skb)->nr_frags;
 	skb1->unreadable	   = skb->unreadable;
+	skb->unreadable		   = 0;
 	skb_shinfo(skb)->nr_frags  = 0;
 	skb1->data_len		   = skb->data_len;
 	skb1->len		   += skb1->data_len;
@@ -4591,7 +4603,10 @@ static inline void skb_split_no_header(struct sk_buff *skb,
 	}
 	skb_shinfo(skb1)->nr_frags = k;
 
-	skb1->unreadable = skb->unreadable;
+	if (k)
+		skb1->unreadable = skb->unreadable;
+	if (!skb_shinfo(skb)->nr_frags)
+		skb->unreadable = 0;
 }
 
 /**
@@ -4666,6 +4681,9 @@ int skb_shift(struct sk_buff *tgt, struct sk_buff *skb, int shiftlen)
 	todo = shiftlen;
 	from = 0;
 	to = skb_shinfo(tgt)->nr_frags;
+	if (unlikely(tgt->unreadable != skb->unreadable) &&
+	    (tgt->unreadable || to || skb_has_frag_list(tgt)))
+		return 0;
 	fragfrom = &skb_shinfo(skb)->frags[from];
 
 	/* Actual merge is delayed until the point when we know we can
@@ -4745,6 +4763,8 @@ int skb_shift(struct sk_buff *tgt, struct sk_buff *skb, int shiftlen)
 
 	/* Ready to "commit" this state change to tgt */
 	skb_shinfo(tgt)->nr_frags = to;
+	if (to && skb->unreadable)
+		tgt->unreadable = 1;
 
 	if (merge >= 0) {
 		fragfrom = &skb_shinfo(skb)->frags[0];
@@ -4759,6 +4779,8 @@ int skb_shift(struct sk_buff *tgt, struct sk_buff *skb, int shiftlen)
 	while (from < skb_shinfo(skb)->nr_frags)
 		skb_shinfo(skb)->frags[to++] = skb_shinfo(skb)->frags[from++];
 	skb_shinfo(skb)->nr_frags = to;
+	if (!to && !skb_has_frag_list(skb))
+		skb->unreadable = 0;
 
 onlymerged:
 	/* Most likely the tgt won't ever need its checksum anymore, skb on
@@ -6400,6 +6422,7 @@ static int skb_checksum_setup_ipv6(struct sk_buff *skb, bool recalculate)
 	u8 nexthdr;
 	unsigned int off;
 	unsigned int len;
+	int exthdr_cnt = 0;
 	bool fragment;
 	bool done;
 	__sum16 *csum;
@@ -6417,6 +6440,12 @@ static int skb_checksum_setup_ipv6(struct sk_buff *skb, bool recalculate)
 
 	len = sizeof(struct ipv6hdr) + ntohs(ipv6_hdr(skb)->payload_len);
 	while (off <= len && !done) {
+		if (nexthdr != NEXTHDR_NONE && ipv6_ext_hdr(nexthdr) &&
+		    unlikely(exthdr_cnt++ >= IP6_MAX_EXT_HDRS_CNT)) {
+			err = -EPROTO;
+			goto out;
+		}
+
 		switch (nexthdr) {
 		case IPPROTO_DSTOPTS:
 		case IPPROTO_HOPOPTS:
@@ -6855,6 +6884,7 @@ struct sk_buff *skb_vlan_untag(struct sk_buff *skb)
 
 	skb_pull_rcsum(skb, VLAN_HLEN);
 	vlan_set_encap_proto(skb, vhdr);
+	skb_dst_drop_wrong_family(skb);
 
 	skb = skb_reorder_vlan_header(skb);
 	if (unlikely(!skb))
@@ -6924,6 +6954,9 @@ int __skb_vlan_pop(struct sk_buff *skb, u16 *vlan_tci)
 		return -EINVAL;
 	}
 
+	if (unlikely(skb_headroom(skb) > SKB_MAX_RX_HEADROOM - VLAN_HLEN))
+		return -ERANGE;
+
 	err = skb_ensure_writable(skb, VLAN_ETH_HLEN);
 	if (unlikely(err))
 		return err;
@@ -6931,6 +6964,7 @@ int __skb_vlan_pop(struct sk_buff *skb, u16 *vlan_tci)
 	skb_postpull_rcsum(skb, skb->data + (2 * ETH_ALEN), VLAN_HLEN);
 
 	vlan_remove_tag(skb, vlan_tci);
+	skb_dst_drop_wrong_family(skb);
 
 	skb->mac_header += VLAN_HLEN;
 
@@ -7105,9 +7139,13 @@ int skb_mpls_push(struct sk_buff *skb, __be32 mpls_lse, __be16 mpls_proto,
 		  int mac_len, bool ethernet)
 {
 	struct mpls_shim_hdr *lse;
+	bool trans_update;
 	int err;
 
 	if (unlikely(!eth_p_mpls(mpls_proto)))
+		return -EINVAL;
+
+	if (unlikely((unsigned int)mac_len > skb_headlen(skb)))
 		return -EINVAL;
 
 	/* Networking stack does not allow simultaneous Tunnel and MPLS GSO. */
@@ -7123,11 +7161,15 @@ int skb_mpls_push(struct sk_buff *skb, __be32 mpls_lse, __be16 mpls_proto,
 		skb_set_inner_protocol(skb, skb->protocol);
 	}
 
+	trans_update = skb_transport_header_was_set(skb) &&
+		       skb->transport_header <= skb->network_header;
 	skb_push(skb, MPLS_HLEN);
 	memmove(skb_mac_header(skb) - MPLS_HLEN, skb_mac_header(skb),
 		mac_len);
 	skb_reset_mac_header(skb);
 	skb_set_network_header(skb, mac_len);
+	if (trans_update)
+		skb->transport_header = skb->network_header;
 	skb_reset_mac_len(skb);
 
 	lse = mpls_hdr(skb);
@@ -7162,6 +7204,10 @@ int skb_mpls_pop(struct sk_buff *skb, __be16 next_proto, int mac_len,
 	if (unlikely(!eth_p_mpls(skb->protocol)))
 		return 0;
 
+	/* Networking stack does not allow simultaneous Tunnel and MPLS GSO. */
+	if (unlikely(skb->encapsulation && skb_is_gso(skb)))
+		return -EINVAL;
+
 	err = skb_ensure_writable(skb, mac_len + MPLS_HLEN);
 	if (unlikely(err))
 		return err;
@@ -7173,6 +7219,10 @@ int skb_mpls_pop(struct sk_buff *skb, __be16 next_proto, int mac_len,
 	__skb_pull(skb, MPLS_HLEN);
 	skb_reset_mac_header(skb);
 	skb_set_network_header(skb, mac_len);
+	if (skb_transport_header_was_set(skb) &&
+	    skb->transport_header <= skb->network_header)
+		skb->transport_header = skb->network_header;
+	skb_reset_mac_len(skb);
 
 	if (ethernet && mac_len >= ETH_HLEN) {
 		struct ethhdr *hdr;
@@ -7182,6 +7232,7 @@ int skb_mpls_pop(struct sk_buff *skb, __be16 next_proto, int mac_len,
 		skb_mod_eth_type(skb, hdr, next_proto);
 	}
 	skb->protocol = next_proto;
+	skb_dst_drop_wrong_family(skb);
 
 	/* Clear the inner state when the last label is gone or the recorded
 	 * inner header precedes the current network header. Point it at the
@@ -7285,6 +7336,9 @@ struct sk_buff *alloc_skb_with_frags(unsigned long header_len,
 	int nr_frags = 0;
 
 	*errcode = -EMSGSIZE;
+	if (unlikely(header_len > SKB_WITH_OVERHEAD(KMALLOC_MAX_SIZE)))
+		return NULL;
+
 	if (unlikely(data_len > MAX_SKB_FRAGS * (PAGE_SIZE << order)))
 		return NULL;
 

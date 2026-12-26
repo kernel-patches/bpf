@@ -172,13 +172,13 @@ unsigned long control_readulong(void)
  *
  * The caller must free() the returned string.
  */
-char *control_readln(void)
+char *control_readln_timeout(unsigned int seconds)
 {
 	char *buf = NULL;
 	size_t idx = 0;
 	size_t buflen = 0;
 
-	timeout_begin(TIMEOUT);
+	timeout_begin(seconds);
 
 	for (;;) {
 		ssize_t ret;
@@ -222,6 +222,11 @@ char *control_readln(void)
 	timeout_end();
 
 	return buf;
+}
+
+char *control_readln(void)
+{
+	return control_readln_timeout(TIMEOUT);
 }
 
 /* Wait until a given line is received or a timeout occurs */

@@ -109,6 +109,7 @@ static void *ch_ipsec_uld_add(const struct cxgb4_lld_info *infop)
 		u_ctx = ERR_PTR(-ENOMEM);
 		goto out;
 	}
+	INIT_LIST_HEAD(&u_ctx->entry);
 	u_ctx->lldi = *infop;
 out:
 	return u_ctx;
@@ -123,14 +124,17 @@ static int ch_ipsec_uld_state_change(void *handle, enum cxgb4_state new_state)
 	case CXGB4_STATE_UP:
 		pr_info("%s: Up\n", pci_name(u_ctx->lldi.pdev));
 		mutex_lock(&dev_mutex);
-		list_add_tail(&u_ctx->entry, &uld_ctx_list);
+		if (list_empty(&u_ctx->entry))
+			list_add_tail(&u_ctx->entry, &uld_ctx_list);
 		mutex_unlock(&dev_mutex);
 		break;
 	case CXGB4_STATE_START_RECOVERY:
 	case CXGB4_STATE_DOWN:
 	case CXGB4_STATE_DETACH:
 		pr_info("%s: Down\n", pci_name(u_ctx->lldi.pdev));
-		list_del(&u_ctx->entry);
+		mutex_lock(&dev_mutex);
+		list_del_init(&u_ctx->entry);
+		mutex_unlock(&dev_mutex);
 		break;
 	default:
 		break;
@@ -801,6 +805,8 @@ static void __exit ch_ipsec_exit(void)
 	struct ipsec_uld_ctx *u_ctx, *tmp;
 	struct adapter *adap;
 
+	cxgb4_unregister_uld(CXGB4_ULD_IPSEC);
+
 	mutex_lock(&dev_mutex);
 	list_for_each_entry_safe(u_ctx, tmp, &uld_ctx_list, entry) {
 		adap = pci_get_drvdata(u_ctx->lldi.pdev);
@@ -809,7 +815,6 @@ static void __exit ch_ipsec_exit(void)
 		kfree(u_ctx);
 	}
 	mutex_unlock(&dev_mutex);
-	cxgb4_unregister_uld(CXGB4_ULD_IPSEC);
 }
 
 module_init(ch_ipsec_init);

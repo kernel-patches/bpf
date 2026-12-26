@@ -166,6 +166,7 @@ static void otx2_qos_sqb_flush(struct otx2_nic *pfvf, int qidx)
 static int otx2_qos_ctx_disable(struct otx2_nic *pfvf, u16 qidx, int aura_id)
 {
 	struct nix_cn10k_aq_enq_req *cn10k_sq_aq;
+	struct npa_cn20k_aq_enq_req *halo_aq;
 	struct npa_aq_enq_req *aura_aq;
 	struct npa_aq_enq_req *pool_aq;
 	struct nix_aq_enq_req *sq_aq;
@@ -188,6 +189,25 @@ static int otx2_qos_ctx_disable(struct otx2_nic *pfvf, u16 qidx, int aura_id)
 		sq_aq->sq_mask.ena = 1;
 		sq_aq->ctype = NIX_AQ_CTYPE_SQ;
 		sq_aq->op = NIX_AQ_INSTOP_WRITE;
+	}
+
+	/* On CN20K the SQ's NPA context is a unified Halo, so disable it
+	 * with a Halo WRITE instead of aura and pool requests.
+	 */
+	if (is_cn20k(pfvf->pdev)) {
+		halo_aq = otx2_mbox_alloc_msg_npa_cn20k_aq_enq(&pfvf->mbox);
+		if (!halo_aq) {
+			otx2_mbox_reset(&pfvf->mbox.mbox, 0);
+			return -ENOMEM;
+		}
+
+		halo_aq->aura_id = aura_id;
+		halo_aq->halo.ena = 0;
+		halo_aq->halo_mask.ena = 1;
+		halo_aq->ctype = NPA_AQ_CTYPE_HALO;
+		halo_aq->op = NPA_AQ_INSTOP_WRITE;
+
+		return otx2_sync_mbox_msg(&pfvf->mbox);
 	}
 
 	aura_aq = otx2_mbox_alloc_msg_npa_aq_enq(&pfvf->mbox);

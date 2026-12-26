@@ -11,7 +11,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <err.h>
 #include <errno.h>
+#include <limits.h>
+#include <stdint.h>
 #include <unistd.h>
 #include <linux/kernel.h>
 #include <sys/types.h>
@@ -2694,6 +2697,189 @@ static void test_so_inq_validation_client(const struct test_opts *opts)
 	close(fd);
 }
 
+#define QUEUE_BATCH		(32U << 20)
+
+static void set_large_buffer(int fd)
+{
+	setsockopt_ull_check(fd, AF_VSOCK, SO_VM_SOCKETS_BUFFER_MAX_SIZE,
+			     UINT32_MAX, "SO_VM_SOCKETS_BUFFER_MAX_SIZE");
+	setsockopt_ull_check(fd, AF_VSOCK, SO_VM_SOCKETS_BUFFER_SIZE,
+			     UINT32_MAX, "SO_VM_SOCKETS_BUFFER_SIZE");
+}
+
+static bool loopback_pair(int *tx, int *rx)
+{
+	struct sockaddr_vm addr;
+	socklen_t len = sizeof(addr);
+	int listener;
+
+	*tx = socket(AF_VSOCK, SOCK_STREAM, 0);
+	if (*tx < 0) {
+		if (errno == EAFNOSUPPORT || errno == EPROTONOSUPPORT)
+			return false;
+		err(EXIT_FAILURE, "socket");
+	}
+	listener = vsock_bind_try(VMADDR_CID_LOCAL, VMADDR_PORT_ANY,
+				  SOCK_STREAM);
+	if (listener < 0) {
+		if (errno != EADDRNOTAVAIL)
+			err(EXIT_FAILURE, "bind");
+		close(*tx);
+		return false;
+	}
+	set_large_buffer(listener);
+	set_large_buffer(*tx);
+	if (listen(listener, 1))
+		err(EXIT_FAILURE, "listen");
+	if (getsockname(listener, (struct sockaddr *)&addr, &len))
+		err(EXIT_FAILURE, "getsockname");
+	if (vsock_connect_fd(*tx, VMADDR_CID_LOCAL, addr.svm_port))
+		err(EXIT_FAILURE, "connect");
+	*rx = accept(listener, NULL, NULL);
+	if (*rx < 0)
+		err(EXIT_FAILURE, "accept");
+	close(listener);
+	return true;
+}
+
+static int queued_bytes(int fd)
+{
+	int bytes;
+
+	if (ioctl(fd, SIOCINQ, &bytes))
+		err(EXIT_FAILURE, "SIOCINQ");
+	return bytes;
+}
+
+/* Give the loopback worker time to deliver each batch. Control writes
+ * also use SIGALRM, so report progress outside this timeout section.
+ */
+static void wait_for_batch(int rx, int goal)
+{
+	timeout_begin(TIMEOUT);
+	while (queued_bytes(rx) != goal) {
+		timeout_check("SIOCINQ");
+		timeout_usleep(1000);
+	}
+	timeout_check("SIOCINQ");
+	timeout_end();
+}
+
+/* A single batch can take longer than the control socket timeout. */
+static void report_progress(time_t *last)
+{
+	struct timespec now;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &now))
+		err(EXIT_FAILURE, "clock_gettime");
+	if (now.tv_sec - *last >= TIMEOUT / 3) {
+		control_writeln("PROGRESS");
+		*last = now.tv_sec;
+	}
+}
+
+static bool check_large_queue(int tx, int rx)
+{
+	static const char buf[60 * 1024] = { 'A', 'B', 'C' };
+	const unsigned int before = INT_MAX - 1;
+	unsigned int sent = 0;
+	unsigned char byte = 0;
+	time_t last = 0;
+	ssize_t ret;
+	int queued;
+
+	if (!vsock_ioctl_int(rx, SIOCINQ, 0)) {
+		fprintf(stderr, "SIOCINQ unavailable on the loopback stream\n");
+		return false;
+	}
+	while (sent < before) {
+		unsigned int goal = sent + min(before - sent, QUEUE_BATCH);
+
+		while (sent < goal) {
+			size_t n = min_t(size_t, goal - sent, sizeof(buf));
+
+			send_buf(tx, buf, n, 0, n);
+			sent += n;
+			report_progress(&last);
+		}
+		/* Limit outstanding work and check the exact count
+		 * at INT_MAX - 1 before crossing the boundary.
+		 */
+		wait_for_batch(rx, goal);
+		report_progress(&last);
+	}
+
+	send_buf(tx, buf, 3, 0, 3);
+	if (shutdown(tx, SHUT_WR))
+		err(EXIT_FAILURE, "shutdown");
+
+	/* Loopback delivers the shutdown after the preceding data. The
+	 * receiver has not consumed anything, so exactly INT_MAX + 2
+	 * bytes are queued even if SIOCINQ reports a saturated count.
+	 */
+	report_progress(&last);
+	vsock_wait_remote_close(rx);
+	report_progress(&last);
+	queued = queued_bytes(rx);
+	ret = recv(rx, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+	if (ret != 1 || byte != 'A')
+		errx(EXIT_FAILURE, "MSG_PEEK returned %zd (%#x), SIOCINQ %d",
+		     ret, byte, queued);
+	expect_res(queued, INT_MAX, "SIOCINQ above INT_MAX");
+
+	recv_byte(rx, 1, MSG_DONTWAIT);
+	expect_res(queued_bytes(rx), INT_MAX, "SIOCINQ after first byte");
+	recv_buf(rx, &byte, 1, MSG_DONTWAIT, 1);
+	expect_res(byte, 'B', "second byte");
+	expect_res(queued_bytes(rx), INT_MAX, "SIOCINQ at INT_MAX");
+	recv_buf(rx, &byte, 1, MSG_DONTWAIT, 1);
+	expect_res(byte, 'C', "third byte");
+	expect_res(queued_bytes(rx), INT_MAX - 1, "SIOCINQ below INT_MAX");
+
+	return true;
+}
+
+static bool wait_for_result(void)
+{
+	/* A client operation can consume a full TIMEOUT after part of
+	 * the progress interval has already elapsed. Allow for both.
+	 */
+	for (;;) {
+		char *line = control_readln_timeout(2 * TIMEOUT);
+		bool more = control_cmpln(line, "PROGRESS", false);
+		bool ok = control_cmpln(line, "DONE", false);
+
+		if (!more && !ok)
+			control_cmpln(line, "SKIP", true);
+		free(line);
+		if (!more)
+			return ok;
+	}
+}
+
+static bool test_stream_large_queue(const struct test_opts *opts)
+{
+	bool passed;
+	int tx, rx;
+
+	if (opts->mode == TEST_MODE_SERVER)
+		return wait_for_result();
+
+	if (!loopback_pair(&tx, &rx)) {
+		fprintf(stderr, "VSOCK loopback is unavailable\n");
+		control_writeln("SKIP");
+		return false;
+	}
+
+	passed = check_large_queue(tx, rx);
+	/* Closing rx can purge more than 2 GiB. */
+	control_writeln("PROGRESS");
+	close(tx);
+	close(rx);
+	control_writeln(passed ? "DONE" : "SKIP");
+	return passed;
+}
+
 static struct test_case test_cases[] = {
 	{
 		.name = "SOCK_STREAM connection reset",
@@ -2911,6 +3097,11 @@ static struct test_case test_cases[] = {
 	{
 		.name = "SO_INQ option validation",
 		.run_client = test_so_inq_validation_client,
+	},
+	{
+		.name = "SOCK_STREAM client loopback queue > INT_MAX (opt-in)",
+		.run = test_stream_large_queue,
+		.skip = true,
 	},
 	{},
 };

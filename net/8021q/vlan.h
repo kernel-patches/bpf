@@ -115,6 +115,16 @@ static inline netdev_features_t vlan_tnl_features(struct net_device *real_dev)
 	return 0;
 }
 
+static inline unsigned int vlan_max_mtu(struct net_device *real_dev)
+{
+	unsigned int max_mtu = real_dev->mtu;
+
+	if (netif_reduces_vlan_mtu(real_dev))
+		max_mtu = max_mtu > VLAN_HLEN ? max_mtu - VLAN_HLEN : 0;
+
+	return max_mtu;
+}
+
 #define vlan_group_for_each_dev(grp, i, dev) \
 	for ((i) = 0; i < VLAN_PROTO_NUM * VLAN_N_VID; i++) \
 		if (((dev) = __vlan_group_get_device((grp), (i) / VLAN_N_VID, \
@@ -126,7 +136,7 @@ void vlan_filter_drop_vids(struct vlan_info *vlan_info, __be16 proto);
 /* netdev_work events propagated from the real device, see vlan_dev_work(). */
 enum {
 	VLAN_WORK_LINK_STATE	= BIT(0), /* sync up/down with real_dev */
-	VLAN_WORK_MTU		= BIT(1), /* clamp mtu to real_dev's */
+	VLAN_WORK_MTU		= BIT(1), /* clamp mtu to vlan_max_mtu(real_dev) */
 	VLAN_WORK_FEATURES	= BIT(2), /* re-inherit real_dev features */
 };
 

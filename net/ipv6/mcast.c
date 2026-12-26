@@ -1178,10 +1178,8 @@ static void mld_dad_stop_work(struct inet6_dev *idev)
 
 static void mld_query_stop_work(struct inet6_dev *idev)
 {
-	spin_lock_bh(&idev->mc_query_lock);
-	if (cancel_delayed_work(&idev->mc_query_work))
+	if (cancel_delayed_work_sync(&idev->mc_query_work))
 		__in6_dev_put(idev);
-	spin_unlock_bh(&idev->mc_query_lock);
 }
 
 static void mld_report_stop_work(struct inet6_dev *idev)
@@ -1442,14 +1440,15 @@ void igmp6_event_query(struct sk_buff *skb)
 	struct inet6_dev *idev = __in6_dev_get(skb->dev);
 	bool put = false;
 
-	if (!idev || idev->dead)
+	if (!idev || READ_ONCE(idev->dead))
 		goto out;
 
 	spin_lock_bh(&idev->mc_query_lock);
-	if (skb_queue_len(&idev->mc_query_queue) < MLD_MAX_SKBS &&
+	if (!READ_ONCE(idev->dead) &&
+	    skb_queue_len(&idev->mc_query_queue) < MLD_MAX_SKBS &&
 	    in6_dev_hold_safe(idev)) {
 		__skb_queue_tail(&idev->mc_query_queue, skb);
-		if (mod_delayed_work(mld_wq, &idev->mc_query_work, 0))
+		if (!queue_delayed_work(mld_wq, &idev->mc_query_work, 0))
 			put = true;
 		skb = NULL;
 	}
@@ -1461,11 +1460,10 @@ out:
 	kfree_skb(skb);
 }
 
-static void __mld_query_work(struct sk_buff *skb)
+static void __mld_query_work(struct inet6_dev *idev, struct sk_buff *skb)
 {
 	struct mld2_query *mlh2 = NULL;
 	unsigned long max_delay;
-	struct inet6_dev *idev;
 	struct in6_addr group;
 	struct ifmcaddr6 *ma;
 	struct mld_msg *mld;
@@ -1474,7 +1472,7 @@ static void __mld_query_work(struct sk_buff *skb)
 	int len, err;
 
 	if (!pskb_may_pull(skb, sizeof(struct in6_addr)))
-		goto kfree_skb;
+		goto out;
 
 	/* compute payload length excluding extension headers */
 	len = ntohs(ipv6_hdr(skb)->payload_len) + sizeof(struct ipv6hdr);
@@ -1491,11 +1489,7 @@ static void __mld_query_work(struct sk_buff *skb)
 	    ipv6_hdr(skb)->hop_limit != 1 ||
 	    !(IP6CB(skb)->flags & IP6SKB_ROUTERALERT) ||
 	    IP6CB(skb)->ra != htons(IPV6_OPT_ROUTERALERT_MLD))
-		goto kfree_skb;
-
-	idev = in6_dev_get(skb->dev);
-	if (!idev)
-		goto kfree_skb;
+		goto out;
 
 	mld = (struct mld_msg *)icmp6_hdr(skb);
 	group = mld->mld_mca;
@@ -1577,8 +1571,6 @@ static void __mld_query_work(struct sk_buff *skb)
 	}
 
 out:
-	in6_dev_put(idev);
-kfree_skb:
 	consume_skb(skb);
 }
 
@@ -1606,8 +1598,13 @@ static void mld_query_work(struct work_struct *work)
 	spin_unlock_bh(&idev->mc_query_lock);
 
 	mutex_lock(&idev->mc_lock);
-	while ((skb = __skb_dequeue(&q)))
-		__mld_query_work(skb);
+	if (!READ_ONCE(idev->dead)) {
+		while ((skb = __skb_dequeue(&q)))
+			__mld_query_work(idev, skb);
+	} else {
+		__skb_queue_purge(&q);
+		rework = false;
+	}
 	mutex_unlock(&idev->mc_lock);
 
 	if (rework && queue_delayed_work(mld_wq, &idev->mc_query_work, 0))
@@ -1622,14 +1619,15 @@ void igmp6_event_report(struct sk_buff *skb)
 	struct inet6_dev *idev = __in6_dev_get(skb->dev);
 	bool put = false;
 
-	if (!idev || idev->dead)
+	if (!idev || READ_ONCE(idev->dead))
 		goto out;
 
 	spin_lock_bh(&idev->mc_report_lock);
-	if (skb_queue_len(&idev->mc_report_queue) < MLD_MAX_SKBS &&
+	if (!READ_ONCE(idev->dead) &&
+	    skb_queue_len(&idev->mc_report_queue) < MLD_MAX_SKBS &&
 	    in6_dev_hold_safe(idev)) {
 		__skb_queue_tail(&idev->mc_report_queue, skb);
-		if (mod_delayed_work(mld_wq, &idev->mc_report_work, 0))
+		if (!queue_delayed_work(mld_wq, &idev->mc_report_work, 0))
 			put = true;
 		skb = NULL;
 	}
@@ -1641,9 +1639,8 @@ out:
 	kfree_skb(skb);
 }
 
-static void __mld_report_work(struct sk_buff *skb)
+static void __mld_report_work(struct inet6_dev *idev, struct sk_buff *skb)
 {
-	struct inet6_dev *idev;
 	struct ifmcaddr6 *ma;
 	struct mld_msg *mld;
 	int addr_type;
@@ -1668,10 +1665,6 @@ static void __mld_report_work(struct sk_buff *skb)
 	    !(addr_type&IPV6_ADDR_LINKLOCAL))
 		goto kfree_skb;
 
-	idev = in6_dev_get(skb->dev);
-	if (!idev)
-		goto kfree_skb;
-
 	/*
 	 *	Cancel the work for this group
 	 */
@@ -1687,7 +1680,6 @@ static void __mld_report_work(struct sk_buff *skb)
 		}
 	}
 
-	in6_dev_put(idev);
 kfree_skb:
 	consume_skb(skb);
 }
@@ -1715,8 +1707,13 @@ static void mld_report_work(struct work_struct *work)
 	spin_unlock_bh(&idev->mc_report_lock);
 
 	mutex_lock(&idev->mc_lock);
-	while ((skb = __skb_dequeue(&q)))
-		__mld_report_work(skb);
+	if (!READ_ONCE(idev->dead)) {
+		while ((skb = __skb_dequeue(&q)))
+			__mld_report_work(idev, skb);
+	} else {
+		__skb_queue_purge(&q);
+		rework = false;
+	}
 	mutex_unlock(&idev->mc_lock);
 
 	if (rework && queue_delayed_work(mld_wq, &idev->mc_report_work, 0))
@@ -2893,13 +2890,18 @@ void ipv6_mc_destroy_dev(struct inet6_dev *idev)
 {
 	struct ifmcaddr6 *i;
 
+	/* For a published inet6_dev, idev->dead is already set; purging
+	 * under the queue locks ensures concurrent igmp6_event_{query,report}()
+	 * observe idev->dead and cannot re-arm work after ipv6_mc_down().
+	 */
+	mld_clear_query(idev);
+	mld_clear_report(idev);
+
 	/* Deactivate works */
 	ipv6_mc_down(idev);
 	mutex_lock(&idev->mc_lock);
 	mld_clear_delrec(idev);
 	mutex_unlock(&idev->mc_lock);
-	mld_clear_query(idev);
-	mld_clear_report(idev);
 
 	/* Delete all-nodes address. */
 	/* We cannot call ipv6_dev_mc_dec() directly, our caller in

@@ -929,15 +929,30 @@ static
 struct netvsc_device_info *netvsc_devinfo_get(struct netvsc_device *nvdev)
 {
 	struct netvsc_device_info *dev_info;
+	struct net_device_context *ndc;
 	struct bpf_prog *prog;
 
-	dev_info = kzalloc_obj(*dev_info, GFP_ATOMIC);
+	dev_info = kzalloc_obj(*dev_info);
 
 	if (!dev_info)
 		return NULL;
 
 	if (nvdev) {
 		ASSERT_RTNL();
+
+		ndc = netdev_priv(nvdev->extension->ndev);
+		if (netif_is_rxfh_configured(nvdev->extension->ndev) &&
+		    ndc->rx_table_sz) {
+			dev_info->rss_indir_table =
+				kmemdup(ndc->rx_table, ndc->rx_table_sz *
+					sizeof(*ndc->rx_table), GFP_KERNEL);
+			if (!dev_info->rss_indir_table) {
+				kfree(dev_info);
+				return NULL;
+			}
+
+			dev_info->rss_indir_size = ndc->rx_table_sz;
+		}
 
 		dev_info->num_chn = nvdev->num_chn;
 		dev_info->send_sections = nvdev->send_section_cnt;
@@ -973,6 +988,7 @@ static void netvsc_devinfo_put(struct netvsc_device_info *dev_info)
 		bpf_prog_put(dev_info->bprog);
 	}
 
+	kfree(dev_info->rss_indir_table);
 	kfree(dev_info);
 }
 
@@ -1022,6 +1038,7 @@ static int netvsc_attach(struct net_device *ndev,
 	struct hv_device *hdev = ndev_ctx->device_ctx;
 	struct netvsc_device *nvdev;
 	struct rndis_device *rdev;
+	bool rss_failed = false;
 	struct bpf_prog *prog;
 	int ret = 0;
 
@@ -1036,6 +1053,21 @@ static int netvsc_attach(struct net_device *ndev,
 		if (ret) {
 			nvdev->max_chn = 1;
 			nvdev->num_chn = 1;
+		} else {
+			ret = rndis_filter_set_rss_param(nvdev->extension,
+							 dev_info->rss_key);
+		}
+
+		if (ret) {
+			netdev_err(ndev,
+				   "unable to restore RSS parameters (ret %d); reconfigure both RSS hash key and indirection table.\n",
+				   ret);
+			/* Do not report the saved parameters as restored. */
+			memset(ndev_ctx->rx_table, 0, ndev_ctx->rx_table_sz *
+			       sizeof(*ndev_ctx->rx_table));
+			memset(nvdev->extension->rss_key, 0,
+			       NETVSC_HASH_KEYLEN);
+			rss_failed = true;
 		}
 	}
 
@@ -1065,6 +1097,14 @@ static int netvsc_attach(struct net_device *ndev,
 		if (!rdev->link_state)
 			netif_carrier_on(ndev);
 	}
+
+	/* Check whether the custom RSS table was lost and notify ethtool. */
+	if (netif_is_rxfh_configured(ndev) &&
+	    (rss_failed || !ndev_ctx->rx_table_sz ||
+	     ndev_ctx->rx_table_sz != dev_info->rss_indir_size ||
+	     memcmp(ndev_ctx->rx_table, dev_info->rss_indir_table,
+		    dev_info->rss_indir_size * sizeof(*ndev_ctx->rx_table))))
+		ethtool_rxfh_indir_lost(ndev);
 
 	return 0;
 
@@ -2338,24 +2378,6 @@ static int netvsc_register_vf(struct net_device *vf_netdev, int context)
 		return NOTIFY_DONE;
 	}
 
-	/* if synthetic interface is a different namespace,
-	 * then move the VF to that namespace; join will be
-	 * done again in that context.
-	 */
-	if (!net_eq(dev_net(ndev), dev_net(vf_netdev))) {
-		ret = dev_change_net_namespace(vf_netdev,
-					       dev_net(ndev), "eth%d");
-		if (ret)
-			netdev_err(vf_netdev,
-				   "could not move to same namespace as %s: %d\n",
-				   ndev->name, ret);
-		else
-			netdev_info(vf_netdev,
-				    "VF moved to namespace with: %s\n",
-				    ndev->name);
-		return NOTIFY_DONE;
-	}
-
 	/* Install netvsc's program before joining, so that a VF which
 	 * refuses it never gets used. Syncing the features first turns
 	 * off LRO, which the VF may not run XDP with.
@@ -2390,6 +2412,14 @@ static int netvsc_register_vf(struct net_device *vf_netdev, int context)
 
 	vf_netdev->wanted_features = ndev->features;
 	netdev_update_features(vf_netdev);
+
+	/* If the synthetic interface is in a different namespace, the VF
+	 * has to move there. Leave that to vfns_work: the move takes the
+	 * VF's instance lock, which is held around NETDEV_REGISTER. The VF
+	 * joins again when it registers in the new namespace.
+	 */
+	if (!net_eq(dev_net(ndev), dev_net(vf_netdev)))
+		schedule_delayed_work(&net_device_ctx->vfns_work, 0);
 
 	return NOTIFY_OK;
 }
@@ -2478,7 +2508,11 @@ static int netvsc_unregister_vf(struct net_device *vf_netdev)
 
 	netdev_info(ndev, "VF unregistering: %s\n", vf_netdev->name);
 
-	reinit_completion(&net_device_ctx->vf_add);
+	/* A VF which only moves to another netns keeps its association with
+	 * the host, so no new message will come to complete vf_add.
+	 */
+	if (vf_netdev->reg_state == NETREG_UNREGISTERING)
+		reinit_completion(&net_device_ctx->vf_add);
 	netdev_rx_handler_unregister(vf_netdev);
 
 	/* Take our program back now that frames from the VF no longer
@@ -2761,6 +2795,11 @@ static int netvsc_suspend(struct hv_device *dev)
 		goto out;
 	}
 	ret = netvsc_detach(net, nvdev);
+	if (ret) {
+		netvsc_devinfo_put(ndev_ctx->saved_netvsc_dev_info);
+		ndev_ctx->saved_netvsc_dev_info = NULL;
+	}
+
 out:
 	rtnl_unlock();
 

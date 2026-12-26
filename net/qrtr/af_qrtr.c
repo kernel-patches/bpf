@@ -275,6 +275,14 @@ static int qrtr_tx_wait(struct qrtr_node *node, int dest_node, int dest_port,
 	if (type != QRTR_TYPE_DATA)
 		return 0;
 
+	/* The control port is not flow controlled. The header carries the
+	 * node's own id as the destination, so a RESUME_TX from the remote
+	 * could never be matched to a flow keyed by what the sender asked for,
+	 * and broadcasts get here with qrtr_node_lock held.
+	 */
+	if (dest_port == QRTR_PORT_CTRL)
+		return 0;
+
 	mutex_lock(&node->qrtr_tx_lock);
 	flow = xa_load(&node->qrtr_tx_flow, key);
 	if (!flow) {

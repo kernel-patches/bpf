@@ -109,6 +109,13 @@ static int ingress_init(struct Qdisc *sch, struct nlattr *opt,
 	return 0;
 }
 
+static void ingress_attach(struct Qdisc *sch)
+{
+	struct ingress_sched_data *q = qdisc_priv(sch);
+
+	mini_qdisc_pair_attach(&q->miniqp, q->block);
+}
+
 static void ingress_destroy(struct Qdisc *sch)
 {
 	struct ingress_sched_data *q = qdisc_priv(sch);
@@ -163,6 +170,7 @@ static struct Qdisc_ops ingress_qdisc_ops __read_mostly = {
 	.priv_size		=	sizeof(struct ingress_sched_data),
 	.static_flags		=	TCQ_F_INGRESS | TCQ_F_CPUSTATS,
 	.init			=	ingress_init,
+	.attach			=	ingress_attach,
 	.destroy		=	ingress_destroy,
 	.dump			=	ingress_dump,
 	.ingress_block_set	=	ingress_ingress_block_set,
@@ -289,6 +297,14 @@ static int clsact_init(struct Qdisc *sch, struct nlattr *opt,
 	return tcf_block_get_ext(&q->egress_block, sch, &q->egress_block_info, extack);
 }
 
+static void clsact_attach(struct Qdisc *sch)
+{
+	struct clsact_sched_data *q = qdisc_priv(sch);
+
+	mini_qdisc_pair_attach(&q->miniqp_ingress, q->ingress_block);
+	mini_qdisc_pair_attach(&q->miniqp_egress, q->egress_block);
+}
+
 static void clsact_destroy(struct Qdisc *sch)
 {
 	struct bpf_mprog_entry *ingress_entry, *egress_entry;
@@ -339,6 +355,7 @@ static struct Qdisc_ops clsact_qdisc_ops __read_mostly = {
 	.priv_size		=	sizeof(struct clsact_sched_data),
 	.static_flags		=	TCQ_F_INGRESS | TCQ_F_CPUSTATS,
 	.init			=	clsact_init,
+	.attach			=	clsact_attach,
 	.destroy		=	clsact_destroy,
 	.dump			=	ingress_dump,
 	.ingress_block_set	=	clsact_ingress_block_set,

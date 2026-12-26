@@ -63,6 +63,7 @@ static int ipcomp_post_acomp(struct sk_buff *skb, int err, int hlen)
 	dlen = req->dlen;
 
 	pskb_trim_unique(skb, 0);
+	skb_shinfo(skb)->flags &= ~SKBFL_MANAGED_FRAG_REFS;
 	__skb_put(skb, hlen);
 
 	/* Only update truesize on input. */

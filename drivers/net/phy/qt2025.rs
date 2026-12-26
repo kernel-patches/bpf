@@ -48,6 +48,14 @@ impl Driver for PhyQT2025 {
             return Err(code::ENODEV);
         }
 
+        // Request the firmware before touching the micro-controller. If the image is
+        // missing or too large, probe fails without leaving the 8051 running from its
+        // boot ROM with an incomplete configuration.
+        let fw = Firmware::request(c"qt2025-2.0.3.3.fw", dev.as_ref())?;
+        if fw.data().len() > SZ_16K + SZ_8K {
+            return Err(code::EFBIG);
+        }
+
         // `MICRO_RESETN`: hold the micro-controller in reset while configuring.
         dev.write(C45::new(Mmd::PMAPMD, 0xc300), 0x0000)?;
         // `SREFCLK_FREQ`: configure clock frequency of the micro-controller.
@@ -69,11 +77,6 @@ impl Driver for PhyQT2025 {
         dev.write(C45::new(Mmd::PMAPMD, 0xc300), 0x0002)?;
         // The micro-controller will start running from the boot ROM.
         dev.write(C45::new(Mmd::PCS, 0xe854), 0x00c0)?;
-
-        let fw = Firmware::request(c"qt2025-2.0.3.3.fw", dev.as_ref())?;
-        if fw.data().len() > SZ_16K + SZ_8K {
-            return Err(code::EFBIG);
-        }
 
         // The 24kB of program memory space is accessible by MDIO.
         // The first 16kB of memory is located in the address range 3.8000h - 3.BFFFh.

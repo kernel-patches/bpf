@@ -69,6 +69,10 @@ static inline bool skb_gso_fraglist_ok(const struct sk_buff *skb,
 	    !can_checksum_protocol(features, proto))
 		return false;
 
+	if (skb->ip_summed == CHECKSUM_PARTIAL &&
+	    skb_checksum_start(skb) != skb_transport_header(skb))
+		return false;
+
 	return true;
 }
 

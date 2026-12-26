@@ -10,6 +10,7 @@
 #include <linux/sched.h>
 #include <linux/string.h>
 #include <linux/atomic.h>
+#include <linux/spinlock.h>
 
 /*
  * Define this to get debugging messages.
@@ -90,6 +91,7 @@ typedef struct {
 typedef struct {
 	fsm_instance *fi;
 	struct timer_list tl;
+	spinlock_t lock;	/* serializes arming against expiry */
 	int expire_event;
 	void *event_arg;
 } fsm_timer;

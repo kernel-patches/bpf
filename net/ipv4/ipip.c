@@ -503,18 +503,13 @@ static int ipip_changelink(struct net_device *dev, struct nlattr *tb[],
 	struct ip_tunnel *t = netdev_priv(dev);
 	struct ip_tunnel_encap ipencap;
 	struct ip_tunnel_parm_kern p;
-	bool collect_md;
+	bool have_encap, collect_md;
 	__u32 fwmark = t->fwmark;
 
 	if (!rtnl_dev_link_net_capable(dev, t->net))
 		return -EPERM;
 
-	if (ip_tunnel_netlink_encap_parms(data, &ipencap)) {
-		int err = ip_tunnel_encap_setup(t, &ipencap);
-
-		if (err < 0)
-			return err;
-	}
+	have_encap = ip_tunnel_netlink_encap_parms(data, &ipencap);
 
 	ipip_netlink_parms(data, &p, &collect_md, &fwmark);
 	if (collect_md)
@@ -524,7 +519,8 @@ static int ipip_changelink(struct net_device *dev, struct nlattr *tb[],
 	    (!(dev->flags & IFF_POINTOPOINT) && p.iph.daddr))
 		return -EINVAL;
 
-	return ip_tunnel_changelink(dev, tb, &p, fwmark);
+	return ip_tunnel_changelink_encap(dev, tb, &p, fwmark,
+					  have_encap ? &ipencap : NULL);
 }
 
 static size_t ipip_get_size(const struct net_device *dev)

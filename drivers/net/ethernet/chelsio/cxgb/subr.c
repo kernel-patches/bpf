@@ -250,19 +250,24 @@ static irqreturn_t fpga_slow_intr(adapter_t *adapter)
  */
 static int mi1_wait_until_ready(adapter_t *adapter, int mi1_reg)
 {
-	int attempts = 100, busy;
+	int attempts = 100, busy, ret;
 
 	do {
 		u32 val;
 
-		__t1_tpi_read(adapter, mi1_reg, &val);
+		ret = __t1_tpi_read(adapter, mi1_reg, &val);
+		if (ret)
+			return -EIO;
+
 		busy = val & F_MI1_OP_BUSY;
 		if (busy)
 			udelay(10);
 	} while (busy && --attempts);
-	if (busy)
+	if (busy) {
 		pr_alert("%s: MDIO operation timed out\n", adapter->name);
-	return busy;
+		return -ETIMEDOUT;
+	}
+	return 0;
 }
 
 /*
@@ -289,15 +294,26 @@ static int mi1_mdio_read(struct net_device *dev, int phy_addr, int mmd_addr,
 	struct adapter *adapter = dev->ml_priv;
 	u32 addr = V_MI1_REG_ADDR(reg_addr) | V_MI1_PHY_ADDR(phy_addr);
 	unsigned int val;
+	int ret;
 
 	spin_lock(&adapter->tpi_lock);
 	__t1_tpi_write(adapter, A_ELMER0_PORT0_MI1_ADDR, addr);
 	__t1_tpi_write(adapter,
 			A_ELMER0_PORT0_MI1_OP, MI1_OP_DIRECT_READ);
-	mi1_wait_until_ready(adapter, A_ELMER0_PORT0_MI1_OP);
-	__t1_tpi_read(adapter, A_ELMER0_PORT0_MI1_DATA, &val);
+	ret = mi1_wait_until_ready(adapter, A_ELMER0_PORT0_MI1_OP);
+	if (ret)
+		goto out_unlock;
+
+	ret = __t1_tpi_read(adapter, A_ELMER0_PORT0_MI1_DATA, &val);
+	if (ret)
+		goto out_unlock;
+
 	spin_unlock(&adapter->tpi_lock);
 	return val;
+
+out_unlock:
+	spin_unlock(&adapter->tpi_lock);
+	return ret;
 }
 
 static int mi1_mdio_write(struct net_device *dev, int phy_addr, int mmd_addr,
@@ -305,15 +321,16 @@ static int mi1_mdio_write(struct net_device *dev, int phy_addr, int mmd_addr,
 {
 	struct adapter *adapter = dev->ml_priv;
 	u32 addr = V_MI1_REG_ADDR(reg_addr) | V_MI1_PHY_ADDR(phy_addr);
+	int ret;
 
 	spin_lock(&adapter->tpi_lock);
 	__t1_tpi_write(adapter, A_ELMER0_PORT0_MI1_ADDR, addr);
 	__t1_tpi_write(adapter, A_ELMER0_PORT0_MI1_DATA, val);
 	__t1_tpi_write(adapter,
 			A_ELMER0_PORT0_MI1_OP, MI1_OP_DIRECT_WRITE);
-	mi1_wait_until_ready(adapter, A_ELMER0_PORT0_MI1_OP);
+	ret = mi1_wait_until_ready(adapter, A_ELMER0_PORT0_MI1_OP);
 	spin_unlock(&adapter->tpi_lock);
-	return 0;
+	return ret;
 }
 
 static const struct mdio_ops mi1_mdio_ops = {
@@ -331,6 +348,7 @@ static int mi1_mdio_ext_read(struct net_device *dev, int phy_addr, int mmd_addr,
 	struct adapter *adapter = dev->ml_priv;
 	u32 addr = V_MI1_REG_ADDR(mmd_addr) | V_MI1_PHY_ADDR(phy_addr);
 	unsigned int val;
+	int ret;
 
 	spin_lock(&adapter->tpi_lock);
 
@@ -339,17 +357,28 @@ static int mi1_mdio_ext_read(struct net_device *dev, int phy_addr, int mmd_addr,
 	__t1_tpi_write(adapter, A_ELMER0_PORT0_MI1_DATA, reg_addr);
 	__t1_tpi_write(adapter, A_ELMER0_PORT0_MI1_OP,
 		       MI1_OP_INDIRECT_ADDRESS);
-	mi1_wait_until_ready(adapter, A_ELMER0_PORT0_MI1_OP);
+	ret = mi1_wait_until_ready(adapter, A_ELMER0_PORT0_MI1_OP);
+	if (ret)
+		goto out_unlock;
 
 	/* Write the operation we want. */
 	__t1_tpi_write(adapter,
 			A_ELMER0_PORT0_MI1_OP, MI1_OP_INDIRECT_READ);
-	mi1_wait_until_ready(adapter, A_ELMER0_PORT0_MI1_OP);
+	ret = mi1_wait_until_ready(adapter, A_ELMER0_PORT0_MI1_OP);
+	if (ret)
+		goto out_unlock;
 
 	/* Read the data. */
-	__t1_tpi_read(adapter, A_ELMER0_PORT0_MI1_DATA, &val);
+	ret = __t1_tpi_read(adapter, A_ELMER0_PORT0_MI1_DATA, &val);
+	if (ret)
+		goto out_unlock;
+
 	spin_unlock(&adapter->tpi_lock);
 	return val;
+
+out_unlock:
+	spin_unlock(&adapter->tpi_lock);
+	return ret;
 }
 
 static int mi1_mdio_ext_write(struct net_device *dev, int phy_addr,
@@ -357,6 +386,7 @@ static int mi1_mdio_ext_write(struct net_device *dev, int phy_addr,
 {
 	struct adapter *adapter = dev->ml_priv;
 	u32 addr = V_MI1_REG_ADDR(mmd_addr) | V_MI1_PHY_ADDR(phy_addr);
+	int ret;
 
 	spin_lock(&adapter->tpi_lock);
 
@@ -365,14 +395,18 @@ static int mi1_mdio_ext_write(struct net_device *dev, int phy_addr,
 	__t1_tpi_write(adapter, A_ELMER0_PORT0_MI1_DATA, reg_addr);
 	__t1_tpi_write(adapter, A_ELMER0_PORT0_MI1_OP,
 		       MI1_OP_INDIRECT_ADDRESS);
-	mi1_wait_until_ready(adapter, A_ELMER0_PORT0_MI1_OP);
+	ret = mi1_wait_until_ready(adapter, A_ELMER0_PORT0_MI1_OP);
+	if (ret)
+		goto out_unlock;
 
 	/* Write the data. */
 	__t1_tpi_write(adapter, A_ELMER0_PORT0_MI1_DATA, val);
 	__t1_tpi_write(adapter, A_ELMER0_PORT0_MI1_OP, MI1_OP_INDIRECT_WRITE);
-	mi1_wait_until_ready(adapter, A_ELMER0_PORT0_MI1_OP);
+	ret = mi1_wait_until_ready(adapter, A_ELMER0_PORT0_MI1_OP);
+
+out_unlock:
 	spin_unlock(&adapter->tpi_lock);
-	return 0;
+	return ret;
 }
 
 static const struct mdio_ops mi1_mdio_ext_ops = {

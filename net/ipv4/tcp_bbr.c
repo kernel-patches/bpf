@@ -90,7 +90,7 @@ enum bbr_mode {
 struct bbr {
 	u32	min_rtt_us;	        /* min RTT in min_rtt_win_sec window */
 	u32	min_rtt_stamp;	        /* timestamp of min_rtt_us */
-	u32	probe_rtt_done_stamp;   /* end time for BBR_PROBE_RTT mode */
+	u64	probe_rtt_done_stamp;   /* jiffies64 end time for BBR_PROBE_RTT mode */
 	struct minmax bw;	/* Max recent delivery rate in pkts/uS << 24 */
 	u32	rtt_cnt;	    /* count of packet-timed rounds elapsed */
 	u32     next_rtt_delivered; /* scb->tx.delivered at end of round */
@@ -918,8 +918,14 @@ static void bbr_check_probe_rtt_done(struct sock *sk)
 	struct tcp_sock *tp = tcp_sk(sk);
 	struct bbr *bbr = inet_csk_ca(sk);
 
-	if (!(bbr->probe_rtt_done_stamp &&
-	      after(tcp_jiffies32, bbr->probe_rtt_done_stamp)))
+	/* Use a 64-bit time base: the connection can sit idle for an
+	 * arbitrarily long time between recording the stamp and this check,
+	 * and a 32-bit comparison would give the wrong answer once the two
+	 * are more than 2^31 jiffies apart, leaving the connection stuck in
+	 * PROBE_RTT.
+	 */
+	if (!bbr->probe_rtt_done_stamp ||
+	    !time_after64(get_jiffies_64(), bbr->probe_rtt_done_stamp))
 		return;
 
 	bbr->min_rtt_stamp = tcp_jiffies32;  /* wait a while until PROBE_RTT */
@@ -976,7 +982,7 @@ static void bbr_update_min_rtt(struct sock *sk, const struct rate_sample *rs)
 		/* Maintain min packets in flight for max(200 ms, 1 round). */
 		if (!bbr->probe_rtt_done_stamp &&
 		    tcp_packets_in_flight(tp) <= bbr_cwnd_min_target) {
-			bbr->probe_rtt_done_stamp = tcp_jiffies32 +
+			bbr->probe_rtt_done_stamp = get_jiffies_64() +
 				msecs_to_jiffies(bbr_probe_rtt_mode_ms);
 			bbr->probe_rtt_round_done = 0;
 			bbr->next_rtt_delivered = tp->delivered;

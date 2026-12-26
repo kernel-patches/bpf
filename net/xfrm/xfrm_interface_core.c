@@ -587,6 +587,9 @@ static netdev_tx_t xfrmi_xmit(struct sk_buff *skb, struct net_device *dev)
 
 	fl.flowi_oif = xi->p.link;
 
+	if (skb_cow_head(skb, 0))
+		goto tx_err;
+
 	ret = xfrmi_xmit2(skb, dev, &fl);
 	if (ret < 0)
 		goto tx_err;

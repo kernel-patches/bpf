@@ -97,6 +97,29 @@ static inline bool skb_valid_dst(const struct sk_buff *skb)
 	return dst && !(dst->flags & DST_METADATA);
 }
 
+/* Drops a route of the other IP family, which the packet got before its type
+ * changed. Call this after setting skb->protocol.
+ */
+static inline void skb_dst_drop_wrong_family(struct sk_buff *skb)
+{
+	const struct dst_entry *dst = skb_dst(skb);
+	unsigned short family;
+
+	/* The bridge gives IPv6 packets a fake IPv4 route on purpose */
+	if (!dst || dst->flags & (DST_METADATA | DST_FAKE_RTABLE))
+		return;
+
+	if (skb->protocol == htons(ETH_P_IP))
+		family = AF_INET;
+	else if (skb->protocol == htons(ETH_P_IPV6))
+		family = AF_INET6;
+	else
+		return;
+
+	if (unlikely(dst->ops->family != family))
+		skb_dst_drop(skb);
+}
+
 static inline int skb_metadata_dst_cmp(const struct sk_buff *skb_a,
 				       const struct sk_buff *skb_b)
 {

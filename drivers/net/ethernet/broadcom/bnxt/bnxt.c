@@ -3134,7 +3134,8 @@ static bool bnxt_vnic_is_active(struct bnxt *bp)
 {
 	struct bnxt_vnic_info *vnic = &bp->vnic_info[0];
 
-	return vnic->fw_vnic_id != INVALID_HW_RING_ID && vnic->mru > 0;
+	return vnic->fw_vnic_id != INVALID_HW_RING_ID &&
+	       READ_ONCE(vnic->mru) > 0;
 }
 
 static irqreturn_t bnxt_msix(int irq, void *dev_instance)
@@ -7060,7 +7061,7 @@ int bnxt_hwrm_vnic_cfg(struct bnxt *bp, struct bnxt_vnic_info *vnic)
 	req->dflt_ring_grp = cpu_to_le16(bp->grp_info[grp_idx].fw_grp_id);
 	req->lb_rule = cpu_to_le16(0xffff);
 vnic_mru:
-	vnic->mru = bp->dev->mtu + VLAN_ETH_HLEN;
+	WRITE_ONCE(vnic->mru, bp->dev->mtu + VLAN_ETH_HLEN);
 	req->mru = cpu_to_le16(vnic->mru);
 
 	req->vnic_id = cpu_to_le16(vnic->fw_vnic_id);
@@ -7657,6 +7658,7 @@ static void bnxt_cancel_dim(struct bnxt *bp)
 		struct bnxt_napi *bnapi = rxr->bnapi;
 
 		cancel_work_sync(&bnapi->cp_ring.dim.work);
+		bnapi->cp_ring.dim.state = DIM_START_MEASURE;
 	}
 }
 
@@ -11270,9 +11272,11 @@ static bool bnxt_vnic_has_rx_ring(struct bnxt *bp, struct bnxt_vnic_info *vnic,
 static int bnxt_set_vnic_mru_p5(struct bnxt *bp, struct bnxt_vnic_info *vnic,
 				u16 mru, int rxr_id)
 {
+	u16 old_mru = vnic->mru;
 	int rc;
 
-	if (!bnxt_vnic_has_rx_ring(bp, vnic, rxr_id))
+	if (vnic->fw_vnic_id == INVALID_HW_RING_ID ||
+	    !bnxt_vnic_has_rx_ring(bp, vnic, rxr_id))
 		return 0;
 
 	if (mru) {
@@ -11284,22 +11288,36 @@ static int bnxt_set_vnic_mru_p5(struct bnxt *bp, struct bnxt_vnic_info *vnic,
 		}
 		if (rxr_id == vnic->default_rx_ring) {
 			rc = bnxt_hwrm_vnic_cfg(bp, vnic);
-			if (rc)
-				return rc;
+			if (rc) {
+				netdev_err(bp->dev, "hwrm vnic %u cfg failure rc: %d\n",
+					   vnic->vnic_id, rc);
+				goto err_mru;
+			}
 		}
 	}
-	vnic->mru = mru;
-	bnxt_hwrm_vnic_update(bp, vnic,
-			      VNIC_UPDATE_REQ_ENABLES_MRU_VALID);
+	WRITE_ONCE(vnic->mru, mru);
+	rc = bnxt_hwrm_vnic_update(bp, vnic, VNIC_UPDATE_REQ_ENABLES_MRU_VALID);
+	if (!rc)
+		return 0;
 
-	return 0;
+	netdev_err(bp->dev, "hwrm vnic %u set mru failure rc: %d\n",
+		   vnic->vnic_id, rc);
+err_mru:
+	WRITE_ONCE(vnic->mru, old_mru);
+	return rc;
 }
 
-static int bnxt_set_rss_ctx_vnic_mru(struct bnxt *bp, u16 mru, int rxr_id)
+static int bnxt_set_queue_vnics_mru(struct bnxt *bp, u16 mru, int rxr_id)
 {
 	struct ethtool_rxfh_context *ctx;
 	unsigned long context;
-	int rc;
+	int i, rc;
+
+	for (i = 0; i < bp->nr_vnics; i++) {
+		rc = bnxt_set_vnic_mru_p5(bp, &bp->vnic_info[i], mru, rxr_id);
+		if (rc)
+			return rc;
+	}
 
 	xa_for_each(&bp->dev->ethtool->rss_ctx, context, ctx) {
 		struct bnxt_rss_ctx *rss_ctx = ethtool_rxfh_context_priv(ctx);
@@ -12002,7 +12020,8 @@ static void bnxt_tx_queue_stop(struct bnxt *bp, int idx)
 		if (!bp->tph_mode)
 			continue;
 
-		bnxt_hwrm_tx_ring_free(bp, txr, true);
+		if (bnxt_hwrm_tx_ring_free(bp, txr, true) == -EBUSY)
+			bnxt_stop_dma(bp);
 	}
 }
 
@@ -14877,7 +14896,7 @@ static void bnxt_tph_update(struct bnxt *bp)
 		if (err) {
 			netdev_err(dev, "RX queue restart failed: err=%d\n",
 				   err);
-			continue;
+			break;
 		}
 
 		irq->tag = tag;
@@ -14894,6 +14913,16 @@ static void bnxt_reset(struct bnxt *bp, bool silent)
 	if (test_bit(BNXT_STATE_OPEN, &bp->state))
 		bnxt_reset_task(bp, silent);
 	bnxt_rtnl_unlock_sp(bp);
+}
+
+static void bnxt_clear_one_rx_ring(struct bnxt *bp,
+				   struct bnxt_rx_ring_info *rxr)
+{
+	bnxt_free_one_rx_ring_skbs(bp, rxr);
+	rxr->rx_prod = 0;
+	rxr->rx_agg_prod = 0;
+	rxr->rx_sw_agg_prod = 0;
+	rxr->rx_next_cons = 0;
 }
 
 /* Only called from bnxt_sp_task() */
@@ -14927,11 +14956,7 @@ static void bnxt_rx_ring_reset(struct bnxt *bp)
 			bnxt_reset_task(bp, true);
 			break;
 		}
-		bnxt_free_one_rx_ring_skbs(bp, rxr);
-		rxr->rx_prod = 0;
-		rxr->rx_agg_prod = 0;
-		rxr->rx_sw_agg_prod = 0;
-		rxr->rx_next_cons = 0;
+		bnxt_clear_one_rx_ring(bp, rxr);
 		rxr->bnapi->in_reset = false;
 		rc = bnxt_alloc_one_rx_ring(bp, i);
 		if (rc) {
@@ -16728,6 +16753,7 @@ static int bnxt_queue_mem_alloc(struct net_device *dev,
 	clone->rx_sw_agg_prod = 0;
 	clone->rx_next_cons = 0;
 	clone->need_head_pool = false;
+	clone->saved_queue = false;
 	clone->rx_page_size = qcfg->rx_page_size;
 	clone->rx_agg_bmap = NULL;
 	clone->rx_tpa = NULL;
@@ -16809,6 +16835,12 @@ static void bnxt_queue_mem_free(struct net_device *dev, void *qmem)
 	struct bnxt *bp = netdev_priv(dev);
 	struct bnxt_ring_struct *ring;
 
+	/* A failed start zeroes the clone. Driver has kept that ring
+	 * memory and the reset will free it.
+	 */
+	if (!rxr->page_pool)
+		return;
+
 	bnxt_free_one_rx_ring_skbs(bp, rxr);
 	bnxt_free_one_tpa_info(bp, rxr);
 
@@ -16886,6 +16918,8 @@ static void bnxt_copy_rx_ring(struct bnxt *bp,
 	dst->rx_agg_bmap = src->rx_agg_bmap;
 }
 
+static int bnxt_queue_stop(struct net_device *dev, void *qmem, int idx);
+
 static int bnxt_queue_start(struct net_device *dev,
 			    struct netdev_queue_config *qcfg,
 			    void *qmem, int idx)
@@ -16893,10 +16927,9 @@ static int bnxt_queue_start(struct net_device *dev,
 	struct bnxt *bp = netdev_priv(dev);
 	struct bnxt_rx_ring_info *rxr, *clone;
 	struct bnxt_cp_ring_info *cpr;
-	struct bnxt_vnic_info *vnic;
 	struct bnxt_napi *bnapi;
-	int i, rc;
-	u16 mru;
+	bool saved;
+	int rc;
 
 	rxr = &bp->rx_ring[idx];
 	clone = qmem;
@@ -16916,6 +16949,17 @@ static int bnxt_queue_start(struct net_device *dev,
 
 	bnapi = rxr->bnapi;
 	cpr = &bnapi->cp_ring;
+
+	/* The saved queue was stopped with its ring partly consumed, but the
+	 * new hardware ring starts at index 0. Post its buffers again from
+	 * index 0.
+	 */
+	if (clone->saved_queue) {
+		bnxt_clear_one_rx_ring(bp, rxr);
+		rc = bnxt_alloc_one_rx_ring(bp, idx);
+		if (rc)
+			goto err_reset;
+	}
 
 	/* All rings have been reserved and previously allocated.
 	 * Reallocating with the same parameters should never fail.
@@ -16951,53 +16995,78 @@ static int bnxt_queue_start(struct net_device *dev,
 			goto err_reset;
 	}
 
-	bnxt_enable_rx_page_pool(rxr);
 	napi_enable_locked(&bnapi->napi);
 	bnxt_db_nq_arm(bp, &cpr->cp_db, cpr->cp_raw_cons);
 
-	mru = bp->dev->mtu + VLAN_ETH_HLEN;
-	for (i = 0; i < bp->nr_vnics; i++) {
-		vnic = &bp->vnic_info[i];
-
-		rc = bnxt_set_vnic_mru_p5(bp, vnic, mru, idx);
-		if (rc)
-			return rc;
+	rc = bnxt_set_queue_vnics_mru(bp, dev->mtu + VLAN_ETH_HLEN, idx);
+	if (!rc) {
+		bnxt_enable_rx_page_pool(rxr);
+		return 0;
 	}
-	return bnxt_set_rss_ctx_vnic_mru(bp, mru, idx);
+	goto err_release;
 
 err_reset:
-	netdev_err(bp->dev, "Unexpected HWRM error during queue start rc: %d\n",
-		   rc);
 	napi_enable_locked(&bnapi->napi);
 	bnxt_db_nq_arm(bp, &cpr->cp_db, cpr->cp_raw_cons);
-	netif_close(dev);
+err_release:
+	saved = clone->saved_queue;
+	bnxt_queue_stop(dev, qmem, idx);
+	if (!saved) {
+		netdev_err(bp->dev, "queue %d: start failed rc: %d, released the new queue\n",
+			   idx, rc);
+		return rc;
+	}
+	/* The core has no queue left to restart. The ring memory stays with
+	 * the driver, so clear the core's copy to have the reset free it
+	 * once. Release the buffers now, as a memory provider may unmap them
+	 * as soon as this returns, and discard any completion still pending
+	 * for them. Enable NAPI again, as the reset disables it.
+	 */
+	memset(clone, 0, sizeof(*clone));
+	bnxt_free_one_rx_ring_skbs(bp, rxr);
+	bnapi->in_reset = true;
+	rxr->rx_next_cons = 0xffff;
+	napi_enable_locked(&bnapi->napi);
+	bnxt_db_nq_arm(bp, &cpr->cp_db, cpr->cp_raw_cons);
+	netdev_err(bp->dev, "queue %d: start failed rc: %d, scheduling reset\n",
+		   idx, rc);
+	bnxt_queue_sp_work(bp, BNXT_RESET_TASK_SP_EVENT);
 	return rc;
 }
 
 static int bnxt_queue_stop(struct net_device *dev, void *qmem, int idx)
 {
+	struct bnxt_rx_ring_info *clone = qmem;
 	struct bnxt *bp = netdev_priv(dev);
 	struct bnxt_rx_ring_info *rxr;
 	struct bnxt_tx_ring_info *txr;
 	struct bnxt_cp_ring_info *cpr;
-	struct bnxt_vnic_info *vnic;
 	struct bnxt_napi *bnapi;
-	int i;
+	int i, rc, stuck = 0;
 
-	for (i = 0; i < bp->nr_vnics; i++) {
-		vnic = &bp->vnic_info[i];
-
-		bnxt_set_vnic_mru_p5(bp, vnic, 0, idx);
+	rc = bnxt_set_queue_vnics_mru(bp, 0, idx);
+	if (rc) {
+		/* Release the queue even so. A caller that is tearing down a
+		 * memory provider unmaps its buffers as soon as this returns,
+		 * so the ring must stop posting them. Firmware may still steer
+		 * to the released ring, which the reset recovers.
+		 */
+		netdev_err(bp->dev, "queue %d: MRU clamp failed rc: %d, releasing anyway and scheduling reset\n",
+			   idx, rc);
+		bnxt_queue_sp_work(bp, BNXT_RESET_TASK_SP_EVENT);
 	}
-	bnxt_set_rss_ctx_vnic_mru(bp, 0, idx);
 	/* Make sure NAPI sees that the VNIC is disabled */
 	synchronize_net();
 	rxr = &bp->rx_ring[idx];
 	bnapi = rxr->bnapi;
 	cpr = &bnapi->cp_ring;
 	cancel_work_sync(&cpr->dim.work);
-	bnxt_hwrm_rx_ring_free(bp, rxr, false);
-	bnxt_hwrm_rx_agg_ring_free(bp, rxr, false);
+	if (bnxt_hwrm_rx_ring_free(bp, rxr, false) == -EBUSY)
+		stuck++;
+	if (bnxt_hwrm_rx_agg_ring_free(bp, rxr, false) == -EBUSY)
+		stuck++;
+	if (stuck)
+		bnxt_stop_dma(bp);
 	page_pool_disable_direct_recycling(rxr->page_pool);
 	if (bnxt_separate_head_pool(rxr))
 		page_pool_disable_direct_recycling(rxr->head_pool);
@@ -17010,6 +17079,12 @@ static int bnxt_queue_stop(struct net_device *dev, void *qmem, int idx)
 	 * after seeing the completion.
 	 */
 	napi_disable_locked(&bnapi->napi);
+	/* The first VNIC can stay active, either because its clamp failed or
+	 * because the queue is not in its RSS table, so NAPI may have
+	 * scheduled the DIM work after the first cancel.
+	 */
+	cancel_work_sync(&cpr->dim.work);
+	cpr->dim.state = DIM_START_MEASURE;
 
 	if (bp->tph_mode) {
 		/* With the NAPI disabled, nothing else uses the TX rings
@@ -17029,6 +17104,7 @@ static int bnxt_queue_stop(struct net_device *dev, void *qmem, int idx)
 
 	memcpy(qmem, rxr, sizeof(*rxr));
 	bnxt_init_rx_ring_struct(bp, qmem);
+	clone->saved_queue = true;
 
 	return 0;
 }

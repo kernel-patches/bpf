@@ -565,7 +565,8 @@ static bool tcf_chain_detach(struct tcf_chain *chain)
 		block->chain0.chain = NULL;
 
 	if (list_empty(&block->chain_list) &&
-	    refcount_read(&block->refcnt) == 0)
+	    refcount_read(&block->refcnt) == 0 &&
+	    !block->putting)
 		return true;
 
 	return false;
@@ -1336,6 +1337,11 @@ static void __tcf_block_put(struct tcf_block *block, struct Qdisc *q,
 		 */
 		bool free_block = list_empty(&block->chain_list);
 
+		/* Keep a concurrent tcf_chain_detach() from freeing the block
+		 * while __tcf_block_put() is still tearing it down.
+		 */
+		if (!free_block)
+			block->putting = true;
 		mutex_unlock(&block->lock);
 		if (tcf_block_shared(block))
 			tcf_block_remove(block, block->net);
@@ -1343,10 +1349,16 @@ static void __tcf_block_put(struct tcf_block *block, struct Qdisc *q,
 		if (q)
 			tcf_block_offload_unbind(block, q, ei);
 
+		if (!free_block) {
+			tcf_block_flush_all_chains(block, rtnl_held);
+			mutex_lock(&block->lock);
+			block->putting = false;
+			free_block = list_empty(&block->chain_list);
+			mutex_unlock(&block->lock);
+		}
+
 		if (free_block)
 			tcf_block_destroy(block);
-		else
-			tcf_block_flush_all_chains(block, rtnl_held);
 	} else if (q) {
 		tcf_block_offload_unbind(block, q, ei);
 	}
@@ -1520,6 +1532,7 @@ int tcf_block_get_ext(struct tcf_block **p_block, struct Qdisc *q,
 			NL_SET_ERR_MSG(extack, "block dev insert failed");
 			goto err_dev_insert;
 		}
+		ei->dev_ifindex = dev->ifindex;
 	}
 
 	*p_block = block;
@@ -1565,12 +1578,10 @@ EXPORT_SYMBOL(tcf_block_get);
 void tcf_block_put_ext(struct tcf_block *block, struct Qdisc *q,
 		       struct tcf_block_ext_info *ei)
 {
-	struct net_device *dev = qdisc_dev(q);
-
 	if (!block)
 		return;
 	if (tcf_block_tracks_dev(block, ei))
-		xa_erase(&block->ports, dev->ifindex);
+		xa_erase(&block->ports, ei->dev_ifindex);
 	tcf_chain0_head_change_cb_del(block, ei);
 	tcf_block_owner_del(block, q, ei->binder_type);
 
@@ -2475,7 +2486,7 @@ replay:
 		tcf_proto_count_usesw(tp, true);
 		/* q pointer is NULL for shared blocks */
 		if (q)
-			q->flags &= ~TCQ_F_CAN_BYPASS;
+			qdisc_flag_clear(q, TCQ_F_CAN_BYPASS);
 	}
 
 errout:

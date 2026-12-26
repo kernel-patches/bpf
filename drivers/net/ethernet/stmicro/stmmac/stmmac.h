@@ -81,6 +81,7 @@ struct stmmac_tx_queue {
 	unsigned int dirty_tx;
 	dma_addr_t dma_tx_phy;
 	u32 mss;
+	atomic_t tx_resume;
 };
 
 struct stmmac_rx_buffer {

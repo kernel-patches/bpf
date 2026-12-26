@@ -1450,6 +1450,10 @@ static int __netdev_rx(struct net_device *dev, int *quota)
 
 		pkt_len = desc_status;	/* Implicitly Truncate */
 		entry = (desc_status >> 16) & 0x7ff;
+		if (entry >= RX_RING_SIZE) {
+			dev->stats.rx_errors++;
+			goto next_rx;
+		}
 
 		if (debug > 4)
 			printk(KERN_DEBUG "  netdev_rx() normal Rx pkt length %d, quota %d.\n", pkt_len, *quota);

@@ -48,6 +48,7 @@ so_rcv_listener
 stress_reuseport_listen
 tap
 tcp_fastopen_backup_key
+tcp_fixedid
 tcp_inq
 tcp_mmap
 tcp_port_share
@@ -57,6 +58,7 @@ timestamping
 tls
 tools
 tun
+tunnel_encap
 txring_overwrite
 txtimestamp
 udp_splice_checksum

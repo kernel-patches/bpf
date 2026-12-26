@@ -413,9 +413,16 @@ int lan966x_ptp_txtstamp_request(struct lan966x_port *port,
 	if (rew_op != IFH_REW_OP_TWO_STEP_PTP)
 		return 0;
 
-	purged = lan966x_ptp_txtstamp_old_release(port);
-
 	spin_lock_irqsave(&lan966x->ptp_ts_id_lock, flags);
+
+	/*
+	 * Reclaim the slots of stale skbs under ptp_ts_id_lock, so that this
+	 * accounting and lan966x_ptp_txtstamp_release() are serialized against
+	 * each other.  Otherwise a skb that is purged here while its xmit is
+	 * still in flight gets its slot subtracted a second time when that xmit
+	 * fails and calls lan966x_ptp_txtstamp_release().
+	 */
+	purged = lan966x_ptp_txtstamp_old_release(port);
 	lan966x->ptp_skbs -= purged;
 	if (lan966x->ptp_skbs == LAN966X_MAX_PTP_ID) {
 		spin_unlock_irqrestore(&lan966x->ptp_ts_id_lock, flags);
@@ -445,9 +452,22 @@ void lan966x_ptp_txtstamp_release(struct lan966x_port *port,
 	unsigned long flags;
 
 	spin_lock_irqsave(&lan966x->ptp_ts_id_lock, flags);
-	port->ts_id--;
-	lan966x->ptp_skbs--;
-	skb_unlink(skb, &port->tx_skbs);
+
+	/*
+	 * The skb may already have been reclaimed by
+	 * lan966x_ptp_txtstamp_old_release() from a concurrent xmit on the same
+	 * port, in which case its slot has been accounted for.  Only release it
+	 * if it is still queued; __skb_unlink() on an already unlinked skb
+	 * dereferences NULL pointers.
+	 */
+	spin_lock(&port->tx_skbs.lock);
+	if (skb->next) {
+		__skb_unlink(skb, &port->tx_skbs);
+		port->ts_id--;
+		lan966x->ptp_skbs--;
+	}
+	spin_unlock(&port->tx_skbs.lock);
+
 	spin_unlock_irqrestore(&lan966x->ptp_ts_id_lock, flags);
 }
 

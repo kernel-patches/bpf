@@ -333,16 +333,18 @@ void tls_ctx_free(struct sock *sk, struct tls_context *ctx)
 		kfree(ctx);
 }
 
-static void tls_sk_proto_cleanup(struct sock *sk,
-				 struct tls_context *ctx, long timeo)
+static bool tls_sk_proto_cleanup(struct sock *sk, struct tls_context *ctx,
+				 long timeo, bool no_waiter)
 {
+	bool abort = false;
+
 	if (unlikely(sk->sk_write_pending) &&
 	    !wait_on_pending_writer(sk, &timeo))
 		tls_handle_open_record(sk, 0);
 
 	/* We need these for tls_sw_fallback handling of other packets */
 	if (ctx->tx_conf == TLS_SW) {
-		tls_sw_release_resources_tx(sk);
+		abort |= tls_sw_release_resources_tx(sk, no_waiter);
 		TLS_DEC_STATS(sock_net(sk), LINUX_MIB_TLSCURRTXSW);
 	} else if (ctx->tx_conf == TLS_HW) {
 		tls_device_free_resources_tx(sk);
@@ -356,14 +358,19 @@ static void tls_sk_proto_cleanup(struct sock *sk,
 		tls_device_offload_cleanup_rx(sk);
 		TLS_DEC_STATS(sock_net(sk), LINUX_MIB_TLSCURRRXDEVICE);
 	}
+
+	return abort;
 }
 
 static void tls_sk_proto_close(struct sock *sk, long timeout)
 {
 	struct inet_connection_sock *icsk = inet_csk(sk);
 	struct tls_context *ctx = tls_get_ctx(sk);
-	long timeo = sock_sndtimeo(sk, 0);
-	bool free_ctx;
+	bool no_waiter = ctx->tx_conf == TLS_SW &&
+		(current->flags & (PF_KTHREAD | PF_IO_WORKER |
+			   PF_POSTCOREDUMP | PF_EXITING));
+	long timeo = no_waiter ? 0 : sock_sndtimeo(sk, 0);
+	bool free_ctx, abort = false;
 
 	if (ctx->tx_conf == TLS_SW)
 		tls_sw_cancel_work_tx(ctx);
@@ -372,7 +379,11 @@ static void tls_sk_proto_close(struct sock *sk, long timeout)
 	free_ctx = ctx->tx_conf != TLS_HW && ctx->rx_conf != TLS_HW;
 
 	if (ctx->tx_conf != TLS_BASE || ctx->rx_conf != TLS_BASE)
-		tls_sk_proto_cleanup(sk, ctx, timeo);
+		abort = tls_sk_proto_cleanup(sk, ctx, timeo, no_waiter);
+	if (abort) {
+		sock_set_flag(sk, SOCK_LINGER);
+		sk->sk_lingertime = 0;
+	}
 
 	write_lock_bh(&sk->sk_callback_lock);
 	if (free_ctx)
@@ -388,7 +399,7 @@ static void tls_sk_proto_close(struct sock *sk, long timeout)
 		tls_sw_strparser_done(ctx);
 	if (ctx->rx_conf == TLS_SW)
 		tls_sw_free_ctx_rx(ctx);
-	ctx->sk_proto->close(sk, timeout);
+	ctx->sk_proto->close(sk, no_waiter || abort ? 0 : timeout);
 
 	if (free_ctx)
 		tls_ctx_free(sk, ctx);

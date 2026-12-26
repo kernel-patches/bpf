@@ -881,6 +881,7 @@ int sja1105_ptp_clock_register(struct dsa_switch *ds)
 {
 	struct sja1105_private *priv = ds->priv;
 	struct sja1105_ptp_data *ptp_data = &priv->ptp_data;
+	int rc;
 
 	ptp_data->caps = (struct ptp_clock_info) {
 		.owner		= THIS_MODULE,
@@ -916,7 +917,11 @@ int sja1105_ptp_clock_register(struct dsa_switch *ds)
 
 	timer_setup(&ptp_data->extts_timer, sja1105_ptp_extts_timer, 0);
 
-	return sja1105_ptp_reset(ds);
+	rc = sja1105_ptp_reset(ds);
+	if (rc)
+		sja1105_ptp_clock_unregister(ds);
+
+	return rc;
 }
 
 void sja1105_ptp_clock_unregister(struct dsa_switch *ds)

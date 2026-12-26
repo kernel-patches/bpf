@@ -4288,11 +4288,36 @@ out_null:
 	return NULL;
 }
 
+/* __copy_skb_header() copied the parent's accounted length onto every
+ * segment; split it back so a requeue books each segment once.
+ */
+static void qdisc_split_pkt_len(struct sk_buff *list, unsigned int pkt_len)
+{
+	unsigned int nseg = 0, each, last;
+	struct sk_buff *skb = list;
+
+	for (; skb; skb = skb->next)
+		nseg++;
+	if (nseg < 2)
+		return;
+
+	each = pkt_len / nseg;
+	last = pkt_len - each * (nseg - 1);
+	for (skb = list; --nseg; skb = skb->next) {
+		qdisc_skb_cb(skb)->pkt_len = each;
+		qdisc_skb_cb(skb)->pkt_segs = 1;
+	}
+	qdisc_skb_cb(skb)->pkt_len = last;
+	qdisc_skb_cb(skb)->pkt_segs = 1;
+}
+
 struct sk_buff *validate_xmit_skb_list(struct sk_buff *skb, struct net_device *dev, bool *again)
 {
 	struct sk_buff *next, *head = NULL, *tail;
 
 	for (; skb != NULL; skb = next) {
+		unsigned int pkt_len = qdisc_pkt_len(skb);
+
 		next = skb->next;
 		skb_mark_not_on_list(skb);
 
@@ -4302,6 +4327,12 @@ struct sk_buff *validate_xmit_skb_list(struct sk_buff *skb, struct net_device *d
 		skb = validate_xmit_skb(skb, dev, again);
 		if (IS_ERR_OR_NULL(skb))
 			continue;
+
+		/* skb_segment_list() reuses the original skb, so test skb->prev
+		 * rather than the input pointer.
+		 */
+		if (skb->prev != skb)
+			qdisc_split_pkt_len(skb, pkt_len);
 
 		if (!head)
 			head = skb;
@@ -5787,6 +5818,7 @@ u32 bpf_prog_run_generic_xdp(struct sk_buff *skb, struct xdp_buff *xdp,
 		__skb_push(skb, ETH_HLEN);
 		skb->pkt_type = PACKET_HOST;
 		skb->protocol = eth_type_trans(skb, skb->dev);
+		skb_dst_drop_wrong_family(skb);
 	}
 
 	/* Redirect/Tx gives L2 packet, code that will reuse skb must __skb_pull
@@ -6140,6 +6172,15 @@ static __latent_entropy void net_tx_action(void)
 			}
 
 			clear_bit(__QDISC_STATE_SCHED, &q->state);
+			if (root_lock) {
+				/* Pairs with test_and_set_bit() in
+				 * __netif_schedule(): order the SCHED clear
+				 * before the stopped-queue check in dequeue,
+				 * or a concurrent netif_tx_wake_queue() can
+				 * be lost.
+				 */
+				smp_mb__after_atomic();
+			}
 			to_free = qdisc_run(q);
 			if (root_lock)
 				spin_unlock(root_lock);
@@ -6298,6 +6339,9 @@ another_round:
 	skb->skb_iif = skb->dev->ifindex;
 
 	__this_cpu_inc(softnet_data.processed);
+
+	/* A device may have changed the type of a packet that has a route */
+	skb_dst_drop_wrong_family(skb);
 
 	if (static_branch_unlikely(&generic_xdp_needed_key)) {
 		int ret2;
@@ -10068,11 +10112,12 @@ int __dev_change_flags(struct net_device *dev, unsigned int flags,
 	 *	Set the flags on our device.
 	 */
 
-	dev->flags = (flags & (IFF_DEBUG | IFF_NOTRAILERS | IFF_NOARP |
-			       IFF_DYNAMIC | IFF_MULTICAST | IFF_PORTSEL |
-			       IFF_AUTOMEDIA)) |
-		     (dev->flags & (IFF_UP | IFF_VOLATILE | IFF_PROMISC |
-				    IFF_ALLMULTI));
+	WRITE_ONCE(dev->flags,
+		   (flags & (IFF_DEBUG | IFF_NOTRAILERS | IFF_NOARP |
+			     IFF_DYNAMIC | IFF_MULTICAST | IFF_PORTSEL |
+			     IFF_AUTOMEDIA)) |
+		   (dev->flags & (IFF_UP | IFF_VOLATILE | IFF_PROMISC |
+				  IFF_ALLMULTI)));
 
 	/*
 	 *	Load in the correct multicast list now the flags have changed.
@@ -10265,7 +10310,8 @@ EXPORT_SYMBOL(netif_set_mtu);
 int netif_change_tx_queue_len(struct net_device *dev, unsigned long new_len)
 {
 	unsigned int orig_len = dev->tx_queue_len;
-	int res;
+	bool notified = false;
+	int err, res;
 
 	if (new_len > S16_MAX)
 		return -ERANGE;
@@ -10276,6 +10322,7 @@ int netif_change_tx_queue_len(struct net_device *dev, unsigned long new_len)
 		res = notifier_to_errno(res);
 		if (res)
 			goto err_rollback;
+		notified = true;
 		res = dev_qdisc_change_tx_queue_len(dev);
 		if (res)
 			goto err_rollback;
@@ -10286,6 +10333,12 @@ int netif_change_tx_queue_len(struct net_device *dev, unsigned long new_len)
 err_rollback:
 	netdev_err(dev, "refused to change device tx_queue_len\n");
 	WRITE_ONCE(dev->tx_queue_len, orig_len);
+	if (!notified)
+		return res;
+	err = call_netdevice_notifiers(NETDEV_CHANGE_TX_QUEUE_LEN, dev);
+	err = notifier_to_errno(err);
+	if (err)
+		netdev_warn(dev, "tx_queue_len rollback notification failed\n");
 	return res;
 }
 
@@ -12124,6 +12177,7 @@ void netdev_run_todo(void)
 {
 	struct net_device *dev, *tmp;
 	struct list_head list;
+	LIST_HEAD(done);
 	int cnt;
 #ifdef CONFIG_LOCKDEP
 	struct list_head unlink_list;
@@ -12167,10 +12221,26 @@ void netdev_run_todo(void)
 	}
 
 	cnt = 0;
-	while (!list_empty(&list)) {
+	while (!list_empty(&list) || !list_empty(&done)) {
 		struct net *net;
 
-		dev = netdev_wait_allrefs_any(&list);
+		if (list_empty(&done)) {
+			dev = netdev_wait_allrefs_any(&list);
+			list_for_each_entry_safe(dev, tmp, &list, todo_list)
+				if (netdev_refcnt_read(dev) == 1)
+					list_move_tail(&dev->todo_list, &done);
+
+			/* dst_dev_put(), rt_flush_dev(NULL) and
+			 * rt6_uncached_list_flush_dev(NULL) can replace dst->dev_rcu
+			 * and release the device reference without a grace period.
+			 * Wait for dst_dev_rcu() users before freeing this group.
+			 * Free the group before waiting again because upper-device
+			 * destructors can release references to devices left in @list.
+			 */
+			synchronize_net();
+		}
+
+		dev = list_first_entry(&done, struct net_device, todo_list);
 		list_del(&dev->todo_list);
 		net = dev_net(dev);
 
@@ -12183,9 +12253,9 @@ void netdev_run_todo(void)
 
 		netdev_name_node_alt_flush(dev);
 		netdev_name_node_free(dev->name_node);
-		netdev_do_free_pcpu_stats(dev);
 		if (dev->priv_destructor)
 			dev->priv_destructor(dev);
+		netdev_do_free_pcpu_stats(dev);
 		if (dev->needs_free_netdev)
 			free_netdev(dev);
 

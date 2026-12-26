@@ -28,6 +28,7 @@ struct ip_ct_tcp {
 	/* For SYN packets while we may be out-of-sync */
 	u_int8_t	last_wscale;	/* Last window scaling factor seen */
 	u_int8_t	last_flags;	/* Last flags set */
+	u32		syn_seq;	/* Original SYN sequence number */
 };
 
 #endif /* _NF_CONNTRACK_TCP_H */

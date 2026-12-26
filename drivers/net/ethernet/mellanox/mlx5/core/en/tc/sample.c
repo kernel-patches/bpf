@@ -43,6 +43,7 @@ struct mlx5e_sampler {
 struct mlx5e_sample_flow {
 	struct mlx5e_sampler *sampler;
 	struct mlx5e_sample_restore *restore;
+	struct mlx5_modify_hdr *modify_hdr;
 	struct mlx5_flow_attr *pre_attr;
 	struct mlx5_flow_handle *pre_rule;
 	struct mlx5_flow_attr *post_attr;
@@ -51,7 +52,6 @@ struct mlx5e_sample_flow {
 
 struct mlx5e_sample_restore {
 	struct hlist_node hlist;
-	struct mlx5_modify_hdr *modify_hdr;
 	struct mlx5_flow_handle *rule;
 	u32 obj_id;
 	int count;
@@ -259,13 +259,10 @@ err_set_regc0:
 }
 
 static struct mlx5e_sample_restore *
-sample_restore_get(struct mlx5e_tc_psample *tc_psample, u32 obj_id,
-		   struct mlx5e_tc_mod_hdr_acts *mod_acts)
+sample_restore_get(struct mlx5e_tc_psample *tc_psample, u32 obj_id)
 {
 	struct mlx5_eswitch *esw = tc_psample->esw;
-	struct mlx5_core_dev *mdev = esw->dev;
 	struct mlx5e_sample_restore *restore;
-	struct mlx5_modify_hdr *modify_hdr;
 	int err;
 
 	mutex_lock(&tc_psample->restore_lock);
@@ -280,13 +277,6 @@ sample_restore_get(struct mlx5e_tc_psample *tc_psample, u32 obj_id,
 	}
 	restore->obj_id = obj_id;
 
-	modify_hdr = sample_modify_hdr_get(mdev, obj_id, mod_acts);
-	if (IS_ERR(modify_hdr)) {
-		err = PTR_ERR(modify_hdr);
-		goto err_modify_hdr;
-	}
-	restore->modify_hdr = modify_hdr;
-
 	restore->rule = esw_add_restore_rule(esw, obj_id);
 	if (IS_ERR(restore->rule)) {
 		err = PTR_ERR(restore->rule);
@@ -300,8 +290,6 @@ add_ref:
 	return restore;
 
 err_restore:
-	mlx5_modify_header_dealloc(mdev, restore->modify_hdr);
-err_modify_hdr:
 	kfree(restore);
 err_alloc:
 	mutex_unlock(&tc_psample->restore_lock);
@@ -321,7 +309,6 @@ sample_restore_put(struct mlx5e_tc_psample *tc_psample, struct mlx5e_sample_rest
 
 	if (last) {
 		mlx5_del_flow_rules(restore->rule);
-		mlx5_modify_header_dealloc(tc_psample->esw->dev, restore->modify_hdr);
 		kfree(restore);
 	}
 }
@@ -532,10 +519,20 @@ mlx5e_tc_sample_offload(struct mlx5e_tc_psample *tc_psample,
 
 	/* Create sample restore context. */
 	mod_acts = &attr->parse_attr->mod_hdr_acts;
-	sample_flow->restore = sample_restore_get(tc_psample, obj_id, mod_acts);
+	sample_flow->restore = sample_restore_get(tc_psample, obj_id);
 	if (IS_ERR(sample_flow->restore)) {
 		err = PTR_ERR(sample_flow->restore);
 		goto err_sample_restore;
+	}
+
+	/* The modify header contains per-flow data (e.g. FTEID_TO_REG post
+	 * action id and actions applied before the sample action), so it must
+	 * not be shared between flows that reuse the same restore obj_id.
+	 */
+	sample_flow->modify_hdr = sample_modify_hdr_get(esw->dev, obj_id, mod_acts);
+	if (IS_ERR(sample_flow->modify_hdr)) {
+		err = PTR_ERR(sample_flow->modify_hdr);
+		goto err_sample_modify_hdr;
 	}
 
 	/* Perform the original matches on the original table. Offload the
@@ -552,7 +549,7 @@ mlx5e_tc_sample_offload(struct mlx5e_tc_psample *tc_psample,
 	 */
 	if (attr->action & MLX5_FLOW_CONTEXT_ACTION_DECAP)
 		pre_attr->action |= MLX5_FLOW_CONTEXT_ACTION_DECAP;
-	pre_attr->modify_hdr = sample_flow->restore->modify_hdr;
+	pre_attr->modify_hdr = sample_flow->modify_hdr;
 	pre_attr->flags = MLX5_ATTR_FLAG_SAMPLE;
 	pre_attr->inner_match_level = attr->inner_match_level;
 	pre_attr->outer_match_level = attr->outer_match_level;
@@ -575,6 +572,8 @@ mlx5e_tc_sample_offload(struct mlx5e_tc_psample *tc_psample,
 err_pre_offload_rule:
 	kfree(pre_attr);
 err_alloc_pre_flow_attr:
+	mlx5_modify_header_dealloc(esw->dev, sample_flow->modify_hdr);
+err_sample_modify_hdr:
 	sample_restore_put(tc_psample, sample_flow->restore);
 err_sample_restore:
 	mapping_remove(esw->offloads.reg_c0_obj_pool, obj_id);
@@ -607,6 +606,7 @@ mlx5e_tc_sample_unoffload(struct mlx5e_tc_psample *tc_psample,
 	mlx5_eswitch_del_offloaded_rule(esw, sample_flow->pre_rule, sample_flow->pre_attr);
 
 	sample_restore_put(tc_psample, sample_flow->restore);
+	mlx5_modify_header_dealloc(esw->dev, sample_flow->modify_hdr);
 	mapping_remove(esw->offloads.reg_c0_obj_pool, attr->sample_attr.restore_obj_id);
 	sampler_put(tc_psample, sample_flow->sampler);
 	if (sample_flow->post_rule)

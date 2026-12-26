@@ -170,6 +170,10 @@ static int gred_enqueue(struct sk_buff *skb, struct Qdisc *sch,
 	unsigned long qavg = 0;
 	u16 dp = tc_index_to_dp(skb);
 
+	/* Per-VQ limits don't bound the shared u32 backlog; check it first. */
+	if (unlikely(qdisc_backlog_overflow(sch, skb)))
+		return qdisc_drop_overlimit(skb, sch, to_free);
+
 	if (dp >= t->DPs || (q = t->tab[dp]) == NULL) {
 		dp = t->def;
 
@@ -353,9 +357,12 @@ static void gred_offload(struct Qdisc *sch, enum tc_gred_command command)
 
 static int gred_offload_dump_stats(struct Qdisc *sch)
 {
+	bool was_offloaded = READ_ONCE(sch->flags) & TCQ_F_OFFLOADED;
 	struct gred_sched *table = qdisc_priv(sch);
 	struct tc_gred_qopt_offload *hw_stats;
+	struct gnet_stats_queue *qs;
 	u64 bytes = 0, packets = 0;
+	bool offload_ended;
 	unsigned int i;
 	int ret;
 
@@ -374,24 +381,34 @@ static int gred_offload_dump_stats(struct Qdisc *sch)
 	}
 
 	ret = qdisc_offload_dump_helper(sch, TC_SETUP_QDISC_GRED, hw_stats);
+	offload_ended = was_offloaded &&
+			!(READ_ONCE(sch->flags) & TCQ_F_OFFLOADED);
 	/* Even if driver returns failure adjust the stats - in case offload
-	 * ended but driver still wants to adjust the values.
+	 * ended but driver still wants to adjust the values.  Once the helper
+	 * has cleared the offload, the shared backlog was reconciled from the
+	 * queued packets; do not add the driver's removal backlog delta.
 	 */
 	sch_tree_lock(sch);
 	for (i = 0; i < MAX_DPs; i++) {
 		if (!table->tab[i])
 			continue;
+		qs = &hw_stats->stats.qstats[i];
 		table->tab[i]->packetsin += u64_stats_read(&hw_stats->stats.bstats[i].packets);
 		table->tab[i]->bytesin += u64_stats_read(&hw_stats->stats.bstats[i].bytes);
-		table->tab[i]->backlog += hw_stats->stats.qstats[i].backlog;
+		/* On teardown the helper reconciled only the shared backlog, so
+		 * keep the per-VQ backlog and shared qlen deltas and skip only
+		 * the shared backlog add.
+		 */
+		table->tab[i]->backlog += qs->backlog;
+		sch->qstats.qlen += qs->qlen;
+		if (!offload_ended)
+			qstats_backlog_add(sch, qs->backlog);
 
 		bytes += u64_stats_read(&hw_stats->stats.bstats[i].bytes);
 		packets += u64_stats_read(&hw_stats->stats.bstats[i].packets);
-		sch->qstats.qlen += hw_stats->stats.qstats[i].qlen;
-		qstats_backlog_add(sch, hw_stats->stats.qstats[i].backlog);
-		__qdisc_qstats_drop(sch, hw_stats->stats.qstats[i].drops);
-		sch->qstats.requeues += hw_stats->stats.qstats[i].requeues;
-		sch->qstats.overlimits += hw_stats->stats.qstats[i].overlimits;
+		__qdisc_qstats_drop(sch, qs->drops);
+		sch->qstats.requeues += qs->requeues;
+		sch->qstats.overlimits += qs->overlimits;
 	}
 	_bstats_update(&sch->bstats, bytes, packets);
 	sch_tree_unlock(sch);

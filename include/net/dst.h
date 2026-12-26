@@ -103,6 +103,7 @@ struct dst_metrics {
 } __aligned(4);		/* Low pointer bits contain DST_METRICS_FLAGS */
 extern const struct dst_metrics dst_default_metrics;
 
+void dst_cow_metrics_put(struct dst_metrics *metrics);
 u32 *dst_cow_metrics_generic(struct dst_entry *dst, unsigned long old);
 
 #define DST_METRICS_READ_ONLY		0x1UL

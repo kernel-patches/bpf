@@ -275,7 +275,7 @@ static int hinic3_sw_init(struct net_device *netdev)
 
 	err = hinic3_alloc_txrxqs(netdev);
 	if (err) {
-		dev_err(hwdev->dev, "Failed to alloc qps\n");
+		dev_err(hwdev->dev, "Failed to alloc txrxqs\n");
 		goto err_del_mac;
 	}
 

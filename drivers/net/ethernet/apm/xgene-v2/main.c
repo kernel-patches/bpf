@@ -323,6 +323,12 @@ static int xge_rx_poll(struct net_device *ndev, unsigned int budget)
 			goto out;
 		}
 
+		if (unlikely(len > XGENE_ENET_STD_MTU)) {
+			pdata->stats.rx_errors++;
+			dev_kfree_skb_any(skb);
+			goto out;
+		}
+
 		skb_put(skb, len);
 		skb->protocol = eth_type_trans(skb, ndev);
 

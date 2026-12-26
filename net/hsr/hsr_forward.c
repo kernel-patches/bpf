@@ -12,6 +12,7 @@
 #include <linux/skbuff.h>
 #include <linux/etherdevice.h>
 #include <linux/if_vlan.h>
+#include <net/dst_metadata.h>
 #include "hsr_main.h"
 #include "hsr_framereg.h"
 
@@ -172,6 +173,7 @@ static struct sk_buff *create_stripped_skb_hsr(struct sk_buff *skb_in,
 	memcpy(dst, src, copylen);
 
 	skb->protocol = eth_hdr(skb)->h_proto;
+	skb_dst_drop_wrong_family(skb);
 	return skb;
 }
 
@@ -260,6 +262,7 @@ static struct sk_buff *prp_fill_rct(struct sk_buff *skb,
 	trailer->sequence_nr = htons(frame->sequence_nr);
 	trailer->PRP_suffix = htons(ETH_P_PRP);
 	skb->protocol = eth_hdr(skb)->h_proto;
+	skb_dst_drop_wrong_family(skb);
 
 	return skb;
 }
@@ -336,12 +339,19 @@ struct sk_buff *hsr_create_tagged_frame(struct hsr_frame_info *frame,
 	int movelen;
 
 	if (frame->skb_hsr) {
-		struct hsr_ethhdr *hsr_ethhdr =
-			(struct hsr_ethhdr *)skb_mac_header(frame->skb_hsr);
+		struct hsr_ethhdr *hsr_ethhdr;
 
+		skb = skb_clone(frame->skb_hsr, GFP_ATOMIC);
+		if (!skb)
+			return NULL;
+		if (skb_cow_head(skb, 0)) {
+			kfree_skb(skb);
+			return NULL;
+		}
+		hsr_ethhdr = (struct hsr_ethhdr *)skb_mac_header(skb);
 		/* set the lane id properly */
 		hsr_set_path_id(frame, hsr_ethhdr, port);
-		return skb_clone(frame->skb_hsr, GFP_ATOMIC);
+		return skb;
 	} else if (port->dev->features & NETIF_F_HW_HSR_TAG_INS) {
 		return skb_clone(frame->skb_std, GFP_ATOMIC);
 	}

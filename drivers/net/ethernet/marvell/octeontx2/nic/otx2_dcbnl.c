@@ -366,6 +366,12 @@ void otx2_update_bpid_in_rqctx(struct otx2_nic *pfvf, int vlan_prio, int qidx,
 
 	otx2_sync_mbox_msg(&pfvf->mbox);
 
+	/* RQs use a unified Halo context on CN20K, there is no Aura context
+	 * to update and the Aura layout must not be written to a Halo.
+	 */
+	if (is_cn20k(pfvf->pdev))
+		goto out;
+
 	npa_aq = otx2_mbox_alloc_msg_npa_aq_enq(&pfvf->mbox);
 	if (!npa_aq) {
 		err = -ENOMEM;

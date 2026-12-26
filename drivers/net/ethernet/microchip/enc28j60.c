@@ -957,6 +957,7 @@ static void enc28j60_hw_rx(struct net_device *ndev)
 		if (len > MAX_FRAMELEN)
 			ndev->stats.rx_over_errors++;
 	} else {
+		len -= ETH_FCS_LEN;
 		skb = netdev_alloc_skb(ndev, len + NET_IP_ALIGN);
 		if (!skb) {
 			if (netif_msg_rx_err(priv))
@@ -1185,7 +1186,6 @@ static irqreturn_t enc28j60_irq(int irq, void *dev_id)
 			mutex_lock(&priv->lock);
 			nolock_reg_bfset(priv, ECON1, ECON1_TXRST);
 			nolock_reg_bfclr(priv, ECON1, ECON1_TXRST);
-			nolock_txfifo_init(priv, TXSTART_INIT, TXEND_INIT);
 			mutex_unlock(&priv->lock);
 			/* Transmit Late collision check for retransmit */
 			if (TSV_GETBIT(tsv, TSV_TXLATECOLLISION)) {

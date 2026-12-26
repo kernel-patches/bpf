@@ -915,7 +915,7 @@ static int output_userspace(struct datapath *dp, struct sk_buff *skb,
 		case OVS_USERSPACE_ATTR_PID:
 			if (OVS_CB(skb)->upcall_pid)
 				upcall.portid = OVS_CB(skb)->upcall_pid;
-			else if (dp->user_features &
+			else if (READ_ONCE(dp->user_features) &
 				 OVS_DP_F_DISPATCH_UPCALL_PER_CPU)
 				upcall.portid =
 				  ovs_dp_get_upcall_portid(dp,
@@ -1216,7 +1216,7 @@ static int execute_dec_ttl(struct sk_buff *skb, struct sw_flow_key *key)
 {
 	int err;
 
-	if (skb->protocol == htons(ETH_P_IPV6)) {
+	if (key->eth.type == htons(ETH_P_IPV6)) {
 		struct ipv6hdr *nh;
 
 		err = skb_ensure_writable(skb, skb_network_offset(skb) +
@@ -1230,7 +1230,7 @@ static int execute_dec_ttl(struct sk_buff *skb, struct sw_flow_key *key)
 			return -EHOSTUNREACH;
 
 		key->ip.ttl = --nh->hop_limit;
-	} else if (skb->protocol == htons(ETH_P_IP)) {
+	} else if (key->eth.type == htons(ETH_P_IP)) {
 		struct iphdr *nh;
 		u8 old_ttl;
 
@@ -1477,6 +1477,11 @@ static int do_execute_actions(struct datapath *dp, struct sk_buff *skb,
 		}
 
 		case OVS_ACTION_ATTR_DEC_TTL:
+			if (!is_flow_key_valid(key)) {
+				err = ovs_flow_key_update(skb, key);
+				if (err)
+					break;
+			}
 			err = execute_dec_ttl(skb, key);
 			if (err == -EHOSTUNREACH)
 				return dec_ttl_exception_handler(dp, skb,

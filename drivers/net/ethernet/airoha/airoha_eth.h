@@ -637,6 +637,7 @@ struct airoha_ppe {
 
 	struct rhashtable l2_flows;
 
+	struct airoha_flow_table_entry **foe_owner;
 	struct hlist_head *foe_flow;
 	u16 *foe_check_time;
 

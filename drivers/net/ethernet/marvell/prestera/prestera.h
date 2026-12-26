@@ -291,6 +291,7 @@ struct prestera_switch {
 	struct prestera_acl *acl;
 	struct prestera_span *span;
 	struct list_head event_handlers;
+	struct mutex event_handlers_lock; /* protects event_handlers */
 	struct notifier_block netdev_nb;
 	struct prestera_trap_data *trap_data;
 	char base_mac[ETH_ALEN];

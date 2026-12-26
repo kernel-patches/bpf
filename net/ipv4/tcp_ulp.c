@@ -136,6 +136,10 @@ static int __tcp_set_ulp(struct sock *sk, const struct tcp_ulp_ops *ulp_ops)
 	if (icsk->icsk_ulp_ops)
 		goto out_err;
 
+	err = -EBUSY;
+	if (READ_ONCE(sk->sk_prot)->setsockopt != tcp_setsockopt)
+		goto out_err;
+
 	err = -EINVAL;
 	if (sk_has_decrypt_user(sk))
 		goto out_err;

@@ -140,3 +140,4 @@ mcast-groups:
       name: none
     -
       name: tlshd
+      flags: [uns-admin-perm]
