@@ -17571,6 +17571,16 @@ static void scalar_step_lsh(struct scalar *dst, const struct scalar *src)
 		scalar_step_reset(dst);
 }
 
+/* An op on a pointer gives an unknown number. A 32-bit op clears the upper half. */
+static void mark_ptr_op_unknown(struct bpf_reg_state *dst_reg, const struct bpf_insn *insn)
+{
+	bpf_mark_reg_unknown(dst_reg);
+	if (BPF_CLASS(insn->code) == BPF_ALU) {
+		scalar_zext32(scalar_of(dst_reg));
+		reg_bounds_sync(dst_reg);
+	}
+}
+
 /* Handles arithmetic on a pointer and a scalar: computes new min/max and var_off.
  * Caller should also handle BPF_MOV case separately.
  * If we return -EACCES, caller may want to try again treating pointer as a
@@ -17613,7 +17623,7 @@ static int adjust_ptr_min_max_vals(struct bpf_verifier_env *env, struct bpf_insn
 	if (BPF_CLASS(insn->code) != BPF_ALU64 && !to_scalar) {
 		/* 32-bit ALU ops on pointers produce (meaningless) scalars */
 		if (env->allow_ptr_leaks) {
-			bpf_mark_reg_unknown(dst_reg);
+			mark_ptr_op_unknown(dst_reg, insn);
 			return 0;
 		}
 
@@ -17677,7 +17687,7 @@ static int adjust_ptr_min_max_vals(struct bpf_verifier_env *env, struct bpf_insn
 	}
 
 	if (to_scalar) {
-		bpf_mark_reg_unknown(dst_reg);
+		mark_ptr_op_unknown(dst_reg, insn);
 		return 0;
 	}
 
@@ -18864,7 +18874,7 @@ static int adjust_reg_min_max_vals(struct bpf_verifier_env *env,
 				 * an arbitrary scalar.
 				 */
 				if (env->allow_ptr_leaks) {
-					mark_reg_unknown(env, regs, insn->dst_reg);
+					mark_ptr_op_unknown(dst_reg, insn);
 					return 0;
 				}
 				verbose(env, "R%d pointer %s pointer prohibited\n",
