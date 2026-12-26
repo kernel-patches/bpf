@@ -1382,27 +1382,98 @@ void bpf_equations_next_trip(struct bpf_verifier_env *env, struct bpf_verifier_s
 	bpf_equations_clean(env, st);
 }
 
+/* Another xreg has the number in @regno, or a number that is made of it */
+static bool reg_has_copy(struct bpf_verifier_env *env, u32 regno)
+{
+	const struct bpf_equations *eqs = &env->cur_state->equations;
+	const struct bpf_xreg_equation *xreg_eq, *own;
+
+	own = bpf_find_xreg_equation(eqs, bpf_reg_to_xreg(env->cur_state, regno));
+	if (!own)
+		return false;
+	for_each_xreg_equation(env, eqs, xreg_eq)
+		if (xreg_eq != own && xreg_eq->sym == own->sym)
+			return true;
+	return false;
+}
+
+/* After the jump @insn, can the program use the number in @regno, or one that is tied to it? */
+static bool number_is_used(struct bpf_verifier_env *env, const struct bpf_insn *insn, u32 regno)
+{
+	const struct bpf_insn_aux_data *next = &env->insn_aux_data[env->insn_idx + 1];
+	const struct bpf_equations *eqs = &env->cur_state->equations;
+	const struct bpf_xreg_equation *own;
+	const struct bpf_sym_equation *sym_eq;
+	int i;
+
+	if (((next[0].live_regs_before | next[insn->off].live_regs_before) & BIT(regno)) ||
+	    reg_has_copy(env, regno))
+		return true;
+	own = bpf_find_xreg_equation(eqs, bpf_reg_to_xreg(env->cur_state, regno));
+	if (!own)
+		return false;
+	for_each_sym_equation(env, eqs, sym_eq)
+		for (i = 0; i < 3; i++)
+			if (sym_eq->coef[i] && sym_eq->sym[i] == own->sym)
+				return true;
+	return false;
+}
+
+/* len <= rest with rest = 64 - off: the distance of the two is what is left behind off + len */
+static bool is_rest(const struct bpf_verifier_state *st, u32 regno)
+{
+	const struct bpf_xreg_equation *xreg_eq;
+
+	xreg_eq = bpf_find_xreg_equation(&st->equations, bpf_reg_to_xreg(st, regno));
+	return xreg_eq && !xreg_eq->is_ptr && xreg_eq->coef < 0;
+}
+
 /*
- * @rest is a constant minus a number, and not an iv that counts down. An equation has a cost,
- * so wait until an unproven insn needs @len.
+ * An equation has a cost, so wait until an unproven insn needs one of the operands. It also keeps
+ * the two paths apart. In a loop each trip has two paths, so one of the numbers has to be tied to
+ * something: to a trip index, or to the number it was made of.
  */
-static bool tests_rest(struct bpf_verifier_env *env, u32 len, u32 rest)
+static bool needs_distance(struct bpf_verifier_env *env, const struct bpf_insn *insn)
 {
 	const struct bpf_verifier_state *st = env->cur_state;
-	const struct bpf_xreg_equation *xreg_eq, *trip;
-	u32 i;
+	const struct bpf_reg_state *regs = st->frame[st->curframe]->regs;
+	const struct bpf_reg_state *dst = &regs[insn->dst_reg], *src = &regs[insn->src_reg];
+	const struct loop_stack_entry *e = bpf_top_loop(st->frame[st->curframe]);
+	bool has_rest = is_rest(st, insn->dst_reg) || is_rest(st, insn->src_reg);
+	u16 operands = BIT(insn->dst_reg) | BIT(insn->src_reg);
 
-	xreg_eq = bpf_find_xreg_equation(&st->equations, bpf_reg_to_xreg(st, rest));
-	if (!xreg_eq || xreg_eq->is_ptr || xreg_eq->coef > 0)
+	/* the range of the other operand shows it all */
+	if (tnum_is_const(dst->var_off) || tnum_is_const(src->var_off))
 		return false;
-	for (i = 0; i < st->frame[st->curframe]->loop_stack_cnt; i++) {
-		trip = bpf_find_xreg_equation(&st->equations,
-					      bpf_xreg(st->curframe, BPF_XREG_TRIP + i));
-		if (trip && trip->sym == xreg_eq->sym)
-			return false;
-	}
-	if (env->path_sensitive || bpf_xreg_in_data_deps(env, st, st->curframe, len))
-		return true;
+	/* a distance to a number that is gone shows nothing */
+	if (!(number_is_used(env, insn, insn->dst_reg) &&
+	      number_is_used(env, insn, insn->src_reg)))
+		return false;
+	/*
+	 * low and high of a binary search: each trip gets both and changes them, so no trip
+	 * index bounds them, and nothing uses how far they are from each other.
+	 */
+	if (dst->type == SCALAR_VALUE && e && !(operands & e->loop->sub_regs) &&
+	    !has_rest &&
+	    !(operands & ~(e->loop->def_regs &
+			   env->insn_aux_data[e->loop->header].live_regs_before)))
+		return false;
+	/*
+	 * The loop does not write the numbers: all trips go the same way, and no copy needs it.
+	 * With rest = 64 - (a + b) there can be a and b and no copy.
+	 */
+	if (e && e->loop->kind == BPF_LOOP_JUMPS &&
+	    !(e->loop->def_regs & operands) && !has_rest &&
+	    !reg_has_copy(env, insn->dst_reg) && !reg_has_copy(env, insn->src_reg))
+		return false;
+	if (env->path_sensitive ||
+	    bpf_xreg_in_data_deps(env, st, st->curframe, insn->dst_reg) ||
+	    bpf_xreg_in_data_deps(env, st, st->curframe, insn->src_reg))
+		return dst->type != SCALAR_VALUE || !st->frame[st->curframe]->loop_stack_cnt ||
+		       bpf_find_xreg_equation(&st->equations,
+					      bpf_reg_to_xreg(st, insn->dst_reg)) ||
+		       bpf_find_xreg_equation(&st->equations,
+					      bpf_reg_to_xreg(st, insn->src_reg));
 	env->imprecise |= !env->err;
 	return false;
 }
@@ -1411,6 +1482,7 @@ static bool tests_rest(struct bpf_verifier_env *env, u32 len, u32 rest)
  * The ranges of two numbers do not show how far they are from each other:
  *	for (i = 0..3; i != n; i++)		for (p = t + 0..3; p != t + n; p++)
  *	if (len > 64 - off) return; read(buf + off, len);
+ *	if (off > len) return; read(buf + off, len - off);
  * Give the difference a sym. bpf_equations_jump() refines it if it does not wrap.
  * For an iv and its bound the first trip makes the equation. The other trips find it.
  */
@@ -1423,13 +1495,12 @@ static void add_distance_equation(struct bpf_verifier_env *env, const struct bpf
 	struct equation_pos pos = {};
 	u8 op = BPF_OP(insn->code);
 	bool is_ptr, is_eq = op == BPF_JEQ || op == BPF_JNE;
+	/* the first trip, or a trip that stands for all */
+	bool eq_in_loop = is_eq && e && !(e->peeled && e->trip);
 
 	if (op == BPF_JSET || !compares_numbers(st, insn))
 		return;
-	if (is_eq && (!e || (e->peeled && e->trip)))
-		return;
-	if (!is_eq && !tests_rest(env, insn->dst_reg, insn->src_reg) &&
-	    !tests_rest(env, insn->src_reg, insn->dst_reg))
+	if (!eq_in_loop && (is_eq || !needs_distance(env, insn)))
 		return;
 	bpf_equations_clean(env, st);
 	if (!assign_sym(env, bpf_reg_to_xreg(st, insn->dst_reg), true, &a, &is_ptr) ||
