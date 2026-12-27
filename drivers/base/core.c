@@ -33,6 +33,8 @@
 #include <linux/swiotlb.h>
 #include <linux/sysfs.h>
 
+#include <trace/events/power.h>
+
 #include "base.h"
 #include "physical_location.h"
 #include "power/power.h"
@@ -4934,6 +4936,8 @@ void device_shutdown(void)
 			device_lock(parent);
 		device_lock(dev);
 
+		trace_device_shutdown_start(dev, parent);
+
 		/* Don't allow any more runtime suspends */
 		pm_runtime_get_noresume(dev);
 		pm_runtime_barrier(dev);
@@ -4952,6 +4956,8 @@ void device_shutdown(void)
 				dev_info(dev, "shutdown\n");
 			dev->driver->shutdown(dev);
 		}
+
+		trace_device_shutdown_end(dev);
 
 		device_unlock(dev);
 		if (parent)
