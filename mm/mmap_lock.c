@@ -374,6 +374,74 @@ inval:
 	return NULL;
 }
 
+#ifdef CONFIG_MMU
+static struct vm_area_struct *__vma_start_read_unlocked(struct mm_struct *mm,
+		unsigned long address, bool try_lock)
+{
+	struct vm_area_struct *vma;
+
+	/* Fast path: return stable VMA covering 'address': */
+	vma = lock_vma_under_rcu(mm, address);
+	if (vma)
+		return vma;
+
+	/* Slow path: preclude VMA writers by temporarily getting mmap read lock. */
+	if (try_lock) {
+		if (!mmap_read_trylock(mm))
+			return NULL;
+	} else {
+		mmap_read_lock(mm);
+	}
+
+	vma = vma_lookup(mm, address);
+	if (vma && !vma_start_read_locked(vma))
+		vma = NULL;
+	mmap_read_unlock(mm);
+
+	return vma;
+}
+
+static struct vm_area_struct *
+__vma_read_context_trylock(struct vma_read_context *context,
+		unsigned long address)
+{
+	struct vm_area_struct *vma;
+
+	vma = __vma_start_read_unlocked(context->mm, address,
+					/*try_lock=*/true);
+	context->locked_vma = vma;
+	return vma;
+}
+
+#else /* CONFIG_MMU */
+static struct vm_area_struct *__vma_start_read_unlocked(struct mm_struct *mm,
+		unsigned long address, bool try_lock)
+{
+	return NULL;
+}
+
+static struct vm_area_struct *
+__vma_read_context_trylock(struct vma_read_context *context,
+		unsigned long address)
+{
+	struct mm_struct *mm = context->mm;
+	struct vm_area_struct *vma;
+
+	if (!mmap_read_trylock(mm))
+		return NULL;
+
+	vma = vma_lookup(mm, address);
+	if (!vma) {
+		mmap_read_unlock(mm);
+		return NULL;
+	}
+
+	context->mmap_locked = true;
+	return vma;
+}
+
+#endif /* CONFIG_MMU */
+
 /**
  * vma_start_read_unlocked() - Find the VMA covering 'address' and read-lock it.
  * @mm: the mm_struct of the address space to search
@@ -390,26 +458,37 @@ inval:
  * unlikely, a reference count overflow occurred, return NULL.
  */
 struct vm_area_struct *vma_start_read_unlocked(struct mm_struct *mm,
-					       unsigned long address)
+		unsigned long address)
 {
-	struct vm_area_struct *vma;
+	return __vma_start_read_unlocked(mm, address, /*try_lock=*/false);
+}
 
-	if (!IS_ENABLED(CONFIG_MMU))
-		return NULL;
+/**
+ * vma_read_context_trylock() - Find the VMA covering 'address' and stabilise
+ * it for reading, without waiting for the mmap lock.
+ * @context: An unlocked VMA read context initialised with
+ *           vma_read_context_init().
+ * @address: The address that the VMA should contain.
+ *
+ * Read-locks the VMA like vma_start_read_unlocked() does, except that the slow
+ * path uses mmap_read_trylock() and fails if the mmap read lock is contended.
+ * This is for callers which must not wait for the mmap lock, for example
+ * because they might be running in a context which already holds it.
+ *
+ * On !CONFIG_MMU, where VMA locks are not available, the mmap read lock is
+ * left held instead to keep the VMA stable.
+ *
+ * Return: The VMA spanning @address, to be released with
+ * vma_read_context_unlock(), or NULL if there is none or it could not be
+ * locked (including on vm_refcnt overflow), in which case no lock is held.
+ */
+struct vm_area_struct *
+vma_read_context_trylock(struct vma_read_context *context,
+		unsigned long address)
+{
+	VM_WARN_ON_ONCE(context->locked_vma || context->mmap_locked);
 
-	/* Fast path: return stable VMA covering 'address': */
-	vma = lock_vma_under_rcu(mm, address);
-	if (vma)
-		return vma;
-
-	/* Slow path: preclude VMA writers by temporarily getting mmap read lock. */
-	mmap_read_lock(mm);
-	vma = vma_lookup(mm, address);
-	if (vma && !vma_start_read_locked(vma))
-		vma = NULL;
-	mmap_read_unlock(mm);
-
-	return vma;
+	return __vma_read_context_trylock(context, address);
 }
 
 static int lock_next_vma_under_mmap_lock(struct mm_struct *mm,
