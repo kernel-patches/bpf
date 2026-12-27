@@ -6283,6 +6283,12 @@ BPF_CALL_3(bpf_bind, struct bpf_sock_addr_kern *, ctx, struct sockaddr *, addr,
 	} else if (addr->sa_family == AF_INET6) {
 		if (addr_len < SIN6_LEN_RFC2133)
 			return err;
+		/* __inet6_bind() dereferences inet6_sk(sk), which is only
+		 * valid on an AF_INET6 socket; refuse instead of binding an
+		 * IPv6 address onto a socket of another family.
+		 */
+		if (sk->sk_family != AF_INET6)
+			return -EAFNOSUPPORT;
 		if (((struct sockaddr_in6 *)addr)->sin6_port == htons(0))
 			flags |= BIND_FORCE_ADDRESS_NO_PORT;
 
