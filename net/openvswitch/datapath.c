@@ -411,14 +411,30 @@ static int queue_gso_packets(struct datapath *dp, struct sk_buff *skb,
 	return err;
 }
 
+/* Size of the attributes that are added after OVS_PACKET_ATTR_ACTIONS. */
+static size_t upcall_tail_size(const struct dp_upcall_info *upcall_info,
+			       unsigned int hdrlen, bool truncated)
+{
+	size_t size = nla_total_size(hdrlen) /* OVS_PACKET_ATTR_PACKET */
+		+ nla_total_size(sizeof(u64)); /* OVS_PACKET_ATTR_HASH */
+
+	/* OVS_PACKET_ATTR_LEN */
+	if (truncated)
+		size += nla_total_size(sizeof(unsigned int));
+
+	/* OVS_PACKET_ATTR_MRU */
+	if (upcall_info->mru)
+		size += nla_total_size(sizeof(upcall_info->mru));
+
+	return size;
+}
+
 static size_t upcall_msg_size(const struct dp_upcall_info *upcall_info,
 			      unsigned int hdrlen, int actions_attrlen)
 {
 	size_t size = NLMSG_ALIGN(sizeof(struct ovs_header))
-		+ nla_total_size(hdrlen) /* OVS_PACKET_ATTR_PACKET */
 		+ nla_total_size(ovs_key_attr_size()) /* OVS_PACKET_ATTR_KEY */
-		+ nla_total_size(sizeof(unsigned int)) /* OVS_PACKET_ATTR_LEN */
-		+ nla_total_size(sizeof(u64)); /* OVS_PACKET_ATTR_HASH */
+		+ upcall_tail_size(upcall_info, hdrlen, true);
 
 	/* OVS_PACKET_ATTR_USERDATA */
 	if (upcall_info->userdata)
@@ -431,10 +447,6 @@ static size_t upcall_msg_size(const struct dp_upcall_info *upcall_info,
 	/* OVS_PACKET_ATTR_ACTIONS */
 	if (upcall_info->actions_len)
 		size += nla_total_size(actions_attrlen);
-
-	/* OVS_PACKET_ATTR_MRU */
-	if (upcall_info->mru)
-		size += nla_total_size(sizeof(upcall_info->mru));
 
 	return size;
 }
@@ -544,6 +556,9 @@ static int queue_userspace_packet(struct datapath *dp, struct sk_buff *skb,
 	}
 
 	if (upcall_info->actions_len) {
+		size_t tail_size = upcall_tail_size(upcall_info, hlen,
+						    skb_len < skb->len);
+
 		nla = nla_nest_start_noflag(user_skb, OVS_PACKET_ATTR_ACTIONS);
 		if (!nla) {
 			err = -EMSGSIZE;
@@ -552,6 +567,11 @@ static int queue_userspace_packet(struct datapath *dp, struct sk_buff *skb,
 		err = ovs_nla_put_actions(upcall_info->actions,
 					  upcall_info->actions_len,
 					  user_skb);
+		/* The dumped actions can be longer than acts_origlen.  Leave
+		 * them out if they take the room of the remaining attributes.
+		 */
+		if (!err && skb_tailroom(user_skb) < tail_size)
+			err = -EMSGSIZE;
 		if (!err)
 			nla_nest_end(user_skb, nla);
 		else
