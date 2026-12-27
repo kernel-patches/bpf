@@ -13483,6 +13483,18 @@ struct kprobe_multi_resolve {
 	size_t cnt;
 };
 
+static int kprobe_multi_resolve_add(struct kprobe_multi_resolve *res, unsigned long addr)
+{
+	int err;
+
+	err = libbpf_ensure_mem((void **)&res->addrs, &res->cap, sizeof(*res->addrs), res->cnt + 1);
+	if (err)
+		return err;
+
+	res->addrs[res->cnt++] = addr;
+	return 0;
+}
+
 struct avail_kallsyms_data {
 	char **syms;
 	size_t cnt;
@@ -13499,7 +13511,6 @@ static int avail_kallsyms_cb(unsigned long long sym_addr, char sym_type,
 {
 	struct avail_kallsyms_data *data = ctx;
 	struct kprobe_multi_resolve *res = data->res;
-	int err;
 
 	if (!glob_match(sym_name, res->pattern))
 		return 0;
@@ -13529,12 +13540,7 @@ static int avail_kallsyms_cb(unsigned long long sym_addr, char sym_type,
 			return 0;
 	}
 
-	err = libbpf_ensure_mem((void **)&res->addrs, &res->cap, sizeof(*res->addrs), res->cnt + 1);
-	if (err)
-		return err;
-
-	res->addrs[res->cnt++] = (unsigned long)sym_addr;
-	return 0;
+	return kprobe_multi_resolve_add(res, (unsigned long)sym_addr);
 }
 
 static int libbpf_available_kallsyms_parse(struct kprobe_multi_resolve *res)
@@ -13644,12 +13650,9 @@ static int libbpf_available_kprobes_parse(struct kprobe_multi_resolve *res)
 		if (!glob_match(sym_name, res->pattern))
 			continue;
 
-		err = libbpf_ensure_mem((void **)&res->addrs, &res->cap,
-					sizeof(*res->addrs), res->cnt + 1);
+		err = kprobe_multi_resolve_add(res, (unsigned long)sym_addr);
 		if (err)
 			goto cleanup;
-
-		res->addrs[res->cnt++] = (unsigned long)sym_addr;
 	}
 
 	if (res->cnt == 0)
