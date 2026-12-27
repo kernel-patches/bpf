@@ -545,19 +545,20 @@ static inline void vma_rcu_iter_init(struct vma_rcu_iter *rvmi,
 }
 
 /*
- * Locks next vma pointed by the iterator. Confirms the locked vma has not
- * been modified and will retry under mmap_lock protection if modification
+ * Locks the first vma overlapping [from_addr, end_addr), where end_addr is
+ * exclusive (pass ULONG_MAX for no upper bound). Confirms the locked vma has
+ * not been modified and will retry under mmap_lock protection if modification
  * was detected. Should be called from read RCU section.
  * On success returns 0 and sets *locked_vma to the read-locked VMA, or NULL if
- * there are no more VMAs. On failure sets *locked_vma to NULL and returns
- * -EOPNOTSUPP on !CONFIG_MMU, -EINTR if the process was interrupted, or
- * -EOVERFLOW if the VMA has too many readers, in which case the caller may
- * fall back to using the mmap lock.
+ * there are no more VMAs in range (including when from_addr >= end_addr). On
+ * failure sets *locked_vma to NULL and returns -EOPNOTSUPP on !CONFIG_MMU,
+ * -EINTR if the process was interrupted, or -EOVERFLOW if the VMA has too many
+ * readers, in which case the caller may fall back to using the mmap lock.
  */
 int lock_next_vma(struct vma_rcu_iter *rvmi, unsigned long from_addr,
-		struct vm_area_struct **locked_vma);
+		unsigned long end_addr, struct vm_area_struct **locked_vma);
 int trylock_next_vma(struct vma_rcu_iter *rvmi, unsigned long from_addr,
-		struct vm_area_struct **locked_vma);
+		unsigned long end_addr, struct vm_area_struct **locked_vma);
 
 /**
  * vma_rcu_iter_last_end() - End address of the VMA the iterator looked at last.

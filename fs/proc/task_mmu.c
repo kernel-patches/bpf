@@ -166,7 +166,7 @@ static struct vm_area_struct *get_next_vma(struct proc_maps_private *priv,
 		return vma_next(&priv->iter);
 
 	unlock_ctx_vma(lock_ctx);
-	err = lock_next_vma(&priv->rvmi, last_pos, &vma);
+	err = lock_next_vma(&priv->rvmi, last_pos, ULONG_MAX, &vma);
 	if (err)
 		return ERR_PTR(err);
 
@@ -534,7 +534,7 @@ static struct vm_area_struct *query_vma_find_by_addr(struct proc_maps_locking_ct
 	unlock_ctx_vma(lock_ctx);
 	rcu_read_lock();
 	vma_rcu_iter_init(&rvmi, mm, &vmi, addr);
-	err = lock_next_vma(&rvmi, addr, &vma);
+	err = lock_next_vma(&rvmi, addr, ULONG_MAX, &vma);
 	rcu_read_unlock();
 
 	if (!err) {

@@ -988,7 +988,7 @@ bpf_iter_task_vma_find_next(struct bpf_iter_task_vma_kern_data *data)
 retry:
 	rcu_read_lock();
 	vma_rcu_iter_init(&rvmi, data->mm, &vmi, data->next_addr);
-	err = trylock_next_vma(&rvmi, data->next_addr, &vma);
+	err = trylock_next_vma(&rvmi, data->next_addr, ULONG_MAX, &vma);
 	rcu_read_unlock();
 
 	if (err) {
