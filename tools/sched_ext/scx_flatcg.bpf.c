@@ -327,6 +327,13 @@ s32 BPF_STRUCT_OPS(fcg_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake
 	 * If select_cpu_dfl() is recommending local enqueue, the target CPU is
 	 * idle. Follow it and charge the cgroup later in fcg_stopping() after
 	 * the fact.
+	 *
+	 * On an SCX_WAKE_SYNC wakeup, the target can also be the waker's CPU
+	 * while the waker is still running there. Two tasks waking each other
+	 * can then keep that CPU's local DSQ occupied, so that the CPU doesn't
+	 * call ops.dispatch(), and a task in FALLBACK_DSQ or a cgroup's DSQ
+	 * that may only run on that CPU can wait for a long time. A real
+	 * scheduler that does sync wakeups needs to keep track of such tasks.
 	 */
 	if (is_idle) {
 		set_bypassed_at(p, taskc);
