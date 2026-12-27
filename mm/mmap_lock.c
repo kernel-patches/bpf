@@ -217,13 +217,19 @@ static bool vma_seqcount_is_write_locked(unsigned int vma_seq, unsigned int mm_s
  * using mmap_lock. The function should never yield false unlocked result.
  * False locked result is possible if vma gets reused and attached to a
  * different mm before we lock it.
- * Returns the vma on success, NULL on failure to lock and EAGAIN if vma got
- * detached.
+ *
+ * Returns 0 on success (the vma is now read-locked), otherwise one of:
+ *
+ * -EAGAIN    - The vma got detached from under us. The caller should repeat
+ *              the lookup, it will find a different vma or none at all.
+ * -EBUSY     - The vma is write-locked. The caller may wait for the writer
+ *              by taking the mmap lock.
+ * -EOVERFLOW - There are too many readers. The caller may use the mmap lock
+ *              instead.
  *
  * The RCU read lock must be held by the caller.
  */
-static struct vm_area_struct *vma_start_read(struct mm_struct *mm,
-					     struct vm_area_struct *vma)
+static int vma_start_read(struct mm_struct *mm, struct vm_area_struct *vma)
 {
 	unsigned int vma_seq;
 	unsigned int mm_seq;
@@ -241,7 +247,7 @@ static struct vm_area_struct *vma_start_read(struct mm_struct *mm,
 	vma_seq = READ_ONCE(vma->vm_lock_seq);
 	mm_seq = READ_ONCE(mm->mm_lock_seq.sequence);
 	if (vma_seqcount_is_write_locked(vma_seq, mm_seq))
-		return NULL;
+		return -EBUSY;
 
 	/*
 	 * If VM_REFCNT_EXCLUDE_READERS_FLAG is set,
@@ -253,8 +259,14 @@ static struct vm_area_struct *vma_start_read(struct mm_struct *mm,
 	 */
 	if (unlikely(!__refcount_inc_not_zero_limited_acquire(&vma->vm_refcnt, &oldcnt,
 							      VM_REFCNT_LIMIT))) {
-		/* return EAGAIN if vma got detached from under us */
-		return oldcnt ? NULL : ERR_PTR(-EAGAIN);
+		/* The vma got detached from under us. */
+		if (!oldcnt)
+			return -EAGAIN;
+		/* A writer is excluding readers. */
+		if (oldcnt & VM_REFCNT_EXCLUDE_READERS_FLAG)
+			return -EBUSY;
+		/* Too many readers. */
+		return -EOVERFLOW;
 	}
 
 	__vma_lockdep_acquire_read(vma);
@@ -284,10 +296,10 @@ static struct vm_area_struct *vma_start_read(struct mm_struct *mm,
 	mm_seq = raw_read_seqcount(&mm->mm_lock_seq);
 	if (unlikely(vma_seqcount_is_write_locked(vma_seq, mm_seq))) {
 		vma_refcount_put(vma);
-		return NULL;
+		return -EBUSY;
 	}
 
-	return vma;
+	return 0;
 err_unstable:
 	/*
 	 * If vma got attached to another mm from under us, that mm is not
@@ -301,7 +313,7 @@ err_unstable:
 	vma_refcount_put(vma);
 	mmdrop_async(other_mm);
 
-	return NULL;
+	return -EBUSY;
 }
 
 /*
@@ -314,6 +326,7 @@ struct vm_area_struct *lock_vma_under_rcu(struct mm_struct *mm,
 {
 	MA_STATE(mas, &mm->mm_mt, address, address);
 	struct vm_area_struct *vma;
+	int err;
 
 	if (!IS_ENABLED(CONFIG_MMU))
 		return NULL;
@@ -322,19 +335,22 @@ retry:
 	rcu_read_lock();
 	vma = mas_walk(&mas);
 	if (vma)
-		vma = vma_start_read(mm, vma);
+		err = vma_start_read(mm, vma);
 	rcu_read_unlock();
 
-	if (IS_ERR_OR_NULL(vma)) {
+	if (!vma)
+		goto inval;
+
+	if (err) {
 		/* Check if the VMA got isolated after we found it */
-		if (PTR_ERR(vma) == -EAGAIN) {
+		if (err == -EAGAIN) {
 			count_vm_vma_lock_event(VMA_LOCK_MISS);
 			/* The area was replaced with another one */
 			mas_set(&mas, address);
 			goto retry;
 		}
 
-		/* No VMA at this address, or we failed to lock it */
+		/* Failed to lock the VMA */
 		goto inval;
 	}
 
@@ -410,7 +426,7 @@ static struct vm_area_struct *lock_next_vma_under_mmap_lock(struct mm_struct *mm
 	if (vma) {
 		/* Very unlikely vma->vm_refcnt overflow case */
 		if (unlikely(!vma_start_read_locked(vma)))
-			vma = ERR_PTR(-EAGAIN);
+			vma = ERR_PTR(-EOVERFLOW);
 	}
 
 	mmap_read_unlock(mm);
@@ -448,6 +464,7 @@ struct vm_area_struct *lock_next_vma(struct vma_rcu_iter *rvmi,
 	struct mm_struct *mm = rvmi->mm;
 	struct vma_iterator *vmi = rvmi->vmi;
 	struct vm_area_struct *vma;
+	int err;
 
 	RCU_LOCKDEP_WARN(!rcu_read_lock_held(), "no rcu read lock held");
 retry:
@@ -465,19 +482,20 @@ retry:
 		goto fallback;
 	}
 
-	vma = vma_start_read(mm, vma);
-	if (IS_ERR_OR_NULL(vma)) {
+	err = vma_start_read(mm, vma);
+	if (err) {
 		/*
 		 * Retry immediately if the vma gets detached from under us.
 		 * Infinite loop should not happen because the vma we find will
 		 * have to be constantly knocked out from under us.
 		 */
-		if (PTR_ERR(vma) == -EAGAIN) {
+		if (err == -EAGAIN) {
 			/* reset to search from the last address */
 			vma_iter_set(vmi, from_addr);
 			goto retry;
 		}
 
+		vma = NULL;
 		goto fallback;
 	}
 
@@ -499,7 +517,7 @@ retry:
 
 fallback:
 	rcu_read_unlock();
-	if (!IS_ERR_OR_NULL(vma))
+	if (vma)
 		vma_end_read(vma);
 	vma = lock_next_vma_under_mmap_lock(mm, vmi, from_addr);
 	rcu_read_lock();
