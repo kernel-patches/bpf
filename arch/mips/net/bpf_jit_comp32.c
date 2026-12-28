@@ -89,7 +89,6 @@
 	 BIT(MIPS_R_S5) | \
 	 BIT(MIPS_R_S6) | \
 	 BIT(MIPS_R_S7) | \
-	 BIT(MIPS_R_GP) | \
 	 BIT(MIPS_R_FP) | \
 	 BIT(MIPS_R_RA))
 
@@ -104,8 +103,10 @@
  *    only one general-purpose register is actually needed for the mapping.
  *    We use the fp register for this purpose, and map the highest bits to
  *    the MIPS register r0 (zero).
- * 4) We use the MIPS gp and at registers as internal temporary registers
- *    for constant blinding. The gp register is callee-saved.
+ * 4) We use the MIPS ra and at registers as internal temporary registers
+ *    for constant blinding. The prologue saves the ra register when it is
+ *    clobbered. The gp register must not be used because it points to the
+ *    current thread_info.
  * 5) One 64-bit temporary register is mapped for use when sign-extending
  *    immediate operands. MIPS registers t6-t9 are available to the JIT
  *    for as temporaries when implementing complex 64-bit operations.
@@ -136,7 +137,7 @@ static const u8 bpf2mips32[][2] = {
 	[BPF_REG_FP] = {MIPS_R_ZERO, MIPS_R_FP},
 #endif
 	/* Temporary register for blinding constants */
-	[BPF_REG_AX] = {MIPS_R_GP, MIPS_R_AT},
+	[BPF_REG_AX] = {MIPS_R_RA, MIPS_R_AT},
 	/* Temporary register for internal JIT use */
 	[JIT_REG_TMP] = {MIPS_R_T7, MIPS_R_T6},
 };
