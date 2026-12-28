@@ -42,6 +42,31 @@
 
 struct ovs_pcpu_storage __percpu *ovs_pcpu_storage;
 
+#define MAX_L2_LEN	(VLAN_ETH_HLEN + 3 * MPLS_HLEN)
+
+/* Lives on the stack of ovs_fragment(). Every fragment that reaches
+ * ovs_vport_output() still points to frag_dst, which leads back to the data of
+ * its own packet, also when ovs_fragment() is running more than once on this
+ * CPU.
+ */
+struct ovs_frag_data {
+	union {
+		struct dst_entry frag_dst;
+		struct rtable rt;
+		struct rt6_info rt6;
+	};
+	unsigned long dst;
+	struct vport *vport;
+	struct ovs_skb_cb cb;
+	__be16 inner_protocol;
+	u16 network_offset;	/* valid only for MPLS */
+	u16 vlan_tci;
+	__be16 vlan_proto;
+	unsigned int l2_len;
+	u8 mac_proto;
+	u8 l2_data[MAX_L2_LEN];
+};
+
 /* Make a clone of the 'key', using the pre-allocated percpu 'flow_keys'
  * space. Return NULL if out of key spaces.
  */
@@ -729,7 +754,9 @@ static int set_sctp(struct sk_buff *skb, struct sw_flow_key *flow_key,
 static int ovs_vport_output(struct net *net, struct sock *sk,
 			    struct sk_buff *skb)
 {
-	struct ovs_frag_data *data = this_cpu_ptr(&ovs_pcpu_storage->frag_data);
+	struct ovs_frag_data *data = container_of(skb_dst(skb),
+						  struct ovs_frag_data,
+						  frag_dst);
 	struct vport *vport = data->vport;
 
 	if (skb_cow_head(skb, data->l2_len) < 0) {
@@ -776,12 +803,11 @@ static struct dst_ops ovs_dst_ops = {
  * ovs_vport_output(), which is called once per fragmented packet.
  */
 static void prepare_frag(struct vport *vport, struct sk_buff *skb,
-			 u16 orig_network_offset, u8 mac_proto)
+			 struct ovs_frag_data *data, u16 orig_network_offset,
+			 u8 mac_proto)
 {
 	unsigned int hlen = skb_network_offset(skb);
-	struct ovs_frag_data *data;
 
-	data = this_cpu_ptr(&ovs_pcpu_storage->frag_data);
 	data->dst = skb->_skb_refdst;
 	data->vport = vport;
 	data->cb = *OVS_CB(skb);
@@ -806,6 +832,8 @@ static void ovs_fragment(struct net *net, struct vport *vport,
 {
 	enum ovs_drop_reason reason;
 	u16 orig_network_offset = 0;
+	struct ovs_frag_data data;
+	unsigned long orig_dst;
 
 	if (eth_p_mpls(skb->protocol)) {
 		orig_network_offset = skb_network_offset(skb);
@@ -819,34 +847,29 @@ static void ovs_fragment(struct net *net, struct vport *vport,
 	}
 
 	if (key->eth.type == htons(ETH_P_IP)) {
-		struct rtable ovs_rt = { 0 };
-		unsigned long orig_dst;
-
-		prepare_frag(vport, skb, orig_network_offset,
+		memset(&data.rt, 0, sizeof(data.rt));
+		prepare_frag(vport, skb, &data, orig_network_offset,
 			     ovs_key_mac_proto(key));
-		dst_init(&ovs_rt.dst, &ovs_dst_ops, NULL,
+		dst_init(&data.frag_dst, &ovs_dst_ops, NULL,
 			 DST_OBSOLETE_NONE, DST_NOCOUNT);
-		ovs_rt.dst.dev = vport->dev;
+		data.frag_dst.dev = vport->dev;
 
 		orig_dst = skb->_skb_refdst;
-		skb_dst_set_noref(skb, &ovs_rt.dst);
+		skb_dst_set_noref(skb, &data.frag_dst);
 		IPCB(skb)->frag_max_size = mru;
 
 		ip_do_fragment(net, skb->sk, skb, ovs_vport_output);
 		refdst_drop(orig_dst);
 	} else if (key->eth.type == htons(ETH_P_IPV6)) {
-		unsigned long orig_dst;
-		struct rt6_info ovs_rt;
-
-		prepare_frag(vport, skb, orig_network_offset,
+		memset(&data.rt6, 0, sizeof(data.rt6));
+		prepare_frag(vport, skb, &data, orig_network_offset,
 			     ovs_key_mac_proto(key));
-		memset(&ovs_rt, 0, sizeof(ovs_rt));
-		dst_init(&ovs_rt.dst, &ovs_dst_ops, NULL,
+		dst_init(&data.frag_dst, &ovs_dst_ops, NULL,
 			 DST_OBSOLETE_NONE, DST_NOCOUNT);
-		ovs_rt.dst.dev = vport->dev;
+		data.frag_dst.dev = vport->dev;
 
 		orig_dst = skb->_skb_refdst;
-		skb_dst_set_noref(skb, &ovs_rt.dst);
+		skb_dst_set_noref(skb, &data.frag_dst);
 		IP6CB(skb)->frag_max_size = mru;
 
 		ip6_fragment(net, skb->sk, skb, ovs_vport_output);
