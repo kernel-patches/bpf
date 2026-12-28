@@ -75,6 +75,26 @@ is_duplicated_output_device(struct net_device *dev,
 	return false;
 }
 
+static bool
+is_encap_in_another_attr(struct mlx5e_tc_flow *flow,
+			 struct mlx5_flow_attr *attr)
+{
+	struct mlx5_flow_attr *iter;
+	int i;
+
+	list_for_each_entry(iter, &flow->attrs, list) {
+		if (iter == attr)
+			continue;
+
+		/* A cloned attr has the dest flags of the first attr */
+		for (i = 0; i < MLX5_MAX_FLOW_FWD_VPORTS; i++)
+			if (iter->parse_attr->tun_info[i])
+				return true;
+	}
+
+	return false;
+}
+
 static struct net_device *
 get_fdb_out_dev(struct net_device *uplink_dev, struct net_device *out_dev)
 {
@@ -150,6 +170,12 @@ tc_act_can_offload_mirred(struct mlx5e_tc_act_parse_state *parse_state,
 		netdev_warn(priv->netdev,
 			    "can't support more than %d output ports, can't offload forwarding\n",
 			    esw_attr->out_count);
+		return false;
+	}
+
+	if (parse_state->encap && is_encap_in_another_attr(flow, attr)) {
+		NL_SET_ERR_MSG_MOD(extack,
+				   "encap before and after a multi table action is not supported");
 		return false;
 	}
 
