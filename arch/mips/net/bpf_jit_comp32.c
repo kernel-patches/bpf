@@ -1519,6 +1519,8 @@ void build_epilogue(struct jit_context *ctx, int dest_reg)
 	/* Restore callee-saved registers from stack */
 	pop_regs(ctx, ctx->clobbered & JIT_CALLEE_REGS, 0,
 		 ctx->stack_size - ctx->saved_size);
+	emit_load_delay(ctx);
+
 	/*
 	 * A 32-bit return value is always passed in MIPS register v0,
 	 * but on big-endian targets the low part of R0 is mapped to v1.
