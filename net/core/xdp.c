@@ -574,7 +574,8 @@ void xdp_attachment_setup(struct xdp_attachment_info *info,
 }
 EXPORT_SYMBOL_GPL(xdp_attachment_setup);
 
-struct xdp_frame *xdp_convert_zc_to_xdp_frame(struct xdp_buff *xdp)
+struct xdp_frame *
+__xdp_convert_zc_to_xdp_frame(struct xdp_buff *xdp, bool release)
 {
 	unsigned int metasize, totsize;
 	void *addr, *data_to_copy;
@@ -608,8 +609,22 @@ struct xdp_frame *xdp_convert_zc_to_xdp_frame(struct xdp_buff *xdp)
 	xdpf->frame_sz = PAGE_SIZE;
 	xdpf->mem_type = MEM_TYPE_PAGE_ORDER0;
 
-	xsk_buff_free(xdp);
+	if (release)
+		xsk_buff_free(xdp);
+
 	return xdpf;
+}
+
+/**
+ * xdp_convert_zc_to_xdp_frame - copy an XSk buffer into a new &xdp_frame
+ * @xdp: XSk buffer to copy, freed if the copy succeeds
+ *
+ * Return: new %MEM_TYPE_PAGE_ORDER0 frame, or %NULL if the data does not
+ * fit into a page or the allocation fails.
+ */
+struct xdp_frame *xdp_convert_zc_to_xdp_frame(struct xdp_buff *xdp)
+{
+	return __xdp_convert_zc_to_xdp_frame(xdp, true);
 }
 EXPORT_SYMBOL_GPL(xdp_convert_zc_to_xdp_frame);
 
