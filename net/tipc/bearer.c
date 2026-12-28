@@ -536,8 +536,10 @@ int tipc_l2_send_msg(struct net *net, struct sk_buff *skb,
 	int delta;
 
 	dev = (struct net_device *)rcu_dereference(b->media_ptr);
-	if (!dev)
+	if (!dev) {
+		kfree_skb(skb);
 		return 0;
+	}
 
 	delta = SKB_DATA_ALIGN(dev->hard_header_len - skb_headroom(skb));
 	if ((delta > 0) && pskb_expand_head(skb, delta, 0, GFP_ATOMIC)) {
