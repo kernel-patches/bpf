@@ -1259,10 +1259,6 @@ static void __alx_stop(struct alx_priv *alx)
 	lockdep_assert_held(&alx->mtx);
 
 	alx_free_irq(alx);
-
-	cancel_work_sync(&alx->link_check_wk);
-	cancel_work_sync(&alx->reset_wk);
-
 	alx_halt(alx);
 	alx_free_rings(alx);
 	alx_free_napis(alx);
@@ -1367,6 +1363,9 @@ static int alx_stop(struct net_device *netdev)
 	__alx_stop(alx);
 	mutex_unlock(&alx->mtx);
 
+	cancel_work_sync(&alx->link_check_wk);
+	cancel_work_sync(&alx->reset_wk);
+
 	return 0;
 }
 
@@ -1377,7 +1376,8 @@ static void alx_link_check(struct work_struct *work)
 	alx = container_of(work, struct alx_priv, link_check_wk);
 
 	mutex_lock(&alx->mtx);
-	alx_check_link(alx);
+	if (alx->qnapi[0])
+		alx_check_link(alx);
 	mutex_unlock(&alx->mtx);
 }
 
@@ -1386,7 +1386,8 @@ static void alx_reset(struct work_struct *work)
 	struct alx_priv *alx = container_of(work, struct alx_priv, reset_wk);
 
 	mutex_lock(&alx->mtx);
-	alx_reinit(alx);
+	if (alx->qnapi[0])
+		alx_reinit(alx);
 	mutex_unlock(&alx->mtx);
 }
 
@@ -1911,6 +1912,9 @@ static int alx_suspend(struct device *dev)
 	mutex_lock(&alx->mtx);
 	__alx_stop(alx);
 	mutex_unlock(&alx->mtx);
+
+	cancel_work_sync(&alx->link_check_wk);
+	cancel_work_sync(&alx->reset_wk);
 	rtnl_unlock();
 
 	return 0;
