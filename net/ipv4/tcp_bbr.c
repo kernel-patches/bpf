@@ -959,8 +959,14 @@ static void bbr_update_min_rtt(struct sock *sk, const struct rate_sample *rs)
 	struct bbr *bbr = inet_csk_ca(sk);
 	bool filter_expired;
 
-	/* Track min RTT seen in the min_rtt_win_sec filter window: */
-	filter_expired = after(tcp_jiffies32,
+	/* Track min RTT seen in the min_rtt_win_sec filter window.
+	 * min_rtt_stamp is only ever set to the current tcp_jiffies32, so a
+	 * value that appears to be in the future cannot be a valid one. It is
+	 * one left over from before tcp_jiffies32 moved more than 2^31
+	 * jiffies, in which case the filter window has certainly expired.
+	 */
+	filter_expired = before(tcp_jiffies32, bbr->min_rtt_stamp) ||
+			 after(tcp_jiffies32,
 			       bbr->min_rtt_stamp + bbr_min_rtt_win_sec * HZ);
 	if (rs->rtt_us >= 0 &&
 	    (rs->rtt_us < bbr->min_rtt_us ||
