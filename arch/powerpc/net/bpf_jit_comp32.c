@@ -1115,7 +1115,7 @@ int bpf_jit_build_body(struct bpf_prog *fp, u32 *image, u32 *fimage, struct code
 					EMIT(PPC_RAW_LI(dst_reg_h, 0));
 			}
 
-			if (BPF_MODE(code) == BPF_PROBE_MEM) {
+			if (BPF_MODE(code) == BPF_PROBE_MEM || BPF_MODE(code) == BPF_PROBE_MEMSX) {
 				int insn_idx = ctx->idx - 1;
 				int jmp_off = 4;
 
@@ -1129,8 +1129,16 @@ int bpf_jit_build_body(struct bpf_prog *fp, u32 *image, u32 *fimage, struct code
 				 * emitted for BPF_B/H/W case. So, set ex->insn to the
 				 * instruction that could fault and skip over both
 				 * instructions.
+				 *
+				 * BPF_PROBE_MEMSX always needs a second instruction for
+				 * the higher 32-bit and BPF_B a third one.
 				 */
-				if (size == BPF_DW || !fp->aux->verifier_zext) {
+				if (size == BPF_DW || BPF_MODE(code) == BPF_PROBE_MEMSX ||
+				    !fp->aux->verifier_zext) {
+					insn_idx -= 1;
+					jmp_off += 4;
+				}
+				if (size == BPF_B && BPF_MODE(code) == BPF_PROBE_MEMSX) {
 					insn_idx -= 1;
 					jmp_off += 4;
 				}
