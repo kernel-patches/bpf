@@ -1402,6 +1402,90 @@ cleanup:
 	kprobe_multi_inline__destroy(skel);
 }
 
+/*
+ * Attach functions provided in syms array together with their inlined
+ * instances resolved by libbpf, the instances get cookie of their symbol.
+ */
+static void test_inline_syms(void)
+{
+	const char *syms[] = {
+		"bpf_fentry_test1",
+		"bpf_kprobe_multi_inline_inner",
+		"bpf_kprobe_multi_inline_outer",
+	};
+	/* There's no such function, so nothing to attach for it. */
+	const char *syms_fail[] = {
+		"bpf_fentry_test1",
+		"bpf_kprobe_multi_inline_missing",
+	};
+	__u64 cookies[] = { 1, 2, 3 };
+	LIBBPF_OPTS(bpf_kprobe_multi_opts, opts, .inlined = true);
+	unsigned long inner[INLINE_MAX], outer[INLINE_MAX], entry;
+	struct kprobe_multi_inline *skel = NULL;
+	int inner_cnt, outer_cnt, i, err;
+	struct bpf_link *link;
+
+	inner_cnt = get_inline_sites("bpf_kprobe_multi_inline_inner", inner, INLINE_MAX);
+	outer_cnt = get_inline_sites("bpf_kprobe_multi_inline_outer", outer, INLINE_MAX);
+	if (inner_cnt == -ENOENT || outer_cnt == -ENOENT) {
+		test__skip();
+		return;
+	}
+
+	/* inner is inlined in both callers, outer just in the first one */
+	if (!ASSERT_EQ(inner_cnt, 2, "inner_cnt") || !ASSERT_EQ(outer_cnt, 1, "outer_cnt"))
+		return;
+
+	entry = ksym_get_addr("bpf_fentry_test1");
+	if (!ASSERT_NEQ(entry, 0, "bpf_fentry_test1_addr"))
+		return;
+
+	skel = kprobe_multi_inline__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "kprobe_multi_inline__open_and_load"))
+		return;
+
+	skel->bss->pid = getpid();
+
+	opts.syms = syms;
+	opts.cookies = cookies;
+	opts.cnt = ARRAY_SIZE(syms);
+
+	skel->links.test_kprobe_inline =
+		bpf_program__attach_kprobe_multi_opts(skel->progs.test_kprobe_inline, NULL, &opts);
+	if (!ASSERT_OK_PTR(skel->links.test_kprobe_inline, "attach_kprobe_multi_opts"))
+		goto cleanup;
+
+	/* The function entry and the inlined instances of the other two. */
+	ASSERT_EQ(inline_link_count(bpf_link__fd(skel->links.test_kprobe_inline)),
+		  1 + inner_cnt + outer_cnt, "link_count");
+
+	inline_trigger(skel);
+
+	ASSERT_EQ(skel->bss->hits_cnt, 1 + inner_cnt + outer_cnt, "hits_cnt");
+	ASSERT_EQ(inline_hits(skel, entry, cookies[0]), 1, "entry_hit");
+	/* Each inlined instance is hit once with cookie of its symbol. */
+	for (i = 0; i < inner_cnt; i++)
+		ASSERT_EQ(inline_hits(skel, inner[i], cookies[1]), 1, "inner_hit");
+	for (i = 0; i < outer_cnt; i++)
+		ASSERT_EQ(inline_hits(skel, outer[i], cookies[2]), 1, "outer_hit");
+
+	kprobe_multi_inline__detach(skel);
+
+	/* The attach fails if there's nothing to attach for the symbol. */
+	opts.syms = syms_fail;
+	opts.cnt = ARRAY_SIZE(syms_fail);
+
+	link = bpf_program__attach_kprobe_multi_opts(skel->progs.test_kprobe_inline, NULL, &opts);
+	err = -errno;
+	if (!ASSERT_ERR_PTR(link, "attach_missing"))
+		bpf_link__destroy(link);
+	else
+		ASSERT_EQ(err, -ENOENT, "attach_missing_err");
+
+cleanup:
+	kprobe_multi_inline__destroy(skel);
+}
+
 void serial_test_kprobe_multi_bench_attach(void)
 {
 	if (test__start_subtest("kernel"))
@@ -1433,6 +1517,8 @@ static void test_inline_subtests(void)
 		test_inline_pattern();
 	if (test__start_subtest("inline_wildcard"))
 		test_inline_wildcard();
+	if (test__start_subtest("inline_syms"))
+		test_inline_syms();
 
 	free_inline_btf();
 }
