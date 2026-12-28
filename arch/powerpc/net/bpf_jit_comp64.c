@@ -1094,15 +1094,27 @@ int bpf_jit_build_body(struct bpf_prog *fp, u32 *image, u32 *fimage, struct code
 					EMIT(PPC_RAW_XORIS(dst_reg, dst_reg, IMM_H(imm)));
 			}
 			goto bpf_alu32_trunc;
+		/*
+		 * The eBPF ISA defines shifts by register as dst <<= (src & 31)
+		 * for 32-bit and dst <<= (src & 63) for 64-bit (RFC 9669,
+		 * Section 4.1), which the interpreter implements. The Power ISA
+		 * word shifts (slw/srw/sraw) take a 6-bit count and doubleword
+		 * shifts (sld/srd/srad) a 7-bit count, so a count beyond the
+		 * operand width zeroes the result (or fills it with the sign for
+		 * sraw/srad) instead of shifting by the count masked with the
+		 * width. Mask the count into a temporary first.
+		 */
 		case BPF_ALU | BPF_LSH | BPF_X: /* (u32) dst <<= (u32) src */
 			/* slw clears top 32 bits */
-			EMIT(PPC_RAW_SLW(dst_reg, dst_reg, src_reg));
+			EMIT(PPC_RAW_RLWINM(tmp1_reg, src_reg, 0, 27, 31));
+			EMIT(PPC_RAW_SLW(dst_reg, dst_reg, tmp1_reg));
 			/* skip zero extension move, but set address map. */
 			if (insn_is_zext(&insn[i + 1]))
 				addrs[++i] = ctx->idx * 4;
 			break;
 		case BPF_ALU64 | BPF_LSH | BPF_X: /* dst <<= src; */
-			EMIT(PPC_RAW_SLD(dst_reg, dst_reg, src_reg));
+			EMIT(PPC_RAW_RLDICL(tmp1_reg, src_reg, 0, 58));
+			EMIT(PPC_RAW_SLD(dst_reg, dst_reg, tmp1_reg));
 			break;
 		case BPF_ALU | BPF_LSH | BPF_K: /* (u32) dst <<== (u32) imm */
 			/* with imm 0, we still need to clear top 32 bits */
@@ -1115,12 +1127,14 @@ int bpf_jit_build_body(struct bpf_prog *fp, u32 *image, u32 *fimage, struct code
 				EMIT(PPC_RAW_SLDI(dst_reg, dst_reg, imm));
 			break;
 		case BPF_ALU | BPF_RSH | BPF_X: /* (u32) dst >>= (u32) src */
-			EMIT(PPC_RAW_SRW(dst_reg, dst_reg, src_reg));
+			EMIT(PPC_RAW_RLWINM(tmp1_reg, src_reg, 0, 27, 31));
+			EMIT(PPC_RAW_SRW(dst_reg, dst_reg, tmp1_reg));
 			if (insn_is_zext(&insn[i + 1]))
 				addrs[++i] = ctx->idx * 4;
 			break;
 		case BPF_ALU64 | BPF_RSH | BPF_X: /* dst >>= src */
-			EMIT(PPC_RAW_SRD(dst_reg, dst_reg, src_reg));
+			EMIT(PPC_RAW_RLDICL(tmp1_reg, src_reg, 0, 58));
+			EMIT(PPC_RAW_SRD(dst_reg, dst_reg, tmp1_reg));
 			break;
 		case BPF_ALU | BPF_RSH | BPF_K: /* (u32) dst >>= (u32) imm */
 			EMIT(PPC_RAW_SRWI(dst_reg, dst_reg, imm));
@@ -1132,10 +1146,12 @@ int bpf_jit_build_body(struct bpf_prog *fp, u32 *image, u32 *fimage, struct code
 				EMIT(PPC_RAW_SRDI(dst_reg, dst_reg, imm));
 			break;
 		case BPF_ALU | BPF_ARSH | BPF_X: /* (s32) dst >>= src */
-			EMIT(PPC_RAW_SRAW(dst_reg, dst_reg, src_reg));
+			EMIT(PPC_RAW_RLWINM(tmp1_reg, src_reg, 0, 27, 31));
+			EMIT(PPC_RAW_SRAW(dst_reg, dst_reg, tmp1_reg));
 			goto bpf_alu32_trunc;
 		case BPF_ALU64 | BPF_ARSH | BPF_X: /* (s64) dst >>= src */
-			EMIT(PPC_RAW_SRAD(dst_reg, dst_reg, src_reg));
+			EMIT(PPC_RAW_RLDICL(tmp1_reg, src_reg, 0, 58));
+			EMIT(PPC_RAW_SRAD(dst_reg, dst_reg, tmp1_reg));
 			break;
 		case BPF_ALU | BPF_ARSH | BPF_K: /* (s32) dst >>= imm */
 			EMIT(PPC_RAW_SRAWI(dst_reg, dst_reg, imm));
