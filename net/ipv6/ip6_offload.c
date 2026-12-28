@@ -100,7 +100,9 @@ static int ipv6_gso_pull_exthdrs(struct sk_buff *skb, int proto)
 static struct sk_buff *ipv6_gso_segment(struct sk_buff *skb,
 	netdev_features_t features)
 {
+	bool fraglist = skb_shinfo(skb)->gso_type & SKB_GSO_FRAGLIST;
 	struct sk_buff *segs = ERR_PTR(-EINVAL);
+	const struct ipv6hdr *ipv6h0 = NULL;
 	struct ipv6hdr *ipv6h;
 	const struct net_offload *ops;
 	int proto;
@@ -156,6 +158,17 @@ static struct sk_buff *ipv6_gso_segment(struct sk_buff *skb,
 
 	for (skb = segs; skb; skb = skb->next) {
 		ipv6h = (struct ipv6hdr *)(skb_mac_header(skb) + nhoff);
+		/* Forwarding updated the first header only. GRO required
+		 * these fields to be equal.
+		 */
+		if (fraglist) {
+			if (ipv6h0) {
+				*(__be32 *)ipv6h = *(const __be32 *)ipv6h0;
+				ipv6h->hop_limit = ipv6h0->hop_limit;
+			} else {
+				ipv6h0 = ipv6h;
+			}
+		}
 		if (gso_partial && skb_is_gso(skb))
 			payload_len = skb_shinfo(skb)->gso_size +
 				      SKB_GSO_CB(skb)->data_offset +
