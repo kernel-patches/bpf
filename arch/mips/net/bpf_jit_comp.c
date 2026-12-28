@@ -356,6 +356,7 @@ static void emit_div(struct jit_context *ctx, u8 dst, u8 src, s16 off)
 		else
 			emit(ctx, divu, dst, src);
 		emit(ctx, mflo, dst);
+		emit_hilo_delay(ctx);
 	}
 }
 
@@ -373,6 +374,7 @@ static void emit_mod(struct jit_context *ctx, u8 dst, u8 src, s16 off)
 		else
 			emit(ctx, divu, dst, src);
 		emit(ctx, mfhi, dst);
+		emit_hilo_delay(ctx);
 	}
 }
 
@@ -419,6 +421,7 @@ void emit_alu_r(struct jit_context *ctx, u8 dst, u8 src, u8 op, s16 off)
 		} else {
 			emit(ctx, multu, dst, src);
 			emit(ctx, mflo, dst);
+			emit_hilo_delay(ctx);
 		}
 		break;
 	/* dst = dst / src */

@@ -511,6 +511,7 @@ static void emit_mul_i64(struct jit_context *ctx, const u8 dst[], s32 imm)
 		} else {
 			emit(ctx, multu, hi(dst), src);
 			emit(ctx, mflo, hi(dst));
+			emit_hilo_delay(ctx);
 		}
 
 		/* hi(dst) = hi(dst) - lo(dst) */
@@ -526,6 +527,7 @@ static void emit_mul_i64(struct jit_context *ctx, const u8 dst[], s32 imm)
 			emit(ctx, multu, lo(dst), src);
 			emit(ctx, mflo, lo(dst));
 			emit(ctx, mfhi, tmp);
+			emit_hilo_delay(ctx);
 		}
 
 		/* hi(dst) += tmp */
@@ -548,6 +550,7 @@ static void emit_mul_r64(struct jit_context *ctx,
 	} else {
 		emit(ctx, multu, hi(dst), lo(src));
 		emit(ctx, mflo, acc);
+		emit_hilo_delay(ctx);
 	}
 
 	/* tmp = lo(dst) * hi(src) */
@@ -556,6 +559,7 @@ static void emit_mul_r64(struct jit_context *ctx,
 	} else {
 		emit(ctx, multu, lo(dst), hi(src));
 		emit(ctx, mflo, tmp);
+		emit_hilo_delay(ctx);
 	}
 
 	/* acc += tmp */
@@ -570,6 +574,7 @@ static void emit_mul_r64(struct jit_context *ctx,
 		emit(ctx, multu, lo(dst), lo(src));
 		emit(ctx, mflo, lo(dst));
 		emit(ctx, mfhi, tmp);
+		emit_hilo_delay(ctx);
 	}
 
 	/* hi(dst) = acc + tmp */

@@ -264,6 +264,7 @@ static void emit_div64(struct jit_context *ctx, u8 dst, u8 src, s16 off)
 		else
 			emit(ctx, ddivu, dst, src);
 		emit(ctx, mflo, dst);
+		emit_hilo_delay(ctx);
 	}
 }
 
@@ -281,6 +282,7 @@ static void emit_mod64(struct jit_context *ctx, u8 dst, u8 src, s16 off)
 		else
 			emit(ctx, ddivu, dst, src);
 		emit(ctx, mfhi, dst);
+		emit_hilo_delay(ctx);
 	}
 }
 
@@ -319,6 +321,7 @@ static void emit_alu_r64(struct jit_context *ctx, u8 dst, u8 src, u8 op,
 			/* Ensure multiplication is completed */
 			if (IS_ENABLED(CONFIG_CPU_R4000_WORKAROUNDS))
 				emit(ctx, mfhi, MIPS_R_ZERO);
+			emit_hilo_delay(ctx);
 		}
 		break;
 	/* dst = dst / src */

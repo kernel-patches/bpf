@@ -122,6 +122,15 @@ static inline void emit_llsc_beqz(struct jit_context *ctx, u8 rs, s16 off)
 #define JALR_MASK	(~0ULL)
 #endif
 
+/* Two instructions between a read of HI/LO and a write, if ISA mandates it */
+static inline void emit_hilo_delay(struct jit_context *ctx)
+{
+	if (!cpu_has_mips_r) {
+		emit(ctx, nop);
+		emit(ctx, nop);
+	}
+}
+
 /*
  * Mark a BPF register as accessed, it needs to be
  * initialized by the program if expected, e.g. FP.
