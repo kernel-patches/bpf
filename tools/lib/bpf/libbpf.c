@@ -13477,14 +13477,34 @@ bool glob_match(const char *str, const char *pat)
 	return !*str && !*pat;
 }
 
+struct kprobe_multi_sym {
+	const char *name;
+	__u64 cookie;
+	bool found;
+};
+
 struct kprobe_multi_resolve {
+	/* functions to resolve are matched by pattern */
 	const char *pattern;
+	struct kprobe_multi_sym pattern_sym;
+
+	/* or by syms array sorted by name */
+	struct kprobe_multi_sym *syms;
+	size_t syms_cnt;
+
+	/* resolved addresses */
 	unsigned long *addrs;
 	size_t cap;
 	size_t cnt;
+
+	/* cookies of resolved addresses */
+	bool has_cookies;
+	__u64 *cookies;
+	size_t cookies_cap;
 };
 
-static int kprobe_multi_resolve_add(struct kprobe_multi_resolve *res, unsigned long addr)
+static int kprobe_multi_resolve_add(struct kprobe_multi_resolve *res,
+				    struct kprobe_multi_sym *sym, unsigned long addr)
 {
 	int err;
 
@@ -13492,8 +13512,95 @@ static int kprobe_multi_resolve_add(struct kprobe_multi_resolve *res, unsigned l
 	if (err)
 		return err;
 
+	if (res->has_cookies) {
+		err = libbpf_ensure_mem((void **)&res->cookies, &res->cookies_cap,
+					sizeof(*res->cookies), res->cnt + 1);
+		if (err)
+			return err;
+		res->cookies[res->cnt] = sym->cookie;
+	}
+
+	sym->found = true;
 	res->addrs[res->cnt++] = addr;
 	return 0;
+}
+
+static int kprobe_multi_sym_cmp(const void *a, const void *b)
+{
+	const struct kprobe_multi_sym *sym_a = a, *sym_b = b;
+
+	return strcmp(sym_a->name, sym_b->name);
+}
+
+static int kprobe_multi_resolve_syms(struct kprobe_multi_resolve *res, const char **syms,
+				     const __u64 *cookies, size_t cnt)
+{
+	size_t i;
+
+	res->syms = calloc(cnt, sizeof(*res->syms));
+	if (!res->syms)
+		return -ENOMEM;
+
+	for (i = 0; i < cnt; i++) {
+		if (!syms[i])
+			return -EINVAL;
+		res->syms[i].name = syms[i];
+		if (cookies)
+			res->syms[i].cookie = cookies[i];
+	}
+
+	qsort(res->syms, cnt, sizeof(*res->syms), kprobe_multi_sym_cmp);
+
+	for (i = 1; i < cnt; i++) {
+		if (strcmp(res->syms[i - 1].name, res->syms[i].name))
+			continue;
+		pr_warn("kprobe multi: duplicate symbol '%s'\n", res->syms[i].name);
+		return -EINVAL;
+	}
+
+	res->syms_cnt = cnt;
+	res->has_cookies = !!cookies;
+	return 0;
+}
+
+/*
+ * The pattern or each symbol needs to have function entry
+ * or inlined instance to attach.
+ */
+static int kprobe_multi_resolve_check(const struct kprobe_multi_resolve *res)
+{
+	size_t i;
+
+	if (res->pattern)
+		return res->pattern_sym.found ? 0 : -ENOENT;
+
+	for (i = 0; i < res->syms_cnt; i++) {
+		if (res->syms[i].found)
+			continue;
+		pr_warn("kprobe multi: function '%s' has no entry and no inlined instance\n",
+			res->syms[i].name);
+		return -ENOENT;
+	}
+	return 0;
+}
+
+static void kprobe_multi_resolve_free(struct kprobe_multi_resolve *res)
+{
+	free(res->syms);
+	free(res->addrs);
+	free(res->cookies);
+}
+
+/* Returns symbol of function @name if it is to be resolved, NULL otherwise. */
+static struct kprobe_multi_sym *
+kprobe_multi_resolve_match(struct kprobe_multi_resolve *res, const char *name)
+{
+	struct kprobe_multi_sym key = { .name = name };
+
+	if (res->pattern)
+		return glob_match(name, res->pattern) ? &res->pattern_sym : NULL;
+
+	return bsearch(&key, res->syms, res->syms_cnt, sizeof(*res->syms), kprobe_multi_sym_cmp);
 }
 
 struct avail_kallsyms_data {
@@ -13512,8 +13619,10 @@ static int avail_kallsyms_cb(unsigned long long sym_addr, char sym_type,
 {
 	struct avail_kallsyms_data *data = ctx;
 	struct kprobe_multi_resolve *res = data->res;
+	struct kprobe_multi_sym *sym;
 
-	if (!glob_match(sym_name, res->pattern))
+	sym = kprobe_multi_resolve_match(res, sym_name);
+	if (!sym)
 		return 0;
 
 	if (!bsearch(&sym_name, data->syms, data->cnt, sizeof(*data->syms), avail_func_cmp)) {
@@ -13541,7 +13650,7 @@ static int avail_kallsyms_cb(unsigned long long sym_addr, char sym_type,
 			return 0;
 	}
 
-	return kprobe_multi_resolve_add(res, (unsigned long)sym_addr);
+	return kprobe_multi_resolve_add(res, sym, (unsigned long)sym_addr);
 }
 
 static int libbpf_available_kallsyms_parse(struct kprobe_multi_resolve *res)
@@ -13574,7 +13683,7 @@ static int libbpf_available_kallsyms_parse(struct kprobe_multi_resolve *res)
 			goto cleanup;
 		}
 
-		if (!glob_match(sym_name, res->pattern))
+		if (!kprobe_multi_resolve_match(res, sym_name))
 			continue;
 
 		err = libbpf_ensure_mem((void **)&syms, &cap, sizeof(*syms), cnt + 1);
@@ -13628,6 +13737,7 @@ static int libbpf_available_kprobes_parse(struct kprobe_multi_resolve *res)
 	FILE *f;
 	int ret, err = 0;
 	unsigned long long sym_addr;
+	struct kprobe_multi_sym *sym;
 
 	f = fopen(available_path, "re");
 	if (!f) {
@@ -13648,10 +13758,11 @@ static int libbpf_available_kprobes_parse(struct kprobe_multi_resolve *res)
 			goto cleanup;
 		}
 
-		if (!glob_match(sym_name, res->pattern))
+		sym = kprobe_multi_resolve_match(res, sym_name);
+		if (!sym)
 			continue;
 
-		err = kprobe_multi_resolve_add(res, (unsigned long)sym_addr);
+		err = kprobe_multi_resolve_add(res, sym, (unsigned long)sym_addr);
 		if (err)
 			goto cleanup;
 	}
@@ -13668,7 +13779,7 @@ cleanup:
 #define BTF_INLINE_SUFFIX	".extra"
 
 /*
- * Add addresses of inlined instances of functions matching the pattern
+ * Add addresses of inlined instances of functions to resolve
  * from inline.text LOCSEC of @inline_btf, the instance offsets are
  * relative to @base, the address of the .text section.
  */
@@ -13678,7 +13789,9 @@ static int kprobe_multi_resolve_locsec(struct kprobe_multi_resolve *res,
 {
 	const struct btf_type *t, *ft;
 	const struct btf_loc *loc;
+	struct kprobe_multi_sym *sym;
 	int id, i, n, err;
+	const char *name;
 
 	id = btf__find_by_name_kind(inline_btf, "inline.text", BTF_KIND_LOCSEC);
 	if (id < 0)
@@ -13690,10 +13803,12 @@ static int kprobe_multi_resolve_locsec(struct kprobe_multi_resolve *res,
 		ft = btf__type_by_id(inline_btf, loc->func);
 		if (!ft)
 			continue;
-		if (!glob_match(btf__name_by_offset(inline_btf, ft->name_off), res->pattern))
+		name = btf__name_by_offset(inline_btf, ft->name_off);
+		sym = kprobe_multi_resolve_match(res, name);
+		if (!sym)
 			continue;
 
-		err = kprobe_multi_resolve_add(res, base + loc->offset);
+		err = kprobe_multi_resolve_add(res, sym, base + loc->offset);
 		if (err)
 			return err;
 	}
@@ -13761,7 +13876,7 @@ static int kprobe_multi_resolve_inlined_module(struct kprobe_multi_resolve *res,
 }
 
 /*
- * Add addresses of inlined instances of functions matching the pattern,
+ * Add addresses of inlined instances of functions to resolve,
  * they are resolved from kernel and modules inline BTF.
  */
 static int kprobe_multi_resolve_inlined(struct kprobe_multi_resolve *res)
@@ -13885,7 +14000,7 @@ bpf_program__attach_kprobe_multi_opts(const struct bpf_program *prog,
 		return libbpf_err_ptr(-EINVAL);
 
 	/* Inlined needs function names and has no unique match or function return. */
-	if (inlined && (!pattern || unique_match || retprobe || session))
+	if (inlined && ((!pattern && !syms) || unique_match || retprobe || session))
 		return libbpf_err_ptr(-EINVAL);
 
 	/* Exact function name is pattern with no wildcards. */
@@ -13904,6 +14019,16 @@ bpf_program__attach_kprobe_multi_opts(const struct bpf_program *prog,
 		syms = &pattern;
 		cnt = 1;
 	} else if (resolve) {
+		/*
+		 * Functions in syms array are resolved to addresses of their
+		 * entries and inlined instances, with cookies of their symbols.
+		 */
+		if (syms) {
+			err = kprobe_multi_resolve_syms(&res, syms, cookies, cnt);
+			if (err)
+				goto error;
+		}
+
 		if (has_available_filter_functions_addrs())
 			err = libbpf_available_kprobes_parse(&res);
 		else
@@ -13916,10 +14041,9 @@ bpf_program__attach_kprobe_multi_opts(const struct bpf_program *prog,
 			err = kprobe_multi_resolve_inlined(&res);
 			if (err)
 				goto error;
-			if (!res.cnt) {
-				err = -ENOENT;
+			err = kprobe_multi_resolve_check(&res);
+			if (err)
 				goto error;
-			}
 		}
 
 		if (unique_match && res.cnt != 1) {
@@ -13929,6 +14053,10 @@ bpf_program__attach_kprobe_multi_opts(const struct bpf_program *prog,
 			goto error;
 		}
 
+		if (syms) {
+			cookies = res.cookies;
+			syms = NULL;
+		}
 		addrs = res.addrs;
 		cnt = res.cnt;
 	}
@@ -13974,12 +14102,12 @@ bpf_program__attach_kprobe_multi_opts(const struct bpf_program *prog,
 		goto error;
 	}
 	link->fd = link_fd;
-	free(res.addrs);
+	kprobe_multi_resolve_free(&res);
 	return link;
 
 error:
 	free(link);
-	free(res.addrs);
+	kprobe_multi_resolve_free(&res);
 	return libbpf_err_ptr(err);
 }
 
