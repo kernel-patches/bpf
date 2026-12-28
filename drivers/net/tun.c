@@ -643,6 +643,7 @@ static void __tun_detach(struct tun_file *tfile, bool clean)
 		tun_set_real_num_queues(tun);
 	} else if (tfile->detached && clean) {
 		tun = tun_enable_queue(tfile);
+		tun_queue_purge(tfile);
 		sock_put(&tfile->sk);
 	}
 
