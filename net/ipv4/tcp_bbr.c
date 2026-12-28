@@ -918,8 +918,15 @@ static void bbr_check_probe_rtt_done(struct sock *sk)
 	struct tcp_sock *tp = tcp_sk(sk);
 	struct bbr *bbr = inet_csk_ca(sk);
 
+	/* Note that the stamp can be more than 2^31 jiffies old if the
+	 * connection goes idle after it is recorded, since pure ACKs do not
+	 * reach the congestion control. We detect this by noting that a valid
+	 * stamp is never more than bbr_probe_rtt_mode_ms in the future.
+	 */
 	if (!(bbr->probe_rtt_done_stamp &&
-	      after(tcp_jiffies32, bbr->probe_rtt_done_stamp)))
+	      (after(tcp_jiffies32, bbr->probe_rtt_done_stamp) ||
+	       before(tcp_jiffies32 + msecs_to_jiffies(bbr_probe_rtt_mode_ms),
+		      bbr->probe_rtt_done_stamp))))
 		return;
 
 	bbr->min_rtt_stamp = tcp_jiffies32;  /* wait a while until PROBE_RTT */
