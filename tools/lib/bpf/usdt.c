@@ -1692,6 +1692,100 @@ static int parse_usdt_arg(const char *arg_str, int arg_num, struct usdt_arg_spec
 	return len;
 }
 
+#elif defined(__loongarch__)
+
+static int calc_pt_regs_off(const char *reg_name)
+{
+	static const struct {
+		const char *name;
+		size_t pt_regs_off;
+	} reg_map[] = {
+		{ "zero", offsetof(struct user_pt_regs, regs[0]) },
+		{ "ra",   offsetof(struct user_pt_regs, regs[1]) },
+		{ "tp",   offsetof(struct user_pt_regs, regs[2]) },
+		{ "sp",   offsetof(struct user_pt_regs, regs[3]) },
+		{ "a0",   offsetof(struct user_pt_regs, regs[4]) },
+		{ "a1",   offsetof(struct user_pt_regs, regs[5]) },
+		{ "a2",   offsetof(struct user_pt_regs, regs[6]) },
+		{ "a3",   offsetof(struct user_pt_regs, regs[7]) },
+		{ "a4",   offsetof(struct user_pt_regs, regs[8]) },
+		{ "a5",   offsetof(struct user_pt_regs, regs[9]) },
+		{ "a6",   offsetof(struct user_pt_regs, regs[10]) },
+		{ "a7",   offsetof(struct user_pt_regs, regs[11]) },
+		{ "t0",   offsetof(struct user_pt_regs, regs[12]) },
+		{ "t1",   offsetof(struct user_pt_regs, regs[13]) },
+		{ "t2",   offsetof(struct user_pt_regs, regs[14]) },
+		{ "t3",   offsetof(struct user_pt_regs, regs[15]) },
+		{ "t4",   offsetof(struct user_pt_regs, regs[16]) },
+		{ "t5",   offsetof(struct user_pt_regs, regs[17]) },
+		{ "t6",   offsetof(struct user_pt_regs, regs[18]) },
+		{ "t7",   offsetof(struct user_pt_regs, regs[19]) },
+		{ "t8",   offsetof(struct user_pt_regs, regs[20]) },
+		{ "fp",   offsetof(struct user_pt_regs, regs[22]) }, /* $fp = $s9 = r22 */
+		{ "s9",   offsetof(struct user_pt_regs, regs[22]) },
+		{ "s0",   offsetof(struct user_pt_regs, regs[23]) },
+		{ "s1",   offsetof(struct user_pt_regs, regs[24]) },
+		{ "s2",   offsetof(struct user_pt_regs, regs[25]) },
+		{ "s3",   offsetof(struct user_pt_regs, regs[26]) },
+		{ "s4",   offsetof(struct user_pt_regs, regs[27]) },
+		{ "s5",   offsetof(struct user_pt_regs, regs[28]) },
+		{ "s6",   offsetof(struct user_pt_regs, regs[29]) },
+		{ "s7",   offsetof(struct user_pt_regs, regs[30]) },
+		{ "s8",   offsetof(struct user_pt_regs, regs[31]) },
+	};
+	const char *name = reg_name;
+	int i, reg_num;
+
+	if (*name == '$')
+		name++;
+	/* GCC also emits numeric register names like "r22" for m-constraint operands. */
+	if (sscanf(name, "r%d", &reg_num) == 1) {
+		if (reg_num >= 0 && reg_num < 32)
+			return offsetof(struct user_pt_regs, regs[reg_num]);
+	}
+	for (i = 0; i < ARRAY_SIZE(reg_map); i++)
+		if (strcmp(name, reg_map[i].name) == 0)
+			return reg_map[i].pt_regs_off;
+
+	pr_warn("usdt: unrecognized register '%s'\n", reg_name);
+	return -ENOENT;
+}
+
+static int parse_usdt_arg(const char *arg_str, int arg_num, struct usdt_arg_spec *arg, int *arg_sz)
+{
+	char reg_name[16];
+	int len, reg_off;
+	long off;
+
+	/* Memory dereference: -4@$a0, 0 / -4@r22, -8 (GAS "$reg, offset" syntax) */
+	if (sscanf(arg_str, " %d @ %15[$a-zA-Z0-9], %ld %n",
+		   arg_sz, reg_name, &off, &len) == 3) {
+		reg_off = calc_pt_regs_off(reg_name);
+		if (reg_off < 0)
+			return reg_off;
+		arg->arg_type = USDT_ARG_REG_DEREF;
+		arg->val_off = off;
+		arg->reg_off = reg_off;
+	/* Constant: -4@400 / -4@256 (no '$' prefix) */
+	} else if (sscanf(arg_str, " %d @ %ld %n", arg_sz, &off, &len) == 2) {
+		arg->arg_type = USDT_ARG_CONST;
+		arg->val_off = off;
+		arg->reg_off = 0;
+	/* Register read: -4@$a0 / -4@r4 */
+	} else if (sscanf(arg_str, " %d @ %15[$a-zA-Z0-9] %n", arg_sz, reg_name, &len) == 2) {
+		reg_off = calc_pt_regs_off(reg_name);
+		if (reg_off < 0)
+			return reg_off;
+		arg->arg_type = USDT_ARG_REG;
+		arg->val_off = 0;
+		arg->reg_off = reg_off;
+	} else {
+		pr_warn("usdt: unrecognized arg #%d spec '%s'\n", arg_num, arg_str);
+		return -EINVAL;
+	}
+	return len;
+}
+
 #else
 
 static int parse_usdt_arg(const char *arg_str, int arg_num, struct usdt_arg_spec *arg, int *arg_sz)
