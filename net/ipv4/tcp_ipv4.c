@@ -3300,6 +3300,7 @@ static int bpf_iter_tcp_seq_show(struct seq_file *seq, void *v)
 {
 	struct bpf_iter_meta meta;
 	struct bpf_prog *prog;
+	bool listener = false;
 	struct sock *sk = v;
 	uid_t uid;
 	int ret;
@@ -3307,8 +3308,10 @@ static int bpf_iter_tcp_seq_show(struct seq_file *seq, void *v)
 	if (v == SEQ_START_TOKEN)
 		return 0;
 
-	if (sk_fullsock(sk))
+	if (sk_fullsock(sk)) {
 		lock_sock(sk);
+		listener = sk->sk_state == TCP_LISTEN;
+	}
 
 	if (unlikely(sk_unhashed(sk))) {
 		ret = SEQ_SKIP;
@@ -3329,6 +3332,12 @@ static int bpf_iter_tcp_seq_show(struct seq_file *seq, void *v)
 	meta.seq = seq;
 	prog = bpf_iter_get_info(&meta, false);
 	ret = tcp_prog_seq_show(prog, &meta, v, uid);
+
+	/* The prog may have aborted the listener, see tcp_abort().
+	 * Close the children left in its accept queue here.
+	 */
+	if (listener && sk->sk_state == TCP_CLOSE)
+		inet_csk_listen_stop(sk);
 
 unlock:
 	if (sk_fullsock(sk))
