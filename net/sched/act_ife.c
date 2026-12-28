@@ -869,8 +869,12 @@ drop:
 		ether_addr_copy(oethh->h_dest, p->eth_dst);
 	oethh->h_proto = htons(p->eth_type);
 
-	if (skb_at_tc_ingress(skb))
+	if (skb_at_tc_ingress(skb)) {
 		skb_pull(skb, ETH_HLEN);
+		/* data is at the IFE header now, not at the old L3 header */
+		skb_reset_network_header(skb);
+		skb->protocol = oethh->h_proto;
+	}
 
 	return action;
 }
