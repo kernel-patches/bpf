@@ -1841,6 +1841,7 @@ extra_split_attr_dests(struct mlx5e_tc_flow *flow,
 	if (err)
 		goto err_post_act_set_handle;
 
+	attr->action |= MLX5_FLOW_CONTEXT_ACTION_MOD_HDR;
 	esw_attr->out_count = split_count;
 	attr->extra_split_ft = mlx5e_tc_post_act_get_ft(post_act);
 	flow->extra_split_attr = attr2;
