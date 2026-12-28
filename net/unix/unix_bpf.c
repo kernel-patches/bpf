@@ -8,31 +8,53 @@
 #include "af_unix.h"
 
 #define unix_sk_has_data(__sk, __psock)					\
-		({	!skb_queue_empty(&__sk->sk_receive_queue) ||	\
-			!skb_queue_empty(&__psock->ingress_skb) ||	\
+		({	!skb_queue_empty_lockless(&__sk->sk_receive_queue) || \
 			!list_empty(&__psock->ingress_msg);		\
 		})
 
+/* __unix_recvmsg() doesn't wait in these states. */
+static bool unix_rx_done(struct sock *sk)
+{
+	return (READ_ONCE(sk->sk_shutdown) & RCV_SHUTDOWN) ||
+	       sock_flag(sk, SOCK_DEAD) ||
+	       (sk->sk_type == SOCK_STREAM &&
+		READ_ONCE(sk->sk_state) != TCP_ESTABLISHED);
+}
+
 static int unix_msg_wait_data(struct sock *sk, struct sk_psock *psock,
-			      long timeo)
+			      long *timeo)
 {
 	DEFINE_WAIT_FUNC(wait, woken_wake_function);
 	struct unix_sock *u = unix_sk(sk);
 	int ret = 0;
 
-	if (sk->sk_shutdown & RCV_SHUTDOWN)
-		return 1;
+	if (unix_sk_has_data(sk, psock) || unix_rx_done(sk))
+		return 0;
 
-	if (!timeo)
+	ret = sock_error(sk);
+	if (ret)
 		return ret;
+
+	if (!*timeo)
+		return -EAGAIN;
 
 	add_wait_queue(sk_sleep(sk), &wait);
 	sk_set_bit(SOCKWQ_ASYNC_WAITDATA, sk);
-	if (!unix_sk_has_data(sk, psock)) {
+	while (!unix_sk_has_data(sk, psock) && !unix_rx_done(sk)) {
+		ret = sock_error(sk);
+		if (ret)
+			break;
+		if (!*timeo) {
+			ret = -EAGAIN;
+			break;
+		}
+		if (signal_pending(current)) {
+			ret = sock_intr_errno(*timeo);
+			break;
+		}
 		mutex_unlock(&u->iolock);
-		wait_woken(&wait, TASK_INTERRUPTIBLE, timeo);
+		*timeo = wait_woken(&wait, TASK_INTERRUPTIBLE, *timeo);
 		mutex_lock(&u->iolock);
-		ret = unix_sk_has_data(sk, psock);
 	}
 	sk_clear_bit(SOCKWQ_ASYNC_WAITDATA, sk);
 	remove_wait_queue(sk_sleep(sk), &wait);
@@ -66,29 +88,30 @@ static int unix_bpf_recvmsg(struct sock *sk, struct msghdr *msg,
 		return __unix_recvmsg(sk, msg, len, flags);
 
 	mutex_lock(&u->iolock);
-	if (!skb_queue_empty(&sk->sk_receive_queue) &&
+	if (!skb_queue_empty_lockless(&sk->sk_receive_queue) &&
 	    sk_psock_queue_empty(psock)) {
 		mutex_unlock(&u->iolock);
 		sk_psock_put(sk, psock);
 		return __unix_recvmsg(sk, msg, len, flags);
 	}
 
-msg_bytes_ready:
 	copied = sk_msg_recvmsg(sk, psock, msg, len, flags);
 	if (!copied) {
-		long timeo;
-		int data;
+		long timeo = sock_rcvtimeo(sk, flags & MSG_DONTWAIT);
 
-		timeo = sock_rcvtimeo(sk, flags & MSG_DONTWAIT);
-		data = unix_msg_wait_data(sk, psock, timeo);
-		if (data) {
-			if (!sk_psock_queue_empty(psock))
-				goto msg_bytes_ready;
-			mutex_unlock(&u->iolock);
-			sk_psock_put(sk, psock);
-			return __unix_recvmsg(sk, msg, len, flags);
-		}
-		copied = -EAGAIN;
+		do {
+			copied = unix_msg_wait_data(sk, psock, &timeo);
+			if (copied)
+				break;
+
+			if (sk_psock_queue_empty(psock)) {
+				mutex_unlock(&u->iolock);
+				sk_psock_put(sk, psock);
+				return __unix_recvmsg(sk, msg, len, flags);
+			}
+
+			copied = sk_msg_recvmsg(sk, psock, msg, len, flags);
+		} while (copied == 0);
 	}
 	mutex_unlock(&u->iolock);
 	sk_psock_put(sk, psock);
