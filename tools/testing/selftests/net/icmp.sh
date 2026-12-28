@@ -37,6 +37,12 @@ trap cleanup EXIT
 # Namespaces
 setup_ns NS1 NS2
 
+# Neighbour solicitations of v4-via-v6 routes need a non-tentative link-local
+for ns in $NS1 $NS2; do
+	ip netns exec $ns sysctl -qw net.ipv6.conf.all.accept_dad=0
+	ip netns exec $ns sysctl -qw net.ipv6.conf.default.accept_dad=0
+done
+
 # Connectivity
 ip -netns $NS1 link add veth0 type veth peer name veth0 netns $NS2
 ip -netns $NS1 link set dev veth0 up
