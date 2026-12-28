@@ -1209,67 +1209,38 @@ static struct ncsi_rsp_handler {
 	{ NCSI_PKT_RSP_GMCMA,  -1, ncsi_rsp_handler_gmcma   },
 };
 
-int ncsi_rcv_rsp(struct sk_buff *skb, struct net_device *dev,
-		 struct packet_type *pt, struct net_device *orig_dev)
+static struct ncsi_rsp_handler *ncsi_find_rsp_handler(unsigned char type)
 {
-	struct ncsi_rsp_handler *nrh = NULL;
-	struct ncsi_dev *nd;
-	struct ncsi_dev_priv *ndp;
-	struct ncsi_request *nr;
-	struct ncsi_pkt_hdr *hdr;
-	unsigned long flags;
-	int payload, i, ret;
+	int i;
 
-	/* Find the NCSI device */
-	nd = ncsi_find_dev(orig_dev);
-	ndp = nd ? TO_NCSI_DEV_PRIV(nd) : NULL;
-	if (!ndp) {
-		ret = -ENODEV;
-		goto err_free_skb;
-	}
-
-	/* Check if it is AEN packet */
-	hdr = (struct ncsi_pkt_hdr *)skb_network_header(skb);
-	if (hdr->type == NCSI_PKT_AEN)
-		return ncsi_aen_handler(ndp, skb);
-
-	/* Find the handler */
 	for (i = 0; i < ARRAY_SIZE(ncsi_rsp_handlers); i++) {
-		if (ncsi_rsp_handlers[i].type == hdr->type) {
-			if (ncsi_rsp_handlers[i].handler)
-				nrh = &ncsi_rsp_handlers[i];
-			else
-				nrh = NULL;
-
-			break;
-		}
+		if (ncsi_rsp_handlers[i].type != type)
+			continue;
+		return ncsi_rsp_handlers[i].handler ?
+		       &ncsi_rsp_handlers[i] : NULL;
 	}
 
+	return NULL;
+}
+
+static int ncsi_process_rsp(struct ncsi_request *nr)
+{
+	struct ncsi_dev_priv *ndp = nr->ndp;
+	struct ncsi_rsp_handler *nrh;
+	struct ncsi_pkt_hdr *hdr;
+	int payload, ret;
+
+	hdr = (struct ncsi_pkt_hdr *)skb_network_header(nr->rsp);
+	nrh = ncsi_find_rsp_handler(hdr->type);
 	if (!nrh) {
-		netdev_err(nd->dev, "Received unrecognized packet (0x%x)\n",
+		netdev_err(ndp->ndev.dev,
+			   "Received unrecognized packet (0x%x)\n",
 			   hdr->type);
-		ret = -ENOENT;
-		goto err_free_skb;
-	}
-
-	/* Associate with the request */
-	spin_lock_irqsave(&ndp->lock, flags);
-	nr = &ndp->requests[hdr->id];
-	if (!nr->used) {
-		spin_unlock_irqrestore(&ndp->lock, flags);
-		ret = -ENODEV;
-		goto err_free_skb;
-	}
-
-	nr->rsp = skb;
-	if (!nr->enabled) {
-		spin_unlock_irqrestore(&ndp->lock, flags);
 		ret = -ENOENT;
 		goto out;
 	}
 
 	/* Validate the packet */
-	spin_unlock_irqrestore(&ndp->lock, flags);
 	payload = nrh->payload;
 	if (payload < 0)
 		payload = ntohs(hdr->length);
@@ -1310,8 +1281,195 @@ out_netlink:
 	}
 
 out:
-	ncsi_free_request(nr);
+	ncsi_put_request(nr);
 	return ret;
+}
+
+#define NCSI_RX_EVENTS_MAX	512
+#define NCSI_RX_DRAIN_BUDGET	64
+
+static void ncsi_rx_drain(struct ncsi_dev_priv *ndp)
+{
+	struct ncsi_request *nr;
+	struct ncsi_pkt_hdr *hdr;
+	struct sk_buff *skb;
+	unsigned long flags;
+	int budget = NCSI_RX_DRAIN_BUDGET;
+	bool aen;
+
+	spin_lock_irqsave(&ndp->lock, flags);
+	if (ndp->rx_draining) {
+		spin_unlock_irqrestore(&ndp->lock, flags);
+		return;
+	}
+	ndp->rx_draining = true;
+
+	for (;;) {
+		skb = skb_peek(&ndp->rx_events);
+		if (!skb)
+			break;
+		if (!budget) {
+			ndp->rx_draining = false;
+			spin_unlock_irqrestore(&ndp->lock, flags);
+			ncsi_rx_schedule(ndp);
+			return;
+		}
+		budget--;
+
+		hdr = (struct ncsi_pkt_hdr *)skb_network_header(skb);
+		aen = hdr->type == NCSI_PKT_AEN;
+		nr = NULL;
+
+		if (!aen) {
+			nr = &ndp->requests[hdr->id];
+			if (nr->rsp != skb) {
+				WARN_ON_ONCE(1);
+				__skb_unlink(skb, &ndp->rx_events);
+				spin_unlock_irqrestore(&ndp->lock, flags);
+				kfree_skb(skb);
+				spin_lock_irqsave(&ndp->lock, flags);
+				continue;
+			}
+
+			/* A stashed response blocks events that
+			 * arrived after it.
+			 */
+			if (nr->xmit)
+				break;
+		}
+
+		__skb_unlink(skb, &ndp->rx_events);
+		spin_unlock_irqrestore(&ndp->lock, flags);
+
+		if (aen)
+			ncsi_aen_handler(ndp, skb);
+		else
+			ncsi_process_rsp(nr);
+
+		spin_lock_irqsave(&ndp->lock, flags);
+	}
+
+	ndp->rx_draining = false;
+	spin_unlock_irqrestore(&ndp->lock, flags);
+}
+
+static void ncsi_rx_tasklet(struct tasklet_struct *t)
+{
+	struct ncsi_dev_priv *ndp = from_tasklet(ndp, t, rx_tasklet);
+
+	rcu_read_lock();
+	ncsi_rx_drain(ndp);
+	rcu_read_unlock();
+}
+
+void ncsi_rx_init(struct ncsi_dev_priv *ndp)
+{
+	skb_queue_head_init(&ndp->rx_events);
+	tasklet_setup(&ndp->rx_tasklet, ncsi_rx_tasklet);
+}
+
+void ncsi_rx_schedule(struct ncsi_dev_priv *ndp)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&ndp->lock, flags);
+	if (!ndp->stopping)
+		tasklet_schedule(&ndp->rx_tasklet);
+	spin_unlock_irqrestore(&ndp->lock, flags);
+}
+
+int ncsi_rcv_rsp(struct sk_buff *skb, struct net_device *dev,
+		 struct packet_type *pt, struct net_device *orig_dev)
+{
+	struct ncsi_dev *nd;
+	struct ncsi_dev_priv *ndp;
+	struct ncsi_request *nr;
+	struct ncsi_pkt_hdr *hdr;
+	unsigned long flags;
+	int ret;
+
+	skb = skb_share_check(skb, GFP_ATOMIC);
+	if (!skb)
+		return -ENOMEM;
+
+	/* Find the NCSI device */
+	nd = ncsi_find_dev(orig_dev);
+	ndp = nd ? TO_NCSI_DEV_PRIV(nd) : NULL;
+	if (!ndp) {
+		ret = -ENODEV;
+		goto err_free_skb;
+	}
+
+	/* Check if it is AEN packet */
+	hdr = (struct ncsi_pkt_hdr *)skb_network_header(skb);
+	if (hdr->type == NCSI_PKT_AEN) {
+		spin_lock_irqsave(&ndp->lock, flags);
+		if (skb_queue_len(&ndp->rx_events) >= NCSI_RX_EVENTS_MAX) {
+			spin_unlock_irqrestore(&ndp->lock, flags);
+			ret = -ENOBUFS;
+			goto err_free_skb;
+		}
+		__skb_queue_tail(&ndp->rx_events, skb);
+		spin_unlock_irqrestore(&ndp->lock, flags);
+		ncsi_rx_drain(ndp);
+		return 0;
+	}
+
+	if (!ncsi_find_rsp_handler(hdr->type)) {
+		netdev_err(nd->dev, "Received unrecognized packet (0x%x)\n",
+			   hdr->type);
+		ret = -ENOENT;
+		goto err_free_skb;
+	}
+
+	/* Associate with the request */
+	spin_lock_irqsave(&ndp->lock, flags);
+	nr = &ndp->requests[hdr->id];
+	if (!refcount_read(&nr->refs)) {
+		spin_unlock_irqrestore(&ndp->lock, flags);
+		ret = -ENODEV;
+		goto err_free_skb;
+	}
+	if (nr->rsp) {
+		spin_unlock_irqrestore(&ndp->lock, flags);
+		ret = -ENOENT;
+		goto err_free_skb;
+	}
+
+	/* While the transmit result is unknown, keep one early
+	 * response for the RX drainer to process after a successful
+	 * send.
+	 */
+	if (nr->xmit) {
+		if (skb_queue_len(&ndp->rx_events) >= NCSI_RX_EVENTS_MAX) {
+			spin_unlock_irqrestore(&ndp->lock, flags);
+			ret = -ENOBUFS;
+			goto err_free_skb;
+		}
+		nr->rsp = skb;
+		__skb_queue_tail(&ndp->rx_events, skb);
+		spin_unlock_irqrestore(&ndp->lock, flags);
+		ncsi_rx_drain(ndp);
+		return 0;
+	}
+
+	if (skb_queue_len(&ndp->rx_events) >= NCSI_RX_EVENTS_MAX) {
+		spin_unlock_irqrestore(&ndp->lock, flags);
+		ret = -ENOBUFS;
+		goto err_free_skb;
+	}
+
+	/* Only the caller that stops the timer owns its reference. */
+	if (!timer_delete(&nr->timer)) {
+		spin_unlock_irqrestore(&ndp->lock, flags);
+		ret = -ENOENT;
+		goto err_free_skb;
+	}
+	nr->rsp = skb;
+	__skb_queue_tail(&ndp->rx_events, skb);
+	spin_unlock_irqrestore(&ndp->lock, flags);
+	ncsi_rx_drain(ndp);
+	return 0;
 
 err_free_skb:
 	kfree_skb(skb);

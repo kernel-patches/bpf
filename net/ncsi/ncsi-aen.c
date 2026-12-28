@@ -91,9 +91,9 @@ static int ncsi_aen_handler_lsc(struct ncsi_dev_priv *ndp,
 
 	if (!ndp->multi_package && !nc->package->multi_channel) {
 		if (had_link) {
-			ndp->flags |= NCSI_DEV_RESHUFFLE;
 			ncsi_stop_channel_monitor(nc);
 			spin_lock_irqsave(&ndp->lock, flags);
+			ndp->flags |= NCSI_DEV_RESHUFFLE;
 			list_add_tail_rcu(&nc->link, &ndp->channel_queue);
 			spin_unlock_irqrestore(&ndp->lock, flags);
 			return ncsi_process_next_channel(ndp);

@@ -1583,6 +1583,7 @@ static int ftgmac100_mii_probe(struct net_device *netdev)
 static int ftgmac100_open(struct net_device *netdev)
 {
 	struct ftgmac100 *priv = netdev_priv(netdev);
+	struct ncsi_dev *nd = priv->ndev;
 	int err;
 
 	/* Allocate ring buffers  */
@@ -1632,12 +1633,12 @@ static int ftgmac100_open(struct net_device *netdev)
 		/* If we have a PHY, start polling */
 		phy_start(netdev->phydev);
 	}
-	if (priv->use_ncsi) {
+	if (nd) {
 		/* If using NC-SI, set our carrier on and start the stack */
 		netif_carrier_on(netdev);
 
 		/* Start the NCSI device */
-		err = ncsi_start_dev(priv->ndev);
+		err = ncsi_start_dev(nd);
 		if (err)
 			goto err_ncsi;
 	}
@@ -1662,6 +1663,7 @@ err_hw:
 static int ftgmac100_stop(struct net_device *netdev)
 {
 	struct ftgmac100 *priv = netdev_priv(netdev);
+	struct ncsi_dev *nd = priv->ndev;
 
 	/* Note about the reset task: We are called with the rtnl lock
 	 * held, so we are synchronized against the core of the reset
@@ -1679,8 +1681,8 @@ static int ftgmac100_stop(struct net_device *netdev)
 	netif_napi_del(&priv->napi);
 	if (netdev->phydev)
 		phy_stop(netdev->phydev);
-	if (priv->use_ncsi)
-		ncsi_stop_dev(priv->ndev);
+	if (nd)
+		ncsi_stop_dev(nd);
 
 	ftgmac100_stop_hw(priv);
 	free_irq(netdev->irq, netdev);
@@ -2107,13 +2109,19 @@ err:
 static void ftgmac100_remove(struct platform_device *pdev)
 {
 	struct net_device *netdev;
+	struct ncsi_dev *nd;
 	struct ftgmac100 *priv;
 
 	netdev = platform_get_drvdata(pdev);
 	priv = netdev_priv(netdev);
 
-	if (priv->ndev)
-		ncsi_unregister_dev(priv->ndev);
+	rtnl_lock();
+	nd = priv->ndev;
+	priv->ndev = NULL;
+	rtnl_unlock();
+
+	if (nd)
+		ncsi_unregister_dev(nd);
 	unregister_netdev(netdev);
 
 	/* There's a small chance the reset task will have been re-queued,
