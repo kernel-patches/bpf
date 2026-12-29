@@ -4901,7 +4901,7 @@ static u64 scx_alloc_tid(void)
 	return ta->next++;
 }
 
-static void scx_tid_hash_insert(struct task_struct *p)
+static void scx_tid_hash_insert(struct task_struct *p, bool allow_exist)
 {
 	int ret;
 
@@ -4910,7 +4910,7 @@ static void scx_tid_hash_insert(struct task_struct *p)
 	ret = rhashtable_lookup_insert_fast(&scx_tid_hash,
 					    &p->scx.tid_hash_node,
 					    scx_tid_hash_params);
-	WARN_ON_ONCE(ret);
+	WARN_ON_ONCE(ret && !(allow_exist && ret == -EEXIST));
 }
 
 void scx_pre_fork(struct task_struct *p)
@@ -4976,7 +4976,7 @@ void scx_post_fork(struct task_struct *p)
 	scoped_guard(raw_spinlock_irq, &scx_tasks_lock) {
 		list_add_tail(&p->scx.tasks_node, &scx_tasks);
 		if (scx_tid_to_task_enabled())
-			scx_tid_hash_insert(p);
+			scx_tid_hash_insert(p, false);
 	}
 
 	percpu_up_read(&scx_fork_rwsem);
@@ -6548,8 +6548,8 @@ static const struct kset_uevent_ops scx_uevent_ops = {
 };
 
 /*
- * Used by sched_fork() and __setscheduler_class() to pick the matching
- * sched_class. dl/rt are already handled.
+ * Used by __setscheduler_class() to pick the matching sched_class. dl/rt are
+ * already handled.
  */
 bool task_should_scx(int policy)
 {
@@ -7657,19 +7657,22 @@ static void scx_root_disable(struct scx_sched *sch)
 
 	/*
 	 * Shut down cgroup support before tasks so that the cgroup attach and
-	 * migration paths don't race against scx_disable_and_exit_task().
+	 * migration paths don't race against scx_disable_and_exit_task(). Keep
+	 * scx_cgroup_lock() outside scx_fork_rwsem so we never wait on
+	 * cgroup_mutex while holding scx_fork_rwsem for write, and take
+	 * scx_fork_rwsem before scx_cgroup_exit() so an in-flight fork cannot
+	 * call ops.init_task() after ops.cgroup_exit().
 	 */
 	scx_cgroup_lock();
+	percpu_down_write(&scx_fork_rwsem);
+
 	scx_cgroup_enabled = false;
 	scx_cgroup_exit(sch);
-	scx_cgroup_unlock();
 
 	/*
 	 * The BPF scheduler is going away. All tasks including %TASK_DEAD ones
 	 * must be switched out and exited synchronously.
 	 */
-	percpu_down_write(&scx_fork_rwsem);
-
 	scx_init_task_enabled = false;
 
 	scx_task_iter_start(&sti, NULL);
@@ -7693,11 +7696,10 @@ static void scx_root_disable(struct scx_sched *sch)
 
 	scx_disable_dump(sch);
 
-	scx_cgroup_lock();
 	set_cgroup_sched(sch_cgroup(sch), NULL);
-	scx_cgroup_unlock();
 
 	percpu_up_write(&scx_fork_rwsem);
+	scx_cgroup_unlock();
 
 	/*
 	 * Re-balance the dl_server bandwidth reservations: detach ext_server
@@ -8952,17 +8954,27 @@ static void scx_root_enable_workfn(struct kthread_work *work)
 		sch->ops.flags |= SCX_OPS_HAS_CPU_PREEMPT;
 
 	/*
-	 * Lock out forks, cgroup on/offlining and moves before opening the
-	 * floodgate so that they don't wander into the operations prematurely.
+	 * Enable the tid hash static key before taking scx_cgroup_lock() and
+	 * scx_fork_rwsem so static_branch_enable() -> cpus_read_lock() cannot
+	 * deadlock against CPU hotplug creating kthreads via kthreadd ->
+	 * scx_pre_fork(). Concurrent scx_post_fork() inserts before
+	 * scx_fork_rwsem are handled by tolerating -EEXIST in the enable task
+	 * walk below.
 	 */
+	if (ops->flags & SCX_OPS_TID_TO_TASK)
+		static_branch_enable(&__scx_tid_to_task_enabled);
+
+	/*
+	 * Lock out cgroup on/offlining, task migrations and forks before
+	 * opening the floodgate so that they don't wander into the operations
+	 * prematurely. scx_cgroup_lock() must nest outside scx_fork_rwsem so
+	 * we never wait on cgroup_mutex while holding scx_fork_rwsem for write.
+	 */
+	scx_cgroup_lock();
 	percpu_down_write(&scx_fork_rwsem);
 
 	WARN_ON_ONCE(scx_init_task_enabled);
 	scx_init_task_enabled = true;
-
-	/* flip under fork_rwsem; the iter below covers existing tasks */
-	if (ops->flags & SCX_OPS_TID_TO_TASK)
-		static_branch_enable(&__scx_tid_to_task_enabled);
 
 	/*
 	 * Enable ops for every task. Fork is excluded by scx_fork_rwsem
@@ -8973,11 +8985,10 @@ static void scx_root_enable_workfn(struct kthread_work *work)
 	 *
 	 * All cgroups should be initialized before scx_init_task() so that the
 	 * BPF scheduler can reliably track each task's cgroup membership from
-	 * scx_init_task(). Lock out cgroup on/offlining and task migrations
-	 * while tasks are being initialized so that scx_cgroup_can_attach()
-	 * never sees uninitialized tasks.
+	 * scx_init_task(). Cgroup on/offlining and task migrations are already
+	 * locked out above so scx_cgroup_can_attach() never sees uninitialized
+	 * tasks.
 	 */
-	scx_cgroup_lock();
 	set_cgroup_sched(sch_cgroup(sch), sch);
 	ret = scx_cgroup_init(sch);
 	if (ret)
@@ -9039,16 +9050,18 @@ static void scx_root_enable_workfn(struct kthread_work *work)
 		/*
 		 * Insert into the tid hash. scx_tasks_lock is held by the iter;
 		 * list_empty() guards against sched_ext_dead() having taken @p
-		 * off the list while init ran unlocked.
+		 * off the list while init ran unlocked. A concurrent
+		 * scx_post_fork() may already have inserted @p before
+		 * scx_fork_rwsem was acquired, so allow -EEXIST here.
 		 */
 		if (scx_tid_to_task_enabled() && !list_empty(&p->scx.tasks_node))
-			scx_tid_hash_insert(p);
+			scx_tid_hash_insert(p, true);
 
 		put_task_struct(p);
 	}
 	scx_task_iter_stop(&sti);
-	scx_cgroup_unlock();
 	percpu_up_write(&scx_fork_rwsem);
+	scx_cgroup_unlock();
 
 	/*
 	 * All tasks are READY. Finish patching all scx_enabled() sites before
@@ -9146,8 +9159,8 @@ err_unlock:
 	return;
 
 err_disable_unlock_all:
-	scx_cgroup_unlock();
 	percpu_up_write(&scx_fork_rwsem);
+	scx_cgroup_unlock();
 	/* we'll soon enter disable path, keep bypass on */
 err_disable:
 	mutex_unlock(&scx_enable_mutex);
