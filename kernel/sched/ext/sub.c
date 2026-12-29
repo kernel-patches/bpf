@@ -2534,6 +2534,8 @@ void scx_sub_enable_workfn(struct kthread_work *work)
 	ecaps_enable(sch);
 	ecaps_report(sch);
 
+	WRITE_ONCE(sch->enable_committed, true);
+
 	scx_bypass(sch, false);
 
 	pr_info("sched_ext: BPF sub-scheduler \"%s\" enabled\n", sch->ops.name);
