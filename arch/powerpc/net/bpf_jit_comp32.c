@@ -738,14 +738,15 @@ int bpf_jit_build_body(struct bpf_prog *fp, u32 *image, u32 *fimage, struct code
 			break;
 		case BPF_ALU64 | BPF_RSH | BPF_X: /* dst >>= src */
 			bpf_set_seen_register(ctx, tmp_reg);
+			/* dst_reg may be src_reg: write it last */
 			EMIT(PPC_RAW_SUBFIC(_R0, src_reg, 32));
-			EMIT(PPC_RAW_SRW(dst_reg, src2_reg, src_reg));
 			EMIT(PPC_RAW_ADDI(tmp_reg, src_reg, 32));
 			EMIT(PPC_RAW_SLW(_R0, src2_reg_h, _R0));
-			EMIT(PPC_RAW_SRW(tmp_reg, dst_reg_h, tmp_reg));
-			EMIT(PPC_RAW_OR(dst_reg, dst_reg, _R0));
+			EMIT(PPC_RAW_SRW(tmp_reg, src2_reg_h, tmp_reg));
+			EMIT(PPC_RAW_OR(_R0, _R0, tmp_reg));
 			EMIT(PPC_RAW_SRW(dst_reg_h, src2_reg_h, src_reg));
-			EMIT(PPC_RAW_OR(dst_reg, dst_reg, tmp_reg));
+			EMIT(PPC_RAW_SRW(dst_reg, src2_reg, src_reg));
+			EMIT(PPC_RAW_OR(dst_reg, dst_reg, _R0));
 			break;
 		case BPF_ALU | BPF_RSH | BPF_K: /* (u32) dst >>= (u32) imm */
 			if (imm)
@@ -776,16 +777,18 @@ int bpf_jit_build_body(struct bpf_prog *fp, u32 *image, u32 *fimage, struct code
 			break;
 		case BPF_ALU64 | BPF_ARSH | BPF_X: /* (s64) dst >>= src */
 			bpf_set_seen_register(ctx, tmp_reg);
+			/* dst_reg may be src_reg: write it after the last use of src_reg */
 			EMIT(PPC_RAW_SUBFIC(_R0, src_reg, 32));
-			EMIT(PPC_RAW_SRW(dst_reg, src2_reg, src_reg));
+			EMIT(PPC_RAW_SRW(tmp_reg, src2_reg, src_reg));
 			EMIT(PPC_RAW_SLW(_R0, src2_reg_h, _R0));
+			EMIT(PPC_RAW_OR(_R0, _R0, tmp_reg));
 			EMIT(PPC_RAW_ADDI(tmp_reg, src_reg, 32));
-			EMIT(PPC_RAW_OR(dst_reg, dst_reg, _R0));
-			EMIT(PPC_RAW_RLWINM(_R0, tmp_reg, 0, 26, 26));
 			EMIT(PPC_RAW_SRAW(tmp_reg, src2_reg_h, tmp_reg));
 			EMIT(PPC_RAW_SRAW(dst_reg_h, src2_reg_h, src_reg));
-			EMIT(PPC_RAW_SLW(tmp_reg, tmp_reg, _R0));
-			EMIT(PPC_RAW_OR(dst_reg, dst_reg, tmp_reg));
+			EMIT(PPC_RAW_ADDI(dst_reg, src_reg, 32));
+			EMIT(PPC_RAW_RLWINM(dst_reg, dst_reg, 0, 26, 26));
+			EMIT(PPC_RAW_SLW(tmp_reg, tmp_reg, dst_reg));
+			EMIT(PPC_RAW_OR(dst_reg, _R0, tmp_reg));
 			break;
 		case BPF_ALU | BPF_ARSH | BPF_K: /* (s32) dst >>= imm */
 			if (imm)
