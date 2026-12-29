@@ -768,7 +768,6 @@ static void pep_sock_close(struct sock *sk, long timeout)
 	sk->sk_state = TCP_CLOSE;
 
 	ifindex = pn->ifindex;
-	pn->ifindex = 0;
 	release_sock(sk);
 
 	if (ifindex)
@@ -1044,16 +1043,12 @@ static int pep_setsockopt(struct sock *sk, int level, int optname,
 			err = -EPERM;
 			break;
 		}
+		release_sock(sk);
 		if (val) {
-			release_sock(sk);
 			err = gprs_attach(sk);
-			if (err > 0) {
-				pn->ifindex = err;
+			if (err > 0)
 				err = 0;
-			}
 		} else {
-			pn->ifindex = 0;
-			release_sock(sk);
 			gprs_detach(sk);
 			err = 0;
 		}
@@ -1087,11 +1082,11 @@ static int do_pep_getsockopt(struct sock *sk, int optname, sockopt_t *opt)
 
 	switch (optname) {
 	case PNPIPE_ENCAP:
-		val = pn->ifindex ? PNPIPE_ENCAP_IP : PNPIPE_ENCAP_NONE;
+		val = READ_ONCE(pn->ifindex) ? PNPIPE_ENCAP_IP : PNPIPE_ENCAP_NONE;
 		break;
 
 	case PNPIPE_IFINDEX:
-		val = pn->ifindex;
+		val = READ_ONCE(pn->ifindex);
 		break;
 
 	case PNPIPE_HANDLE:
