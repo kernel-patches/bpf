@@ -1567,6 +1567,27 @@ void napi_skb_free_stolen_head(struct sk_buff *skb)
 	napi_skb_cache_put(skb);
 }
 
+/*
+ * Only hand an alien skb back to its allocating CPU when that CPU is on
+ * another memory node. A same-node free goes to this CPU's percpu slab
+ * sheaf as cheaply as it would on the allocating CPU, so deferring it only
+ * adds the remote kick. A remote-node object cannot use the local sheaf
+ * and is still worth returning to its own node.
+ */
+static bool skb_alloc_cpu_on_remote_node(const struct sk_buff *skb)
+{
+	unsigned int cpu = skb->alloc_cpu;
+
+	if (cpu == smp_processor_id())
+		return false;
+
+	/* Let skb_attempt_defer_free() handle, and warn about, bogus values. */
+	if (unlikely(cpu >= nr_cpu_ids))
+		return true;
+
+	return cpu_to_mem(cpu) != numa_mem_id();
+}
+
 /**
  * napi_consume_skb() - consume skb in NAPI context, try to feed skb cache
  * @skb: buffer to free
@@ -1589,7 +1610,7 @@ void napi_consume_skb(struct sk_buff *skb, int budget)
 	DEBUG_NET_WARN_ON_ONCE(!in_softirq());
 
 	if (!static_branch_unlikely(&skb_defer_disable_key) &&
-	    skb->alloc_cpu != smp_processor_id() && !skb_shared(skb)) {
+	    skb_alloc_cpu_on_remote_node(skb) && !skb_shared(skb)) {
 		skb_release_head_state(skb);
 		return skb_attempt_defer_free(skb);
 	}
