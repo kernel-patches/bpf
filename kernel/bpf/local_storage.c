@@ -497,7 +497,7 @@ static size_t bpf_cgroup_storage_calculate_size(struct bpf_map *map, u32 *pages)
 		*pages = round_up(sizeof(struct bpf_cgroup_storage) + size,
 				  PAGE_SIZE) >> PAGE_SHIFT;
 	} else {
-		size = map->value_size;
+		size = round_up(map->value_size, 8);
 		*pages = round_up(round_up(size, 8) * num_possible_cpus(),
 				  PAGE_SIZE) >> PAGE_SHIFT;
 	}
