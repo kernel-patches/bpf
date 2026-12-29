@@ -418,7 +418,7 @@ static int eql_enslave(struct net_device *master_dev, slaving_request_t __user *
 	if (copy_from_user(&srq, srqp, sizeof (slaving_request_t)))
 		return -EFAULT;
 
-	slave_dev = __dev_get_by_name(&init_net, srq.slave_name);
+	slave_dev = __dev_get_by_name(dev_net(master_dev), srq.slave_name);
 	if (!slave_dev)
 		return -ENODEV;
 
@@ -461,7 +461,7 @@ static int eql_emancipate(struct net_device *master_dev, slaving_request_t __use
 	if (copy_from_user(&srq, srqp, sizeof (slaving_request_t)))
 		return -EFAULT;
 
-	slave_dev = __dev_get_by_name(&init_net, srq.slave_name);
+	slave_dev = __dev_get_by_name(dev_net(master_dev), srq.slave_name);
 	if (!slave_dev)
 		return -ENODEV;
 
@@ -490,7 +490,7 @@ static int eql_g_slave_cfg(struct net_device *dev, slave_config_t __user *scp)
 	if (copy_from_user(&sc, scp, sizeof (slave_config_t)))
 		return -EFAULT;
 
-	slave_dev = __dev_get_by_name(&init_net, sc.slave_name);
+	slave_dev = __dev_get_by_name(dev_net(dev), sc.slave_name);
 	if (!slave_dev)
 		return -ENODEV;
 
@@ -523,7 +523,7 @@ static int eql_s_slave_cfg(struct net_device *dev, slave_config_t __user *scp)
 	if (copy_from_user(&sc, scp, sizeof (slave_config_t)))
 		return -EFAULT;
 
-	slave_dev = __dev_get_by_name(&init_net, sc.slave_name);
+	slave_dev = __dev_get_by_name(dev_net(dev), sc.slave_name);
 	if (!slave_dev)
 		return -ENODEV;
 
