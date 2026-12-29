@@ -327,6 +327,74 @@ out:
 	bpf_iter_sockmap__destroy(skel);
 }
 
+static void test_sockhash_iter_resume(void)
+{
+	DECLARE_LIBBPF_OPTS(bpf_iter_attach_opts, opts);
+	union bpf_iter_link_info linfo = {};
+	struct bpf_iter_sockmap *skel;
+	struct bpf_link *link = NULL;
+	__u32 i, key, order[64];
+	int map_fd, iter_fd = -1;
+	__s64 sock_fd = -1;
+
+	skel = bpf_iter_sockmap__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "bpf_iter_sockmap__open_and_load"))
+		return;
+
+	map_fd = bpf_map__fd(skel->maps.sockhash);
+	sock_fd = connected_socket_v4();
+	if (!ASSERT_OK_FD(sock_fd, "connected_socket_v4"))
+		goto out;
+
+	for (i = 0; i < ARRAY_SIZE(order); i++) {
+		if (!ASSERT_OK(bpf_map_update_elem(map_fd, &i, &sock_fd, BPF_NOEXIST),
+			       "map_update"))
+			goto out;
+	}
+
+	linfo.map.map_fd = map_fd;
+	opts.link_info = &linfo;
+	opts.link_info_len = sizeof(linfo);
+	link = bpf_program__attach_iter(skel->progs.dump_key, &opts);
+	if (!ASSERT_OK_PTR(link, "attach_iter"))
+		goto out;
+
+	iter_fd = bpf_iter_create(bpf_link__fd(link));
+	if (!ASSERT_OK_FD(iter_fd, "create_iter"))
+		goto out;
+
+	/* One key per read(), to stop at every elem of a bucket */
+	for (i = 0; i < ARRAY_SIZE(order); i++) {
+		if (!ASSERT_EQ(read(iter_fd, &order[i], sizeof(key)), sizeof(key), "read"))
+			goto out;
+	}
+	if (!ASSERT_EQ(read(iter_fd, &key, sizeof(key)), 0, "read at the end"))
+		goto out;
+
+	close(iter_fd);
+	iter_fd = bpf_iter_create(bpf_link__fd(link));
+	if (!ASSERT_OK_FD(iter_fd, "create_iter"))
+		goto out;
+
+	/* Delete the key just read and the key to resume from */
+	for (i = 0; i < ARRAY_SIZE(order); i += 2) {
+		if (!ASSERT_EQ(read(iter_fd, &key, sizeof(key)), sizeof(key), "read") ||
+		    !ASSERT_EQ(key, order[i], "key") ||
+		    !ASSERT_OK(bpf_map_delete_elem(map_fd, &order[i]), "delete read key") ||
+		    !ASSERT_OK(bpf_map_delete_elem(map_fd, &order[i + 1]), "delete next key"))
+			goto out;
+	}
+	ASSERT_EQ(read(iter_fd, &key, sizeof(key)), 0, "read at the end");
+
+out:
+	if (iter_fd >= 0)
+		close(iter_fd);
+	bpf_link__destroy(link);
+	if (sock_fd >= 0)
+		close(sock_fd);
+	bpf_iter_sockmap__destroy(skel);
+}
+
 static void test_sockmap_skb_verdict_attach(enum bpf_attach_type first,
 					    enum bpf_attach_type second)
 {
@@ -1380,6 +1448,8 @@ void test_sockmap_basic(void)
 		test_sockmap_copy(BPF_MAP_TYPE_SOCKMAP);
 	if (test__start_subtest("sockhash copy"))
 		test_sockmap_copy(BPF_MAP_TYPE_SOCKHASH);
+	if (test__start_subtest("sockhash iter resume"))
+		test_sockhash_iter_resume();
 	if (test__start_subtest("sockmap skb_verdict attach")) {
 		test_sockmap_skb_verdict_attach(BPF_SK_SKB_VERDICT,
 						BPF_SK_SKB_STREAM_VERDICT);
