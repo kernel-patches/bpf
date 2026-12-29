@@ -62,10 +62,12 @@ static void i40e_dbg_dump_vsi_seid(struct i40e_pf *pf, int seid)
 	struct i40e_vsi *vsi;
 	int i, bkt;
 
+	mutex_lock(&pf->switch_mutex);
 	vsi = i40e_dbg_find_vsi(pf, seid);
 	if (!vsi) {
 		dev_info(&pf->pdev->dev,
 			 "dump %d: seid not found\n", seid);
+		mutex_unlock(&pf->switch_mutex);
 		return;
 	}
 	dev_info(&pf->pdev->dev, "vsi seid %d\n", seid);
@@ -92,6 +94,8 @@ static void i40e_dbg_dump_vsi_seid(struct i40e_pf *pf, int seid)
 		dev_info(&pf->pdev->dev, "    MAC address: %pM Port MAC: %pM\n",
 			 pf->hw.mac.addr,
 			 pf->hw.mac.port_addr);
+
+	spin_lock_bh(&vsi->mac_filter_hash_lock);
 	hash_for_each(vsi->mac_filter_hash, bkt, f, hlist) {
 		dev_info(&pf->pdev->dev,
 			 "    mac_filter_hash: %pM vid=%d, state %s\n",
@@ -102,7 +106,9 @@ static void i40e_dbg_dump_vsi_seid(struct i40e_pf *pf, int seid)
 		 vsi->active_filters, vsi->promisc_threshold,
 		 (test_bit(__I40E_VSI_OVERFLOW_PROMISC, vsi->state) ?
 		  "ON" : "OFF"));
+	spin_unlock_bh(&vsi->mac_filter_hash_lock);
 	nstat = i40e_get_vsi_stats_struct(vsi);
+	mutex_unlock(&pf->switch_mutex);
 	dev_info(&pf->pdev->dev,
 		 "    net_stats: rx_packets = %lu, rx_bytes = %lu, rx_errors = %lu, rx_dropped = %lu\n",
 		 (unsigned long int)nstat->rx_packets,
