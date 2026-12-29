@@ -3267,11 +3267,33 @@ static inline void account_kmem_nmi_safe(struct mem_cgroup *memcg, int val)
  * obj_cgroup_uncharge_pages: uncharge a number of kernel pages from a objcg
  * @objcg: object cgroup to uncharge
  * @nr_pages: number of pages to uncharge
+ * @allow_spinning: false when called from kmalloc_nolock() or kfree_nolock()
  */
 static void obj_cgroup_uncharge_pages(struct obj_cgroup *objcg,
-				      unsigned int nr_pages)
+				      unsigned int nr_pages,
+				      bool allow_spinning)
 {
 	struct mem_cgroup *memcg;
+
+	if (!allow_spinning) {
+		/*
+		 * The caller may hold a raw spinlock such as a runqueue lock
+		 * (e.g. a BPF program in a scheduler callback). Refilling the
+		 * memcg stock can evict another cached memcg and drop what may
+		 * be the last reference of an offline memcg, and css_release()
+		 * then queues a work item, which may wake up a worker. Neither
+		 * the css reference nor the stock are needed here: uncharge the
+		 * page counters directly, under RCU.
+		 */
+		rcu_read_lock();
+		memcg = obj_cgroup_memcg(objcg);
+		account_kmem_nmi_safe(memcg, -nr_pages);
+		memcg1_account_kmem(memcg, -nr_pages);
+		if (!mem_cgroup_is_root(memcg))
+			memcg_uncharge(memcg, nr_pages);
+		rcu_read_unlock();
+		return;
+	}
 
 	memcg = get_mem_cgroup_from_objcg(objcg);
 
@@ -3366,7 +3388,7 @@ void __memcg_kmem_uncharge_page(struct page *page, int order)
 	if (!objcg)
 		return;
 
-	obj_cgroup_uncharge_pages(objcg, nr_pages);
+	obj_cgroup_uncharge_pages(objcg, nr_pages, true);
 	page->memcg_data = 0;
 	obj_cgroup_put(objcg);
 }
@@ -3596,20 +3618,15 @@ static bool obj_stock_flush_required(struct obj_stock_pcp *stock,
 static void __refill_obj_stock(struct obj_cgroup *objcg,
 			       struct obj_stock_pcp *stock,
 			       unsigned int nr_bytes,
-			       bool allow_uncharge)
+			       bool allow_uncharge,
+			       bool allow_spinning)
 {
 	unsigned int nr_pages = 0;
 	unsigned int stock_nr_bytes;
 	int i, slot = -1, empty_slot = -1;
 
-	if (!stock) {
-		nr_bytes += atomic_read(&objcg->nr_charged_bytes)
-			? atomic_xchg(&objcg->nr_charged_bytes, 0) : 0;
-		nr_pages = nr_bytes >> PAGE_SHIFT;
-		nr_bytes = nr_bytes & (PAGE_SIZE - 1);
-		atomic_add(nr_bytes, &objcg->nr_charged_bytes);
-		goto out;
-	}
+	if (!stock)
+		goto direct;
 
 	for (i = 0; i < NR_OBJ_STOCK; ++i) {
 		struct obj_cgroup *cached = READ_ONCE(stock->cached[i]);
@@ -3628,6 +3645,13 @@ static void __refill_obj_stock(struct obj_cgroup *objcg,
 	if (slot == -1) {
 		slot = empty_slot;
 		if (slot == -1) {
+			/*
+			 * Draining a slot may drop the last reference of the
+			 * cached objcg or memcg, which cannot be done from a
+			 * context that cannot spin.
+			 */
+			if (!allow_spinning)
+				goto direct;
 			slot = stock->drain_idx++;
 			if (stock->drain_idx == NR_OBJ_STOCK)
 				stock->drain_idx = 0;
@@ -3657,10 +3681,17 @@ static void __refill_obj_stock(struct obj_cgroup *objcg,
 		stock_nr_bytes &= (PAGE_SIZE - 1);
 	}
 	stock->nr_bytes[slot] = stock_nr_bytes;
+	goto out;
 
+direct:
+	nr_bytes += atomic_read(&objcg->nr_charged_bytes)
+		? atomic_xchg(&objcg->nr_charged_bytes, 0) : 0;
+	nr_pages = nr_bytes >> PAGE_SHIFT;
+	nr_bytes = nr_bytes & (PAGE_SIZE - 1);
+	atomic_add(nr_bytes, &objcg->nr_charged_bytes);
 out:
 	if (nr_pages)
-		obj_cgroup_uncharge_pages(objcg, nr_pages);
+		obj_cgroup_uncharge_pages(objcg, nr_pages, allow_spinning);
 }
 
 static void refill_obj_stock(struct obj_cgroup *objcg,
@@ -3668,7 +3699,7 @@ static void refill_obj_stock(struct obj_cgroup *objcg,
 			     bool allow_uncharge)
 {
 	struct obj_stock_pcp *stock = trylock_stock();
-	__refill_obj_stock(objcg, stock, nr_bytes, allow_uncharge);
+	__refill_obj_stock(objcg, stock, nr_bytes, allow_uncharge, true);
 	unlock_stock(stock);
 }
 
@@ -3742,6 +3773,7 @@ bool __memcg_slab_post_alloc_hook(struct kmem_cache *s, struct list_lru *lru,
 				  gfp_t flags, unsigned int slab_alloc_flags,
 				  size_t size, void **p)
 {
+	bool allow_spinning = alloc_flags_allow_spinning(slab_alloc_flags);
 	size_t obj_size = obj_full_size(s);
 	struct obj_cgroup *objcg;
 	struct slab *slab;
@@ -3813,7 +3845,8 @@ bool __memcg_slab_post_alloc_hook(struct kmem_cache *s, struct list_lru *lru,
 				return false;
 			stock = trylock_stock();
 			if (remainder)
-				__refill_obj_stock(objcg, stock, remainder, false);
+				__refill_obj_stock(objcg, stock, remainder, false,
+						   allow_spinning);
 		}
 		__account_obj_stock(objcg, stock, obj_size,
 				    slab_pgdat(slab), cache_vmstat_idx(s));
@@ -3833,7 +3866,8 @@ bool __memcg_slab_post_alloc_hook(struct kmem_cache *s, struct list_lru *lru,
 }
 
 void __memcg_slab_free_hook(struct kmem_cache *s, struct slab *slab,
-			    void **p, int objects, unsigned long obj_exts)
+			    void **p, int objects, unsigned long obj_exts,
+			    bool allow_spinning)
 {
 	size_t obj_size = obj_full_size(s);
 
@@ -3850,7 +3884,8 @@ void __memcg_slab_free_hook(struct kmem_cache *s, struct slab *slab,
 		slab_obj_ext_set_objcg(slab, obj_ext, NULL);
 
 		stock = trylock_stock();
-		__refill_obj_stock(objcg, stock, obj_size, true);
+		__refill_obj_stock(objcg, stock, obj_size, true,
+				   allow_spinning);
 		__account_obj_stock(objcg, stock, -obj_size,
 				    slab_pgdat(slab), cache_vmstat_idx(s));
 		unlock_stock(stock);
