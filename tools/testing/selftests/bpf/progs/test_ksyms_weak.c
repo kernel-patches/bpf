@@ -14,6 +14,7 @@ __u64 out__existing_typeless = -1;
 
 __u64 out__non_existent_typeless = -1;
 __u64 out__non_existent_typed = -1;
+int out__kallsyms_typed = -1;
 
 /* existing weak symbols */
 
@@ -32,6 +33,12 @@ extern const void bpf_link_fops1 __ksym __weak;
 /* typed symbols, default to zero. */
 extern const int bpf_link_fops2 __ksym __weak;
 void invalid_kfunc(void) __ksym __weak;
+
+/*
+ * typed symbol that kallsyms has but kernel BTF does not, as BTF describes
+ * only per-CPU variables: defaults to zero.
+ */
+extern const struct task_struct init_task __ksym __weak;
 
 SEC("raw_tp/sys_enter")
 int pass_handler(const void *ctx)
@@ -52,6 +59,9 @@ int pass_handler(const void *ctx)
 
 	if (&bpf_link_fops2) /* can't happen */
 		out__non_existent_typed = (__u64)bpf_per_cpu_ptr(&bpf_link_fops2, 0);
+
+	/* tests a typed symbol that only kallsyms has. */
+	out__kallsyms_typed = bpf_ksym_exists(&init_task);
 
 	if (!bpf_ksym_exists(bpf_task_acquire))
 		/* dead code won't be seen by the verifier */
