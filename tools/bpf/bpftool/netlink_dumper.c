@@ -39,7 +39,8 @@ static int do_xdp_dump_one(struct nlattr *attr, unsigned int ifindex,
 		return 0;
 
 	mode = libbpf_nla_getattr_u8(tb[IFLA_XDP_ATTACHED]);
-	if (mode == XDP_ATTACHED_NONE)
+	if (mode == XDP_ATTACHED_NONE ||
+	    (mode != XDP_ATTACHED_MULTI && !tb[IFLA_XDP_PROG_ID]))
 		return 0;
 
 	NET_START_OBJECT;

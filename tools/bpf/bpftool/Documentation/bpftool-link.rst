@@ -41,6 +41,11 @@ bpftool link { show | list } [*LINK*]
     Output will start with link ID followed by link type and zero or more named
     attributes, some of which depend on type of link.
 
+    XDP links report their attach type and, while attached, their interface
+    and mode on kernels that supply this information. Multi links use the
+    **xdp_ingress** attach type. Use **bpftool net show** to see a multi
+    link's position in the chain.
+
     Since Linux 5.8 bpftool is able to discover information about processes
     that hold open file descriptors (FDs) against BPF links. On such kernels
     bpftool will automatically emit this information as well.
