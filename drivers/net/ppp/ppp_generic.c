@@ -2871,6 +2871,8 @@ ppp_mp_reconstruct(struct ppp *ppp)
 			netdev_err(dev, "ppp_mp_reconstruct bad seq %u < %u\n",
 				   PPP_MP_CB(p)->sequence, seq);
 			__skb_unlink(p, list);
+			if (p == head)
+				head = skb_peek(list);
 			kfree_skb(p);
 			continue;
 		}
