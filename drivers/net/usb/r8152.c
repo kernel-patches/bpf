@@ -3080,10 +3080,12 @@ static int rx_bottom(struct r8152 *tp, int budget)
 								       netdev);
 				}
 
-				skb_add_rx_frag(skb, 0, agg->page,
-						agg_offset(agg, rx_data),
-						len, SKB_DATA_ALIGN(len));
-				get_page(agg->page);
+				if (len) {
+					skb_add_rx_frag(skb, 0, agg->page,
+							agg_offset(agg, rx_data),
+							len, SKB_DATA_ALIGN(len));
+					get_page(agg->page);
+				}
 			} else {
 				memcpy(skb->data, rx_data, len);
 				skb_put(skb, len);
