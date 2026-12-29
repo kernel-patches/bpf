@@ -758,10 +758,10 @@ static inline void emit_ia32_lsh_r64(const u8 dst[], const u8 src[],
 
 	/* if ecx >= 32, mov dreg_lo into dreg_hi and clear dreg_lo */
 
-	/* cmp ecx,32 */
-	EMIT3(0x83, add_1reg(0xF8, IA32_ECX), 32);
-	/* skip the next two instructions (4 bytes) when < 32 */
-	EMIT2(IA32_JB, 4);
+	/* test cl,32: bit 5 is set iff the masked count is >= 32 */
+	EMIT3(0xF6, add_1reg(0xC0, IA32_ECX), 32);
+	/* skip the next two instructions (4 bytes) when bit 5 is clear */
+	EMIT2(IA32_JE, 4);
 
 	/* mov dreg_hi,dreg_lo */
 	EMIT2(0x89, add_2reg(0xC0, dreg_hi, dreg_lo));
@@ -811,10 +811,10 @@ static inline void emit_ia32_arsh_r64(const u8 dst[], const u8 src[],
 
 	/* if ecx >= 32, mov dreg_hi to dreg_lo and set/clear dreg_hi depending on sign */
 
-	/* cmp ecx,32 */
-	EMIT3(0x83, add_1reg(0xF8, IA32_ECX), 32);
-	/* skip the next two instructions (5 bytes) when < 32 */
-	EMIT2(IA32_JB, 5);
+	/* test cl,32: bit 5 is set iff the masked count is >= 32 */
+	EMIT3(0xF6, add_1reg(0xC0, IA32_ECX), 32);
+	/* skip the next two instructions (5 bytes) when bit 5 is clear */
+	EMIT2(IA32_JE, 5);
 
 	/* mov dreg_lo,dreg_hi */
 	EMIT2(0x89, add_2reg(0xC0, dreg_lo, dreg_hi));
@@ -864,10 +864,10 @@ static inline void emit_ia32_rsh_r64(const u8 dst[], const u8 src[], bool dstk,
 
 	/* if ecx >= 32, mov dreg_hi to dreg_lo and clear dreg_hi */
 
-	/* cmp ecx,32 */
-	EMIT3(0x83, add_1reg(0xF8, IA32_ECX), 32);
-	/* skip the next two instructions (4 bytes) when < 32 */
-	EMIT2(IA32_JB, 4);
+	/* test cl,32: bit 5 is set iff the masked count is >= 32 */
+	EMIT3(0xF6, add_1reg(0xC0, IA32_ECX), 32);
+	/* skip the next two instructions (4 bytes) when bit 5 is clear */
+	EMIT2(IA32_JE, 4);
 
 	/* mov dreg_lo,dreg_hi */
 	EMIT2(0x89, add_2reg(0xC0, dreg_lo, dreg_hi));
