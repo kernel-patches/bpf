@@ -829,6 +829,13 @@ static inline void emit_a32_alu_r64(const bool is64, const s8 dst[],
 
 		rs = arm_bpf_get_reg32(src_lo, tmp2[1], ctx);
 
+		/* Rs[7:0] is the shift count, BPF requires count & 31 */
+		if (BPF_OP(op) == BPF_LSH || BPF_OP(op) == BPF_RSH ||
+		    BPF_OP(op) == BPF_ARSH) {
+			emit(ARM_AND_I(tmp2[0], rs, 0x1f), ctx);
+			rs = tmp2[0];
+		}
+
 		/* ALU operation */
 		emit_alu_r(rd[1], rs, true, false, op, ctx);
 		if (!ctx->prog->aux->verifier_zext)
@@ -984,6 +991,12 @@ static inline void emit_a32_lsh_r64(const s8 dst[], const s8 src[],
 	rt = arm_bpf_get_reg32(src_lo, tmp2[1], ctx);
 	rd = arm_bpf_get_reg64(dst, tmp, ctx);
 
+	/* Rs[7:0] is the shift count, BPF requires count & 63 */
+	if (rt != tmp2[1])
+		emit(ARM_MOV_R(tmp2[1], rt), ctx);
+	emit(ARM_AND_I(tmp2[1], tmp2[1], 0x3f), ctx);
+	rt = tmp2[1];
+
 	/* Do LSH operation */
 	emit(ARM_SUB_I(ARM_IP, rt, 32), ctx);
 	emit(ARM_RSB_I(tmp2[0], rt, 32), ctx);
@@ -1007,6 +1020,12 @@ static inline void emit_a32_arsh_r64(const s8 dst[], const s8 src[],
 	/* Setup Operands */
 	rt = arm_bpf_get_reg32(src_lo, tmp2[1], ctx);
 	rd = arm_bpf_get_reg64(dst, tmp, ctx);
+
+	/* Rs[7:0] is the shift count, BPF requires count & 63 */
+	if (rt != tmp2[1])
+		emit(ARM_MOV_R(tmp2[1], rt), ctx);
+	emit(ARM_AND_I(tmp2[1], tmp2[1], 0x3f), ctx);
+	rt = tmp2[1];
 
 	/* Do the ARSH operation */
 	emit(ARM_RSB_I(ARM_IP, rt, 32), ctx);
@@ -1032,6 +1051,12 @@ static inline void emit_a32_rsh_r64(const s8 dst[], const s8 src[],
 	/* Setup Operands */
 	rt = arm_bpf_get_reg32(src_lo, tmp2[1], ctx);
 	rd = arm_bpf_get_reg64(dst, tmp, ctx);
+
+	/* Rs[7:0] is the shift count, BPF requires count & 63 */
+	if (rt != tmp2[1])
+		emit(ARM_MOV_R(tmp2[1], rt), ctx);
+	emit(ARM_AND_I(tmp2[1], tmp2[1], 0x3f), ctx);
+	rt = tmp2[1];
 
 	/* Do RSH operation */
 	emit(ARM_RSB_I(ARM_IP, rt, 32), ctx);
