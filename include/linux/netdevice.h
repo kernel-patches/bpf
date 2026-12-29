@@ -3726,6 +3726,25 @@ static inline int dev_recursion_level(void)
 	return this_cpu_read(softnet_data.xmit.recursion);
 }
 
+/* Like dev_recursion_level(), but also count the devices with a qdisc. They use
+ * the same stack if the qdisc calls the driver directly.
+ */
+static inline int dev_xmit_nest_level(void)
+{
+	return this_cpu_read(softnet_data.xmit.recursion) +
+	       this_cpu_read(softnet_data.xmit.qdisc_nest);
+}
+
+static inline void dev_xmit_qdisc_nest_inc(void)
+{
+	__this_cpu_inc(softnet_data.xmit.qdisc_nest);
+}
+
+static inline void dev_xmit_qdisc_nest_dec(void)
+{
+	__this_cpu_dec(softnet_data.xmit.qdisc_nest);
+}
+
 static inline bool dev_xmit_recursion(void)
 {
 	return unlikely(__this_cpu_read(softnet_data.xmit.recursion) >
@@ -3745,6 +3764,21 @@ static inline void dev_xmit_recursion_dec(void)
 static inline int dev_recursion_level(void)
 {
 	return current->net_xmit.recursion;
+}
+
+static inline int dev_xmit_nest_level(void)
+{
+	return current->net_xmit.recursion + current->net_xmit.qdisc_nest;
+}
+
+static inline void dev_xmit_qdisc_nest_inc(void)
+{
+	current->net_xmit.qdisc_nest++;
+}
+
+static inline void dev_xmit_qdisc_nest_dec(void)
+{
+	current->net_xmit.qdisc_nest--;
 }
 
 static inline bool dev_xmit_recursion(void)
