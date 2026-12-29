@@ -852,6 +852,7 @@ static void emit_tail_call(struct jit_ctx *ctx)
 	const u8 bpf_array = bpf2sparc[BPF_REG_2];
 	const u8 bpf_index = bpf2sparc[BPF_REG_3];
 	const u8 tmp = bpf2sparc[TMP_REG_1];
+	const u8 tmp2 = bpf2sparc[TMP_REG_2];
 	u32 off;
 
 	ctx->saw_tail_call = true;
@@ -870,25 +871,34 @@ static void emit_tail_call(struct jit_ctx *ctx)
 	emit_branch(BGEU, ctx->idx, ctx->idx + OFFSET2, ctx);
 	emit_nop(ctx);
 
+	/*
+	 * Increment the tail call count, but store it back only once the
+	 * target program is known to be non-NULL, so that a tail call to an
+	 * empty slot does not consume one of MAX_TAIL_CALL_CNT (matching the
+	 * interpreter).  The slot address and the program are computed in a
+	 * second temporary, leaving the incremented count in %tmp until it
+	 * is committed below.
+	 */
 	emit_alu_K(ADD, tmp, 1, ctx);
-	off = BPF_TAILCALL_CNT_SP_OFF;
-	emit(ST32 | IMMED | RS1(SP) | S13(off) | RD(tmp), ctx);
 
-	emit_alu3_K(SLL, bpf_index, 3, tmp, ctx);
-	emit_alu(ADD, bpf_array, tmp, ctx);
+	emit_alu3_K(SLL, bpf_index, 3, tmp2, ctx);
+	emit_alu(ADD, bpf_array, tmp2, ctx);
 	off = offsetof(struct bpf_array, ptrs);
-	emit(LD64 | IMMED | RS1(tmp) | S13(off) | RD(tmp), ctx);
+	emit(LD64 | IMMED | RS1(tmp2) | S13(off) | RD(tmp2), ctx);
 
-	emit_cmpi(tmp, 0, ctx);
-#define OFFSET3 5
+	emit_cmpi(tmp2, 0, ctx);
+#define OFFSET3 6
 	emit_branch(BE, ctx->idx, ctx->idx + OFFSET3, ctx);
 	emit_nop(ctx);
 
+	off = BPF_TAILCALL_CNT_SP_OFF;
+	emit(ST32 | IMMED | RS1(SP) | S13(off) | RD(tmp), ctx);
+
 	off = offsetof(struct bpf_prog, bpf_func);
-	emit(LD64 | IMMED | RS1(tmp) | S13(off) | RD(tmp), ctx);
+	emit(LD64 | IMMED | RS1(tmp2) | S13(off) | RD(tmp2), ctx);
 
 	off = BPF_TAILCALL_PROLOGUE_SKIP;
-	emit(JMPL | IMMED | RS1(tmp) | S13(off) | RD(G0), ctx);
+	emit(JMPL | IMMED | RS1(tmp2) | S13(off) | RD(G0), ctx);
 	emit_nop(ctx);
 }
 
