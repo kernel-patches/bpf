@@ -121,6 +121,7 @@ static DEFINE_XARRAY_ALLOC(qrtr_ports);
  * @nid: node id
  * @qrtr_tx_flow: xarray of qrtr_tx_flow, keyed by node << 32 | port
  * @qrtr_tx_lock: lock for qrtr_tx_flow inserts
+ * @qrtr_tx_flow_count: number of entries in qrtr_tx_flow
  * @hello_sent: hello packet send successful
  * @hello_rcvd: remote has sent a hello packet
  * @rx_queue: receive queue
@@ -135,6 +136,7 @@ struct qrtr_node {
 
 	struct xarray qrtr_tx_flow;
 	struct mutex qrtr_tx_lock; /* for qrtr_tx_flow */
+	unsigned int qrtr_tx_flow_count;
 
 	bool hello_sent;
 	bool hello_rcvd;
@@ -158,6 +160,8 @@ struct qrtr_tx_flow {
 
 #define QRTR_TX_FLOW_HIGH	10
 #define QRTR_TX_FLOW_LOW	5
+/* Bound persistent state created for user-selected destination ports. */
+#define QRTR_TX_FLOW_MAX_ENTRIES	1024
 
 static int qrtr_local_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 			      int type, struct sockaddr_qrtr *from,
@@ -277,6 +281,10 @@ static int qrtr_tx_wait(struct qrtr_node *node, int dest_node, int dest_port,
 
 	mutex_lock(&node->qrtr_tx_lock);
 	flow = xa_load(&node->qrtr_tx_flow, key);
+	if (!flow && node->qrtr_tx_flow_count >= QRTR_TX_FLOW_MAX_ENTRIES) {
+		mutex_unlock(&node->qrtr_tx_lock);
+		return 1;
+	}
 	if (!flow) {
 		flow = kzalloc_obj(*flow);
 		if (flow) {
@@ -285,12 +293,14 @@ static int qrtr_tx_wait(struct qrtr_node *node, int dest_node, int dest_port,
 					    GFP_KERNEL))) {
 				kfree(flow);
 				flow = NULL;
+			} else {
+				node->qrtr_tx_flow_count++;
 			}
 		}
 	}
 	mutex_unlock(&node->qrtr_tx_lock);
 
-	/* Set confirm_rx if we where unable to find and allocate a flow */
+	/* Set confirm_rx if flow allocation failed or the table is full. */
 	if (!flow)
 		return 1;
 
