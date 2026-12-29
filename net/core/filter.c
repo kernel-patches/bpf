@@ -6266,6 +6266,7 @@ BPF_CALL_3(bpf_bind, struct bpf_sock_addr_kern *, ctx, struct sockaddr *, addr,
 	   int, addr_len)
 {
 #ifdef CONFIG_INET
+	struct sockaddr_storage sa;
 	struct sock *sk = ctx->sk;
 	u32 flags = BIND_FROM_BPF;
 	int err;
@@ -6273,6 +6274,11 @@ BPF_CALL_3(bpf_bind, struct bpf_sock_addr_kern *, ctx, struct sockaddr *, addr,
 	err = -EINVAL;
 	if (addr_len < offsetofend(struct sockaddr, sa_family))
 		return err;
+	addr_len = min_t(int, addr_len, sizeof(sa));
+	memcpy(&sa, addr, addr_len);
+	addr = (struct sockaddr *)&sa;
+	if (addr->sa_family != sk->sk_family)
+		return -EAFNOSUPPORT;
 	if (addr->sa_family == AF_INET) {
 		if (addr_len < sizeof(struct sockaddr_in))
 			return err;
