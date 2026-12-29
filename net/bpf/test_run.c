@@ -31,12 +31,14 @@
 struct bpf_test_timer {
 	u32 i;
 	u64 time_start, time_spent;
+	unsigned long rcu_start;
 };
 
 static void bpf_test_timer_enter(struct bpf_test_timer *t)
 	__acquires(rcu)
 {
 	rcu_read_lock_dont_migrate();
+	t->rcu_start = jiffies;
 	t->time_start = ktime_get_ns();
 }
 
@@ -67,8 +69,11 @@ static bool bpf_test_timer_continue(struct bpf_test_timer *t, int iterations,
 		goto reset;
 	}
 
-	if (need_resched()) {
-		/* During iteration: we need to reschedule between runs. */
+	/* Preemption can clear need_resched() before this check, while the
+	 * RCU read section stays open. So also leave it when jiffies advances.
+	 */
+	if (need_resched() || time_after(jiffies, t->rcu_start)) {
+		/* During iteration: let RCU and other tasks make progress. */
 		t->time_spent += ktime_get_ns() - t->time_start;
 		bpf_test_timer_leave(t);
 		cond_resched();
