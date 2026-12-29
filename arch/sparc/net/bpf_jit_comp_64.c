@@ -1308,7 +1308,7 @@ static int build_insn(const struct bpf_insn *insn, struct jit_ctx *ctx)
 			ctx->saw_frame_pointer = true;
 
 		ctx->tmp_2_used = true;
-		emit_loadimm(imm, tmp2, ctx);
+		emit_loadimm_sext(imm, tmp2, ctx);
 
 		switch (BPF_SIZE(code)) {
 		case BPF_W:
