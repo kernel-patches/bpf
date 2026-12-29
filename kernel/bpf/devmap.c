@@ -470,6 +470,12 @@ static void bq_enqueue(struct net_device *dev, struct xdp_frame *xdpf,
 	local_lock_nested_bh(&dev->xdp_bulkq->bq_lock);
 	bq = this_cpu_ptr(dev->xdp_bulkq);
 
+	if (bq->dev_rx && unlikely(bq->xdp_prog != xdp_prog)) {
+		/* Queued frames must run the prog they were enqueued with. */
+		bq_xmit_all(bq, XDP_XMIT_FLUSH);
+		bq->xdp_prog = xdp_prog;
+	}
+
 	if (unlikely(bq->count == DEV_MAP_BULK_SIZE))
 		bq_xmit_all(bq, 0);
 
