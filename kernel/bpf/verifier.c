@@ -4276,6 +4276,56 @@ static void mark_reg_stack_read(struct bpf_verifier_env *env,
 	}
 }
 
+/*
+ * An 8-byte read at a variable offset where every offset the pointer may
+ * have is the start of a slot that holds an 8-byte spilled scalar reads
+ * one of those scalars: give the register their union.
+ * Example: every v[k] of a u64 v[8] on the stack holds a number below 64,
+ * so v[y & 7] does too.
+ */
+static bool mark_stack_read_union(struct bpf_verifier_env *env,
+				  struct bpf_func_state *ptr_state,
+				  const struct bpf_reg_state *reg, int off,
+				  int dst_regno)
+{
+	struct bpf_verifier_state *vstate = env->cur_state;
+	struct bpf_reg_state *dst = &vstate->frame[vstate->curframe]->regs[dst_regno];
+	struct scalar acc;
+	bool found = false;
+	s64 o;
+
+	bpf_add_cost(env, reg_smax(reg) - reg_smin(reg) + 1, BPF_COST_SCAN);
+	for (o = reg_smin(reg); o <= reg_smax(reg); o++) {
+		struct bpf_stack_state *ss;
+		int slot;
+
+		if (!tnum_in(reg->var_off, tnum_const(o)))
+			continue;
+		if ((o + off) % BPF_REG_SIZE)
+			return false;
+		slot = -(o + off) - 1;
+		mark_stack_slot_scratched(env, slot / BPF_REG_SIZE);
+		ss = bpf_stack_slot(ptr_state, slot / BPF_REG_SIZE);
+		if (!bpf_is_spilled_scalar_reg(ss) ||
+		    bpf_spill_size(ss) != BPF_REG_SIZE)
+			return false;
+		if (found) {
+			scalar_union(&acc, scalar_of(&ss->spilled_ptr));
+			acc.from_unproven |= scalar_of(&ss->spilled_ptr)->from_unproven;
+		} else {
+			acc = *scalar_of(&ss->spilled_ptr);
+			found = true;
+		}
+	}
+	if (!found)
+		return false;
+	acc.grew_once = false;
+	bpf_mark_reg_unknown(dst);
+	*scalar_of(dst) = acc;
+	reg_bounds_sync(dst);
+	return true;
+}
+
 static void bpf_diag_stack_read_invalid(struct bpf_verifier_env *env, int off, int i, int size,
 					enum bpf_stack_slot_type type)
 {
@@ -4484,9 +4534,10 @@ static struct bpf_reg_state *reg_state(struct bpf_verifier_env *env, int regno)
  * 'size' is assumed to be <= reg size and the access is assumed to be aligned.
  *
  * As opposed to check_stack_read_fixed_off, this function doesn't deal with
- * filling registers (i.e. reads of spilled register cannot be detected when
- * the offset is not fixed). We conservatively mark 'dst_regno' as containing
- * SCALAR_VALUE. A fixed offset gets here only for a part of a spilled
+ * filling registers, except for an 8-byte read where every offset is the
+ * start of an 8-byte spilled scalar, which gets their union, see
+ * mark_stack_read_union(). Otherwise we conservatively mark 'dst_regno' as
+ * containing SCALAR_VALUE. A fixed offset gets here only for a part of a spilled
  * pointer, see check_stack_read().
  */
 static int check_stack_read_var_off(struct bpf_verifier_env *env, struct bpf_reg_state *reg,
@@ -4502,6 +4553,11 @@ static int check_stack_read_var_off(struct bpf_verifier_env *env, struct bpf_reg
 					    false, BPF_READ, NULL);
 	if (err)
 		return err;
+
+	/* A variable offset needs bypass_spec_v1, see sanitize_check_bounds() */
+	if (size == BPF_REG_SIZE &&
+	    mark_stack_read_union(env, ptr_state, reg, off, dst_regno))
+		return 0;
 
 	min_off = reg_smin(reg) + off;
 	max_off = reg_smax(reg) + off;
@@ -7753,6 +7809,63 @@ overlap:
 	return -EACCES;
 }
 
+/*
+ * Widest range of offsets, in bytes, for which the verifier reads the value
+ * at each offset of a read from a read-only map at a variable offset.
+ */
+#define RDONLY_READ_MAX_OFFS 256
+
+/*
+ * A read from a read-only map at a variable offset gives one of the values
+ * at the offsets the pointer may have: give the register their range.
+ * Example: a table of 16 bytes, all below 64, read at offset (x & 15)
+ * gives a number in [0, 63].
+ */
+static int mark_rdonly_read_range(struct bpf_verifier_env *env, struct bpf_map *map,
+				  const struct bpf_reg_state *reg, int off, int size,
+				  bool is_ldsx, struct bpf_reg_state *dst)
+{
+	u64 umin = U64_MAX, umax = 0, span = reg_umax(reg) - reg_umin(reg), i;
+	s64 smin = S64_MAX, smax = S64_MIN;
+	u64 addr;
+	int err;
+
+	if (span >= RDONLY_READ_MAX_OFFS)
+		return -ENOENT;
+	/* e.g. -ENOTSUPP for an array with more than one entry */
+	if (map->ops->map_direct_value_addr(map, &addr, 0))
+		return -ENOENT;
+	err = bpf_add_cost_and_check(env, span + 1, BPF_COST_SCAN);
+	if (err)
+		return err;
+	/* check_map_access() has checked every offset of the range */
+	for (i = 0; i <= span; i++) {
+		u64 o = reg_umin(reg) + i, val = 0;
+
+		if (!tnum_in(reg->var_off, tnum_const(o)))
+			continue;
+		if (bpf_map_direct_read(map, off + o, size, &val, is_ldsx))
+			return -ENOENT;
+		umin = min(umin, val);
+		umax = max(umax, val);
+		smin = min_t(s64, smin, val);
+		smax = max_t(s64, smax, val);
+	}
+	bpf_mark_reg_unknown(dst);
+	if (umin > umax)
+		return 0;
+	if (is_ldsx) {
+		reg_set_srange64(dst, smin, smax);
+		reg_set_srange32(dst, smin, smax);
+	} else {
+		reg_set_urange64(dst, umin, umax);
+		if (size < sizeof(u64))
+			reg_set_urange32(dst, umin, umax);
+	}
+	reg_bounds_sync(dst);
+	return 0;
+}
+
 static int check_map_mem_read(struct bpf_verifier_env *env, struct bpf_reg_state *reg, int off,
 			      int bpf_size, int value_regno, bool is_ldsx)
 {
@@ -7798,10 +7911,41 @@ static int check_map_mem_read(struct bpf_verifier_env *env, struct bpf_reg_state
 		__mark_reg_known(&regs[value_regno], val);
 		return 0;
 	}
+	/* Under Spectre v1 the pointer may have an offset outside its range */
+	if (bpf_map_is_rdonly(map) && map->ops->map_direct_value_addr &&
+	    env->bypass_spec_v1) {
+		err = mark_rdonly_read_range(env, map, reg, off, size, is_ldsx,
+					     &regs[value_regno]);
+		if (err != -ENOENT)
+			return err;
+	}
 
 reg_unknown:
 	mark_reg_unknown(env, regs, value_regno);
 	return 0;
+}
+
+/*
+ * The key of an array map is an index below max_entries. Callbacks of
+ * bpf_for_each_map_elem(), timers, task_work and RCU get a pointer to it.
+ * An inner map with BPF_F_INNER_MAP may be replaced by one with more
+ * entries. A mispredicted exit of the bpf_for_each_map_elem() loop may
+ * pass max_entries: bound the key only when Spectre v1 need not be
+ * mitigated.
+ */
+static void mark_array_key_range(struct bpf_verifier_env *env, struct bpf_map *map,
+				 struct bpf_reg_state *reg)
+{
+	if (!env->bypass_spec_v1)
+		return;
+	if (map->map_type != BPF_MAP_TYPE_ARRAY &&
+	    map->map_type != BPF_MAP_TYPE_PERCPU_ARRAY)
+		return;
+	if (map->map_flags & BPF_F_INNER_MAP)
+		return;
+	reg_set_urange64(reg, 0, map->max_entries - 1);
+	reg_set_urange32(reg, 0, map->max_entries - 1);
+	reg_bounds_sync(reg);
 }
 
 /* check whether memory at (regno + off) is accessible for t = (read | write)
@@ -7839,8 +7983,17 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, struct b
 					      reg->map_ptr->key_size, false);
 		if (err)
 			return err;
-		if (value_regno >= 0)
+		if (value_regno >= 0) {
+			/* reg may be regs[value_regno]: look at it first */
+			struct bpf_map *map = reg->map_ptr;
+			bool whole_key = size == sizeof(u32) && !is_ldsx &&
+					 tnum_is_const(reg->var_off) &&
+					 off + reg->var_off.value == 0;
+
 			mark_reg_unknown(env, regs, value_regno);
+			if (whole_key)
+				mark_array_key_range(env, map, &regs[value_regno]);
+		}
 	} else if (reg->type == PTR_TO_MAP_VALUE) {
 		struct btf_field *kptr_field = NULL;
 
@@ -7927,6 +8080,17 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, struct b
 			    get_func_retval_range(env->prog, &range)) {
 				err = __mark_reg_s32_range(env, regs, value_regno,
 							   range.minval, range.maxval);
+				if (err)
+					return err;
+			}
+			/*
+			 * vlan_present is computed with a branch, so under Spectre v1 it may
+			 * be any value; no field gets a range there, for simplicity.
+			 */
+			if (info.reg_type == SCALAR_VALUE && info.max_value &&
+			    !info.is_ldsx && env->bypass_spec_v1) {
+				err = __mark_reg_s32_range(env, regs, value_regno,
+							   0, info.max_value);
 				if (err)
 					return err;
 			}
@@ -12968,11 +13132,25 @@ static int set_loop_callback_state(struct bpf_verifier_env *env,
 				   struct bpf_func_state *callee,
 				   int insn_idx)
 {
+	struct bpf_reg_state *index = &callee->regs[BPF_REG_1];
+	u32 max_loops;
+
 	/* bpf_loop(u32 nr_loops, void *callback_fn, void *callback_ctx,
 	 *	    u64 flags);
 	 * callback_fn(u64 index, void *callback_ctx);
+	 *
+	 * bpf_loop() passes index 0 .. nr_loops - 1, and makes no call
+	 * when nr_loops > BPF_MAX_LOOPS. A mispredicted loop exit may still
+	 * call the callback with index nr_loops: bound the index only when
+	 * Spectre v1 need not be mitigated.
 	 */
-	callee->regs[BPF_REG_1].type = SCALAR_VALUE;
+	max_loops = min_t(u32, reg_u32_max(&caller->regs[BPF_REG_1]), BPF_MAX_LOOPS);
+	bpf_mark_reg_unknown(index);
+	if (max_loops && env->bypass_spec_v1) {
+		reg_set_urange64(index, 0, max_loops - 1);
+		reg_set_urange32(index, 0, max_loops - 1);
+		reg_bounds_sync(index);
+	}
 	callee->regs[BPF_REG_2] = caller->regs[BPF_REG_3];
 
 	callee->in_callback_fn = true;

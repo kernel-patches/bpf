@@ -8,6 +8,9 @@
 void serial_test_far_map_value(void)
 {
 	LIBBPF_OPTS(bpf_map_create_opts, opts, .map_flags = BPF_F_RDONLY_PROG);
+	__u32 zero = 0;
+	char *value;
+	int err;
 	struct bpf_insn insns[] = {
 		BPF_LD_MAP_VALUE(BPF_REG_1, 0, FAR_OFF),
 		BPF_ALU64_IMM(BPF_ADD, BPF_REG_1, -16),
@@ -28,6 +31,28 @@ void serial_test_far_map_value(void)
 	}
 	if (!ASSERT_GE(map_fd, 0, "map_create"))
 		return;
+	/*
+	 * The verifier reads r2 at FAR_OFF - 17 or FAR_OFF - 16: a 4 at
+	 * FAR_OFF - 17 keeps 'r2 != r3' undecided.
+	 */
+	value = calloc(1, FAR_OFF + 8);
+	if (!value) {
+		close(map_fd);
+		test__skip();
+		return;
+	}
+	value[FAR_OFF - 17] = 4;
+	err = bpf_map_update_elem(map_fd, &zero, value, 0);
+	free(value);
+	if (err == -ENOMEM) {
+		close(map_fd);
+		test__skip();
+		return;
+	}
+	if (!ASSERT_OK(err, "map_update")) {
+		close(map_fd);
+		return;
+	}
 	ASSERT_OK(bpf_map_freeze(map_fd), "map_freeze");
 	insns[0].imm = map_fd;
 	prog_fd = bpf_prog_load(BPF_PROG_TYPE_SOCKET_FILTER, NULL, "GPL", insns,
