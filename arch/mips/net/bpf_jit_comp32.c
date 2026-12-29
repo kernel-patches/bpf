@@ -433,6 +433,12 @@ static void emit_shift_r64(struct jit_context *ctx,
 	u8 t1 = MIPS_R_T8;
 	u8 t2 = MIPS_R_T9;
 
+	/* lo(dst) is written before the last use of src */
+	if (src == lo(dst)) {
+		emit(ctx, move, MIPS_R_T6, src);
+		src = MIPS_R_T6;
+	}
+
 	emit(ctx, andi, t1, src, 32);              /* t1 = src & 32          */
 	emit(ctx, beqz, t1, 16);                   /* PC += 16 if t1 == 0    */
 	emit(ctx, nor, t2, src, MIPS_R_ZERO);      /* t2 = ~src (delay slot) */
