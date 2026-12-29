@@ -767,7 +767,11 @@ static long ppp_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			if (get_user(unit, p))
 				break;
 			err = -ENXIO;
-			pn = ppp_pernet(current->nsproxy->net_ns);
+			/* Only bridge to channels of the network namespace
+			 * this channel belongs to (and was authorised in),
+			 * not of the caller's current namespace.
+			 */
+			pn = ppp_pernet(pch->chan_net);
 			spin_lock_bh(&pn->all_channels_lock);
 			pchb = ppp_find_channel(pn, unit);
 			/* Hold a reference to prevent pchb being freed while
