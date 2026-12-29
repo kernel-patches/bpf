@@ -1198,7 +1198,7 @@ static int qdisc_graft(struct net_device *dev, struct Qdisc *parent,
 		}
 
 		if (dev->flags & IFF_UP)
-			dev_deactivate(dev, false);
+			dev_deactivate(dev, !ingress);
 
 		qdisc_offload_graft_root(dev, new, old, extack);
 
