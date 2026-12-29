@@ -751,6 +751,11 @@ static inline void emit_ia32_lsh_r64(const u8 dst[], const u8 src[],
 		/* mov ecx,src_lo */
 		EMIT2(0x8B, add_2reg(0xC0, src_lo, IA32_ECX));
 
+	/* The interpreter masks the shift amount; match it so a count */
+	/* of 64 or more does not take the >= 32 path by mistake.      */
+	/* and ecx,63 */
+	EMIT3(0x83, add_1reg(0xE0, IA32_ECX), 63);
+
 	/* shld dreg_hi,dreg_lo,cl */
 	EMIT3(0x0F, 0xA5, add_2reg(0xC0, dreg_hi, dreg_lo));
 	/* shl dreg_lo,cl */
@@ -804,6 +809,11 @@ static inline void emit_ia32_arsh_r64(const u8 dst[], const u8 src[],
 		/* mov ecx,src_lo */
 		EMIT2(0x8B, add_2reg(0xC0, src_lo, IA32_ECX));
 
+	/* The interpreter masks the shift amount; match it so a count */
+	/* of 64 or more does not take the >= 32 path by mistake.      */
+	/* and ecx,63 */
+	EMIT3(0x83, add_1reg(0xE0, IA32_ECX), 63);
+
 	/* shrd dreg_lo,dreg_hi,cl */
 	EMIT3(0x0F, 0xAD, add_2reg(0xC0, dreg_lo, dreg_hi));
 	/* sar dreg_hi,cl */
@@ -856,6 +866,11 @@ static inline void emit_ia32_rsh_r64(const u8 dst[], const u8 src[], bool dstk,
 	else
 		/* mov ecx,src_lo */
 		EMIT2(0x8B, add_2reg(0xC0, src_lo, IA32_ECX));
+
+	/* The interpreter masks the shift amount; match it so a count */
+	/* of 64 or more does not take the >= 32 path by mistake.      */
+	/* and ecx,63 */
+	EMIT3(0x83, add_1reg(0xE0, IA32_ECX), 63);
 
 	/* shrd dreg_lo,dreg_hi,cl */
 	EMIT3(0x0F, 0xAD, add_2reg(0xC0, dreg_lo, dreg_hi));
