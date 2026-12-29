@@ -98,7 +98,9 @@ __rmnet_map_ingress_handler(struct sk_buff *skb,
 			skb->ip_summed = CHECKSUM_UNNECESSARY;
 	}
 
-	skb_trim(skb, len);
+	if (pskb_trim_rcsum(skb, len))
+		goto free_skb;
+
 	rmnet_deliver_skb(skb);
 	return;
 
