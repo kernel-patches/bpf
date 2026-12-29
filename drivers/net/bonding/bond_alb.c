@@ -1437,6 +1437,9 @@ netdev_tx_t bond_tlb_xmit(struct sk_buff *skb, struct net_device *bond_dev)
 	struct bonding *bond = netdev_priv(bond_dev);
 	struct slave *tx_slave;
 
+	if (unlikely(!pskb_may_pull(skb, ETH_HLEN)))
+		return bond_tx_drop(bond_dev, skb);
+
 	tx_slave = bond_xmit_tlb_slave_get(bond, skb);
 	return bond_do_alb_xmit(skb, bond, tx_slave);
 }
@@ -1549,6 +1552,9 @@ netdev_tx_t bond_alb_xmit(struct sk_buff *skb, struct net_device *bond_dev)
 {
 	struct bonding *bond = netdev_priv(bond_dev);
 	struct slave *tx_slave = NULL;
+
+	if (unlikely(!pskb_may_pull(skb, ETH_HLEN)))
+		return bond_tx_drop(bond_dev, skb);
 
 	tx_slave = bond_xmit_alb_slave_get(bond, skb);
 	return bond_do_alb_xmit(skb, bond, tx_slave);
