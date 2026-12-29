@@ -217,14 +217,19 @@ static bool vma_seqcount_is_write_locked(unsigned int vma_seq, unsigned int mm_s
  * using mmap_lock. The function should never yield false unlocked result.
  * False locked result is possible if vma gets reused and attached to a
  * different mm before we lock it.
- * Returns the vma on success, NULL on failure to lock and EAGAIN if vma got
- * detached.
  *
- * IMPORTANT: RCU lock must be held upon entering the function, but upon error
- *            IT IS RELEASED. The caller must handle this correctly.
+ * Returns 0 on success (the vma is now read-locked), otherwise one of:
+ *
+ * -EAGAIN    - The vma got detached from under us. The caller should repeat
+ *              the lookup, it will find a different vma or none at all.
+ * -EBUSY     - The vma is write-locked. The caller may wait for the writer
+ *              by taking the mmap lock.
+ * -EOVERFLOW - There are too many readers. The caller may use the mmap lock
+ *              instead.
+ *
+ * The RCU read lock must be held by the caller.
  */
-static struct vm_area_struct *vma_start_read(struct mm_struct *mm,
-					     struct vm_area_struct *vma)
+static int vma_start_read(struct mm_struct *mm, struct vm_area_struct *vma)
 {
 	unsigned int vma_seq;
 	unsigned int mm_seq;
@@ -241,10 +246,8 @@ static struct vm_area_struct *vma_start_read(struct mm_struct *mm,
 	 */
 	vma_seq = READ_ONCE(vma->vm_lock_seq);
 	mm_seq = READ_ONCE(mm->mm_lock_seq.sequence);
-	if (vma_seqcount_is_write_locked(vma_seq, mm_seq)) {
-		vma = NULL;
-		goto err;
-	}
+	if (vma_seqcount_is_write_locked(vma_seq, mm_seq))
+		return -EBUSY;
 
 	/*
 	 * If VM_REFCNT_EXCLUDE_READERS_FLAG is set,
@@ -256,9 +259,14 @@ static struct vm_area_struct *vma_start_read(struct mm_struct *mm,
 	 */
 	if (unlikely(!__refcount_inc_not_zero_limited_acquire(&vma->vm_refcnt, &oldcnt,
 							      VM_REFCNT_LIMIT))) {
-		/* return EAGAIN if vma got detached from under us */
-		vma = oldcnt ? NULL : ERR_PTR(-EAGAIN);
-		goto err;
+		/* The vma got detached from under us. */
+		if (!oldcnt)
+			return -EAGAIN;
+		/* A writer is excluding readers. */
+		if (oldcnt & VM_REFCNT_EXCLUDE_READERS_FLAG)
+			return -EBUSY;
+		/* Too many readers. */
+		return -EOVERFLOW;
 	}
 
 	__vma_lockdep_acquire_read(vma);
@@ -288,15 +296,10 @@ static struct vm_area_struct *vma_start_read(struct mm_struct *mm,
 	mm_seq = raw_read_seqcount(&mm->mm_lock_seq);
 	if (unlikely(vma_seqcount_is_write_locked(vma_seq, mm_seq))) {
 		vma_refcount_put(vma);
-		vma = NULL;
-		goto err;
+		return -EBUSY;
 	}
 
-	return vma;
-err:
-	rcu_read_unlock();
-
-	return vma;
+	return 0;
 err_unstable:
 	/*
 	 * If vma got attached to another mm from under us, that mm is not
@@ -309,9 +312,8 @@ err_unstable:
 	mmgrab(other_mm);
 	vma_refcount_put(vma);
 	mmdrop_async(other_mm);
-	rcu_read_unlock();
 
-	return NULL;
+	return -EBUSY;
 }
 
 /*
@@ -324,21 +326,24 @@ struct vm_area_struct *lock_vma_under_rcu(struct mm_struct *mm,
 {
 	MA_STATE(mas, &mm->mm_mt, address, address);
 	struct vm_area_struct *vma;
+	int err;
 
 	if (!IS_ENABLED(CONFIG_MMU))
 		return NULL;
 retry:
+	/* RCU is only required for the lookup and the lock attempt. */
 	rcu_read_lock();
 	vma = mas_walk(&mas);
-	if (!vma) {
-		rcu_read_unlock();
-		goto inval;
-	}
+	if (vma)
+		err = vma_start_read(mm, vma);
+	rcu_read_unlock();
 
-	vma = vma_start_read(mm, vma);
-	if (IS_ERR_OR_NULL(vma)) {
+	if (!vma)
+		goto inval;
+
+	if (err) {
 		/* Check if the VMA got isolated after we found it */
-		if (PTR_ERR(vma) == -EAGAIN) {
+		if (err == -EAGAIN) {
 			count_vm_vma_lock_event(VMA_LOCK_MISS);
 			/* The area was replaced with another one */
 			mas_set(&mas, address);
@@ -348,15 +353,15 @@ retry:
 		/* Failed to lock the VMA */
 		goto inval;
 	}
+
 	/*
 	 * At this point, we have a stable reference to a VMA: The VMA is
 	 * locked and we know it hasn't already been isolated.
 	 * From here on, we can access the VMA without worrying about which
 	 * fields are accessible for RCU readers.
+	 *
+	 * Check if the vma we locked is the right one.
 	 */
-	rcu_read_unlock();
-
-	/* Check if the vma we locked is the right one. */
 	if (unlikely(address < vma->vm_start || address >= vma->vm_end)) {
 		vma_end_read(vma);
 		goto inval;
@@ -368,6 +373,74 @@ inval:
 	count_vm_vma_lock_event(VMA_LOCK_ABORT);
 	return NULL;
 }
+
+#ifdef CONFIG_MMU
+static struct vm_area_struct *__vma_start_read_unlocked(struct mm_struct *mm,
+		unsigned long address, bool try_lock)
+{
+	struct vm_area_struct *vma;
+
+	/* Fast path: return stable VMA covering 'address': */
+	vma = lock_vma_under_rcu(mm, address);
+	if (vma)
+		return vma;
+
+	/* Slow path: preclude VMA writers by temporarily getting mmap read lock. */
+	if (try_lock) {
+		if (!mmap_read_trylock(mm))
+			return NULL;
+	} else {
+		mmap_read_lock(mm);
+	}
+
+	vma = vma_lookup(mm, address);
+	if (vma && !vma_start_read_locked(vma))
+		vma = NULL;
+	mmap_read_unlock(mm);
+
+	return vma;
+}
+
+static struct vm_area_struct *
+__vma_read_context_trylock(struct vma_read_context *context,
+		unsigned long address)
+{
+	struct vm_area_struct *vma;
+
+	vma = __vma_start_read_unlocked(context->mm, address,
+					/*try_lock=*/true);
+	context->locked_vma = vma;
+	return vma;
+}
+
+#else /* CONFIG_MMU */
+static struct vm_area_struct *__vma_start_read_unlocked(struct mm_struct *mm,
+		unsigned long address, bool try_lock)
+{
+	return NULL;
+}
+
+static struct vm_area_struct *
+__vma_read_context_trylock(struct vma_read_context *context,
+		unsigned long address)
+{
+	struct mm_struct *mm = context->mm;
+	struct vm_area_struct *vma;
+
+	if (!mmap_read_trylock(mm))
+		return NULL;
+
+	vma = vma_lookup(mm, address);
+	if (!vma) {
+		mmap_read_unlock(mm);
+		return NULL;
+	}
+
+	context->mmap_locked = true;
+	return vma;
+}
+
+#endif /* CONFIG_MMU */
 
 /**
  * vma_start_read_unlocked() - Find the VMA covering 'address' and read-lock it.
@@ -381,52 +454,69 @@ inval:
  * looked up, if a stronger guarantee is required, take an mmap_lock.
  *
  * Return: If a VMA exists which spans @address, return that VMA, read-locked.
- * If no VMA is mapped there or, very unlikely, a reference count overflow
- * occurred, return NULL.
+ * If no VMA is mapped there, VMA locks are unavailable (!CONFIG_MMU), or, very
+ * unlikely, a reference count overflow occurred, return NULL.
  */
 struct vm_area_struct *vma_start_read_unlocked(struct mm_struct *mm,
-					       unsigned long address)
+		unsigned long address)
 {
-	struct vm_area_struct *vma;
-
-	/* Fast path: return stable VMA covering 'address': */
-	vma = lock_vma_under_rcu(mm, address);
-	if (vma)
-		return vma;
-
-	/* Slow path: preclude VMA writers by temporarily getting mmap read lock. */
-	mmap_read_lock(mm);
-	vma = vma_lookup(mm, address);
-	if (vma && !vma_start_read_locked(vma))
-		vma = NULL;
-	mmap_read_unlock(mm);
-
-	return vma;
+	return __vma_start_read_unlocked(mm, address, /*try_lock=*/false);
 }
 
-static struct vm_area_struct *lock_next_vma_under_mmap_lock(struct mm_struct *mm,
-							    struct vma_iterator *vmi,
-							    unsigned long from_addr)
+/**
+ * vma_read_context_trylock() - Find the VMA covering 'address' and stabilise
+ * it for reading, without waiting for the mmap lock.
+ * @context: An unlocked VMA read context initialised with
+ *           vma_read_context_init().
+ * @address: The address that the VMA should contain.
+ *
+ * Read-locks the VMA like vma_start_read_unlocked() does, except that the slow
+ * path uses mmap_read_trylock() and fails if the mmap read lock is contended.
+ * This is for callers which must not wait for the mmap lock, for example
+ * because they might be running in a context which already holds it.
+ *
+ * On !CONFIG_MMU, where VMA locks are not available, the mmap read lock is
+ * left held instead to keep the VMA stable.
+ *
+ * Return: The VMA spanning @address, to be released with
+ * vma_read_context_unlock(), or NULL if there is none or it could not be
+ * locked (including on vm_refcnt overflow), in which case no lock is held.
+ */
+struct vm_area_struct *
+vma_read_context_trylock(struct vma_read_context *context,
+		unsigned long address)
+{
+	VM_WARN_ON_ONCE(context->locked_vma || context->mmap_locked);
+
+	return __vma_read_context_trylock(context, address);
+}
+
+static int lock_next_vma_under_mmap_lock(struct mm_struct *mm,
+		struct vma_iterator *vmi, unsigned long from_addr,
+		unsigned long end_addr, struct vm_area_struct **locked_vma)
 {
 	struct vm_area_struct *vma;
 	int ret;
 
+	*locked_vma = NULL;
 	ret = mmap_read_lock_killable(mm);
 	if (ret)
-		return ERR_PTR(ret);
+		return ret;
 
 	/* Lookup the vma at the last position again under mmap_read_lock */
 	vma_iter_set(vmi, from_addr);
-	vma = vma_next(vmi);
+	vma = vma_find(vmi, end_addr);
 	if (vma) {
 		/* Very unlikely vma->vm_refcnt overflow case */
 		if (unlikely(!vma_start_read_locked(vma)))
-			vma = ERR_PTR(-EAGAIN);
+			ret = -EOVERFLOW;
+		else
+			*locked_vma = vma;
 	}
 
 	mmap_read_unlock(mm);
 
-	return vma;
+	return ret;
 }
 
 /* Is there no VMA in [start, last]? */
@@ -453,73 +543,153 @@ static bool vma_rcu_iter_may_have_skipped(const struct vma_rcu_iter *rvmi,
 	       !vma_range_is_empty(rvmi->mm, from, to);
 }
 
-struct vm_area_struct *lock_next_vma(struct vma_rcu_iter *rvmi,
-				     unsigned long from_addr)
+static bool vma_outside_or_skipped(const struct vma_rcu_iter *rvmi,
+		unsigned long from_addr, unsigned long end_addr,
+		unsigned long vma_start, unsigned long vma_end)
+{
+	/* Verify the vma overlaps [from_addr, end_addr). */
+	if (unlikely(from_addr >= vma_end || vma_start >= end_addr))
+		return true;
+
+	/*
+	 * VMA can be ahead of the last search position but we need to verify
+	 * it was not shrunk after we found it and another vma has not been
+	 * installed ahead of it. Otherwise we might observe a gap that should
+	 * not be there.
+	 */
+	if (from_addr < vma_start &&
+	    vma_rcu_iter_may_have_skipped(rvmi, from_addr, vma_start - 1))
+		return true;
+
+	return false;
+}
+
+/**
+ * trylock_next_vma() - Read-lock the next VMA without falling back to
+ * the mmap lock.
+ * @rvmi: the RCU VMA iterator, see vma_rcu_iter_init()
+ * @from_addr: the address to continue from (inclusive), normally the end of the
+ *             previously returned VMA
+ * @end_addr: upper bound of the search range (exclusive); pass %ULONG_MAX for
+ *            no upper bound
+ * @locked_vma: output pointer for the read-locked VMA, or NULL if there are no
+ *              more VMAs in range or on error
+ *
+ * Finds the first VMA overlapping [@from_addr, @end_addr) (ending above
+ * @from_addr and starting below @end_addr) and read-locks it, confirming that
+ * no VMA between @from_addr and the returned one could have been missed due to
+ * concurrent modification of the address space.
+ *
+ * Never sleeps and never takes the mmap lock, so it is usable where
+ * lock_next_vma() is not. In exchange the caller has to deal with the
+ * cases which that function resolves by taking the mmap lock.
+ *
+ * Context: The RCU read lock must be held.
+ *
+ * Return:
+ * * %0 - On success; the read-locked VMA (or %NULL if there are no more VMAs
+ *   in [@from_addr, @end_addr), including when @from_addr >= @end_addr) is
+ *   stored via @locked_vma.
+ * * %-EBUSY / %-EOVERFLOW - The next VMA in range is write-locked or has too
+ *   many readers; %NULL is stored via @locked_vma and the iterator is left at
+ *   that VMA, so the caller may skip it by continuing from
+ *   vma_rcu_iter_last_end() (guaranteed to be greater than @from_addr).
+ * * %-EAGAIN - The address space changed during the lookup (which could have
+ *   missed a VMA or left the lookup outside [@from_addr, @end_addr)); %NULL is
+ *   stored via @locked_vma and the caller should repeat the call.
+ * * %-EOPNOTSUPP - VMA locks are not available (!CONFIG_MMU); %NULL is stored
+ *   via @locked_vma.
+ */
+int trylock_next_vma(struct vma_rcu_iter *rvmi, unsigned long from_addr,
+		unsigned long end_addr, struct vm_area_struct **locked_vma)
 {
 	struct mm_struct *mm = rvmi->mm;
 	struct vma_iterator *vmi = rvmi->vmi;
 	struct vm_area_struct *vma;
+	int err;
 
 	RCU_LOCKDEP_WARN(!rcu_read_lock_held(), "no rcu read lock held");
+	*locked_vma = NULL;
+	if (!IS_ENABLED(CONFIG_MMU))
+		return -EOPNOTSUPP;
+	if (unlikely(from_addr >= end_addr))
+		return 0;
 retry:
 	/* Only trust the iterator's position if the tree cannot have changed. */
 	if (vma_rcu_iter_maybe_changed(rvmi)) {
 		vma_iter_set(vmi, from_addr);
 		mmap_lock_speculate_try_begin(mm, &rvmi->mm_wr_seq);
 	}
-	vma = vma_next(vmi);
+	vma = vma_find(vmi, end_addr);
 	if (!vma) {
-		/* No reason to fallback if nothing left in range. */
-		if (!vma_rcu_iter_may_have_skipped(rvmi, from_addr, ULONG_MAX))
-			return NULL;
+		/* We are done if there is nothing left in the range. */
+		if (!vma_rcu_iter_may_have_skipped(rvmi, from_addr,
+						   end_addr - 1))
+			return 0;
 
-		rcu_read_unlock();
-		goto fallback;
+		return -EAGAIN;
 	}
 
-	vma = vma_start_read(mm, vma);
-	if (IS_ERR_OR_NULL(vma)) {
+	err = vma_start_read(mm, vma);
+	if (err) {
 		/*
 		 * Retry immediately if the vma gets detached from under us.
 		 * Infinite loop should not happen because the vma we find will
 		 * have to be constantly knocked out from under us.
 		 */
-		if (PTR_ERR(vma) == -EAGAIN) {
+		if (err == -EAGAIN) {
 			/* reset to search from the last address */
-			rcu_read_lock();
 			vma_iter_set(vmi, from_addr);
 			goto retry;
 		}
 
-		goto fallback;
+		/*
+		 * Concurrent in-place maple tree updates can shift leaf pivots
+		 * without marking the node dead, so vma_find() may land on a
+		 * slot outside [from_addr, end_addr), and other concurrent
+		 * modifications can cause it to skip an earlier VMA. Callers
+		 * rely on vma_rcu_iter_last_end() to skip a VMA, so returning
+		 * err here could cause them to stall, rewind, skip an earlier
+		 * VMA, or report one past end_addr. Return -EAGAIN to have the
+		 * caller retry from from_addr.
+		 */
+		if (vma_outside_or_skipped(rvmi, from_addr, end_addr,
+					   vma_iter_addr(vmi),
+					   vma_rcu_iter_last_end(rvmi)))
+			return -EAGAIN;
+
+		return err;
 	}
 
-	/* Verify the vma is not behind the last search position. */
-	if (unlikely(from_addr >= vma->vm_end))
-		goto fallback_unlock;
+	if (vma_outside_or_skipped(rvmi, from_addr, end_addr,
+				   vma->vm_start, vma->vm_end)) {
+		vma_end_read(vma);
+		return -EAGAIN;
+	}
 
-	/*
-	 * vma can be ahead of the last search position but we need to verify
-	 * it was not shrunk after we found it and another vma has not been
-	 * installed ahead of it. Otherwise we might observe a gap that should
-	 * not be there.
-	 */
-	if (from_addr < vma->vm_start &&
-	    vma_rcu_iter_may_have_skipped(rvmi, from_addr, vma->vm_start - 1))
-		goto fallback_unlock;
+	*locked_vma = vma;
+	return 0;
+}
 
-	return vma;
+int lock_next_vma(struct vma_rcu_iter *rvmi, unsigned long from_addr,
+		unsigned long end_addr, struct vm_area_struct **locked_vma)
+{
+	struct vma_iterator *vmi = rvmi->vmi;
+	int err;
 
-fallback_unlock:
+	err = trylock_next_vma(rvmi, from_addr, end_addr, locked_vma);
+	if (!err || err == -EOPNOTSUPP)
+		return err;
+
+	/* Wait for the writers to finish by taking the mmap lock. */
 	rcu_read_unlock();
-	vma_end_read(vma);
-fallback:
-	vma = lock_next_vma_under_mmap_lock(mm, vmi, from_addr);
+	err = lock_next_vma_under_mmap_lock(rvmi->mm, vmi, from_addr,
+					    end_addr, locked_vma);
 	rcu_read_lock();
 	/* Reinitialize the iterator after re-entering rcu read section */
-	vma_iter_set(vmi, IS_ERR_OR_NULL(vma) ? from_addr : vma->vm_end);
+	vma_iter_set(vmi, *locked_vma ? (*locked_vma)->vm_end : from_addr);
 
-	return vma;
+	return err;
 }
 
 /*
