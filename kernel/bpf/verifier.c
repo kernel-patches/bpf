@@ -7407,7 +7407,7 @@ static int check_ptr_to_map_access(struct bpf_verifier_env *env,
 	enum bpf_type_flag flag = 0;
 	const struct btf_type *t;
 	const char *tname;
-	u32 btf_id;
+	u32 btf_id = 0;
 	int ret;
 
 	if (!btf_vmlinux) {
