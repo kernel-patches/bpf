@@ -327,6 +327,13 @@ s32 BPF_STRUCT_OPS(fcg_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake
 	 * If select_cpu_dfl() is recommending local enqueue, the target CPU is
 	 * idle. Follow it and charge the cgroup later in fcg_stopping() after
 	 * the fact.
+	 *
+	 * On an SCX_WAKE_SYNC wakeup, the target can also be the waker's CPU
+	 * while the waker is still running there. Two tasks waking each other
+	 * can then keep that CPU's local DSQ occupied, so that the CPU doesn't
+	 * call ops.dispatch(), and a task in FALLBACK_DSQ or a cgroup's DSQ
+	 * that may only run on that CPU can wait for a long time. A real
+	 * scheduler that does sync wakeups needs to keep track of such tasks.
 	 */
 	if (is_idle) {
 		set_bypassed_at(p, taskc);
@@ -711,6 +718,14 @@ out_stash:
 		bpf_spin_unlock(&cgv_tree_lock);
 		stat_inc(FCG_STAT_PNC_RACE);
 	} else {
+		/*
+		 * If the cgroup is exiting, fcg_cgroup_exit() may already have
+		 * deleted @stash, and fcg_cgroup_init() may have reused it for
+		 * another cgroup and put that cgroup's node in it. The xchg
+		 * then returns that node and the error below triggers. The
+		 * window is narrow and flatcg is an example scheduler, so the
+		 * race is left alone.
+		 */
 		cgv_node = bpf_kptr_xchg(&stash->node, cgv_node);
 		if (cgv_node) {
 			scx_bpf_error("unexpected !NULL cgv_node stash");
@@ -891,17 +906,19 @@ int BPF_STRUCT_OPS_SLEEPABLE(fcg_cgroup_init, struct cgroup *cgrp,
 	cgv_node->cgid = cgid;
 	cgv_node->cvtime = cvtime_now;
 
+	/*
+	 * A recycled stash element can still hold a node. Deleting a
+	 * preallocated hash map element does not free its kptrs, and a
+	 * dispatcher can put a node back into an element right after
+	 * fcg_cgroup_exit() deleted it. Such a node belongs to a removed
+	 * cgroup and is on no tree. Drop it.
+	 */
 	cgv_node = bpf_kptr_xchg(&stash->node, cgv_node);
-	if (cgv_node) {
-		scx_bpf_error("unexpected !NULL cgv_node stash");
-		ret = -EBUSY;
-		goto err_drop;
-	}
+	if (cgv_node)
+		bpf_obj_drop(cgv_node);
 
 	return 0;
 
-err_drop:
-	bpf_obj_drop(cgv_node);
 err_del_cgv_node:
 	bpf_map_delete_elem(&cgv_node_stash, &cgid);
 err_destroy_dsq:
@@ -911,7 +928,20 @@ err_destroy_dsq:
 
 void BPF_STRUCT_OPS(fcg_cgroup_exit, struct cgroup *cgrp)
 {
+	struct cgv_node_stash *stash;
+	struct cgv_node *cgv_node;
 	u64 cgid = cgrp->kn->id;
+
+	/*
+	 * Deleting the stash element doesn't free the node it holds. The
+	 * element is recycled with the node still attached. Free it here.
+	 */
+	stash = bpf_map_lookup_elem(&cgv_node_stash, &cgid);
+	if (stash) {
+		cgv_node = bpf_kptr_xchg(&stash->node, NULL);
+		if (cgv_node)
+			bpf_obj_drop(cgv_node);
+	}
 
 	/*
 	 * For now, there's no way find and remove the cgv_node if it's on the
