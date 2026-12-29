@@ -410,6 +410,11 @@ static void emit_alu_r64(const s8 *dst, const s8 *src,
 	const s8 *tmp2 = bpf2rv32[TMP_REG_2];
 	const s8 *rd = bpf_get_reg64(dst, tmp1, ctx);
 	const s8 *rs = bpf_get_reg64(src, tmp2, ctx);
+	/*
+	 * Shifts keep the masked count here: src may be the same register as
+	 * dst, which is written before the last use of the count.
+	 */
+	const s8 count = lo(tmp2);
 
 	switch (op) {
 	case BPF_MOV:
@@ -456,46 +461,49 @@ static void emit_alu_r64(const s8 *dst, const s8 *src,
 		emit(rv_add(hi(rd), hi(rd), RV_REG_T1), ctx);
 		break;
 	case BPF_LSH:
-		emit(rv_addi(RV_REG_T0, lo(rs), -32), ctx);
+		emit(rv_andi(count, lo(rs), 63), ctx);
+		emit(rv_addi(RV_REG_T0, count, -32), ctx);
 		emit(rv_blt(RV_REG_T0, RV_REG_ZERO, 8), ctx);
 		emit(rv_sll(hi(rd), lo(rd), RV_REG_T0), ctx);
 		emit(rv_addi(lo(rd), RV_REG_ZERO, 0), ctx);
 		emit(rv_jal(RV_REG_ZERO, 16), ctx);
 		emit(rv_addi(RV_REG_T1, RV_REG_ZERO, 31), ctx);
 		emit(rv_srli(RV_REG_T0, lo(rd), 1), ctx);
-		emit(rv_sub(RV_REG_T1, RV_REG_T1, lo(rs)), ctx);
+		emit(rv_sub(RV_REG_T1, RV_REG_T1, count), ctx);
 		emit(rv_srl(RV_REG_T0, RV_REG_T0, RV_REG_T1), ctx);
-		emit(rv_sll(hi(rd), hi(rd), lo(rs)), ctx);
+		emit(rv_sll(hi(rd), hi(rd), count), ctx);
 		emit(rv_or(hi(rd), RV_REG_T0, hi(rd)), ctx);
-		emit(rv_sll(lo(rd), lo(rd), lo(rs)), ctx);
+		emit(rv_sll(lo(rd), lo(rd), count), ctx);
 		break;
 	case BPF_RSH:
-		emit(rv_addi(RV_REG_T0, lo(rs), -32), ctx);
+		emit(rv_andi(count, lo(rs), 63), ctx);
+		emit(rv_addi(RV_REG_T0, count, -32), ctx);
 		emit(rv_blt(RV_REG_T0, RV_REG_ZERO, 8), ctx);
 		emit(rv_srl(lo(rd), hi(rd), RV_REG_T0), ctx);
 		emit(rv_addi(hi(rd), RV_REG_ZERO, 0), ctx);
 		emit(rv_jal(RV_REG_ZERO, 16), ctx);
 		emit(rv_addi(RV_REG_T1, RV_REG_ZERO, 31), ctx);
 		emit(rv_slli(RV_REG_T0, hi(rd), 1), ctx);
-		emit(rv_sub(RV_REG_T1, RV_REG_T1, lo(rs)), ctx);
+		emit(rv_sub(RV_REG_T1, RV_REG_T1, count), ctx);
 		emit(rv_sll(RV_REG_T0, RV_REG_T0, RV_REG_T1), ctx);
-		emit(rv_srl(lo(rd), lo(rd), lo(rs)), ctx);
+		emit(rv_srl(lo(rd), lo(rd), count), ctx);
 		emit(rv_or(lo(rd), RV_REG_T0, lo(rd)), ctx);
-		emit(rv_srl(hi(rd), hi(rd), lo(rs)), ctx);
+		emit(rv_srl(hi(rd), hi(rd), count), ctx);
 		break;
 	case BPF_ARSH:
-		emit(rv_addi(RV_REG_T0, lo(rs), -32), ctx);
+		emit(rv_andi(count, lo(rs), 63), ctx);
+		emit(rv_addi(RV_REG_T0, count, -32), ctx);
 		emit(rv_blt(RV_REG_T0, RV_REG_ZERO, 8), ctx);
 		emit(rv_sra(lo(rd), hi(rd), RV_REG_T0), ctx);
 		emit(rv_srai(hi(rd), hi(rd), 31), ctx);
 		emit(rv_jal(RV_REG_ZERO, 16), ctx);
 		emit(rv_addi(RV_REG_T1, RV_REG_ZERO, 31), ctx);
 		emit(rv_slli(RV_REG_T0, hi(rd), 1), ctx);
-		emit(rv_sub(RV_REG_T1, RV_REG_T1, lo(rs)), ctx);
+		emit(rv_sub(RV_REG_T1, RV_REG_T1, count), ctx);
 		emit(rv_sll(RV_REG_T0, RV_REG_T0, RV_REG_T1), ctx);
-		emit(rv_srl(lo(rd), lo(rd), lo(rs)), ctx);
+		emit(rv_srl(lo(rd), lo(rd), count), ctx);
 		emit(rv_or(lo(rd), RV_REG_T0, lo(rd)), ctx);
-		emit(rv_sra(hi(rd), hi(rd), lo(rs)), ctx);
+		emit(rv_sra(hi(rd), hi(rd), count), ctx);
 		break;
 	case BPF_NEG:
 		emit(rv_sub(lo(rd), RV_REG_ZERO, lo(rd)), ctx);
