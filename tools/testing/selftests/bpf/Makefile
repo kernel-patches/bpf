@@ -204,8 +204,7 @@ $(OUTPUT)/sign-file: ../../../../scripts/sign-file.c
 	$(call msg,SIGN-FILE,,$@)
 	$(Q)$(CC) $(shell $(PKG_CONFIG) --cflags libcrypto 2> /dev/null) \
 		  -I$(srctree)/tools/include/uapi/ \
-		  $< -o $@ \
-		  $(shell $(PKG_CONFIG) --libs libcrypto 2> /dev/null || echo -lcrypto)
+		  $< -o $@ $(CRYPTO_LIBS)
 
 # This should really be a grouped target, but make versions before 4.3 don't
 # support that for regular rules. However, pattern matching rules are implicitly
@@ -260,6 +259,9 @@ $(OUTPUT)/xsk.o: ../net/lib/xsk/xsk.c
 	$(call msg,CC,,$@)
 	$(Q)$(CC) $(CFLAGS) -c $< $(LDLIBS) -o $@
 
+# The bpftool bootstrap build adds sign.o whenever CRYPTO_LIBS is set.
+BPFTOOL_CRYPTO = $(if $(filter 1,$(SKIP_CRYPTO)),,CRYPTO_LIBS='$(CRYPTO_LIBS)')
+
 $(DEFAULT_BPFTOOL): $(wildcard $(BPFTOOLDIR)/*.[ch] $(BPFTOOLDIR)/Makefile)    \
 		    $(HOST_BPFOBJ) | $(HOST_BUILD_DIR)/bpftool
 	$(Q)$(MAKE) $(submake_extras)  -C $(BPFTOOLDIR)			       \
@@ -272,6 +274,7 @@ $(DEFAULT_BPFTOOL): $(wildcard $(BPFTOOLDIR)/*.[ch] $(BPFTOOLDIR)/Makefile)    \
 		    SKIP_LLVM=$(SKIP_LLVM)				       \
 		    SKIP_LIBBFD=$(SKIP_LIBBFD)				       \
 		    SKIP_CRYPTO=$(SKIP_CRYPTO)				       \
+		    $(BPFTOOL_CRYPTO)				       \
 		    prefix= DESTDIR=$(HOST_SCRATCH_DIR)/ install-bin
 
 ifneq ($(CROSS_COMPILE),)
@@ -287,6 +290,7 @@ $(CROSS_BPFTOOL): $(wildcard $(BPFTOOLDIR)/*.[ch] $(BPFTOOLDIR)/Makefile)	\
 		    SKIP_LLVM=$(SKIP_LLVM)					\
 		    SKIP_LIBBFD=$(SKIP_LIBBFD)					\
 		    SKIP_CRYPTO=$(SKIP_CRYPTO)					\
+		    $(BPFTOOL_CRYPTO)					\
 		    prefix= DESTDIR=$(SCRATCH_DIR)/ install-bin
 endif
 
