@@ -570,6 +570,7 @@ static int emit_tail_call(struct jit_context *ctx)
 	off = offsetof(struct bpf_array, map.max_entries);
 	if (off > 0x7fff)
 		return -1;
+	emit_zext(ctx, ind);                      /* The index is a u32      */
 	emit(ctx, lwu, tmp, off, ary);            /* tmp = ary->map.max_entrs*/
 	emit(ctx, sltu, tmp, ind, tmp);           /* tmp = ind < t1          */
 	emit(ctx, beqz, tmp, get_offset(ctx, 1)); /* PC += off(1) if tmp == 0*/
