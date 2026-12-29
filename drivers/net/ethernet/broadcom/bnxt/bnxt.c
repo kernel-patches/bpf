@@ -7658,6 +7658,7 @@ static void bnxt_cancel_dim(struct bnxt *bp)
 		struct bnxt_napi *bnapi = rxr->bnapi;
 
 		cancel_work_sync(&bnapi->cp_ring.dim.work);
+		bnapi->cp_ring.dim.state = DIM_START_MEASURE;
 	}
 }
 
@@ -17083,6 +17084,7 @@ static int bnxt_queue_stop(struct net_device *dev, void *qmem, int idx)
 	 * scheduled the DIM work after the first cancel.
 	 */
 	cancel_work_sync(&cpr->dim.work);
+	cpr->dim.state = DIM_START_MEASURE;
 
 	if (bp->tph_mode) {
 		/* With the NAPI disabled, nothing else uses the TX rings
