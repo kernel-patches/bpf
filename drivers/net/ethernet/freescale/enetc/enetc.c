@@ -166,13 +166,15 @@ static void enetc_free_tx_frame(struct enetc_bdr *tx_ring,
 	if (tx_swbd->dma)
 		enetc_unmap_tx_buff(tx_ring, tx_swbd);
 
-	if (xdp_frame) {
+	if (xdp_frame)
 		xdp_return_frame(tx_swbd->xdp_frame);
-		tx_swbd->xdp_frame = NULL;
-	} else if (skb) {
+	else if (skb)
 		dev_kfree_skb_any(skb);
-		tx_swbd->skb = NULL;
-	}
+
+	/* Like enetc_clean_tx_ring(), scrub the swbd so that no
+	 * stale state is inherited when it is reused during xmit.
+	 */
+	memset(tx_swbd, 0, sizeof(*tx_swbd));
 }
 
 /* Let H/W know BD ring has been updated */
@@ -882,7 +884,6 @@ static int enetc_lso_map_data(struct enetc_bdr *tx_ring, struct sk_buff *skb,
 
 static int enetc_lso_hw_offload(struct enetc_bdr *tx_ring, struct sk_buff *skb)
 {
-	struct enetc_tx_swbd *tx_swbd;
 	struct enetc_lso_t lso = {0};
 	int err, i, count = 0;
 
@@ -906,13 +907,7 @@ static int enetc_lso_hw_offload(struct enetc_bdr *tx_ring, struct sk_buff *skb)
 	return count;
 
 dma_err:
-	do {
-		tx_swbd = &tx_ring->tx_swbd[i];
-		enetc_free_tx_frame(tx_ring, tx_swbd);
-		if (i == 0)
-			i = tx_ring->bd_count;
-		i--;
-	} while (--count);
+	enetc_unwind_tx_frame(tx_ring, count, i);
 
 	return 0;
 }
