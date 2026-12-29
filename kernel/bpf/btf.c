@@ -664,18 +664,12 @@ static s32 btf_find_by_name_kind_bsearch(const struct btf *btf, const char *name
 	return btf_nr_types(btf);
 }
 
-s32 btf_find_by_name_kind(const struct btf *btf, const char *name, u8 kind)
+/* Look up only the types of btf, not of its base */
+static s32 btf_find_by_name_kind_own(const struct btf *btf, const char *name, u8 kind)
 {
-	const struct btf *base_btf = btf_base_btf(btf);
 	const struct btf_type *t;
 	const char *tname;
 	s32 id, total;
-
-	if (base_btf) {
-		id = btf_find_by_name_kind(base_btf, name, kind);
-		if (id > 0)
-			return id;
-	}
 
 	total = btf_nr_types(btf);
 	if (btf->named_start_id > 0 && name[0]) {
@@ -705,6 +699,42 @@ s32 btf_find_by_name_kind(const struct btf *btf, const char *name, u8 kind)
 	}
 
 	return -ENOENT;
+}
+
+s32 btf_find_by_name_kind(const struct btf *btf, const char *name, u8 kind)
+{
+	const struct btf *base_btf = btf_base_btf(btf);
+	s32 id;
+
+	if (base_btf) {
+		id = btf_find_by_name_kind(base_btf, name, kind);
+		if (id > 0)
+			return id;
+	}
+
+	return btf_find_by_name_kind_own(btf, name, kind);
+}
+
+/*
+ * The address of an attach target is looked up by name in the module. Take
+ * the FUNC of the module when it has one of that name. Otherwise the dedup
+ * merged it into the FUNC of vmlinux.
+ */
+u32 btf_remap_func_id(const struct btf *btf, u32 id)
+{
+	const struct btf_type *t;
+	s32 own_id;
+
+	if (id >= btf->start_id)
+		return id;
+
+	t = btf_type_by_id(btf, id);
+	if (!btf_type_is_func(t))
+		return id;
+
+	own_id = btf_find_by_name_kind_own(btf, btf_name_by_offset(btf, t->name_off),
+					   BTF_KIND_FUNC);
+	return own_id > 0 ? own_id : id;
 }
 
 s32 bpf_find_btf_id(const char *name, u32 kind, struct btf **btf_p)
