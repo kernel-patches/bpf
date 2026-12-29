@@ -67,6 +67,12 @@ bpf_xdp_get_xfrm_state(struct xdp_md *ctx, struct bpf_xfrm_state_opts *opts, u32
 	struct xdp_buff *xdp = (struct xdp_buff *)ctx;
 	struct net *net = dev_net(xdp->rxq->dev);
 	struct xfrm_state *x;
+	s32 netns_id;
+	u32 mark;
+	xfrm_address_t daddr;
+	__be32 spi;
+	u8 proto;
+	u16 family;
 
 	if (opts__sz < sizeof(opts->error))
 		return NULL;
@@ -76,23 +82,38 @@ bpf_xdp_get_xfrm_state(struct xdp_md *ctx, struct bpf_xfrm_state_opts *opts, u32
 		return NULL;
 	}
 
-	if (unlikely(opts->netns_id < BPF_F_CURRENT_NETNS)) {
+	/*
+	 * opts may live in a BPF map value that another CPU or user space can
+	 * modify concurrently. Snapshot every input field once so that the
+	 * netns_id used to acquire the namespace reference is the same value
+	 * used to release it; reading opts->netns_id separately for the get
+	 * and the put lets a concurrent writer unbalance the pair and underflow
+	 * the netns refcount. Same class as commit fdeba03fea78 ("bpf: Fix
+	 * netns reference imbalance in conntrack kfuncs").
+	 */
+	netns_id = READ_ONCE(opts->netns_id);
+	mark = READ_ONCE(opts->mark);
+	memcpy(&daddr, &opts->daddr, sizeof(daddr));
+	spi = READ_ONCE(opts->spi);
+	proto = READ_ONCE(opts->proto);
+	family = READ_ONCE(opts->family);
+
+	if (unlikely(netns_id < BPF_F_CURRENT_NETNS)) {
 		opts->error = -EINVAL;
 		return NULL;
 	}
 
-	if (opts->netns_id >= 0) {
-		net = get_net_ns_by_id(net, opts->netns_id);
+	if (netns_id >= 0) {
+		net = get_net_ns_by_id(net, netns_id);
 		if (unlikely(!net)) {
 			opts->error = -ENONET;
 			return NULL;
 		}
 	}
 
-	x = xfrm_state_lookup(net, opts->mark, &opts->daddr, opts->spi,
-			      opts->proto, opts->family);
+	x = xfrm_state_lookup(net, mark, &daddr, spi, proto, family);
 
-	if (opts->netns_id >= 0)
+	if (netns_id >= 0)
 		put_net(net);
 	if (!x)
 		opts->error = -ENOENT;
