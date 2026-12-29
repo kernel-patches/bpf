@@ -361,9 +361,9 @@ const struct bpf_func_proto bpf_sk_storage_delete_proto = {
 	.arg2_type	= ARG_PTR_TO_BTF_ID_SOCK_COMMON,
 };
 
-static bool bpf_sk_storage_tracing_allowed(const struct bpf_prog *prog)
+bool bpf_sk_storage_tracing_allowed(const struct bpf_prog *prog)
 {
-	if (prog->aux->dst_prog)
+	if (prog->aux->dst_prog || prog->aux->saved_dst_ctx_type)
 		return false;
 
 	/* Ensure the tracing program is not tracing

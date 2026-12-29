@@ -983,10 +983,10 @@ BTF_SET_START(btf_allowlist_d_path_fentry)
 BTF_ID(func, filp_close_sync)
 BTF_SET_END(btf_allowlist_d_path_fentry)
 
-static bool bpf_d_path_allowed(const struct bpf_prog *prog)
+bool bpf_d_path_allowed(const struct bpf_prog *prog)
 {
 	/* attach_btf_id is a function of the target program */
-	if (prog->aux->dst_prog)
+	if (prog->aux->dst_prog || prog->aux->saved_dst_ctx_type)
 		return false;
 
 	if (prog->type == BPF_PROG_TYPE_TRACING &&

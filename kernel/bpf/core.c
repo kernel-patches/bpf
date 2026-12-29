@@ -3032,8 +3032,13 @@ static u64 bpf_prog_hook_key(const struct bpf_prog *fp)
 {
 	if (IS_ENABLED(CONFIG_BPF_SYSCALL) && fp->aux->attach_btf_trace)
 		return btf_raw_tp_null_mask(fp);
-	if (fp->type == BPF_PROG_TYPE_TRACING && fp->expected_attach_type != BPF_TRACE_ITER)
-		return fp->aux->saved_dst_ctx_type;
+	if (fp->type == BPF_PROG_TYPE_TRACING &&
+	    fp->expected_attach_type != BPF_TRACE_ITER) {
+		if (fp->aux->saved_dst_ctx_type)
+			return fp->aux->saved_dst_ctx_type;
+		return ((u64)bpf_d_path_allowed(fp) << 32) |
+		       ((u64)bpf_sk_storage_tracing_allowed(fp) << 33);
+	}
 	if (fp->type == BPF_PROG_TYPE_TRACING || fp->type == BPF_PROG_TYPE_LSM)
 		return fp->aux->attach_btf_id;
 	return 0;
