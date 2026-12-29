@@ -511,11 +511,13 @@ int bpf_jit_build_body(struct bpf_prog *fp, u32 *image, u32 *fimage, struct code
 				return -EINVAL;
 			if (imm == 1) {
 				EMIT(PPC_RAW_MR(dst_reg, src2_reg));
-			} else if (is_power_of_2((u32)imm)) {
-				if (off)
+			} else if (is_power_of_2((u32)imm) && !(off && imm < 0)) {
+				if (off) {
 					EMIT(PPC_RAW_SRAWI(dst_reg, src2_reg, ilog2(imm)));
-				else
-					EMIT(PPC_RAW_SRWI(dst_reg, src2_reg, ilog2(imm)));
+					EMIT(PPC_RAW_ADDZE(dst_reg, dst_reg));
+				} else {
+					EMIT(PPC_RAW_SRWI(dst_reg, src2_reg, ilog2((u32)imm)));
+				}
 			} else {
 				PPC_LI32(_R0, imm);
 				if (off)
@@ -552,9 +554,12 @@ int bpf_jit_build_body(struct bpf_prog *fp, u32 *image, u32 *fimage, struct code
 		case BPF_ALU64 | BPF_MOD | BPF_K: /* dst %= imm */
 			if (!imm)
 				return -EINVAL;
+			/* Unsigned: a negative imm is a divisor close to 2^64 */
+			if (!off && imm < 0)
+				return -EOPNOTSUPP;
 			if (imm < 0)
 				imm = -imm;
-			if (!is_power_of_2(imm))
+			if (!is_power_of_2((u32)imm))
 				return -EOPNOTSUPP;
 			if (imm == 1) {
 				EMIT(PPC_RAW_LI(dst_reg, 0));
@@ -575,23 +580,38 @@ int bpf_jit_build_body(struct bpf_prog *fp, u32 *image, u32 *fimage, struct code
 		case BPF_ALU64 | BPF_DIV | BPF_K: /* dst /= imm */
 			if (!imm)
 				return -EINVAL;
-			if (!is_power_of_2(abs(imm)))
+			/* Unsigned: a negative imm is a divisor close to 2^64 */
+			if (!off && imm < 0)
+				return -EOPNOTSUPP;
+			if (!is_power_of_2((u32)abs(imm)))
 				return -EOPNOTSUPP;
 
-			if (imm < 0) {
-				EMIT(PPC_RAW_SUBFIC(dst_reg, src2_reg, 0));
-				EMIT(PPC_RAW_SUBFZE(dst_reg_h, src2_reg_h));
-				imm = -imm;
-				src2_reg = dst_reg;
-			}
 			if (imm == 1) {
 				EMIT(PPC_RAW_MR(dst_reg, src2_reg));
 				EMIT(PPC_RAW_MR(dst_reg_h, src2_reg_h));
+			} else if (imm == -1) {
+				EMIT(PPC_RAW_SUBFIC(dst_reg, src2_reg, 0));
+				EMIT(PPC_RAW_SUBFZE(dst_reg_h, src2_reg_h));
+			} else if (off) {
+				int shift = ilog2((u32)abs(imm));
+
+				/* Add 2^shift - 1 to a negative dividend to round to zero */
+				EMIT(PPC_RAW_SRAWI(_R0, src2_reg_h, 31));
+				EMIT(PPC_RAW_SRWI(_R0, _R0, 32 - shift));
+				EMIT(PPC_RAW_ADDC(dst_reg, src2_reg, _R0));
+				EMIT(PPC_RAW_ADDZE(dst_reg_h, src2_reg_h));
+				EMIT(PPC_RAW_SRWI(dst_reg, dst_reg, shift));
+				EMIT(PPC_RAW_RLWIMI(dst_reg, dst_reg_h, 32 - shift, 0, shift - 1));
+				EMIT(PPC_RAW_SRAWI(dst_reg_h, dst_reg_h, shift));
+				if (imm < 0) {
+					EMIT(PPC_RAW_SUBFIC(dst_reg, dst_reg, 0));
+					EMIT(PPC_RAW_SUBFZE(dst_reg_h, dst_reg_h));
+				}
 			} else {
 				imm = ilog2(imm);
 				EMIT(PPC_RAW_RLWINM(dst_reg, src2_reg, 32 - imm, imm, 31));
 				EMIT(PPC_RAW_RLWIMI(dst_reg, src2_reg_h, 32 - imm, 0, imm - 1));
-				EMIT(PPC_RAW_SRAWI(dst_reg_h, src2_reg_h, imm));
+				EMIT(PPC_RAW_SRWI(dst_reg_h, src2_reg_h, imm));
 			}
 			break;
 		case BPF_ALU | BPF_NEG: /* (u32) dst = -dst */
