@@ -743,6 +743,101 @@ cleanup:
 	btf__free(btf1);
 }
 
+static void test_split_struct_hash_1hop(void)
+{
+	struct btf *btf1, *btf2 = NULL;
+	int err, t_int, t_s1, t_p_s1, t_fp1, t_p_fp1, t_enum64, t_u1, t_p_u1;
+	int t_tag, t_const, t_p_tag;
+	int s_int, s_fwd_s1, s_p_fwd_s1, s_fp1, s_p_fp1, s_enum_fwd, s_fwd_u1, s_p_fwd_u1;
+	int s_tag, s_const, s_p_tag, s_fp_var, s_p_fp_var;
+
+	btf1 = btf__new_empty();
+	if (!ASSERT_OK_PTR(btf1, "empty_main_btf"))
+		return;
+
+	btf__set_pointer_size(btf1, 8);
+
+	t_int = btf__add_int(btf1, "int", 4, BTF_INT_SIGNED);
+	ASSERT_GT(t_int, 0, "t_int");
+
+	/* Full struct s1 + PTR -> FUNC_PROTO(int (*)(struct s1 *x)) wrapped in Some */
+	t_s1 = btf__add_struct(btf1, "s1", 4);
+	btf__add_field(btf1, "a", t_int, 0, 0);
+	t_p_s1 = btf__add_ptr(btf1, t_s1);
+	t_fp1 = btf__add_func_proto(btf1, t_int);
+	btf__add_func_param(btf1, "x", t_p_s1);
+	t_p_fp1 = btf__add_ptr(btf1, t_fp1);
+	btf__add_struct(btf1, "Some", 8);
+	btf__add_field(btf1, "__0", t_p_fp1, 0, 0);
+
+	/* Full ENUM64 (signed, size=8) wrapped in Some */
+	t_enum64 = btf__add_enum64(btf1, "e1", 8, true);
+	btf__add_enum64_value(btf1, "E1_A", -1);
+	btf__add_struct(btf1, "Some", 8);
+	btf__add_field(btf1, "__0", t_enum64, 0, 0);
+
+	/* Full UNION + PTR -> CONST -> TYPE_TAG -> STRUCT wrapped in Some */
+	t_u1 = btf__add_union(btf1, "u1", 4);
+	btf__add_field(btf1, "a", t_int, 0, 0);
+	t_p_u1 = btf__add_ptr(btf1, t_u1);
+	btf__add_struct(btf1, "Some", 8);
+	btf__add_field(btf1, "__0", t_p_u1, 0, 0);
+
+	t_tag = btf__add_type_tag(btf1, "rcu", t_s1);
+	t_const = btf__add_const(btf1, t_tag);
+	t_p_tag = btf__add_ptr(btf1, t_const);
+	btf__add_struct(btf1, "Some", 8);
+	btf__add_field(btf1, "__0", t_p_tag, 0, 0);
+
+	/* Split BTF using FWD/forward-enum equivalents + a distinct variadic FUNC_PROTO */
+	btf2 = btf__new_empty_split(btf1);
+	if (!ASSERT_OK_PTR(btf2, "empty_split_btf"))
+		goto cleanup;
+
+	s_int = btf__add_int(btf2, "int", 4, BTF_INT_SIGNED);
+	s_fwd_s1 = btf__add_fwd(btf2, "s1", BTF_FWD_STRUCT);
+	s_p_fwd_s1 = btf__add_ptr(btf2, s_fwd_s1);
+	s_fp1 = btf__add_func_proto(btf2, s_int);
+	btf__add_func_param(btf2, "x", s_p_fwd_s1);
+	s_p_fp1 = btf__add_ptr(btf2, s_fp1);
+	btf__add_struct(btf2, "Some", 8);
+	btf__add_field(btf2, "__0", s_p_fp1, 0, 0);
+
+	s_enum_fwd = btf__add_enum(btf2, "e1", 4);
+	btf__add_struct(btf2, "Some", 8);
+	btf__add_field(btf2, "__0", s_enum_fwd, 0, 0);
+
+	s_fwd_u1 = btf__add_fwd(btf2, "u1", BTF_FWD_UNION);
+	s_p_fwd_u1 = btf__add_ptr(btf2, s_fwd_u1);
+	btf__add_struct(btf2, "Some", 8);
+	btf__add_field(btf2, "__0", s_p_fwd_u1, 0, 0);
+
+	s_tag = btf__add_type_tag(btf2, "rcu", s_fwd_s1);
+	s_const = btf__add_const(btf2, s_tag);
+	s_p_tag = btf__add_ptr(btf2, s_const);
+	btf__add_struct(btf2, "Some", 8);
+	btf__add_field(btf2, "__0", s_p_tag, 0, 0);
+
+	/* Distinct variadic FUNC_PROTO (void (*)(int, ...)) must remain in split BTF */
+	s_fp_var = btf__add_func_proto(btf2, 0);
+	btf__add_func_param(btf2, "a", s_int);
+	btf__add_func_param(btf2, NULL, 0);
+	s_p_fp_var = btf__add_ptr(btf2, s_fp_var);
+	btf__add_struct(btf2, "Some", 8);
+	btf__add_field(btf2, "__0", s_p_fp_var, 0, 0);
+
+	err = btf__dedup(btf2, NULL);
+	if (!ASSERT_OK(err, "btf_dedup"))
+		goto cleanup;
+
+	/* Only the 3 types for the distinct variadic Some (FUNC_PROTO, PTR, STRUCT) remain */
+	ASSERT_EQ(btf__type_cnt(btf2) - btf__type_cnt(btf1), 3u, "split_type_cnt");
+
+cleanup:
+	btf__free(btf2);
+	btf__free(btf1);
+}
+
 void test_btf_dedup_split()
 {
 	if (test__start_subtest("split_simple"))
@@ -759,4 +854,6 @@ void test_btf_dedup_split()
 		test_split_loc();
 	if (test__start_subtest("split_funcs"))
 		test_split_funcs();
+	if (test__start_subtest("split_struct_hash_1hop"))
+		test_split_struct_hash_1hop();
 }

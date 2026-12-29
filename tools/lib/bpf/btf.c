@@ -4875,21 +4875,120 @@ static bool btf_equal_loc_param(struct btf_type *t1, struct btf_type *t2)
 }
 
 /*
- * Calculate type signature hash of STRUCT/UNION, ignoring referenced type IDs,
- * as referenced type IDs equivalence is established separately during type
- * graph equivalence check algorithm.
+ * Compute a shallow, FWD- and ENUM-equivalence-safe signature hash for a
+ * referenced member type without consulting d->map[] or d->hypot_map[].
+ * Any two types that btf_dedup_is_equiv() can treat as equivalent MUST
+ * produce the same hash.
+ *
+ * Base BTF strings are immutable (hashed in btf_dedup_prep()), and
+ * btf_dedup_strings() maps matching split BTF strings to base BTF offsets
+ * before btf_dedup_struct_types() runs, so name_off is canonical across both.
  */
-static long btf_hash_struct(struct btf_type *t)
+static long btf_hash_member_type(const struct btf *btf, __u32 type_id,
+				 bool allow_fnproto)
+{
+	__u32 type_cnt = btf__type_cnt(btf);
+	long h = 0;
+	int depth;
+
+	for (depth = 0; depth < 4; depth++) {
+		const struct btf_type *t;
+		__u16 kind;
+
+		if (!type_id || type_id >= type_cnt)
+			return hash_combine(h, 0);
+
+		t = btf_type_by_id(btf, type_id);
+		kind = btf_kind(t);
+
+		switch (kind) {
+		case BTF_KIND_PTR:
+		case BTF_KIND_CONST:
+		case BTF_KIND_VOLATILE:
+		case BTF_KIND_RESTRICT:
+			h = hash_combine(h, kind);
+			type_id = t->type;
+			continue;
+		case BTF_KIND_TYPE_TAG:
+			h = hash_combine(h, kind);
+			h = hash_combine(h, t->name_off);
+			type_id = t->type;
+			continue;
+		case BTF_KIND_ARRAY: {
+			const struct btf_array *a = btf_array(t);
+
+			h = hash_combine(h, kind);
+			h = hash_combine(h, a->nelems);
+			type_id = a->type;
+			continue;
+		}
+		case BTF_KIND_STRUCT:
+		case BTF_KIND_UNION:
+			h = hash_combine(h, kind);
+			return hash_combine(h, t->name_off);
+		case BTF_KIND_FWD:
+			h = hash_combine(h, btf_kflag(t) ? BTF_KIND_UNION :
+							   BTF_KIND_STRUCT);
+			return hash_combine(h, t->name_off);
+		case BTF_KIND_ENUM:
+		case BTF_KIND_ENUM64:
+			h = hash_combine(h, BTF_KIND_ENUM);
+			return hash_combine(h, t->name_off);
+		case BTF_KIND_INT:
+			h = hash_combine(h, kind);
+			h = hash_combine(h, t->name_off);
+			h = hash_combine(h, t->size);
+			return hash_combine(h, *(const __u32 *)(t + 1));
+		case BTF_KIND_FLOAT:
+			h = hash_combine(h, kind);
+			h = hash_combine(h, t->name_off);
+			return hash_combine(h, t->size);
+		case BTF_KIND_TYPEDEF:
+			h = hash_combine(h, kind);
+			return hash_combine(h, t->name_off);
+		case BTF_KIND_FUNC_PROTO: {
+			__u32 vlen = btf_vlen(t);
+
+			h = hash_combine(h, kind);
+			h = hash_combine(h, vlen);
+			if (allow_fnproto) {
+				const struct btf_param *p = btf_params(t);
+				__u32 i, n = vlen < 8 ? vlen : 8;
+
+				h = hash_combine(h, btf_hash_member_type(btf, t->type, false));
+				for (i = 0; i < n; i++, p++) {
+					h = hash_combine(h, p->name_off);
+					h = hash_combine(h, btf_hash_member_type(btf, p->type,
+										 false));
+				}
+			}
+			return h;
+		}
+		default:
+			h = hash_combine(h, kind);
+			return hash_combine(h, t->name_off);
+		}
+	}
+	return h;
+}
+
+/*
+ * Calculate type signature hash of STRUCT/UNION, incorporating a bounded
+ * FWD- and ENUM-safe shallow signature of the first 8 member types while
+ * ignoring raw referenced type IDs, as full type graph equivalence is
+ * established separately during btf_dedup_is_equiv().
+ */
+static long btf_hash_struct(const struct btf *btf, struct btf_type *t)
 {
 	const struct btf_member *member = btf_members(t);
-	__u32 vlen = btf_vlen(t);
+	__u32 i, vlen = btf_vlen(t);
 	long h = btf_hash_common(t);
-	int i;
 
 	for (i = 0; i < vlen; i++) {
 		h = hash_combine(h, member->name_off);
 		h = hash_combine(h, member->offset);
-		/* no hashing of referenced type ID, it can be unresolved yet */
+		if (i < 8)
+			h = hash_combine(h, btf_hash_member_type(btf, member->type, true));
 		member++;
 	}
 	return h;
@@ -5099,7 +5198,7 @@ static int btf_dedup_prep(struct btf_dedup *d)
 			break;
 		case BTF_KIND_STRUCT:
 		case BTF_KIND_UNION:
-			h = btf_hash_struct(t);
+			h = btf_hash_struct(d->btf, t);
 			break;
 		case BTF_KIND_ARRAY:
 			h = btf_hash_array(t);
@@ -5752,12 +5851,13 @@ static void btf_dedup_merge_hypot_map(struct btf_dedup *d)
 	}
 }
 
-static inline long btf_hash_by_kind(struct btf_type *t, __u16 kind)
+static inline long btf_hash_by_kind(const struct btf *btf,
+				    struct btf_type *t, __u16 kind)
 {
 	if (kind == BTF_KIND_TYPEDEF)
 		return btf_hash_typedef(t);
 	else
-		return btf_hash_struct(t);
+		return btf_hash_struct(btf, t);
 }
 
 static inline bool btf_equal_by_kind(struct btf_type *t1, struct btf_type *t2, __u16 kind)
@@ -5772,10 +5872,12 @@ static inline bool btf_equal_by_kind(struct btf_type *t1, struct btf_type *t2, _
  * Deduplicate struct/union and typedef types.
  *
  * For each struct/union type its type signature hash is calculated, taking
- * into account type's name, size, number, order and names of fields, but
- * ignoring type ID's referenced from fields, because they might not be deduped
- * completely until after reference types deduplication phase. For each typedef
- * type, the hash is computed based on the type’s name and size. This type hash
+ * into account type's name, size, number, order, names of fields, and a
+ * bounded FWD/ENUM-safe shallow signature of the first 8 field types,
+ * while ignoring raw type IDs referenced from fields because they might
+ * not be deduped completely until after reference types deduplication
+ * phase. For each typedef type, the hash is computed based on the type's
+ * name and size. This type hash
  * is used to iterate over all potential canonical types, sharing same hash.
  * For each canonical candidate we check whether type graphs that they form
  * (through referenced types in fields and so on) are equivalent using algorithm
@@ -5812,7 +5914,7 @@ static int btf_dedup_struct_type(struct btf_dedup *d, __u32 type_id)
 		kind != BTF_KIND_TYPEDEF)
 		return 0;
 
-	h = btf_hash_by_kind(t, kind);
+	h = btf_hash_by_kind(d->btf, t, kind);
 	for_each_dedup_cand(d, hash_entry, h) {
 		__u32 cand_id = hash_entry->value;
 		int eq;
