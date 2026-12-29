@@ -92,6 +92,7 @@ struct tipc_bclink_entry {
  * @action_flags: bit mask of different types of node actions
  * @state: connectivity state vs peer node
  * @preliminary: a preliminary node or not
+ * @deleted: node is being, or has been, deleted (protected by @lock)
  * @failover_sent: failover sent or not
  * @sync_point: sequence number where synch/failover is finished
  * @list: links to adjacent nodes in sorted list of cluster's nodes
@@ -125,6 +126,7 @@ struct tipc_node {
 	struct list_head list;
 	int state;
 	bool preliminary;
+	bool deleted;
 	bool failover_sent;
 	u16 sync_point;
 	int link_cnt;
@@ -636,9 +638,12 @@ static void tipc_node_delete_from_list(struct tipc_node *node)
 static void tipc_node_delete(struct tipc_node *node)
 {
 	trace_tipc_node_delete(node, true, " ");
+	tipc_node_write_lock(node);
+	node->deleted = true;
+	tipc_node_write_unlock_fast(node);
 	tipc_node_delete_from_list(node);
 
-	timer_delete_sync(&node->timer);
+	timer_shutdown_sync(&node->timer);
 	tipc_node_put(node);
 }
 
@@ -773,9 +778,12 @@ static bool tipc_node_cleanup(struct tipc_node *peer)
 
 	tipc_node_write_lock(peer);
 
-	if (!node_is_up(peer) && time_after(jiffies, peer->delete_at)) {
+	if (!peer->deleted && !node_is_up(peer) &&
+	    time_after(jiffies, peer->delete_at)) {
+		peer->deleted = true;
 		tipc_node_clear_links(peer);
 		tipc_node_delete_from_list(peer);
+		timer_shutdown(&peer->timer);
 		deleted = true;
 	}
 	tipc_node_write_unlock(peer);
@@ -803,8 +811,8 @@ static void tipc_node_timeout(struct timer_list *t)
 	struct tipc_node *n = timer_container_of(n, t, timer);
 	struct tipc_link_entry *le;
 	struct sk_buff_head xmitq;
-	int remains = n->link_cnt;
 	int bearer_id;
+	int remains;
 	int rc = 0;
 
 	trace_tipc_node_timeout(n, false, " ");
@@ -825,6 +833,7 @@ static void tipc_node_timeout(struct timer_list *t)
 	 */
 	tipc_node_read_lock(n);
 	n->keepalive_intv = 10000;
+	remains = n->link_cnt;
 	tipc_node_read_unlock(n);
 	for (bearer_id = 0; remains && (bearer_id < MAX_BEARERS); bearer_id++) {
 		tipc_node_read_lock(n);
@@ -1198,6 +1207,8 @@ void tipc_node_check_dest(struct net *net, u32 addr,
 		return;
 
 	tipc_node_write_lock(n);
+	if (unlikely(n->deleted))
+		goto exit;
 
 	le = &n->links[b->identity];
 
@@ -1303,8 +1314,7 @@ void tipc_node_check_dest(struct net *net, u32 addr,
 		tipc_node_calculate_timer(n, l);
 		if (n->link_cnt == 1) {
 			intv = jiffies + msecs_to_jiffies(n->keepalive_intv);
-			if (!mod_timer(&n->timer, intv))
-				tipc_node_get(n);
+			mod_timer_pending(&n->timer, intv);
 		}
 	}
 	memcpy(&le->maddr, maddr, sizeof(*maddr));
@@ -2327,6 +2337,7 @@ int tipc_nl_peer_rm(struct sk_buff *skb, struct genl_info *info)
 		goto err_out;
 	}
 
+	peer->deleted = true;
 	tipc_node_clear_links(peer);
 	tipc_node_write_unlock(peer);
 	tipc_node_delete(peer);
