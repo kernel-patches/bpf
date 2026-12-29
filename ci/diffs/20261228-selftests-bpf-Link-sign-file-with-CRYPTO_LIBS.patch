@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vineet Gupta <vineet.gupta@linux.dev>
+Date: Mon, 28 Dec 2026 16:59:13 -0800
+Subject: [PATCH] selftests/bpf: Link sign-file with CRYPTO_LIBS
+
+In BPF CI, sign-file is built on the host and runs in the test VM.
+If the two ship different libcrypto sonames, sign-file fails to start.
+This happened [1] when the BPF CI build image moved to OpenSSL 4 and
+the VM rootfs stayed at OpenSSL 3, and signed_loader and
+verify_pkcs7_sig failed:
+
+  ./sign-file: error while loading shared libraries: libcrypto.so.4: cannot open shared object file: No such file or directory
+
+bpftool also runs in the VM. It takes its libcrypto link flags from
+CRYPTO_LIBS, while the sign-file rule always links the output of
+pkg-config --libs libcrypto. Make the two consistent: define
+CRYPTO_LIBS in the selftests, with the pkg-config output as its
+default, link it into sign-file and pass it to the bpftool sub-makes.
+bpftool sets CRYPTO_LIBS with :=, which overrides a value from the
+environment, so the sub-makes pass it explicitly. They skip it when
+SKIP_CRYPTO=1, because the bpftool bootstrap build adds sign.o
+whenever CRYPTO_LIBS is set.
+
+This allows a static libcrypto to be linked into both binaries, so the
+VM no longer needs the libcrypto of the build host. BPF CI passes
+CRYPTO_LIBS="-l:libcrypto.a -lz -lzstd".
+
+With no CRYPTO_LIBS given, bpftool now links the pkg-config output in
+place of a plain -lcrypto.
+
+[1] https://github.com/kernel-patches/vmtest/issues/563
+
+Signed-off-by: Vineet Gupta <vineet.gupta@linux.dev>
+---
+v2: Pass CRYPTO_LIBS to the bpftool sub-makes, so that a value from the
+    environment reaches bpftool too (Sashiko).
+
+v1: https://lore.kernel.org/bpf/20261229045308.682819-1-vineet.gupta@linux.dev/
+---
+ tools/testing/selftests/bpf/Makefile           | 8 ++++++--
+ tools/testing/selftests/bpf/Makefile.buildvars | 1 +
+ 2 files changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/tools/testing/selftests/bpf/Makefile b/tools/testing/selftests/bpf/Makefile
+index ef6736d930e3..ab9cfe47894f 100644
+--- a/tools/testing/selftests/bpf/Makefile
++++ b/tools/testing/selftests/bpf/Makefile
+@@ -204,8 +204,7 @@ $(OUTPUT)/sign-file: ../../../../scripts/sign-file.c
+ 	$(call msg,SIGN-FILE,,$@)
+ 	$(Q)$(CC) $(shell $(PKG_CONFIG) --cflags libcrypto 2> /dev/null) \
+ 		  -I$(srctree)/tools/include/uapi/ \
+-		  $< -o $@ \
+-		  $(shell $(PKG_CONFIG) --libs libcrypto 2> /dev/null || echo -lcrypto)
++		  $< -o $@ $(CRYPTO_LIBS)
+ 
+ # This should really be a grouped target, but make versions before 4.3 don't
+ # support that for regular rules. However, pattern matching rules are implicitly
+@@ -260,6 +259,9 @@ $(OUTPUT)/xsk.o: ../net/lib/xsk/xsk.c
+ 	$(call msg,CC,,$@)
+ 	$(Q)$(CC) $(CFLAGS) -c $< $(LDLIBS) -o $@
+ 
++# The bpftool bootstrap build adds sign.o whenever CRYPTO_LIBS is set.
++BPFTOOL_CRYPTO = $(if $(filter 1,$(SKIP_CRYPTO)),,CRYPTO_LIBS='$(CRYPTO_LIBS)')
++
+ $(DEFAULT_BPFTOOL): $(wildcard $(BPFTOOLDIR)/*.[ch] $(BPFTOOLDIR)/Makefile)    \
+ 		    $(HOST_BPFOBJ) | $(HOST_BUILD_DIR)/bpftool
+ 	$(Q)$(MAKE) $(submake_extras)  -C $(BPFTOOLDIR)			       \
+@@ -272,6 +274,7 @@ $(DEFAULT_BPFTOOL): $(wildcard $(BPFTOOLDIR)/*.[ch] $(BPFTOOLDIR)/Makefile)    \
+ 		    SKIP_LLVM=$(SKIP_LLVM)				       \
+ 		    SKIP_LIBBFD=$(SKIP_LIBBFD)				       \
+ 		    SKIP_CRYPTO=$(SKIP_CRYPTO)				       \
++		    $(BPFTOOL_CRYPTO)				       \
+ 		    prefix= DESTDIR=$(HOST_SCRATCH_DIR)/ install-bin
+ 
+ ifneq ($(CROSS_COMPILE),)
+@@ -287,6 +290,7 @@ $(CROSS_BPFTOOL): $(wildcard $(BPFTOOLDIR)/*.[ch] $(BPFTOOLDIR)/Makefile)	\
+ 		    SKIP_LLVM=$(SKIP_LLVM)					\
+ 		    SKIP_LIBBFD=$(SKIP_LIBBFD)					\
+ 		    SKIP_CRYPTO=$(SKIP_CRYPTO)					\
++		    $(BPFTOOL_CRYPTO)					\
+ 		    prefix= DESTDIR=$(SCRATCH_DIR)/ install-bin
+ endif
+ 
+diff --git a/tools/testing/selftests/bpf/Makefile.buildvars b/tools/testing/selftests/bpf/Makefile.buildvars
+index c5f4aee5a3b9..7ef89e5abbcc 100644
+--- a/tools/testing/selftests/bpf/Makefile.buildvars
++++ b/tools/testing/selftests/bpf/Makefile.buildvars
+@@ -35,6 +35,7 @@ OPT_FLAGS	?= $(if $(RELEASE),-O2,-O0)
+ 
+ LIBELF_CFLAGS	:= $(shell $(PKG_CONFIG) libelf --cflags 2>/dev/null)
+ LIBELF_LIBS	:= $(shell $(PKG_CONFIG) libelf --libs 2>/dev/null || echo -lelf)
++CRYPTO_LIBS	?= $(shell $(PKG_CONFIG) --libs libcrypto 2>/dev/null || echo -lcrypto)
+ 
+ # When BPF_STRICT_BUILD is 1, any BPF object, skeleton, test object, or
+ # benchmark compilation failure is fatal. Set to 0 to tolerate failures
