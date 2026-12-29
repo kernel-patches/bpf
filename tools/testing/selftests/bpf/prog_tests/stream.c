@@ -628,9 +628,9 @@ static void test_address(struct bpf_program *prog, unsigned long *fault_addr_p)
 
 	sprintf(fault_addr, "0x%lx", *fault_addr_p);
 
-	ret = bpf_prog_stream_read(prog_fd, BPF_STREAM_STDERR, buf, sizeof(buf), &ropts);
-	ASSERT_GT(ret, 0, "stream read");
-	ASSERT_LE(ret, 1023, "len for buf");
+	ret = bpf_prog_stream_read(prog_fd, BPF_STREAM_STDERR, buf, sizeof(buf) - 1, &ropts);
+	if (!ASSERT_GT(ret, 0, "stream read"))
+		return;
 	buf[ret] = '\0';
 
 	if (!ASSERT_HAS_SUBSTR(buf, fault_addr, "fault_addr")) {
