@@ -344,6 +344,8 @@ int bpf_jit_build_body(struct bpf_prog *fp, u32 *image, u32 *fimage, struct code
 		u32 save_reg, ret_reg;
 		s16 off = insn[i].off;
 		s32 imm = insn[i].imm;
+		/* abs(INT_MIN) does not fit into an int */
+		u32 abs_imm = imm < 0 ? -(u32)imm : imm;
 		bool func_addr_fixed;
 		u64 func_addr;
 		u32 true_cond;
@@ -511,11 +513,11 @@ int bpf_jit_build_body(struct bpf_prog *fp, u32 *image, u32 *fimage, struct code
 				return -EINVAL;
 			if (imm == 1) {
 				EMIT(PPC_RAW_MR(dst_reg, src2_reg));
-			} else if (is_power_of_2((u32)imm)) {
-				if (off)
-					EMIT(PPC_RAW_SRAWI(dst_reg, src2_reg, ilog2(imm)));
-				else
-					EMIT(PPC_RAW_SRWI(dst_reg, src2_reg, ilog2(imm)));
+			} else if (off && imm > 0 && is_power_of_2(imm)) {
+				EMIT(PPC_RAW_SRAWI(dst_reg, src2_reg, ilog2(imm)));
+				EMIT(PPC_RAW_ADDZE(dst_reg, dst_reg));
+			} else if (!off && is_power_of_2((u32)imm)) {
+				EMIT(PPC_RAW_SRWI(dst_reg, src2_reg, ilog2((u32)imm)));
 			} else {
 				PPC_LI32(_R0, imm);
 				if (off)
@@ -552,46 +554,58 @@ int bpf_jit_build_body(struct bpf_prog *fp, u32 *image, u32 *fimage, struct code
 		case BPF_ALU64 | BPF_MOD | BPF_K: /* dst %= imm */
 			if (!imm)
 				return -EINVAL;
-			if (imm < 0)
-				imm = -imm;
-			if (!is_power_of_2(imm))
+			/* Without a sign, a negative imm is a large number */
+			if (!is_power_of_2(abs_imm) || (!off && imm < 0))
 				return -EOPNOTSUPP;
-			if (imm == 1) {
+			if (abs_imm == 1) {
 				EMIT(PPC_RAW_LI(dst_reg, 0));
 				EMIT(PPC_RAW_LI(dst_reg_h, 0));
 			} else if (off) {
 				EMIT(PPC_RAW_SRAWI(dst_reg_h, src2_reg_h, 31));
 				EMIT(PPC_RAW_XOR(dst_reg, src2_reg, dst_reg_h));
 				EMIT(PPC_RAW_SUBFC(dst_reg, dst_reg_h, dst_reg));
-				EMIT(PPC_RAW_RLWINM(dst_reg, dst_reg, 0, 32 - ilog2(imm), 31));
+				EMIT(PPC_RAW_RLWINM(dst_reg, dst_reg, 0, 32 - ilog2(abs_imm), 31));
 				EMIT(PPC_RAW_XOR(dst_reg, dst_reg, dst_reg_h));
 				EMIT(PPC_RAW_SUBFC(dst_reg, dst_reg_h, dst_reg));
 				EMIT(PPC_RAW_SUBFE(dst_reg_h, dst_reg_h, dst_reg_h));
 			} else {
-				EMIT(PPC_RAW_RLWINM(dst_reg, src2_reg, 0, 32 - ilog2(imm), 31));
+				EMIT(PPC_RAW_RLWINM(dst_reg, src2_reg, 0, 32 - ilog2(abs_imm), 31));
 				EMIT(PPC_RAW_LI(dst_reg_h, 0));
 			}
 			break;
 		case BPF_ALU64 | BPF_DIV | BPF_K: /* dst /= imm */
 			if (!imm)
 				return -EINVAL;
-			if (!is_power_of_2(abs(imm)))
+			/* Without a sign, a negative imm is a large number */
+			if (!is_power_of_2(abs_imm) || (!off && imm < 0))
 				return -EOPNOTSUPP;
 
-			if (imm < 0) {
-				EMIT(PPC_RAW_SUBFIC(dst_reg, src2_reg, 0));
-				EMIT(PPC_RAW_SUBFZE(dst_reg_h, src2_reg_h));
-				imm = -imm;
-				src2_reg = dst_reg;
-			}
-			if (imm == 1) {
+			if (abs_imm == 1) {
 				EMIT(PPC_RAW_MR(dst_reg, src2_reg));
 				EMIT(PPC_RAW_MR(dst_reg_h, src2_reg_h));
 			} else {
-				imm = ilog2(imm);
-				EMIT(PPC_RAW_RLWINM(dst_reg, src2_reg, 32 - imm, imm, 31));
-				EMIT(PPC_RAW_RLWIMI(dst_reg, src2_reg_h, 32 - imm, 0, imm - 1));
-				EMIT(PPC_RAW_SRAWI(dst_reg_h, src2_reg_h, imm));
+				int shift = ilog2(abs_imm);
+
+				if (off) {
+					/* A shift rounds down, a division towards zero */
+					EMIT(PPC_RAW_SRAWI(_R0, src2_reg_h, 31));
+					EMIT(PPC_RAW_RLWINM(_R0, _R0, 0, 32 - shift, 31));
+					EMIT(PPC_RAW_ADDC(dst_reg, src2_reg, _R0));
+					EMIT(PPC_RAW_ADDZE(dst_reg_h, src2_reg_h));
+					src2_reg = dst_reg;
+					src2_reg_h = dst_reg_h;
+				}
+				EMIT(PPC_RAW_RLWINM(dst_reg, src2_reg, 32 - shift, shift, 31));
+				EMIT(PPC_RAW_RLWIMI(dst_reg, src2_reg_h, 32 - shift, 0,
+						    shift - 1));
+				if (off)
+					EMIT(PPC_RAW_SRAWI(dst_reg_h, src2_reg_h, shift));
+				else
+					EMIT(PPC_RAW_SRWI(dst_reg_h, src2_reg_h, shift));
+			}
+			if (imm < 0) {
+				EMIT(PPC_RAW_SUBFIC(dst_reg, dst_reg, 0));
+				EMIT(PPC_RAW_SUBFZE(dst_reg_h, dst_reg_h));
 			}
 			break;
 		case BPF_ALU | BPF_NEG: /* (u32) dst = -dst */
@@ -1042,14 +1056,15 @@ int bpf_jit_build_body(struct bpf_prog *fp, u32 *image, u32 *fimage, struct code
 				PPC_BCC_SHORT(COND_GT, (ctx->idx + 4) * 4);
 				EMIT(PPC_RAW_LI(dst_reg, 0));
 				/*
-				 * For BPF_DW case, "li reg_h,0" would be needed when
-				 * !fp->aux->verifier_zext. Emit NOP otherwise.
+				 * For BPF_DW case, "li reg_h,0" is needed. The verifier
+				 * does not insert a zero extension after a 64-bit load.
+				 * Emit NOP otherwise.
 				 *
 				 * Note that "li reg_h,0" is emitted for BPF_B/H/W case,
 				 * if necessary. So, jump there instead of emitting an
 				 * additional "li reg_h,0" instruction.
 				 */
-				if (size == BPF_DW && !fp->aux->verifier_zext)
+				if (size == BPF_DW)
 					EMIT(PPC_RAW_LI(dst_reg_h, 0));
 				else
 					EMIT(PPC_RAW_NOP());
@@ -1078,8 +1093,7 @@ int bpf_jit_build_body(struct bpf_prog *fp, u32 *image, u32 *fimage, struct code
 					EMIT(PPC_RAW_LWZ(dst_reg, src_reg, off));
 					break;
 				}
-				if (!fp->aux->verifier_zext)
-					EMIT(PPC_RAW_SRAWI(dst_reg_h, dst_reg, 31));
+				EMIT(PPC_RAW_SRAWI(dst_reg_h, dst_reg, 31));
 
 			} else {
 				switch (size) {
@@ -1101,7 +1115,7 @@ int bpf_jit_build_body(struct bpf_prog *fp, u32 *image, u32 *fimage, struct code
 					EMIT(PPC_RAW_LI(dst_reg_h, 0));
 			}
 
-			if (BPF_MODE(code) == BPF_PROBE_MEM) {
+			if (BPF_MODE(code) == BPF_PROBE_MEM || BPF_MODE(code) == BPF_PROBE_MEMSX) {
 				int insn_idx = ctx->idx - 1;
 				int jmp_off = 4;
 
@@ -1115,8 +1129,16 @@ int bpf_jit_build_body(struct bpf_prog *fp, u32 *image, u32 *fimage, struct code
 				 * emitted for BPF_B/H/W case. So, set ex->insn to the
 				 * instruction that could fault and skip over both
 				 * instructions.
+				 *
+				 * BPF_PROBE_MEMSX always needs a second instruction for
+				 * the higher 32-bit and BPF_B a third one.
 				 */
-				if (size == BPF_DW || !fp->aux->verifier_zext) {
+				if (size == BPF_DW || BPF_MODE(code) == BPF_PROBE_MEMSX ||
+				    !fp->aux->verifier_zext) {
+					insn_idx -= 1;
+					jmp_off += 4;
+				}
+				if (size == BPF_B && BPF_MODE(code) == BPF_PROBE_MEMSX) {
 					insn_idx -= 1;
 					jmp_off += 4;
 				}
