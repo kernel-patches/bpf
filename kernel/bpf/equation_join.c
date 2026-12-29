@@ -509,6 +509,34 @@ u64 bpf_guess_trip_threshold(struct bpf_verifier_env *env, const struct bpf_veri
 }
 
 /*
+ * The first trip has constants: p = data + 62, and the packet has 64 bytes or more. It has no
+ * equation for p + 2 <= data_end, and once a trip widens the ranges, they do not show it.
+ */
+static void join_pkt_dists(struct equation_join *j)
+{
+	const struct bpf_xreg_equation *xreg_eq = bpf_find_xreg_equation(j->eqs, BPF_XREG_PKT_LEN);
+	const struct bpf_reg_state *reg;
+	struct scalar *s;
+	struct expr len;
+	bool is_ptr;
+	u32 i;
+
+	if (!xreg_eq)
+		return;
+	len = sym_expr(xreg_eq->coef, xreg_eq->sym, 0);
+	/* join_diff() can move the tables */
+	for (i = 0; i < j->eqs->xreg_equation_cnt; i++) {
+		xreg_eq = &j->eqs->xreg_equations[i];
+		s = bpf_find_var_bounds(j->env, j->st[0], xreg_eq->xreg, &is_ptr);
+		if (!s || !is_ptr)
+			continue;
+		reg = container_of(&s->var_off, struct bpf_reg_state, var_off);
+		if (reg->type == PTR_TO_PACKET)
+			join_diff(j, sym_expr(xreg_eq->coef, xreg_eq->sym, 0), len, true);
+	}
+}
+
+/*
  * Guess the equations that hold for @dst and @src, see bpf_equations_pre_join().
  * The first join shows what a trip moves. The next walk finds the thresholds.
  *
@@ -554,6 +582,8 @@ void bpf_guess_equations(struct bpf_verifier_env *env, const struct bpf_verifier
 		join_keep_diffs(&j, i, sym_cnt);
 		join_sym_equations(&j, i);
 	}
+	if (!both_inputs)
+		join_pkt_dists(&j);
 	/* the equations made phis too: i, and i before it was truncated to 32 bits */
 	if (leftover_loop)
 		join_keep_diffs(&j, 0, 0);

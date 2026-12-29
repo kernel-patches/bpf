@@ -884,6 +884,8 @@ __naked void second_choice(void)
 SEC("tc")
 __description("undo: a second choice, one element too many")
 __failure __msg("invalid access to map value, value_size=2048 off=2048")
+/* a distance of low and high would cost more than 16000 */
+__log_level(4) __msg("processed {{1[0-5][0-9]{3} }}insns")
 __naked void second_choice_bad(void)
 {
 	ASM(BINARY_SEARCH(65));
