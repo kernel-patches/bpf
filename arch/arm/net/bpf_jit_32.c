@@ -1395,7 +1395,6 @@ static int emit_bpf_tail_call(struct jit_ctx *ctx)
 	/*
 	 * if (tail_call_cnt >= MAX_TAIL_CALL_CNT)
 	 *	goto out;
-	 * tail_call_cnt++;
 	 */
 	lo = (u32)MAX_TAIL_CALL_CNT;
 	hi = (u32)((u64)MAX_TAIL_CALL_CNT >> 32);
@@ -1403,9 +1402,6 @@ static int emit_bpf_tail_call(struct jit_ctx *ctx)
 	emit(ARM_CMP_I(tc[0], hi), ctx);
 	_emit(ARM_COND_EQ, ARM_CMP_I(tc[1], lo), ctx);
 	_emit(ARM_COND_CS, ARM_B(jmp_offset), ctx);
-	emit(ARM_ADDS_I(tc[1], tc[1], 1), ctx);
-	emit(ARM_ADC_I(tc[0], tc[0], 0), ctx);
-	arm_bpf_put_reg64(tcc, tmp, ctx);
 
 	/* prog = array->ptrs[index]
 	 * if (prog == NULL)
@@ -1413,18 +1409,23 @@ static int emit_bpf_tail_call(struct jit_ctx *ctx)
 	 */
 	BUILD_BUG_ON(imm8m(offsetof(struct bpf_array, ptrs)) < 0);
 	off = imm8m(offsetof(struct bpf_array, ptrs));
-	emit(ARM_ADD_I(tmp[1], r_array, off), ctx);
-	emit(ARM_LDR_R_SI(tmp[1], tmp[1], r_index, SRTYPE_ASL, 2), ctx);
-	emit(ARM_CMP_I(tmp[1], 0), ctx);
+	emit(ARM_ADD_I(tmp2[0], r_array, off), ctx);
+	emit(ARM_LDR_R_SI(tmp2[1], tmp2[0], r_index, SRTYPE_ASL, 2), ctx);
+	emit(ARM_CMP_I(tmp2[1], 0), ctx);
 	_emit(ARM_COND_EQ, ARM_B(jmp_offset), ctx);
+
+	/* tail_call_cnt++, only once the tail call is known to succeed */
+	emit(ARM_ADDS_I(tc[1], tc[1], 1), ctx);
+	emit(ARM_ADC_I(tc[0], tc[0], 0), ctx);
+	arm_bpf_put_reg64(tcc, tc, ctx);
 
 	/* goto *(prog->bpf_func + prologue_size); */
 	BUILD_BUG_ON(offsetof(struct bpf_prog, bpf_func) >
 		     ARM_INST_LDST__IMM12);
 	off = offsetof(struct bpf_prog, bpf_func);
-	emit(ARM_LDR_I(tmp[1], tmp[1], off), ctx);
-	emit(ARM_ADD_I(tmp[1], tmp[1], ctx->prologue_bytes), ctx);
-	emit_bx_r(tmp[1], ctx);
+	emit(ARM_LDR_I(tmp2[1], tmp2[1], off), ctx);
+	emit(ARM_ADD_I(tmp2[1], tmp2[1], ctx->prologue_bytes), ctx);
+	emit_bx_r(tmp2[1], ctx);
 
 	/* out: */
 	if (out_offset == -1)
