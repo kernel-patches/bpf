@@ -57,6 +57,15 @@ s32 BPF_STRUCT_OPS(simple_select_cpu, struct task_struct *p, s32 prev_cpu, u64 w
 	bool is_idle = false;
 	s32 cpu;
 
+	/*
+	 * On an SCX_WAKE_SYNC wakeup, scx_bpf_select_cpu_dfl() can return the
+	 * waker's CPU with @is_idle set while the waker is still running
+	 * there. Two tasks waking each other can then keep that CPU's local
+	 * DSQ occupied, so that the CPU never calls ops.dispatch(), and a task
+	 * in SHARED_DSQ that may only run on that CPU, such as a per-CPU
+	 * kworker, can wait until the watchdog disables the scheduler. A real
+	 * scheduler that does sync wakeups needs to keep track of such tasks.
+	 */
 	cpu = scx_bpf_select_cpu_dfl(p, prev_cpu, wake_flags, &is_idle);
 	if (is_idle) {
 		stat_inc(0);	/* count local queueing */
