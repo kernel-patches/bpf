@@ -2764,6 +2764,20 @@ ppp_receive_mp_frame(struct ppp *ppp, struct sk_buff *skb, struct channel *pch)
 		return;
 	}
 
+	/* ppp_mp_reconstruct() chains the following fragments on the frag_list
+	 * of the first one, which must be empty and not shared with a clone.
+	 * Linearize the others too, so that frag_lists do not nest.
+	 */
+	if ((PPP_MP_CB(skb)->BEbits & (B | E)) != (B | E)) {
+		if (skb_has_frag_list(skb)) {
+			if (skb_linearize(skb))
+				goto err;
+		} else if ((PPP_MP_CB(skb)->BEbits & B) &&
+			   skb_unclone(skb, GFP_ATOMIC)) {
+			goto err;
+		}
+	}
+
 	/*
 	 * Reevaluate minseq, the minimum over all channels of the
 	 * last sequence number received on each channel.  Because of
