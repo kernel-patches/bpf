@@ -1294,26 +1294,60 @@ static bool tipc_data_input(struct tipc_link *l, struct sk_buff *skb,
  */
 static int tipc_link_input(struct tipc_link *l, struct sk_buff *skb,
 			   struct sk_buff_head *inputq,
-			   struct sk_buff **reasm_skb)
+			   struct sk_buff **reasm_skb, bool *invalid_src)
 {
 	struct tipc_msg *hdr = buf_msg(skb);
-	struct sk_buff *iskb;
-	struct sk_buff_head tmpq;
+	struct sk_buff_head tmpq, innerq;
 	int usr = msg_user(hdr);
+	struct sk_buff *iskb;
 	int pos = 0;
 
 	if (usr == MSG_BUNDLER) {
 		skb_queue_head_init(&tmpq);
+		__skb_queue_head_init(&innerq);
 		l->stats.recv_bundles++;
 		l->stats.recv_bundled += msg_msgcnt(hdr);
-		while (tipc_msg_extract(skb, &iskb, &pos))
-			tipc_data_input(l, iskb, &tmpq);
-		tipc_skb_queue_splice_tail(&tmpq, inputq);
+		while (tipc_msg_extract(skb, &iskb, &pos)) {
+			if (unlikely(*invalid_src)) {
+				kfree_skb(iskb);
+				continue;
+			}
+
+			if (!tipc_msg_validate_src_addr(l->net, iskb)) {
+				/* Drop all inner iskb */
+				*invalid_src = true;
+				kfree_skb(iskb);
+				continue;
+			}
+			__skb_queue_tail(&innerq, iskb);
+		}
+
+		if (likely(!*invalid_src)) {
+			while ((iskb = __skb_dequeue(&innerq)))
+				tipc_data_input(l, iskb, &tmpq);
+
+			tipc_skb_queue_splice_tail(&tmpq, inputq);
+		} else {
+			__skb_queue_purge(&innerq);
+		}
+
 		return 0;
 	} else if (usr == MSG_FRAGMENTER) {
 		l->stats.recv_fragments++;
 		if (tipc_buf_append(reasm_skb, &skb)) {
 			l->stats.recv_fragmented++;
+			if (!tipc_msg_validate_src_addr(l->net, skb)) {
+				kfree_skb(skb);
+				if (link_is_bc_rcvlink(l))
+					return 0;
+
+				/* All fragments have valid source address but
+				 * the reassembled message does not have the
+				 * valid one. It could be due to memory
+				 * issue during reassembly, reset the link.
+				 */
+				return tipc_link_fsm_evt(l, LINK_FAILURE_EVT);
+			}
 			tipc_data_input(l, skb, inputq);
 		} else if (!*reasm_skb && !link_is_bc_rcvlink(l)) {
 			pr_warn_ratelimited("Unable to build fragment list\n");
@@ -1336,9 +1370,10 @@ static int tipc_link_input(struct tipc_link *l, struct sk_buff *skb,
  * @l: tunnel link
  * @skb: TUNNEL_PROTOCOL message
  * @inputq: queue to put messages ready for delivery
+ * @invalid_src: source address of the skb is local node's address
  */
 static int tipc_link_tnl_rcv(struct tipc_link *l, struct sk_buff *skb,
-			     struct sk_buff_head *inputq)
+			     struct sk_buff_head *inputq, bool *invalid_src)
 {
 	struct sk_buff **reasm_skb = &l->failover_reasm_skb;
 	struct sk_buff **reasm_tnlmsg = &l->reasm_tnlmsg;
@@ -1361,7 +1396,13 @@ static int tipc_link_tnl_rcv(struct tipc_link *l, struct sk_buff *skb,
 					    skb_queue_len(fdefq));
 			return 0;
 		}
+
 		kfree_skb(skb);
+		if (!tipc_msg_validate_src_addr(l->net, iskb)) {
+			*invalid_src = true;
+			kfree_skb(iskb);
+			return 0;
+		}
 	} else {
 		/* Set fragment type for buf_append */
 		if (msg_fragm_no(hdr) == 1)
@@ -1378,6 +1419,19 @@ static int tipc_link_tnl_rcv(struct tipc_link *l, struct sk_buff *skb,
 			pr_warn_ratelimited("Unable to reassemble tunnel msg\n");
 			return tipc_link_fsm_evt(l, LINK_FAILURE_EVT);
 		}
+
+		if (!tipc_msg_validate_src_addr(l->net, skb)) {
+			kfree_skb(skb);
+			/* All fragments have valid source address but the
+			 * reassembled message does not have the valid one.
+			 * It could be due to memory issue during reassembly,
+			 * reset the link.
+			 */
+			if (!link_is_bc_rcvlink(l))
+				return tipc_link_fsm_evt(l, LINK_FAILURE_EVT);
+			return rc;
+		}
+
 		iskb = skb;
 	}
 
@@ -1392,10 +1446,14 @@ static int tipc_link_tnl_rcv(struct tipc_link *l, struct sk_buff *skb,
 			continue;
 		}
 
-		l->drop_point++;
+		*invalid_src = false;
 		if (!tipc_data_input(l, iskb, inputq))
-			rc |= tipc_link_input(l, iskb, inputq, reasm_skb);
-		if (unlikely(rc))
+			rc |= tipc_link_input(l, iskb, inputq, reasm_skb,
+					      invalid_src);
+
+		if (!*invalid_src)
+			l->drop_point++;
+		if (unlikely(rc || *invalid_src))
 			break;
 	} while ((iskb = __tipc_skb_dequeue(fdefq, l->drop_point)));
 
@@ -1765,6 +1823,7 @@ int tipc_link_rcv(struct tipc_link *l, struct sk_buff *skb,
 	struct sk_buff_head *defq = &l->deferdq;
 	struct tipc_msg *hdr = buf_msg(skb);
 	u16 seqno, rcv_nxt, win_lim;
+	bool invalid_src;
 	int released = 0;
 	int rc = 0;
 
@@ -1806,16 +1865,23 @@ int tipc_link_rcv(struct tipc_link *l, struct sk_buff *skb,
 		}
 
 		/* Deliver packet */
-		l->rcv_nxt++;
 		l->stats.recv_pkts++;
+		invalid_src = false;
 
 		if (unlikely(msg_user(hdr) == TUNNEL_PROTOCOL))
-			rc |= tipc_link_tnl_rcv(l, skb, l->inputq);
+			rc |= tipc_link_tnl_rcv(l, skb, l->inputq,
+						&invalid_src);
 		else if (!tipc_data_input(l, skb, l->inputq))
-			rc |= tipc_link_input(l, skb, l->inputq, &l->reasm_buf);
-		if (unlikely(++l->rcv_unacked >= TIPC_MIN_LINK_WIN))
-			rc |= tipc_link_build_state_msg(l, xmitq);
-		if (unlikely(rc & ~TIPC_LINK_SND_STATE))
+			rc |= tipc_link_input(l, skb, l->inputq, &l->reasm_buf,
+					      &invalid_src);
+
+		if (likely(!invalid_src)) {
+			l->rcv_nxt++;
+
+			if (unlikely(++l->rcv_unacked >= TIPC_MIN_LINK_WIN))
+				rc |= tipc_link_build_state_msg(l, xmitq);
+		}
+		if (unlikely((rc & ~TIPC_LINK_SND_STATE) || invalid_src))
 			break;
 	} while ((skb = __tipc_skb_dequeue(defq, l->rcv_nxt)));
 
