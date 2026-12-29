@@ -574,9 +574,18 @@ static int emit_tail_call(struct jit_context *ctx)
 	emit(ctx, sltu, tmp, ind, tmp);           /* tmp = ind < t1          */
 	emit(ctx, beqz, tmp, get_offset(ctx, 1)); /* PC += off(1) if tmp == 0*/
 
-	/* if (--TCC < 0) goto out */
-	emit(ctx, daddiu, tcc, tcc, -1);          /* tcc-- (delay slot)      */
-	emit(ctx, bltz, tcc, get_offset(ctx, 1)); /* PC += off(1) if tcc < 0 */
+	/*
+	 * if (TCC <= 0) goto out;
+	 *
+	 * Only check the counter here; it is decremented below once the
+	 * target program is known to be non-NULL, so that a tail call to an
+	 * empty slot or an out-of-bounds index does not consume the counter
+	 * (matching the interpreter).  The decrement used to sit in the delay
+	 * slot of the bounds-check branch above, so the counter was consumed
+	 * even for an out-of-bounds index.
+	 */
+	emit(ctx, nop);                           /* Delay slot              */
+	emit(ctx, blez, tcc, get_offset(ctx, 1)); /* PC += off(1) if tcc <= 0*/
 						  /* (next insn delay slot)  */
 	/* prog = ary->ptrs[ind] */
 	off = offsetof(struct bpf_array, ptrs);
@@ -589,6 +598,9 @@ static int emit_tail_call(struct jit_context *ctx)
 	/* if (prog == 0) goto out */
 	emit(ctx, beqz, tmp, get_offset(ctx, 1)); /* PC += off(1) if tmp == 0*/
 	emit(ctx, nop);                           /* Delay slot              */
+
+	/* The tail call will be taken, so consume one from the counter. */
+	emit(ctx, daddiu, tcc, tcc, -1);          /* tcc--                   */
 
 	/* func = prog->bpf_func + 8 (prologue skip offset) */
 	off = offsetof(struct bpf_prog, bpf_func);
