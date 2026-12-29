@@ -7384,6 +7384,7 @@ static const struct bpf_raw_tp_null_args raw_tp_null_args[] = {
 	{ "netfs_failure", 0x10 },
 	/* power */
 	{ "device_pm_callback_start", 0x10 },
+	{ "device_shutdown_start", 0x10 },
 	/* qdisc */
 	{ "qdisc_dequeue", 0x1000 },
 	/* rxrpc */
