@@ -1500,10 +1500,12 @@ static int packet_rcv_fanout(struct sk_buff *skb, struct net_device *dev,
 			     struct packet_type *pt, struct net_device *orig_dev)
 {
 	struct packet_fanout *f = pt->af_packet_priv;
-	unsigned int num = READ_ONCE(f->num_members);
 	struct net *net = read_pnet(&f->net);
 	struct packet_sock *po;
-	unsigned int idx;
+	unsigned int num, idx;
+
+	/* Pairs with smp_store_release() in __fanout_link() */
+	num = smp_load_acquire(&f->num_members);
 
 	if (!net_eq(dev_net(dev), net) || !num) {
 		kfree_skb(skb);
@@ -1559,8 +1561,8 @@ static void __fanout_link(struct sock *sk, struct packet_sock *po)
 
 	spin_lock(&f->lock);
 	rcu_assign_pointer(f->arr[f->num_members], sk);
-	smp_wmb();
-	f->num_members++;
+	/* Pairs with smp_load_acquire() in packet_rcv_fanout() */
+	smp_store_release(&f->num_members, f->num_members + 1);
 	if (f->num_members == 1)
 		dev_add_pack(&f->prot_hook);
 	spin_unlock(&f->lock);
@@ -1581,7 +1583,7 @@ static void __fanout_unlink(struct sock *sk, struct packet_sock *po)
 	rcu_assign_pointer(f->arr[i],
 			   rcu_dereference_protected(f->arr[f->num_members - 1],
 						     lockdep_is_held(&f->lock)));
-	f->num_members--;
+	WRITE_ONCE(f->num_members, f->num_members - 1);
 	if (f->num_members == 0)
 		__dev_remove_pack(&f->prot_hook);
 	spin_unlock(&f->lock);
