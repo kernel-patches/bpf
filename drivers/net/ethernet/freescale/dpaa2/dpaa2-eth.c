@@ -4766,7 +4766,6 @@ static irqreturn_t dpni_irq0_handler_thread(int irq_num, void *arg)
 	struct fsl_mc_device *dpni_dev = to_fsl_mc_device(dev);
 	struct net_device *net_dev = dev_get_drvdata(dev);
 	struct dpaa2_eth_priv *priv = netdev_priv(net_dev);
-	bool had_mac;
 	int err;
 
 	err = dpni_get_irq_status(dpni_dev->mc_io, 0, dpni_dev->mc_handle,
@@ -4786,14 +4785,14 @@ static irqreturn_t dpni_irq0_handler_thread(int irq_num, void *arg)
 		/* We can avoid locking because the "endpoint changed" IRQ
 		 * handler is the only one who changes priv->mac at runtime,
 		 * so we are not racing with anyone.
+		 *
+		 * Disconnect previous MAC, then connect to current endpoint.
 		 */
-		had_mac = !!priv->mac;
-		if (had_mac) {
+		if (priv->mac) {
 			dpaa2_eth_disconnect_mac(priv);
 			dpaa2_eth_link_state_update(priv);
-		} else {
-			dpaa2_eth_connect_mac(priv);
 		}
+		dpaa2_eth_connect_mac(priv);
 
 		dpaa2_eth_dl_port_check(priv);
 	}
