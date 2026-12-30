@@ -414,7 +414,7 @@ static void release_ext_regs_buffers(void)
 {
 	int cpu;
 
-	if (!x86_pmu.ext_regs_mask)
+	if (!IS_ENABLED(CONFIG_CPU_SUP_INTEL) || !x86_pmu.ext_regs_mask)
 		return;
 
 	for_each_possible_cpu(cpu) {
@@ -429,7 +429,7 @@ static void reserve_ext_regs_buffers(void)
 	unsigned int size;
 	int cpu;
 
-	if (!x86_pmu.ext_regs_mask)
+	if (!IS_ENABLED(CONFIG_CPU_SUP_INTEL) || !x86_pmu.ext_regs_mask)
 		return;
 
 	/* Add 64 bytes to satisfy the XSAVE area's 64-byte alignment. */
@@ -779,7 +779,8 @@ int x86_pmu_hw_config(struct perf_event *event)
 		int ret;
 
 		if (event->attr.sample_simd_regs_enabled) {
-			if (!(event->pmu->capabilities & PERF_PMU_CAP_SIMD_REGS))
+			if (!IS_ENABLED(CONFIG_CPU_SUP_INTEL) ||
+			    !(event->pmu->capabilities & PERF_PMU_CAP_SIMD_REGS))
 				return -EINVAL;
 
 			if (event->attr.precise_ip) {
@@ -791,7 +792,8 @@ int x86_pmu_hw_config(struct perf_event *event)
 			if (ret)
 				return ret;
 		} else if (event_has_extended_regs(event)) {
-			if (!(event->pmu->capabilities & PERF_PMU_CAP_EXTENDED_REGS))
+			if (!IS_ENABLED(CONFIG_CPU_SUP_INTEL) ||
+			    !(event->pmu->capabilities & PERF_PMU_CAP_EXTENDED_REGS))
 				return -EINVAL;
 
 			if (event->attr.precise_ip) {
@@ -1859,6 +1861,8 @@ do_del:
 	static_call_cond(x86_pmu_del)(event);
 }
 
+/* Only the Intel PMU drivers sample extended registers. */
+#ifdef CONFIG_CPU_SUP_INTEL
 void x86_pmu_clear_perf_regs(struct pt_regs *regs)
 {
 	struct x86_perf_regs *perf_regs = container_of(regs, struct x86_perf_regs, regs);
@@ -2154,6 +2158,7 @@ void x86_pmu_update_perf_regs(struct perf_event *event,
 
 	x86_pmu_sample_xregs(event, data, regs, from_pebs);
 }
+#endif /* CONFIG_CPU_SUP_INTEL */
 
 int x86_pmu_handle_irq(struct pt_regs *regs)
 {
