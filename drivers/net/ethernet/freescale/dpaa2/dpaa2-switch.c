@@ -882,8 +882,10 @@ static int dpaa2_switch_port_open(struct net_device *netdev)
 
 	dpaa2_switch_enable_ctrl_if_napi(ethsw);
 
-	if (dpaa2_switch_port_is_type_phy(port_priv))
+	if (dpaa2_switch_port_is_type_phy(port_priv)) {
+		netif_tx_start_all_queues(netdev);
 		dpaa2_mac_start(port_priv->mac);
+	}
 
 	mutex_unlock(&port_priv->mac_lock);
 
@@ -1682,9 +1684,16 @@ static int dpaa2_switch_port_connect_mac(struct ethsw_port_priv *port_priv)
 		}
 	}
 
+	rtnl_lock();
 	mutex_lock(&port_priv->mac_lock);
 	port_priv->mac = mac;
 	mutex_unlock(&port_priv->mac_lock);
+
+	if (dpaa2_mac_is_type_phy(mac) && netif_running(port_priv->netdev)) {
+		netif_tx_start_all_queues(port_priv->netdev);
+		dpaa2_mac_start(mac);
+	}
+	rtnl_unlock();
 
 	return 0;
 
@@ -1701,10 +1710,20 @@ static void dpaa2_switch_port_disconnect_mac(struct ethsw_port_priv *port_priv)
 {
 	struct dpaa2_mac *mac;
 
+	rtnl_lock();
 	mutex_lock(&port_priv->mac_lock);
 	mac = port_priv->mac;
 	port_priv->mac = NULL;
 	mutex_unlock(&port_priv->mac_lock);
+
+	if (dpaa2_mac_is_type_phy(mac) && netif_running(port_priv->netdev)) {
+		dpaa2_mac_stop(mac);
+
+		/* dpaa2_mac_stop() turned the carrier off, stop TX queues */
+		netif_tx_stop_all_queues(port_priv->netdev);
+		port_priv->link_state = 0;
+	}
+	rtnl_unlock();
 
 	if (!mac)
 		return;
@@ -1750,10 +1769,12 @@ static irqreturn_t dpaa2_switch_irq0_handler_thread(int irq_num, void *arg)
 		 * so we are not racing with anyone.
 		 */
 		had_mac = !!port_priv->mac;
-		if (had_mac)
+		if (had_mac) {
 			dpaa2_switch_port_disconnect_mac(port_priv);
-		else
+			dpaa2_switch_port_link_state_update(port_priv->netdev);
+		} else {
 			dpaa2_switch_port_connect_mac(port_priv);
+		}
 	}
 
 out_clear:
