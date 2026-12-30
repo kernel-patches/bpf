@@ -561,16 +561,19 @@ static int mhi_mbim_newlink(void *ctxt, struct net_device *ndev, u32 if_id,
 {
 	struct mhi_mbim_link *link = wwan_netdev_drvpriv(ndev);
 	struct mhi_mbim_context *mbim = ctxt;
+	unsigned int session;
 	int ret;
 
+	session = mhi_mbim_get_link_mux_id(mbim->mdev->mhi_cntrl) + if_id;
+
 	link->mbim = mbim;
-	link->session = mhi_mbim_get_link_mux_id(link->mbim->mdev->mhi_cntrl) + if_id;
+	link->session = session;
 	link->ndev = ndev;
 	u64_stats_init(&link->rx_syncp);
 	u64_stats_init(&link->tx_syncp);
 
 	rcu_read_lock();
-	if (mhi_mbim_get_link_rcu(mbim, if_id)) {
+	if (mhi_mbim_get_link_rcu(mbim, session)) {
 		rcu_read_unlock();
 		return -EEXIST;
 	}
@@ -581,7 +584,7 @@ static int mhi_mbim_newlink(void *ctxt, struct net_device *ndev, u32 if_id,
 		return ret;
 
 	/* Already protected by RTNL lock */
-	hlist_add_head_rcu(&link->hlnode, &mbim->link_list[LINK_HASH(if_id)]);
+	hlist_add_head_rcu(&link->hlnode, &mbim->link_list[LINK_HASH(session)]);
 
 	return 0;
 }
