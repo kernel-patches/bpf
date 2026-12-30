@@ -547,6 +547,21 @@ bool is_jit_enabled(void)
 }
 
 /*
+ * With clang >= 22 and -mcpu=v4, the compiler emits indirect jumps for any
+ * architecture, but not every kernel setup supports them. Tests which use
+ * indirect jumps should be skipped if this function returns false.
+ */
+bool is_gotox_supported(void)
+{
+#if defined(__x86_64__) || defined(__aarch64__) || defined(__powerpc64__) || \
+	(defined(__riscv) && __riscv_xlen == 64)
+	return is_jit_enabled();
+#else
+	return false;
+#endif
+}
+
+/*
  * Whether the kernel accepts a program using more than 512 bytes of stack,
  * which depends on the JIT in use. Probed once with a program that stores
  * at the 2 KiB depth. Only the verifier's verdict on that store is cached:

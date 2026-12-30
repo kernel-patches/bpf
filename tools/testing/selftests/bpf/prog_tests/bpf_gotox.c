@@ -489,6 +489,12 @@ void test_bpf_gotox(void)
 	struct bpf_gotox *skel;
 	int ret;
 
+	if (!is_gotox_supported()) {
+		printf("%s:SKIP:the kernel doesn't support indirect jumps\n", __func__);
+		test__skip();
+		return;
+	}
+
 	skel = bpf_gotox__open();
 	if (!ASSERT_NEQ(skel, NULL, "bpf_gotox__open"))
 		return;
