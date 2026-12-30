@@ -89,7 +89,6 @@
 	 BIT(MIPS_R_S5) | \
 	 BIT(MIPS_R_S6) | \
 	 BIT(MIPS_R_S7) | \
-	 BIT(MIPS_R_GP) | \
 	 BIT(MIPS_R_FP) | \
 	 BIT(MIPS_R_RA))
 
@@ -104,8 +103,10 @@
  *    only one general-purpose register is actually needed for the mapping.
  *    We use the fp register for this purpose, and map the highest bits to
  *    the MIPS register r0 (zero).
- * 4) We use the MIPS gp and at registers as internal temporary registers
- *    for constant blinding. The gp register is callee-saved.
+ * 4) We use the MIPS ra and at registers as internal temporary registers
+ *    for constant blinding. The prologue saves the ra register when it is
+ *    clobbered. The gp register must not be used because it points to the
+ *    current thread_info.
  * 5) One 64-bit temporary register is mapped for use when sign-extending
  *    immediate operands. MIPS registers t6-t9 are available to the JIT
  *    for as temporaries when implementing complex 64-bit operations.
@@ -136,7 +137,7 @@ static const u8 bpf2mips32[][2] = {
 	[BPF_REG_FP] = {MIPS_R_ZERO, MIPS_R_FP},
 #endif
 	/* Temporary register for blinding constants */
-	[BPF_REG_AX] = {MIPS_R_GP, MIPS_R_AT},
+	[BPF_REG_AX] = {MIPS_R_RA, MIPS_R_AT},
 	/* Temporary register for internal JIT use */
 	[JIT_REG_TMP] = {MIPS_R_T7, MIPS_R_T6},
 };
@@ -510,6 +511,7 @@ static void emit_mul_i64(struct jit_context *ctx, const u8 dst[], s32 imm)
 		} else {
 			emit(ctx, multu, hi(dst), src);
 			emit(ctx, mflo, hi(dst));
+			emit_hilo_delay(ctx);
 		}
 
 		/* hi(dst) = hi(dst) - lo(dst) */
@@ -525,6 +527,7 @@ static void emit_mul_i64(struct jit_context *ctx, const u8 dst[], s32 imm)
 			emit(ctx, multu, lo(dst), src);
 			emit(ctx, mflo, lo(dst));
 			emit(ctx, mfhi, tmp);
+			emit_hilo_delay(ctx);
 		}
 
 		/* hi(dst) += tmp */
@@ -547,6 +550,7 @@ static void emit_mul_r64(struct jit_context *ctx,
 	} else {
 		emit(ctx, multu, hi(dst), lo(src));
 		emit(ctx, mflo, acc);
+		emit_hilo_delay(ctx);
 	}
 
 	/* tmp = lo(dst) * hi(src) */
@@ -555,6 +559,7 @@ static void emit_mul_r64(struct jit_context *ctx,
 	} else {
 		emit(ctx, multu, lo(dst), hi(src));
 		emit(ctx, mflo, tmp);
+		emit_hilo_delay(ctx);
 	}
 
 	/* acc += tmp */
@@ -569,6 +574,7 @@ static void emit_mul_r64(struct jit_context *ctx,
 		emit(ctx, multu, lo(dst), lo(src));
 		emit(ctx, mflo, lo(dst));
 		emit(ctx, mfhi, tmp);
+		emit_hilo_delay(ctx);
 	}
 
 	/* hi(dst) = acc + tmp */
@@ -1519,6 +1525,8 @@ void build_epilogue(struct jit_context *ctx, int dest_reg)
 	/* Restore callee-saved registers from stack */
 	pop_regs(ctx, ctx->clobbered & JIT_CALLEE_REGS, 0,
 		 ctx->stack_size - ctx->saved_size);
+	emit_load_delay(ctx);
+
 	/*
 	 * A 32-bit return value is always passed in MIPS register v0,
 	 * but on big-endian targets the low part of R0 is mapped to v1.
