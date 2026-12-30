@@ -5131,18 +5131,18 @@ static void dpaa2_eth_remove(struct fsl_mc_device *ls_dev)
 	dpaa2_dbg_remove(priv);
 #endif
 
-	unregister_netdev(net_dev);
-
-	dpaa2_eth_dl_port_del(priv);
-	dpaa2_eth_dl_traps_unregister(priv);
-	dpaa2_eth_dl_free(priv);
-
 	if (priv->do_link_poll)
 		kthread_stop(priv->poll_thread);
 	else
 		dpaa2_eth_teardown_irqs(ls_dev);
 
 	dpaa2_eth_disconnect_mac(priv);
+	unregister_netdev(net_dev);
+
+	dpaa2_eth_dl_port_del(priv);
+	dpaa2_eth_dl_traps_unregister(priv);
+	dpaa2_eth_dl_free(priv);
+
 	dpaa2_eth_free_rings(priv);
 	free_percpu(priv->fd);
 	free_percpu(priv->sgt_cache);
