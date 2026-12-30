@@ -10,6 +10,7 @@
 #include <linux/net.h>
 #include <linux/netdevice.h>
 #include <linux/udp.h>
+#include <net/inet_connection_sock.h>
 
 #include "ovpnpriv.h"
 #include "main.h"
@@ -116,9 +117,9 @@ static int ovpn_socket_attach(struct ovpn_socket *ovpn_sock,
 			      struct socket *sock,
 			      struct ovpn_peer *peer)
 {
-	if (sock->sk->sk_protocol == IPPROTO_UDP)
+	if (sk_is_udp(sock->sk))
 		return ovpn_udp_socket_attach(ovpn_sock, sock, peer->ovpn);
-	else if (sock->sk->sk_protocol == IPPROTO_TCP)
+	else if (sk_is_tcp(sock->sk))
 		return ovpn_tcp_socket_attach(ovpn_sock, peer);
 
 	return -EOPNOTSUPP;
@@ -139,12 +140,15 @@ struct ovpn_socket *ovpn_socket_new(struct socket *sock, struct ovpn_peer *peer)
 	struct sock *sk = sock->sk;
 	int ret;
 
+	if (!tcp && !udp)
+		return ERR_PTR(-EOPNOTSUPP);
+
 	lock_sock(sk);
 
 	/* a TCP socket can only be owned by a single peer, therefore there
-	 * can't be any other user
+	 * can't be any other user or TCP ULP
 	 */
-	if (tcp && sk->sk_user_data) {
+	if (tcp && (sk->sk_user_data || inet_csk_has_ulp(sk))) {
 		ovpn_sock = ERR_PTR(-EBUSY);
 		goto sock_release;
 	}

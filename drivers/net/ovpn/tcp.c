@@ -225,6 +225,7 @@ void ovpn_tcp_socket_detach(struct ovpn_socket *ovpn_sock)
 	write_unlock_bh(&sk->sk_callback_lock);
 
 	rcu_assign_sk_user_data(sk, NULL);
+	tcp_sk(sk)->no_ulp = false;
 }
 
 void ovpn_tcp_socket_wait_finish(struct ovpn_socket *sock)
@@ -601,6 +602,7 @@ int ovpn_tcp_socket_attach(struct ovpn_socket *ovpn_sock,
 	/* avoid using task_frag */
 	ovpn_sock->sk->sk_allocation = GFP_ATOMIC;
 	ovpn_sock->sk->sk_use_task_frag = false;
+	tcp_sk(ovpn_sock->sk)->no_ulp = true;
 
 	/* enqueue the RX worker */
 	strp_check_rcv(&peer->tcp.strp);
