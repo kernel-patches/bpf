@@ -309,6 +309,7 @@ enum ice_pf_state {
 	ICE_PHY_INIT_COMPLETE,
 	ICE_FD_VF_FLUSH_CTX,		/* set at FD Rx IRQ or timeout */
 	ICE_AUX_ERR_PENDING,
+	ICE_FW_RECOVERY_MODE,		/* probed in FW recovery mode */
 	ICE_STATE_NBITS		/* must be last */
 };
 
