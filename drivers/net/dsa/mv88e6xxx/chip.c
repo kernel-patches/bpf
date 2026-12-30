@@ -2323,6 +2323,17 @@ static int mv88e6xxx_port_db_load_purge(struct mv88e6xxx_chip *chip, int port,
 		ether_addr_copy(entry.mac, addr);
 	}
 
+	/* The port vector of a trunk entry holds a trunk ID. There is no port
+	 * to remove from it, and nothing to keep when adding one.
+	 */
+	if (entry.trunk) {
+		if (!state)
+			return 0;
+
+		entry.trunk = false;
+		entry.portvec = 0;
+	}
+
 	/* Purge the ATU entry only if no port is using it anymore */
 	if (!state) {
 		entry.portvec &= ~BIT(port);
