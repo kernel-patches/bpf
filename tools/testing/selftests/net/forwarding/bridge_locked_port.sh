@@ -202,6 +202,11 @@ locked_port_mab()
 
 	bridge fdb replace `mac_get $h1` dev $swp1 master static
 
+	# The ping above may leave $h1's neighbour entry for 192.0.2.2
+	# incomplete with all probes used. Packets queued behind it get a
+	# host unreachable error when it fails, so start from a new entry.
+	ip neigh flush dev $h1
+
 	ping_do $h1 192.0.2.2
 	check_err $? "Ping did not work after replacing FDB entry"
 
