@@ -4887,26 +4887,26 @@ static int check_mem_region_access(struct bpf_verifier_env *env, struct bpf_reg_
 
 	/* If we haven't set a max value then we need to bail since we can't be
 	 * sure we won't do bad things.
-	 * If reg_umax(reg) + off could overflow, treat that as unbounded too.
+	 * If reg_smax(reg) + off could overflow, treat that as unbounded too.
 	 */
-	if (reg_umax(reg) >= BPF_MAX_VAR_OFF) {
+	if (reg_smax(reg) >= BPF_MAX_VAR_OFF) {
 		verbose(env, "%s unbounded memory access, make sure to bounds check any such access\n",
 			reg_arg_name(env, argno));
 		err = -EACCES;
 		if (bpf_diag_enabled(env))
 			proof = bpf_diag_fmt(
-				env, "the maximal bound for a memory access is %llu and exceeds maximum allowed offset of %u",
-				reg_umax(reg), BPF_MAX_VAR_OFF);
+				env, "the maximal bound for a memory access is %lld and exceeds maximum allowed offset of %u",
+				reg_smax(reg), BPF_MAX_VAR_OFF);
 		goto report_error;
 	}
 
-	err = __check_mem_access(env, reg, argno, reg_umax(reg) + off, size,
+	err = __check_mem_access(env, reg, argno, reg_smax(reg) + off, size,
 				 mem_size, zero_size_allowed);
 	if (err) {
 		verbose(env, "%s max value is outside of the allowed memory range\n",
 			reg_arg_name(env, argno));
 		if (bpf_diag_enabled(env)) {
-			max_start = (s64)reg_umax(reg) + off;
+			max_start = reg_smax(reg) + off;
 			max_end = max_start + size;
 			proof = bpf_diag_fmt(
 				env, "the maximal bound for a memory access is %lld: start %lld + access_size %d, beyond object_size %u",
@@ -5253,7 +5253,7 @@ static int check_map_access(struct bpf_verifier_env *env, struct bpf_reg_state *
 	rec = map->record;
 	/* If any part of a field can be touched by load/store, reject this program. */
 	for (i = btf_record_first_field(rec, reg_smin(reg) + off);
-	     i < rec->cnt && rec->fields[i].offset < reg_umax(reg) + off + size; i++) {
+	     i < rec->cnt && rec->fields[i].offset < reg_smax(reg) + off + size; i++) {
 		struct btf_field *field = &rec->fields[i];
 		u32 p = field->offset;
 
@@ -5351,14 +5351,14 @@ static int check_packet_access(struct bpf_verifier_env *env, struct bpf_reg_stat
 		return err;
 
 	/* __check_mem_access has made sure "off + size - 1" is within u16.
-	 * reg_umax(reg) can't be bigger than MAX_PACKET_OFF which is 0xffff,
+	 * reg_smax(reg) can't be bigger than MAX_PACKET_OFF which is 0xffff,
 	 * otherwise find_good_pkt_pointers would have refused to set range info
 	 * that __check_mem_access would have rejected this pkt access.
-	 * Therefore, "off + reg_umax(reg) + size - 1" won't overflow u32.
+	 * Therefore, "off + reg_smax(reg) + size - 1" won't overflow u32.
 	 */
 	env->prog->aux->max_pkt_offset =
 		max_t(u32, env->prog->aux->max_pkt_offset,
-		      off + reg_umax(reg) + size - 1);
+		      off + reg_smax(reg) + size - 1);
 
 	return 0;
 }
@@ -5450,7 +5450,7 @@ static int check_ctx_access(struct bpf_verifier_env *env, int insn_idx, struct b
 		err = __check_ptr_off_reg(env, reg, argno, fixed_off_ok);
 	if (err)
 		return err;
-	off += reg_umax(reg);
+	off += reg_smax(reg);
 
 	err = __check_ctx_access(env, insn_idx, off, access_size, t, info);
 	if (err)
@@ -7687,7 +7687,7 @@ static u32 count_read_offsets(struct tnum offs, u64 min_off, u64 max_off, u32 li
 static int check_func_ptr_read(struct bpf_verifier_env *env, struct bpf_reg_state *reg, int off,
 			       int size, int value_regno)
 {
-	u64 min_off = reg_umin(reg) + off, max_off = reg_umax(reg) + off;
+	u64 min_off = reg_smin(reg) + off, max_off = reg_smax(reg) + off;
 	struct tnum offs = tnum_add(reg->var_off, tnum_const(off));
 	struct bpf_reg_state *regs = cur_regs(env);
 	struct bpf_map *map = reg->map_ptr;

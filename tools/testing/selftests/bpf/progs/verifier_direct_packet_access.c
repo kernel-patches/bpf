@@ -1363,4 +1363,37 @@ __naked void pkt_refined_id_after_end(void)
 	PKT_TWO_OF_AN_ID(16);
 }
 
+/* 8 bytes are in the packet, r2 is moved to 8 bytes in front of it */
+#define PKT_MOVED_BACK(off)						\
+	asm volatile ("							\
+	r2 = *(u32*)(r1 + %[__sk_buff_data]);				\
+	r3 = *(u32*)(r1 + %[__sk_buff_data_end]);			\
+	r0 = r2;							\
+	r0 += 8;							\
+	if r0 > r3 goto l0_%=;						\
+	r2 += -8;							\
+	r0 = *(u8*)(r2 + " #off ");					\
+l0_%=:	r0 = 0;								\
+	exit;								\
+"	:								\
+	: __imm_const(__sk_buff_data, offsetof(struct __sk_buff, data)),	\
+	  __imm_const(__sk_buff_data_end, offsetof(struct __sk_buff, data_end)) \
+	: __clobber_all)
+
+SEC("tc")
+__description("direct packet access: pointer moved back, last byte")
+__success __retval(0)
+__naked void pkt_moved_back_last_byte(void)
+{
+	PKT_MOVED_BACK(15);
+}
+
+SEC("tc")
+__description("direct packet access: pointer moved back, after the end")
+__failure __msg("invalid access to packet, off=8 size=1")
+__naked void pkt_moved_back_after_end(void)
+{
+	PKT_MOVED_BACK(16);
+}
+
 char _license[] SEC("license") = "GPL";

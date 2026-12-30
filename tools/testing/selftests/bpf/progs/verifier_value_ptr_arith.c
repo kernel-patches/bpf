@@ -1531,4 +1531,56 @@ l0_%=:	r0 = 0;						\
 	: __clobber_all);
 }
 
+/*
+ * r1 is 0..31. The pointer is moved back by 8, thus the offset in the register
+ * can be negative. The offset of the insn makes up for it. The value has 48 bytes.
+ */
+#define VALUE_MOVED_BACK(off)						\
+	asm volatile ("							\
+	r6 = *(u32*)(r1 + %[__sk_buff_mark]);				\
+	r1 = 0;								\
+	*(u32*)(r10 - 4) = r1;						\
+	r2 = r10;							\
+	r2 += -4;							\
+	r1 = %[map_array_48b] ll;					\
+	call %[bpf_map_lookup_elem];					\
+	if r0 == 0 goto l0_%=;						\
+	r1 = r6;							\
+	r1 &= 31;							\
+	r0 += -8;							\
+	r2 = *(u64*)(r0 + 8);						\
+	r0 += r1;							\
+	r2 = *(u8*)(r0 + " #off ");					\
+l0_%=:	r0 = 0;								\
+	exit;								\
+"	:								\
+	: __imm(bpf_map_lookup_elem),					\
+	  __imm_addr(map_array_48b),					\
+	  __imm_const(__sk_buff_mark, offsetof(struct __sk_buff, mark))	\
+	: __clobber_all)
+
+SEC("tc")
+__description("map access: value_ptr moved back, last byte")
+__success __retval(0)
+__naked void value_ptr_moved_back_last_byte(void)
+{
+	VALUE_MOVED_BACK(24);
+}
+
+SEC("tc")
+__description("map access: value_ptr moved back, after the end")
+__failure __msg("R0 max value is outside of the allowed memory range")
+__naked void value_ptr_moved_back_after_end(void)
+{
+	VALUE_MOVED_BACK(25);
+}
+
+SEC("tc")
+__description("map access: value_ptr moved back, before the start")
+__failure __msg("R0 min value is negative")
+__naked void value_ptr_moved_back_before_start(void)
+{
+	VALUE_MOVED_BACK(7);
+}
+
 char _license[] SEC("license") = "GPL";

@@ -556,4 +556,33 @@ int bpf_loop_inside_locked_region(void)
 	return 0;
 }
 
+/* The offset of the write is 0..7, the lock is at 4. The offset in r0 is -1..6. */
+SEC("tc")
+__description("spin_lock: write through a pointer that is moved back")
+__failure __msg("bpf_spin_lock cannot be accessed directly by load/store")
+__naked void write_lock_moved_back(void)
+{
+	asm volatile ("					\
+	r6 = *(u32*)(r1 + %[__sk_buff_mark]);		\
+	r1 = 0;						\
+	*(u32*)(r10 - 4) = r1;				\
+	r2 = r10;					\
+	r2 += -4;					\
+	r1 = %[map_spin_lock] ll;			\
+	call %[bpf_map_lookup_elem];			\
+	if r0 == 0 goto l0_%=;				\
+	r6 &= 7;					\
+	r0 += r6;					\
+	r0 += -1;					\
+	r1 = 0;						\
+	*(u8*)(r0 + 1) = r1;				\
+l0_%=:	r0 = 0;						\
+	exit;						\
+"	:
+	: __imm(bpf_map_lookup_elem),
+	  __imm_addr(map_spin_lock),
+	  __imm_const(__sk_buff_mark, offsetof(struct __sk_buff, mark))
+	: __clobber_all);
+}
+
 char _license[] SEC("license") = "GPL";
