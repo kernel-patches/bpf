@@ -237,7 +237,10 @@ struct cgroup_subsys_state {
 	atomic_t online_cnt;
 
 	/* percpu_ref killing and RCU release */
-	struct work_struct destroy_work;
+	union {
+		struct work_struct destroy_work;
+		struct llist_node release_node;
+	};
 	struct rcu_work destroy_rwork;
 
 	/*
