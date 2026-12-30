@@ -181,38 +181,55 @@ void mac802154_scan_worker(struct work_struct *work)
 	u8 page, channel;
 	int ret;
 
+	rtnl_lock();
+	scan_req = rtnl_dereference(local->scan_req);
+	if (!scan_req) {
+		rtnl_unlock();
+		return;
+	}
+
+	/* Wait an arbitrary amount of time in case we cannot use the device */
+	sdata = IEEE802154_WPAN_DEV_TO_SUB_IF(scan_req->wpan_dev);
+	if (local->suspended || !ieee802154_sdata_running(sdata))
+		goto retry_later;
+
 	/* Ensure the device receiver is turned off when changing channels
 	 * because there is no atomic way to change the channel and know on
 	 * which one a beacon might have been received.
 	 */
 	drv_stop(local);
+	rtnl_unlock();
+
 	synchronize_net();
 	mac802154_flush_queued_beacons(local);
 
-	rcu_read_lock();
-	scan_req = rcu_dereference(local->scan_req);
-	if (unlikely(!scan_req)) {
-		rcu_read_unlock();
+	rtnl_lock();
+
+	/* The scan may have been aborted while the rtnl was not held. In this
+	 * case the device has been restarted already.
+	 */
+	scan_req = rtnl_dereference(local->scan_req);
+	if (!scan_req) {
+		rtnl_unlock();
 		return;
 	}
 
+	/* A resume, or an abort followed by a new scan, may have restarted the
+	 * device. Retry from the beginning, so that it is stopped and the
+	 * queued beacons are flushed again.
+	 */
 	sdata = IEEE802154_WPAN_DEV_TO_SUB_IF(scan_req->wpan_dev);
-
-	/* Wait an arbitrary amount of time in case we cannot use the device */
-	if (local->suspended || !ieee802154_sdata_running(sdata)) {
-		rcu_read_unlock();
-		queue_delayed_work(local->mac_wq, &local->scan_work,
-				   msecs_to_jiffies(1000));
-		return;
-	}
+	if (local->suspended || !ieee802154_sdata_running(sdata) ||
+	    local->started)
+		goto retry_later;
 
 	/*
-	 * sdata->dev is dereferenced below after rcu_read_unlock() and outside
-	 * the rtnl, and a concurrent DEL_INTERFACE / PHY teardown can free it
-	 * asynchronously from netdev_run_todo(). Pin it with a reference taken
-	 * while the RCU read lock is still held, and drop it at every exit.
+	 * sdata->dev is dereferenced below after rtnl_unlock(), and a concurrent
+	 * DEL_INTERFACE / PHY teardown can free it asynchronously from
+	 * netdev_run_todo(). Pin it with a reference taken while the rtnl is
+	 * still held, and drop it at every exit.
 	 */
-	netdev_hold(sdata->dev, &dev_tracker, GFP_ATOMIC);
+	netdev_hold(sdata->dev, &dev_tracker, GFP_KERNEL);
 
 	wpan_phy = scan_req->wpan_phy;
 	scan_req_type = scan_req->type;
@@ -223,18 +240,12 @@ void mac802154_scan_worker(struct work_struct *work)
 	channel = local->scan_channel;
 	do {
 		ret = mac802154_scan_find_next_chan(local, scan_req, page, &channel);
-		if (ret) {
-			rcu_read_unlock();
+		if (ret)
 			goto end_scan;
-		}
 	} while (!ieee802154_chan_is_valid(scan_req->wpan_phy, page, channel));
 
-	rcu_read_unlock();
-
 	/* Bypass the stack on purpose when changing the channel */
-	rtnl_lock();
 	ret = drv_set_channel(local, page, channel);
-	rtnl_unlock();
 	if (ret) {
 		dev_err(&sdata->dev->dev,
 			"Channel change failure during scan, aborting (%d)\n", ret);
@@ -244,14 +255,13 @@ void mac802154_scan_worker(struct work_struct *work)
 	local->scan_page = page;
 	local->scan_channel = channel;
 
-	rtnl_lock();
 	ret = drv_start(local, IEEE802154_FILTERING_3_SCAN, &local->addr_filt);
-	rtnl_unlock();
 	if (ret) {
 		dev_err(&sdata->dev->dev,
 			"Restarting failure after channel change, aborting (%d)\n", ret);
 		goto end_scan;
 	}
+	rtnl_unlock();
 
 	if (scan_req_type == NL802154_SCAN_ACTIVE) {
 		ret = mac802154_transmit_beacon_req(local, sdata);
@@ -271,10 +281,15 @@ void mac802154_scan_worker(struct work_struct *work)
 	return;
 
 end_scan:
-	rtnl_lock();
 	mac802154_scan_cleanup_locked(local, sdata, false);
 	rtnl_unlock();
 	netdev_put(sdata->dev, &dev_tracker);
+	return;
+
+retry_later:
+	queue_delayed_work(local->mac_wq, &local->scan_work,
+			   msecs_to_jiffies(1000));
+	rtnl_unlock();
 }
 
 int mac802154_trigger_scan_locked(struct ieee802154_sub_if_data *sdata,
