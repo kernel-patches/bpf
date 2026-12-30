@@ -9,6 +9,7 @@
 #include <linux/ipv6.h>
 #include <net/ip6_checksum.h>
 #include <linux/bitfield.h>
+#include <linux/unaligned.h>
 #include "rmnet_config.h"
 #include "rmnet_map.h"
 #include "rmnet_private.h"
@@ -164,16 +165,16 @@ rmnet_map_ipv6_dl_csum_trailer(struct sk_buff *skb,
 }
 #endif
 
-static void rmnet_map_complement_ipv4_txporthdr_csum_field(struct iphdr *ip4h)
+/* The hardware wants the pseudo header checksum inverted. Don't look for it
+ * with the header length in the packet, that can point past the data.
+ */
+static void rmnet_map_complement_csum_field(struct sk_buff *skb, u8 protocol)
 {
-	void *txphdr;
-	u16 *csum;
+	__sum16 *csum;
 
-	txphdr = (void *)ip4h + ip4h->ihl * 4;
-
-	if (ip4h->protocol == IPPROTO_TCP || ip4h->protocol == IPPROTO_UDP) {
-		csum = (u16 *)rmnet_map_get_csum_field(ip4h->protocol, txphdr);
-		*csum = ~(*csum);
+	if (protocol == IPPROTO_TCP || protocol == IPPROTO_UDP) {
+		csum = (__sum16 *)(skb_checksum_start(skb) + skb->csum_offset);
+		put_unaligned(~get_unaligned(csum), csum);
 	}
 }
 
@@ -194,24 +195,10 @@ rmnet_map_ipv4_ul_csum_header(struct iphdr *iphdr,
 
 	skb->ip_summed = CHECKSUM_NONE;
 
-	rmnet_map_complement_ipv4_txporthdr_csum_field(iphdr);
+	rmnet_map_complement_csum_field(skb, iphdr->protocol);
 }
 
 #if IS_ENABLED(CONFIG_IPV6)
-static void
-rmnet_map_complement_ipv6_txporthdr_csum_field(struct ipv6hdr *ip6h)
-{
-	void *txphdr;
-	u16 *csum;
-
-	txphdr = ip6h + 1;
-
-	if (ip6h->nexthdr == IPPROTO_TCP || ip6h->nexthdr == IPPROTO_UDP) {
-		csum = (u16 *)rmnet_map_get_csum_field(ip6h->nexthdr, txphdr);
-		*csum = ~(*csum);
-	}
-}
-
 static void
 rmnet_map_ipv6_ul_csum_header(struct ipv6hdr *ipv6hdr,
 			      struct rmnet_map_ul_csum_header *ul_header,
@@ -229,7 +216,7 @@ rmnet_map_ipv6_ul_csum_header(struct ipv6hdr *ipv6hdr,
 
 	skb->ip_summed = CHECKSUM_NONE;
 
-	rmnet_map_complement_ipv6_txporthdr_csum_field(ipv6hdr);
+	rmnet_map_complement_csum_field(skb, ipv6hdr->nexthdr);
 }
 #else
 static void

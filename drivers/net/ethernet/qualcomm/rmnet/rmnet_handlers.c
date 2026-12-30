@@ -159,6 +159,17 @@ static int rmnet_map_egress_handler(struct sk_buff *skb,
 		csum_type = RMNET_FLAGS_EGRESS_MAP_CKSUMV5;
 	}
 
+	/* The checksum field can be cut off if the packet was trimmed after the
+	 * checksum was requested.
+	 */
+	if (csum_type && skb->ip_summed == CHECKSUM_PARTIAL) {
+		int offset = skb_checksum_start_offset(skb) + skb->csum_offset;
+
+		if (unlikely(offset < 0 ||
+			     offset + sizeof(__sum16) > skb_headlen(skb)))
+			return -EINVAL;
+	}
+
 	required_headroom += additional_header_len;
 
 	if (skb_cow_head(skb, required_headroom) < 0)
@@ -270,10 +281,10 @@ void rmnet_egress_handler(struct sk_buff *skb)
 		goto drop;
 
 	err = rmnet_map_egress_handler(skb, port, mux_id, orig_dev);
-	if (err == -ENOMEM)
-		goto drop;
-	else if (err == -EINPROGRESS)
+	if (err == -EINPROGRESS)
 		return;
+	else if (err)
+		goto drop;
 
 	rmnet_vnd_tx_fixup(skb, orig_dev);
 
