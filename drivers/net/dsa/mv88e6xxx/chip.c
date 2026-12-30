@@ -1521,6 +1521,31 @@ static int mv88e6xxx_set_mac_eee(struct dsa_switch *ds, int port,
 	return 0;
 }
 
+/* Whether flooded frames from a bridged user port, which may be on another
+ * switch, should egress a local CPU port. Every conduit delivers them to the
+ * same user netdev, so only the CPU port that the user port is assigned to
+ * should get them.
+ */
+static bool mv88e6xxx_port_uses_cpu_port(struct dsa_switch *ds,
+					 struct dsa_port *dp,
+					 struct dsa_port *cpu_dp)
+{
+	struct dsa_port *lag_dp;
+
+	/* All ports of a LAG on other switches share a single PVT entry, so
+	 * it must allow the CPU port of each of them.
+	 */
+	if (dp->ds != ds && dp->lag) {
+		dsa_lag_foreach_port(lag_dp, ds->dst, dp->lag)
+			if (lag_dp->ds != ds && lag_dp->cpu_dp == cpu_dp)
+				return true;
+
+		return false;
+	}
+
+	return dp->cpu_dp == cpu_dp;
+}
+
 /* Mask of the local ports allowed to receive frames from a given fabric port */
 static u16 mv88e6xxx_port_vlan(struct mv88e6xxx_chip *chip, int dev, int port)
 {
@@ -1575,14 +1600,25 @@ static u16 mv88e6xxx_port_vlan(struct mv88e6xxx_chip *chip, int dev, int port)
 		return BIT(dsa_switch_upstream_port(ds));
 
 	/* Frames from bridged user ports can egress any local DSA
-	 * links and CPU ports, as well as any local member of their
-	 * bridge group.
+	 * links, any local member of their bridge group, and the CPU
+	 * port they are assigned to, if it is local. Frames from a
+	 * virtual bridge can egress any local CPU port.
+	 *
+	 * A CPU port can be a member of a bridge group too, while its
+	 * conduit joins a LAG, so do not test that for CPU ports.
 	 */
-	dsa_switch_for_each_port(other_dp, ds)
-		if (other_dp->type == DSA_PORT_TYPE_CPU ||
-		    other_dp->type == DSA_PORT_TYPE_DSA ||
-		    dsa_port_bridge_same(dp, other_dp))
-			pvlan |= BIT(other_dp->index);
+	dsa_switch_for_each_port(other_dp, ds) {
+		if (dsa_port_is_cpu(other_dp)) {
+			if (dev <= dst->last_switch &&
+			    !mv88e6xxx_port_uses_cpu_port(ds, dp, other_dp))
+				continue;
+		} else if (!dsa_port_is_dsa(other_dp) &&
+			   !dsa_port_bridge_same(dp, other_dp)) {
+			continue;
+		}
+
+		pvlan |= BIT(other_dp->index);
+	}
 
 	return pvlan;
 }
