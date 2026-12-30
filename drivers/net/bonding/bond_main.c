@@ -6210,6 +6210,13 @@ static void bond_uninit(struct net_device *bond_dev)
 
 	list_del_rcu(&bond->bond_list);
 
+	/* unregister_netdevice_many_notify() waits for RCU readers after
+	 * ndo_uninit. The error path of register_netdevice() does not, and
+	 * its caller frees the device right away.
+	 */
+	if (bond_dev->reg_state != NETREG_UNREGISTERING)
+		synchronize_net();
+
 	bond_debug_unregister(bond);
 }
 
