@@ -1146,7 +1146,7 @@ static void idpf_vport_dealloc(struct idpf_vport *vport)
 	struct idpf_adapter *adapter = vport->adapter;
 	unsigned int i = vport->idx;
 
-	idpf_idc_deinit_vport_aux_device(vport->vdev_info);
+	idpf_idc_deinit_vport_aux_device(vport);
 
 	idpf_deinit_mac_addr(vport);
 
@@ -2080,7 +2080,7 @@ int idpf_initiate_soft_reset(struct idpf_vport *vport,
 		idpf_vport_calc_num_q_desc(new_vport, new_rsrc);
 		break;
 	case IDPF_SR_MTU_CHANGE:
-		idpf_idc_vdev_mtu_event(vport->vdev_info,
+		idpf_idc_vdev_mtu_event(vport,
 					IIDC_RDMA_EVENT_BEFORE_MTU_CHANGE);
 		break;
 	case IDPF_SR_RSC_CHANGE:
@@ -2148,7 +2148,7 @@ free_vport:
 	kfree(new_vport);
 
 	if (reset_cause == IDPF_SR_MTU_CHANGE)
-		idpf_idc_vdev_mtu_event(vport->vdev_info,
+		idpf_idc_vdev_mtu_event(vport,
 					IIDC_RDMA_EVENT_AFTER_MTU_CHANGE);
 
 	return err;

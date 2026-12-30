@@ -180,6 +180,7 @@ destroy_wqs:
 	mutex_destroy(&adapter->vector_lock);
 	mutex_destroy(&adapter->queue_lock);
 	mutex_destroy(&adapter->vc_buf_lock);
+	mutex_destroy(&adapter->vdev_lock);
 
 	idpf_decfg_device(adapter);
 	pci_set_drvdata(pdev, NULL);
@@ -349,6 +350,7 @@ static int idpf_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	mutex_init(&adapter->vector_lock);
 	mutex_init(&adapter->queue_lock);
 	mutex_init(&adapter->vc_buf_lock);
+	mutex_init(&adapter->vdev_lock);
 
 	INIT_DELAYED_WORK(&adapter->init_task, idpf_init_task);
 	INIT_DELAYED_WORK(&adapter->serv_task, idpf_service_task);

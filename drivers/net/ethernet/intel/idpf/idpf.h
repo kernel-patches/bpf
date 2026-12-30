@@ -686,6 +686,9 @@ struct idpf_edt_caps_ilog2 {
  * @vector_lock: Lock to protect vector distribution
  * @queue_lock: Lock to protect queue distribution
  * @vc_buf_lock: Lock to protect virtchnl buffer
+ * @vdev_lock: Lock to protect the vports' RDMA auxiliary devices
+ *	       (vport->vdev_info and vdev_info->adev) against concurrent
+ *	       plug/unplug and event delivery
  * @ptp: Storage for PTP-related data
  */
 struct idpf_adapter {
@@ -752,6 +755,7 @@ struct idpf_adapter {
 	struct mutex vector_lock;
 	struct mutex queue_lock;
 	struct mutex vc_buf_lock;
+	struct mutex vdev_lock;
 
 	struct idpf_ptp *ptp;
 };
@@ -1024,9 +1028,9 @@ int idpf_idc_init(struct idpf_adapter *adapter);
 int idpf_idc_init_aux_core_dev(struct idpf_adapter *adapter,
 			       enum iidc_function_type ftype);
 void idpf_idc_deinit_core_aux_device(struct idpf_adapter *adapter);
-void idpf_idc_deinit_vport_aux_device(struct iidc_rdma_vport_dev_info *vdev_info);
+void idpf_idc_deinit_vport_aux_device(struct idpf_vport *vport);
 void idpf_idc_issue_reset_event(struct iidc_rdma_core_dev_info *cdev_info);
-void idpf_idc_vdev_mtu_event(struct iidc_rdma_vport_dev_info *vdev_info,
+void idpf_idc_vdev_mtu_event(struct idpf_vport *vport,
 			     enum iidc_rdma_event_type event_type);
 
 int idpf_add_del_fsteer_filters(struct idpf_adapter *adapter,
