@@ -21,6 +21,7 @@ TEST_PROGS := \
 	broadcast_ether_dst.sh \
 	broadcast_pmtu.sh \
 	busy_poll_test.sh \
+	cbs_notifier.py \
 	cmsg_ip.sh \
 	cmsg_so_mark.sh \
 	cmsg_so_priority.sh \
