@@ -66,7 +66,7 @@ struct card_status {
 
 struct card {
 	int n_ports;		/* 1, 2 or 4 ports */
-	u8 irq;
+	unsigned int irq;
 
 	u8 __iomem *plx;	/* PLX PCI9060 virtual base address */
 	struct pci_dev *pdev;	/* for pci_name(pdev) */
