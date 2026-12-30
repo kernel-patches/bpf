@@ -81,6 +81,18 @@ struct mbim_tx_hdr {
 	struct usb_cdc_ncm_dpe16 dpe16[2];
 } __packed;
 
+/* The link may be gone when the transfer completes, so don't use skb->dev */
+struct mhi_mbim_skb_cb {
+	unsigned int session;
+};
+
+static struct mhi_mbim_skb_cb *mhi_mbim_skb_cb(struct sk_buff *skb)
+{
+	BUILD_BUG_ON(sizeof(struct mhi_mbim_skb_cb) > sizeof(skb->cb));
+
+	return (struct mhi_mbim_skb_cb *)skb->cb;
+}
+
 static struct mhi_mbim_link *mhi_mbim_get_link_rcu(struct mhi_mbim_context *mbim,
 						   unsigned int session)
 {
@@ -161,6 +173,8 @@ static netdev_tx_t mhi_mbim_ndo_xmit(struct sk_buff *skb, struct net_device *nde
 	skb = mbim_tx_fixup(skb, link->session, mbim->tx_seq);
 	if (unlikely(!skb))
 		goto exit_unlock;
+
+	mhi_mbim_skb_cb(skb)->session = link->session;
 
 	err = mhi_queue_skb(mbim->mdev, DMA_TO_DEVICE, skb, skb->len, MHI_EOT);
 
@@ -499,20 +513,27 @@ static void mhi_mbim_ul_callback(struct mhi_device *mhi_dev,
 {
 	struct mhi_mbim_context *mbim = dev_get_drvdata(&mhi_dev->dev);
 	struct sk_buff *skb = mhi_res->buf_addr;
-	struct net_device *ndev = skb->dev;
-	struct mhi_mbim_link *link = wwan_netdev_drvpriv(ndev);
+	unsigned int session = mhi_mbim_skb_cb(skb)->session;
+	struct mhi_mbim_link *link;
 
 	/* Hardware has consumed the buffer, so free the skb (which is not
 	 * freed by the MHI stack) and perform accounting.
 	 */
 	dev_consume_skb_any(skb);
 
+	rcu_read_lock();
+
+	/* The link may have been deleted while this transfer was queued. */
+	link = mhi_mbim_get_link_rcu(mbim, session);
+	if (!link)
+		goto unlock;
+
 	u64_stats_update_begin(&link->tx_syncp);
 	if (unlikely(mhi_res->transaction_status)) {
 		/* MHI layer stopping/resetting the UL channel */
 		if (mhi_res->transaction_status == -ENOTCONN) {
 			u64_stats_update_end(&link->tx_syncp);
-			return;
+			goto unlock;
 		}
 
 		u64_stats_inc(&link->tx_errors);
@@ -522,8 +543,12 @@ static void mhi_mbim_ul_callback(struct mhi_device *mhi_dev,
 	}
 	u64_stats_update_end(&link->tx_syncp);
 
-	if (netif_queue_stopped(ndev) && !mhi_queue_is_full(mbim->mdev, DMA_TO_DEVICE))
-		netif_wake_queue(ndev);
+	if (netif_queue_stopped(link->ndev) &&
+	    !mhi_queue_is_full(mbim->mdev, DMA_TO_DEVICE))
+		netif_wake_queue(link->ndev);
+
+unlock:
+	rcu_read_unlock();
 }
 
 static int mhi_mbim_ndo_open(struct net_device *ndev)
