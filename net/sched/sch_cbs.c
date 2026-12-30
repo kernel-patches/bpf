@@ -152,7 +152,7 @@ static s64 timediff_to_credits(s64 timediff, s64 slope)
 
 static s64 delay_from_credits(s64 credits, s64 slope)
 {
-	if (unlikely(slope == 0))
+	if (unlikely(slope <= 0))
 		return S64_MAX;
 
 	return div64_s64(-credits * NSEC_PER_SEC, slope);
@@ -196,16 +196,22 @@ static struct sk_buff *cbs_dequeue_soft(struct Qdisc *sch)
 		return NULL;
 	}
 	if (q->credits < 0) {
-		credits = timediff_to_credits(now - q->last, q->idleslope);
+		s64 idleslope = READ_ONCE(q->idleslope);
+
+		credits = timediff_to_credits(now - q->last, idleslope);
 
 		credits = q->credits + credits;
 		q->credits = min_t(s64, credits, q->hicredit);
 
 		if (q->credits < 0) {
 			s64 delay;
+			s64 expires;
 
-			delay = delay_from_credits(q->credits, q->idleslope);
-			qdisc_watchdog_schedule_ns(&q->watchdog, now + delay);
+			delay = delay_from_credits(q->credits, idleslope);
+			if (delay != S64_MAX &&
+			    !check_add_overflow(now, delay, &expires))
+				qdisc_watchdog_schedule_ns(&q->watchdog,
+							   expires);
 
 			q->last = now;
 
@@ -427,6 +433,14 @@ static int cbs_change(struct Qdisc *sch, struct nlattr *opt,
 	WRITE_ONCE(q->idleslope, (s64)qopt->idleslope * BYTES_PER_KBIT);
 	WRITE_ONCE(q->sendslope, (s64)qopt->sendslope * BYTES_PER_KBIT);
 	WRITE_ONCE(q->offload, qopt->offload);
+
+	if (!q->offload && q->idleslope > 0 && READ_ONCE(sch->q.qlen) > 0) {
+		rcu_read_lock();
+		if (!test_bit(__QDISC_STATE_DEACTIVATED,
+			      &qdisc_root_sleeping(sch)->state))
+			__netif_schedule(qdisc_root(sch));
+		rcu_read_unlock();
+	}
 
 	return 0;
 }
