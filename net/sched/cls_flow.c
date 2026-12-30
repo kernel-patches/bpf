@@ -208,25 +208,63 @@ static u32 flow_get_rtclassid(const struct sk_buff *skb)
 static u32 flow_get_skuid(const struct sk_buff *skb)
 {
 	struct sock *sk = skb_to_full_sk(skb);
+	struct socket *sock;
+	struct file *filp;
+	kuid_t skuid;
 
-	if (sk && sk->sk_socket && sk->sk_socket->file) {
-		kuid_t skuid = sk->sk_socket->file->f_cred->fsuid;
+	if (!sk)
+		return 0;
 
-		return from_kuid(&init_user_ns, skuid);
-	}
-	return 0;
+	sock = READ_ONCE(sk->sk_socket);
+	if (!sock)
+		return 0;
+
+	filp = READ_ONCE(sock->file);
+	if (!filp)
+		return 0;
+
+	skuid = filp->f_cred->fsuid;
+
+	/*
+	 * Ensure the credential read completes before verifying that the
+	 * file has not been recycled under SLAB_TYPESAFE_BY_RCU.
+	 */
+	smp_rmb();
+	if (unlikely(READ_ONCE(sock->file) != filp))
+		return 0;
+
+	return from_kuid(&init_user_ns, skuid);
 }
 
 static u32 flow_get_skgid(const struct sk_buff *skb)
 {
 	struct sock *sk = skb_to_full_sk(skb);
+	struct socket *sock;
+	struct file *filp;
+	kgid_t skgid;
 
-	if (sk && sk->sk_socket && sk->sk_socket->file) {
-		kgid_t skgid = sk->sk_socket->file->f_cred->fsgid;
+	if (!sk)
+		return 0;
 
-		return from_kgid(&init_user_ns, skgid);
-	}
-	return 0;
+	sock = READ_ONCE(sk->sk_socket);
+	if (!sock)
+		return 0;
+
+	filp = READ_ONCE(sock->file);
+	if (!filp)
+		return 0;
+
+	skgid = filp->f_cred->fsgid;
+
+	/*
+	 * Ensure the credential read completes before verifying that the
+	 * file has not been recycled under SLAB_TYPESAFE_BY_RCU.
+	 */
+	smp_rmb();
+	if (unlikely(READ_ONCE(sock->file) != filp))
+		return 0;
+
+	return from_kgid(&init_user_ns, skgid);
 }
 
 static u32 flow_get_vlan_tag(const struct sk_buff *skb)
