@@ -265,8 +265,11 @@ static void ovpn_tcp_send_sock(struct ovpn_peer *peer, struct sock *sk)
 						      peer->tcp.out_msg.len,
 						      flags);
 		if (unlikely(ret < 0)) {
-			if (ret == -EAGAIN)
+			if (ret == -EAGAIN) {
+				/* the rest may be sent by another task */
+				ovpn_skb_cb(skb)->nosignal = true;
 				goto out;
+			}
 
 			net_warn_ratelimited("%s: TCP error to peer %u: %d\n",
 					     netdev_name(peer->ovpn->dev),
@@ -388,6 +391,9 @@ void ovpn_tcp_send_skb(struct ovpn_peer *peer, struct ovpn_socket *sock,
 	u16 len = skb->len;
 
 	*(__be16 *)__skb_push(skb, sizeof(u16)) = htons(len);
+
+	/* current is not the owner of the transport socket */
+	ovpn_skb_cb(skb)->nosignal = true;
 
 	/* we may be called while a transport socket spinlock is held (even
 	 * this same one): never spin, defer to the worker instead
