@@ -9193,7 +9193,8 @@ __init int intel_pmu_init(void)
 		pr_cont("%d-deep LBR, ", x86_pmu.lbr_nr);
 
 		/* only support branch_stack snapshot for perfmon >= v2 */
-		if (x86_pmu.disable_all == intel_pmu_disable_all) {
+		if (IS_ENABLED(CONFIG_BPF_SYSCALL) &&
+		    x86_pmu.disable_all == intel_pmu_disable_all) {
 			if (boot_cpu_has(X86_FEATURE_ARCH_LBR)) {
 				static_call_update(perf_snapshot_branch_stack,
 						   intel_pmu_snapshot_arch_branch_stack);
