@@ -311,12 +311,50 @@ void ipa_modem_resume(struct net_device *netdev)
 	(void)queue_pm_work(&priv->work);
 }
 
+/* Balance each successful vote once, including interrupted boot cycles. */
+static void ipa_modem_pm_release_flag(struct ipa *ipa, bool *held)
+{
+	lockdep_assert_held(&ipa->modem_lock);
+
+	if (!*held)
+		return;
+
+	pm_runtime_mark_last_busy(ipa->dev);
+	(void)pm_runtime_put_autosuspend(ipa->dev);
+	*held = false;
+}
+
+static void ipa_modem_pm_hold(struct ipa *ipa, bool *held, const char *phase)
+{
+	struct device *dev = ipa->dev;
+	int ret;
+
+	lockdep_assert_held(&ipa->modem_lock);
+
+	if (*held)
+		return;
+
+	ret = pm_runtime_get_sync(dev);
+	if (ret < 0) {
+		pm_runtime_put_noidle(dev);
+		dev_err(dev, "error %d powering IPA for modem %s\n", ret, phase);
+		return;
+	}
+
+	*held = true;
+}
+
 int ipa_modem_start(struct ipa *ipa)
 {
 	enum ipa_modem_state state;
 	struct net_device *netdev;
 	struct ipa_priv *priv;
 	int ret;
+
+	/* A late QMI response must not reopen the netdev during shutdown. */
+	guard(mutex)(&ipa->modem_lock);
+	if (ipa->modem_shutdown_pending)
+		return 0;
 
 	/* Only attempt to start the modem if it's stopped */
 	state = atomic_cmpxchg(&ipa->modem_state, IPA_MODEM_STATE_STOPPED,
@@ -361,6 +399,9 @@ out_set_state:
 		atomic_set(&ipa->modem_state, IPA_MODEM_STATE_RUNNING);
 	smp_mb__after_atomic();
 
+	if (!ret)
+		ipa_modem_pm_release_flag(ipa, &ipa->modem_powerup_held);
+
 	return ret;
 }
 
@@ -385,7 +426,8 @@ int ipa_modem_stop(struct ipa *ipa)
 	if (netdev) {
 		struct ipa_priv *priv = netdev_priv(netdev);
 
-		cancel_work_sync(&priv->work);
+		/* Stopping an open netdev can itself trigger runtime resume. */
+		disable_work_sync(&priv->work);
 		/* If it was opened, stop it first */
 		if (netdev->flags & IFF_UP)
 			(void)ipa_stop(netdev);
@@ -404,18 +446,15 @@ int ipa_modem_stop(struct ipa *ipa)
 	return 0;
 }
 
-/* Treat a "clean" modem stop the same as a crash */
-static void ipa_modem_crashed(struct ipa *ipa)
+/* Reset modem-owned IPA resources after a crash or orderly shutdown. */
+static void ipa_modem_reset(struct ipa *ipa)
 {
 	struct device *dev = ipa->dev;
 	int ret;
 
-	/* Prevent the modem from triggering a call to ipa_setup() */
-	ipa_smp2p_irq_disable_setup(ipa);
-
 	ret = pm_runtime_get_sync(dev);
 	if (ret < 0) {
-		dev_err(dev, "error %d getting power to handle crash\n", ret);
+		dev_err(dev, "error %d getting power for modem reset\n", ret);
 		goto out_power_put;
 	}
 
@@ -454,33 +493,56 @@ static int ipa_modem_notify(struct notifier_block *nb, unsigned long action,
 	struct ipa *ipa = container_of(nb, struct ipa, nb);
 	struct qcom_ssr_notify_data *notify_data = data;
 	struct device *dev = ipa->dev;
+	int ret;
+
+	guard(mutex)(&ipa->modem_lock);
 
 	switch (action) {
 	case QCOM_SSR_BEFORE_POWERUP:
-		dev_info(dev, "received modem starting event\n");
+		ipa_modem_pm_release_flag(ipa, &ipa->modem_shutdown_pending);
+		ipa_modem_pm_hold(ipa, &ipa->modem_powerup_held, "powerup");
 		ipa_uc_power(ipa);
 		ipa_smp2p_notify_reset(ipa);
 		break;
 
 	case QCOM_SSR_AFTER_POWERUP:
-		dev_info(dev, "received modem running event\n");
 		break;
 
 	case QCOM_SSR_BEFORE_SHUTDOWN:
-		dev_info(dev, "received modem %s event\n",
-			 notify_data->crashed ? "crashed" : "stopping");
-		if (ipa->setup_complete)
-			ipa_modem_crashed(ipa);
+		if (!ipa->setup_complete)
+			goto release_power;
+
+		ipa_smp2p_irq_disable_setup(ipa);
+		if (notify_data->crashed) {
+			ipa_modem_reset(ipa);
+			goto release_power;
+		}
+
+		/* The modem still needs IPA clocks, tables and local memory
+		 * until remoteproc stops it.  Quiesce only the AP side now.
+		 */
+		ipa_modem_pm_hold(ipa, &ipa->modem_shutdown_pending, "shutdown");
+		ipa_modem_pm_release_flag(ipa, &ipa->modem_powerup_held);
+		ret = ipa_modem_stop(ipa);
+		if (ret)
+			dev_err(dev, "error %d stopping modem netdev\n", ret);
 		break;
 
 	case QCOM_SSR_AFTER_SHUTDOWN:
-		dev_info(dev, "received modem offline event\n");
-		break;
+		if (ipa->modem_shutdown_pending && ipa->setup_complete)
+			ipa_modem_reset(ipa);
+		goto release_power;
 
 	default:
 		dev_err(dev, "received unrecognized event %lu\n", action);
 		break;
 	}
+
+	return NOTIFY_OK;
+
+release_power:
+	ipa_modem_pm_release_flag(ipa, &ipa->modem_shutdown_pending);
+	ipa_modem_pm_release_flag(ipa, &ipa->modem_powerup_held);
 
 	return NOTIFY_OK;
 }
@@ -508,6 +570,10 @@ void ipa_modem_deconfig(struct ipa *ipa)
 	ret = qcom_unregister_ssr_notifier(ipa->notifier, &ipa->nb);
 	if (ret)
 		dev_err(dev, "error %d unregistering notifier", ret);
+
+	guard(mutex)(&ipa->modem_lock);
+	ipa_modem_pm_release_flag(ipa, &ipa->modem_shutdown_pending);
+	ipa_modem_pm_release_flag(ipa, &ipa->modem_powerup_held);
 
 	ipa->notifier = NULL;
 	memset(&ipa->nb, 0, sizeof(ipa->nb));
