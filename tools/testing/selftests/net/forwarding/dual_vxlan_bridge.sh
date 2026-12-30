@@ -242,6 +242,7 @@ ns_init_common()
 	ip link set dev br3 up
 
 	ip link add name w1 type veth peer name w2
+	ip link set dev w2 addrgenmode none
 
 	ip link set dev w1 master br3
 	ip link set dev w1 up
