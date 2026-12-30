@@ -28,6 +28,7 @@ struct ring {
 	void *data;
 	unsigned long *consumer_pos;
 	unsigned long *producer_pos;
+	unsigned long *overwrite_pos;
 	unsigned long mask;
 	int map_fd;
 	bool overwrite;
@@ -150,6 +151,13 @@ int ring_buffer__add(struct ring_buffer *rb, int map_fd,
 	}
 	r->producer_pos = tmp;
 	r->data = tmp + rb->page_size;
+	/*
+	 * overwrite_pos is the third unsigned long in the producer page, after
+	 * producer_pos and pending_pos. A 32-bit libbpf doesn't use it: on a
+	 * 64-bit kernel it is at a different offset.
+	 */
+	if (r->overwrite && sizeof(unsigned long) == sizeof(__u64))
+		r->overwrite_pos = r->producer_pos + 2;
 
 	e = &rb->events[rb->ring_cnt];
 	memset(e, 0, sizeof(*e));
@@ -426,11 +434,19 @@ unsigned long ring__producer_pos(const struct ring *r)
 
 size_t ring__avail_data_size(const struct ring *r)
 {
-	unsigned long cons_pos, prod_pos;
+	unsigned long cons_pos, prod_pos, over_pos;
 
 	cons_pos = ring__consumer_pos(r);
+	if (!r->overwrite_pos)
+		return ring__producer_pos(r) - cons_pos;
+
+	/*
+	 * Records before overwrite_pos are gone. Load it before producer_pos, like
+	 * the kernel does, so that it can't be ahead of producer_pos.
+	 */
+	over_pos = smp_load_acquire(r->overwrite_pos);
 	prod_pos = ring__producer_pos(r);
-	return prod_pos - cons_pos;
+	return min(prod_pos - cons_pos, prod_pos - over_pos);
 }
 
 size_t ring__size(const struct ring *r)
