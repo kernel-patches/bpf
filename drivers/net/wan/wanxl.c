@@ -36,6 +36,8 @@
 static const char *version = "wanXL serial card driver version: 0.48";
 
 #define PLX_CTL_RESET   0x40000000 /* adapter reset */
+#define PLX_INTCSR_PCI_EN	0x00000100 /* PCI interrupt enable */
+#define PLX_INTCSR_PDB_EN	0x00000200 /* PCI doorbell interrupt enable */
 
 #undef DEBUG_PKT
 
@@ -179,9 +181,12 @@ static inline void wanxl_tx_intr(struct port *port)
 			dev->stats.tx_packets++;
 			dev->stats.tx_bytes += skb->len;
 		}
-		desc->stat = PACKET_EMPTY; /* Free descriptor */
 		dma_unmap_single(&port->card->pdev->dev, desc->address,
 				 skb->len, DMA_TO_DEVICE);
+		port->tx_skbs[port->tx_in] = NULL;
+		/* Order clearing tx_skbs[] before exposing PACKET_EMPTY to wanxl_xmit(). */
+		smp_wmb();
+		desc->stat = PACKET_EMPTY; /* Free descriptor */
 		dev_consume_skb_irq(skb);
 		port->tx_in = (port->tx_in + 1) % TX_BUFFERS;
 	}
@@ -443,11 +448,16 @@ static int wanxl_close(struct net_device *dev)
 		desc_t *desc = &get_status(port)->tx_descs[i];
 
 		if (desc->stat != PACKET_EMPTY) {
+			struct sk_buff *skb = port->tx_skbs[i];
+
 			desc->stat = PACKET_EMPTY;
-			dma_unmap_single(&port->card->pdev->dev,
-					 desc->address, port->tx_skbs[i]->len,
-					 DMA_TO_DEVICE);
-			dev_kfree_skb(port->tx_skbs[i]);
+			if (skb) {
+				port->tx_skbs[i] = NULL;
+				dma_unmap_single(&port->card->pdev->dev,
+						 desc->address, skb->len,
+						 DMA_TO_DEVICE);
+				dev_kfree_skb(skb);
+			}
 		}
 	}
 	return 0;
@@ -479,6 +489,15 @@ static int wanxl_puts_command(struct card *card, u32 cmd)
 	return -1;
 }
 
+static void wanxl_disable_irqs(struct card *card)
+{
+	u32 intcsr = readl(card->plx + PLX_INTERRUPT_CS);
+
+	writel(intcsr & ~(PLX_INTCSR_PCI_EN | PLX_INTCSR_PDB_EN),
+	       card->plx + PLX_INTERRUPT_CS);
+	readl(card->plx + PLX_INTERRUPT_CS); /* wait for posted write */
+}
+
 static void wanxl_reset(struct card *card)
 {
 	u32 old_value = readl(card->plx + PLX_CONTROL) & ~PLX_CTL_RESET;
@@ -496,17 +515,46 @@ static void wanxl_pci_remove_one(struct pci_dev *pdev)
 	struct card *card = pci_get_drvdata(pdev);
 	int i;
 
+	if (card->plx)
+		wanxl_disable_irqs(card);
+
+	if (card->irq)
+		free_irq(card->irq, card);
+
 	for (i = 0; i < card->n_ports; i++) {
 		unregister_hdlc_device(card->ports[i].dev);
 		free_netdev(card->ports[i].dev);
 	}
 
-	/* unregister and free all host resources */
-	if (card->irq)
-		free_irq(card->irq, card);
-
-	if (card->plx)
+	/* reset card and free remaining host resources */
+	if (card->plx) {
 		wanxl_reset(card);
+		wanxl_disable_irqs(card);
+		writel(readl(card->plx + PLX_DOORBELL_FROM_CARD),
+		       card->plx + PLX_DOORBELL_FROM_CARD);
+		readl(card->plx + PLX_DOORBELL_FROM_CARD);
+	}
+
+	if (card->status) {
+		for (i = 0; i < card->n_ports; i++) {
+			struct port *port = &card->ports[i];
+			int j;
+
+			for (j = 0; j < TX_BUFFERS; j++) {
+				desc_t *desc = &get_status(port)->tx_descs[j];
+
+				if (port->tx_skbs[j]) {
+					desc->stat = PACKET_EMPTY;
+					dma_unmap_single(&pdev->dev,
+							 desc->address,
+							 port->tx_skbs[j]->len,
+							 DMA_TO_DEVICE);
+					dev_kfree_skb(port->tx_skbs[j]);
+					port->tx_skbs[j] = NULL;
+				}
+			}
+		}
+	}
 
 	for (i = 0; i < RX_QUEUE_LENGTH; i++)
 		if (card->rx_skbs[i]) {
