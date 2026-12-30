@@ -1744,7 +1744,6 @@ static irqreturn_t dpaa2_switch_irq0_handler_thread(int irq_num, void *arg)
 	struct ethsw_port_priv *port_priv;
 	u32 status = 0;
 	int err, if_id;
-	bool had_mac;
 
 	err = dpsw_get_irq_status(ethsw->mc_io, 0, ethsw->dpsw_handle,
 				  DPSW_IRQ_INDEX_IF, &status);
@@ -1768,14 +1767,14 @@ static irqreturn_t dpaa2_switch_irq0_handler_thread(int irq_num, void *arg)
 		/* We can avoid locking because the "endpoint changed" IRQ
 		 * handler is the only one who changes priv->mac at runtime,
 		 * so we are not racing with anyone.
+		 *
+		 * Disconnect previous MAC, then connect to current endpoint.
 		 */
-		had_mac = !!port_priv->mac;
-		if (had_mac) {
+		if (port_priv->mac) {
 			dpaa2_switch_port_disconnect_mac(port_priv);
 			dpaa2_switch_port_link_state_update(port_priv->netdev);
-		} else {
-			dpaa2_switch_port_connect_mac(port_priv);
 		}
+		dpaa2_switch_port_connect_mac(port_priv);
 	}
 
 out_clear:
