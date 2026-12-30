@@ -140,8 +140,8 @@ static int ncsi_aen_handler_lsc(struct ncsi_dev_priv *ndp,
 static int ncsi_aen_handler_cr(struct ncsi_dev_priv *ndp,
 			       struct ncsi_aen_pkt_hdr *h)
 {
+	unsigned long flags, cflags;
 	struct ncsi_channel *nc;
-	unsigned long flags;
 
 	/* Find the NCSI channel */
 	ncsi_find_package_and_channel(ndp, h->common.channel, NULL, &nc);
@@ -157,15 +157,21 @@ static int ncsi_aen_handler_cr(struct ncsi_dev_priv *ndp,
 	spin_unlock_irqrestore(&nc->lock, flags);
 
 	ncsi_stop_channel_monitor(nc);
-	spin_lock_irqsave(&nc->lock, flags);
-	nc->state = NCSI_CHANNEL_INVISIBLE;
-	spin_unlock_irqrestore(&nc->lock, flags);
 
+	spin_lock_irqsave(&nc->lock, cflags);
 	spin_lock_irqsave(&ndp->lock, flags);
+	if (!list_empty(&nc->link) ||
+	    nc->state != NCSI_CHANNEL_ACTIVE ||
+	    nc->monitor.enabled) {
+		spin_unlock_irqrestore(&ndp->lock, flags);
+		spin_unlock_irqrestore(&nc->lock, cflags);
+		return 0;
+	}
 	nc->state = NCSI_CHANNEL_INACTIVE;
 	list_add_tail_rcu(&nc->link, &ndp->channel_queue);
 	spin_unlock_irqrestore(&ndp->lock, flags);
 	nc->modes[NCSI_MODE_TX_ENABLE].enable = 0;
+	spin_unlock_irqrestore(&nc->lock, cflags);
 
 	return ncsi_process_next_channel(ndp);
 }
