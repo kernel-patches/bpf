@@ -24,6 +24,7 @@
 #include <linux/interrupt.h>
 #include <linux/ioport.h>
 #include <linux/netdevice.h>
+#include <linux/rtnetlink.h>
 #include <linux/hdlc.h>
 #include <linux/pci.h>
 #include <linux/dma-mapping.h>
@@ -190,16 +191,19 @@ static inline void wanxl_tx_intr(struct port *port)
 static inline void wanxl_rx_intr(struct card *card)
 {
 	desc_t *desc;
+	u32 stat;
 
 	while (desc = &card->status->rx_descs[card->rx_in],
-	       desc->stat != PACKET_EMPTY) {
-		if ((desc->stat & PACKET_PORT_MASK) > card->n_ports) {
+	       (stat = READ_ONCE(desc->stat)) != PACKET_EMPTY) {
+		int port_idx = stat & PACKET_PORT_MASK;
+
+		/* Pairs with smp_store_release() in wanxl_pci_init_one() */
+		if (port_idx >= smp_load_acquire(&card->n_ports)) {
 			pr_crit("%s: received packet for nonexistent port\n",
 				pci_name(card->pdev));
 		} else {
 			struct sk_buff *skb = card->rx_skbs[card->rx_in];
-			struct port *port = &card->ports[desc->stat &
-						    PACKET_PORT_MASK];
+			struct port *port = &card->ports[port_idx];
 			struct net_device *dev = port->dev;
 
 			if (!skb) {
@@ -245,10 +249,14 @@ static irqreturn_t wanxl_intr(int irq, void *dev_id)
 	int handled = 0;
 
 	while ((stat = readl(card->plx + PLX_DOORBELL_FROM_CARD)) != 0) {
+		int n_ports;
+
 		handled = 1;
 		writel(stat, card->plx + PLX_DOORBELL_FROM_CARD);
 
-		for (i = 0; i < card->n_ports; i++) {
+		/* Pairs with smp_store_release() in wanxl_pci_init_one() */
+		n_ports = smp_load_acquire(&card->n_ports);
+		for (i = 0; i < n_ports; i++) {
 			if (stat & (1 << (DOORBELL_FROM_CARD_TX_0 + i)))
 				wanxl_tx_intr(&card->ports[i]);
 			if (stat & (1 << (DOORBELL_FROM_CARD_CABLE_0 + i)))
@@ -767,14 +775,18 @@ static int wanxl_pci_init_one(struct pci_dev *pdev,
 		port->card = card;
 		port->node = i;
 		get_status(port)->clocking = CLOCK_EXT;
-		if (register_hdlc_device(dev)) {
+		rtnl_lock();
+		if (register_netdevice(dev)) {
+			rtnl_unlock();
 			pr_err("%s: unable to register hdlc device\n",
 			       pci_name(pdev));
 			free_netdev(dev);
 			wanxl_pci_remove_one(pdev);
 			return -ENOBUFS;
 		}
-		card->n_ports++;
+		/* Pairs with smp_load_acquire() in wanxl_intr()/wanxl_rx_intr() */
+		smp_store_release(&card->n_ports, i + 1);
+		rtnl_unlock();
 	}
 
 	pr_info("%s: port", pci_name(pdev));
