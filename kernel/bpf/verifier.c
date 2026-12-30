@@ -15142,14 +15142,19 @@ static bool is_kfunc_dynptr_write(struct bpf_call_arg_meta *meta)
 }
 
 /*
- * These get a pointer from __bpf_dynptr_data_rw() and write to it: the output
- * goes to what their third argument, a dynptr, points to, and the next IV to
- * what their fourth points to. The head of an skb stays where it is.
+ * These get a pointer from __bpf_dynptr_data_rw() and write to it. The crypto
+ * kfuncs write the output to what their third argument, a dynptr, points to,
+ * and the next IV to what their fourth points to. bpf_cgroup_read_xattr()
+ * writes the value to its third argument, which is its last. The head of an
+ * skb stays where it is.
  */
 BTF_SET_START(dynptr_data_rw_kfuncs)
 #ifdef CONFIG_BPF_CRYPTO
 BTF_ID(func, bpf_crypto_decrypt)
 BTF_ID(func, bpf_crypto_encrypt)
+#endif
+#if defined(CONFIG_BPF_LSM) && defined(CONFIG_CGROUPS)
+BTF_ID(func, bpf_cgroup_read_xattr)
 #endif
 BTF_SET_END(dynptr_data_rw_kfuncs)
 
