@@ -1504,7 +1504,8 @@ static int __init amd_core_pmu_init(void)
 		static_call_update(amd_pmu_branch_del, amd_pmu_lbr_del);
 
 		/* Only support branch_stack snapshot on perfmon v2 */
-		if (x86_pmu.handle_irq == amd_pmu_v2_handle_irq)
+		if (IS_ENABLED(CONFIG_BPF_SYSCALL) &&
+		    x86_pmu.handle_irq == amd_pmu_v2_handle_irq)
 			static_call_update(perf_snapshot_branch_stack, amd_pmu_v2_snapshot_branch_stack);
 	} else if (!amd_brs_init()) {
 		/*

@@ -293,6 +293,10 @@ static inline bool event_needs_opmask(struct perf_event *event)
 static inline bool __event_needs_egprs(struct perf_event *event,
 				       u64 sample_type)
 {
+	/* perf_reg_validate() refuses eGPRs in 32-bit kernels. */
+	if (!IS_ENABLED(CONFIG_X86_64))
+		return false;
+
 	if (!event->attr.sample_simd_regs_enabled)
 		return false;
 
@@ -318,6 +322,10 @@ static inline bool event_needs_egprs(struct perf_event *event)
 static inline bool __event_needs_ssp(struct perf_event *event,
 				     u64 sample_type)
 {
+	/* perf_reg_validate() refuses SSP in 32-bit kernels. */
+	if (!IS_ENABLED(CONFIG_X86_64))
+		return false;
+
 	if (!event->attr.sample_simd_regs_enabled)
 		return false;
 

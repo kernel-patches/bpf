@@ -513,6 +513,13 @@ config HAVE_PERF_REGS
 	  Support selective register dumps for perf events. This includes
 	  bit-mapping of each registers and a unique architecture id.
 
+config HAVE_PERF_SIMD_REGS
+	bool
+	help
+	  Support dumps of SIMD registers for perf events. Selected if a PMU
+	  driver can set PERF_PMU_CAP_SIMD_REGS. The architecture provides
+	  perf_simd_reg_validate() and perf_simd_reg_value().
+
 config HAVE_PERF_USER_STACK_DUMP
 	bool
 	help
