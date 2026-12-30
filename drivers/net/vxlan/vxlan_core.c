@@ -1567,6 +1567,14 @@ static enum skb_drop_reason vxlan_remcsum(struct sk_buff *skb, u32 vxflags)
 	if (reason)
 		return reason;
 
+	/* In nopartial mode the checksum is stored in the packet, at an
+	 * offset the sender picks. A clone may share those bytes, header
+	 * or payload, and must not see the store.
+	 */
+	if ((vxflags & VXLAN_F_REMCSUM_NOPARTIAL) &&
+	    skb_ensure_writable(skb, offset + sizeof(u16)))
+		return SKB_DROP_REASON_NOMEM;
+
 	skb_remcsum_process(skb, (void *)(vxlan_hdr(skb) + 1), start, offset,
 			    !!(vxflags & VXLAN_F_REMCSUM_NOPARTIAL));
 	return SKB_NOT_DROPPED_YET;
