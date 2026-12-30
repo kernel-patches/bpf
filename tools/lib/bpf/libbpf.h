@@ -1542,7 +1542,10 @@ struct ring_buffer;
 struct ring;
 struct user_ring_buffer;
 
-/* Callback-based consumption is unsupported for BPF_F_RB_OVERWRITE maps. */
+/*
+ * Callback-based consumption is unsupported for BPF_F_RB_OVERWRITE maps.
+ * The callback can be NULL for rings that are consumed with ring__next().
+ */
 typedef int (*ring_buffer_sample_fn)(void *ctx, void *data, size_t size);
 
 struct ring_buffer_opts {
@@ -1558,6 +1561,25 @@ LIBBPF_API void ring_buffer__free(struct ring_buffer *rb);
 LIBBPF_API int ring_buffer__add(struct ring_buffer *rb, int map_fd,
 				ring_buffer_sample_fn sample_cb, void *ctx);
 LIBBPF_API int ring_buffer__poll(struct ring_buffer *rb, int timeout_ms);
+
+/**
+ * @brief **ring_buffer__wait()** waits until at least one of the rings has
+ * data, without consuming it.
+ *
+ * Unlike **ring_buffer__poll()**, it doesn't call sample callbacks, so it also
+ * works for rings that are consumed with **ring__next()**.
+ *
+ * A ring has data when the producer is ahead of the consumer. It can still
+ * have no record to return, e.g. if the next record is not committed yet or
+ * all records were discarded.
+ *
+ * @param rb A ringbuffer manager object.
+ * @param timeout_ms Maximum time to wait in milliseconds, 0 to not wait at
+ * all, -1 to wait indefinitely.
+ * @return The number of rings that have data, 0 if the timeout expired, or a
+ * negative error code on failure.
+ */
+LIBBPF_API int ring_buffer__wait(struct ring_buffer *rb, int timeout_ms);
 LIBBPF_API int ring_buffer__consume(struct ring_buffer *rb);
 LIBBPF_API int ring_buffer__consume_n(struct ring_buffer *rb, size_t n);
 LIBBPF_API int ring_buffer__epoll_fd(const struct ring_buffer *rb);
@@ -1575,6 +1597,35 @@ LIBBPF_API int ring_buffer__epoll_fd(const struct ring_buffer *rb);
  */
 LIBBPF_API struct ring *ring_buffer__ring(struct ring_buffer *rb,
 					  unsigned int idx);
+
+struct ring_opts {
+	size_t sz;
+	size_t :0;
+};
+#define ring_opts__last_field sz
+
+/**
+ * @brief **ring__new()** creates a ringbuffer object for a single
+ * BPF_MAP_TYPE_RINGBUF map, without a ringbuffer manager.
+ *
+ * The ring has no sample callback, so it can only be consumed with
+ * **ring__next()**. Free it with **ring__free()**. To wait for data, poll
+ * *map_fd*.
+ *
+ * @param map_fd File descriptor of a BPF_MAP_TYPE_RINGBUF map.
+ * @param opts Options, can be NULL.
+ * @return A ringbuffer object on success; NULL and errno set on error.
+ */
+LIBBPF_API struct ring *ring__new(int map_fd, const struct ring_opts *opts);
+
+/**
+ * @brief **ring__free()** frees a ringbuffer object created with
+ * **ring__new()**. Rings returned by **ring_buffer__ring()** are freed by
+ * **ring_buffer__free()** and must not be passed to this function.
+ *
+ * @param r A ringbuffer object, can be NULL.
+ */
+LIBBPF_API void ring__free(struct ring *r);
 
 /**
  * @brief **ring__consumer_pos()** returns the current consumer position in the
@@ -1643,6 +1694,103 @@ LIBBPF_API int ring__consume(struct ring *r);
  * @return The number of records consumed, or a negative error code on failure.
  */
 LIBBPF_API int ring__consume_n(struct ring *r, size_t n);
+
+/*
+ * Record API: get records one by one with ring__next() instead of having them
+ * passed to a sample callback. It can only be used on rings that don't have a
+ * sample callback.
+ */
+
+/**
+ * struct ring_rec describes a record returned by **ring__next()**.
+ */
+struct ring_rec {
+	const void *data;	/* record data */
+	unsigned long pos;	/* position of the record in the ring buffer */
+	__u32 len;		/* size of record data in bytes */
+};
+
+/**
+ * @brief **ring__next()** returns the next record in the ring buffer without
+ * consuming it.
+ *
+ * Record data stays valid until **ring__release()** is called, so multiple
+ * records can be processed and then consumed together:
+ *
+ *	do {
+ *		while ((rec = ring__next(r)))
+ *			handle(rec->data, rec->len);
+ *	} while (ring__release(r) > 0);
+ *
+ * Each call overwrites the previously returned struct ring_rec, so copy the
+ * struct if its fields are needed across calls.
+ *
+ * In an overwritable ring buffer (BPF_F_RB_OVERWRITE) record data can be
+ * overwritten at any time; see **ring__invalidated()**.
+ *
+ * **ring__next()** and **ring__release()** are not supported by 32-bit libbpf,
+ * where they fail with EOPNOTSUPP.
+ *
+ * @param r A ringbuffer object.
+ * @return The next record, or NULL if there is nothing to consume or on error
+ * (with errno set; errno is left unchanged when there is nothing to consume).
+ */
+LIBBPF_API const struct ring_rec *ring__next(struct ring *r);
+
+/**
+ * @brief **ring__release()** consumes all records returned by **ring__next()**
+ * since the last **ring__release()** or **ring__rewind()**.
+ *
+ * By default the kernel wakes up a waiting consumer only when a record is
+ * committed at the consumer position, so there is no wakeup for the next
+ * record if it was committed before the release. **ring__release()** returns 1
+ * in that case, so that the caller can read the record instead of waiting.
+ *
+ * @param r A ringbuffer object.
+ * @return 1 if the next record is already committed (or, in overwrite mode, if
+ * the producer has lapped the consumer), 0 if not, or a negative error code on
+ * failure.
+ */
+LIBBPF_API int ring__release(struct ring *r);
+
+/**
+ * @brief **ring__rewind()** rewinds to the first unreleased record, so that
+ * **ring__next()** returns the same records again.
+ *
+ * In an overwritable ring buffer, records that were overwritten in the
+ * meantime are not returned again: **ring__next()** continues from the oldest
+ * remaining record.
+ *
+ * @param r A ringbuffer object.
+ */
+LIBBPF_API void ring__rewind(struct ring *r);
+
+/**
+ * @brief **ring__invalidated()** checks if the record last returned by
+ * **ring__next()** may have been overwritten.
+ *
+ * The kernel can overwrite records of an overwritable ring buffer
+ * (BPF_F_RB_OVERWRITE) while they are being read. Copy record data first, and
+ * use the copy only if this function returns false afterwards:
+ *
+ *	do {
+ *		while ((rec = ring__next(r))) {
+ *			memcpy(copy, rec->data, rec->len);
+ *			if (ring__invalidated(r))
+ *				continue;
+ *			handle(copy, rec->len);
+ *		}
+ *	} while (ring__release(r) > 0);
+ *
+ * If records were overwritten, **ring__next()** continues from the oldest
+ * remaining record. *pos* and *len* of a returned record are already validated
+ * and don't need this check.
+ *
+ * @param r A ringbuffer object.
+ * @return true if the record may have been overwritten, false if not. Always
+ * false for a ring buffer that is not overwritable.
+ */
+LIBBPF_API bool ring__invalidated(const struct ring *r);
 
 struct user_ring_buffer_opts {
 	size_t sz; /* size of this struct, for forward/backward compatibility */

@@ -23,14 +23,24 @@
 #include "bpf.h"
 
 struct ring {
+	struct ring_rec rec;
+	/* always zero, in case struct ring_rec needs new fields */
+	__u64 rec_reserved[2];
 	ring_buffer_sample_fn sample_cb;
 	void *ctx;
 	void *data;
 	unsigned long *consumer_pos;
 	unsigned long *producer_pos;
+	unsigned long *overwrite_pos;
 	unsigned long mask;
+	/* ring__next() state: position of the next record and cached producer_pos */
+	unsigned long next_pos;
+	unsigned long prod_pos;
+	size_t page_size;
 	int map_fd;
 	bool overwrite;
+	/* created by ring__new(), not owned by a ring_buffer */
+	bool standalone;
 };
 
 struct ring_buffer {
@@ -58,28 +68,24 @@ struct ringbuf_hdr {
 	__u32 pad;
 };
 
-static void ringbuf_free_ring(struct ring_buffer *rb, struct ring *r)
+static void ringbuf_free_ring(struct ring *r)
 {
 	if (r->consumer_pos) {
-		munmap(r->consumer_pos, rb->page_size);
+		munmap(r->consumer_pos, r->page_size);
 		r->consumer_pos = NULL;
 	}
 	if (r->producer_pos) {
-		munmap(r->producer_pos, rb->page_size + 2 * (r->mask + 1));
+		munmap(r->producer_pos, r->page_size + 2 * (r->mask + 1));
 		r->producer_pos = NULL;
 	}
 
 	free(r);
 }
 
-/* Add extra RINGBUF maps to this ring buffer manager */
-int ring_buffer__add(struct ring_buffer *rb, int map_fd,
-		     ring_buffer_sample_fn sample_cb, void *ctx)
+static int ringbuf_map_ring(struct ring *r, int map_fd)
 {
 	struct bpf_map_info info;
 	__u32 len = sizeof(info);
-	struct epoll_event *e;
-	struct ring *r;
 	__u64 mmap_sz;
 	void *tmp;
 	int err;
@@ -91,43 +97,26 @@ int ring_buffer__add(struct ring_buffer *rb, int map_fd,
 		err = -errno;
 		pr_warn("ringbuf: failed to get map info for fd=%d: %s\n",
 			map_fd, errstr(err));
-		return libbpf_err(err);
+		return err;
 	}
 
 	if (info.type != BPF_MAP_TYPE_RINGBUF) {
 		pr_warn("ringbuf: map fd=%d is not BPF_MAP_TYPE_RINGBUF\n",
 			map_fd);
-		return libbpf_err(-EINVAL);
+		return -EINVAL;
 	}
 
-	tmp = libbpf_reallocarray(rb->rings, rb->ring_cnt + 1, sizeof(*rb->rings));
-	if (!tmp)
-		return libbpf_err(-ENOMEM);
-	rb->rings = tmp;
-
-	tmp = libbpf_reallocarray(rb->events, rb->ring_cnt + 1, sizeof(*rb->events));
-	if (!tmp)
-		return libbpf_err(-ENOMEM);
-	rb->events = tmp;
-
-	r = calloc(1, sizeof(*r));
-	if (!r)
-		return libbpf_err(-ENOMEM);
-	rb->rings[rb->ring_cnt] = r;
-
 	r->map_fd = map_fd;
-	r->sample_cb = sample_cb;
-	r->ctx = ctx;
 	r->mask = info.max_entries - 1;
 	r->overwrite = info.map_flags & BPF_F_RB_OVERWRITE;
 
 	/* Map writable consumer page */
-	tmp = mmap(NULL, rb->page_size, PROT_READ | PROT_WRITE, MAP_SHARED, map_fd, 0);
+	tmp = mmap(NULL, r->page_size, PROT_READ | PROT_WRITE, MAP_SHARED, map_fd, 0);
 	if (tmp == MAP_FAILED) {
 		err = -errno;
 		pr_warn("ringbuf: failed to mmap consumer page for map fd=%d: %s\n",
 			map_fd, errstr(err));
-		goto err_out;
+		return err;
 	}
 	r->consumer_pos = tmp;
 
@@ -135,21 +124,67 @@ int ring_buffer__add(struct ring_buffer *rb, int map_fd,
 	 * data size to allow simple reading of samples that wrap around the
 	 * end of a ring buffer. See kernel implementation for details.
 	 */
-	mmap_sz = rb->page_size + 2 * (__u64)info.max_entries;
+	mmap_sz = r->page_size + 2 * (__u64)info.max_entries;
 	if (mmap_sz != (__u64)(size_t)mmap_sz) {
-		err = -E2BIG;
 		pr_warn("ringbuf: ring buffer size (%u) is too big\n", info.max_entries);
-		goto err_out;
+		return -E2BIG;
 	}
-	tmp = mmap(NULL, (size_t)mmap_sz, PROT_READ, MAP_SHARED, map_fd, rb->page_size);
+	tmp = mmap(NULL, (size_t)mmap_sz, PROT_READ, MAP_SHARED, map_fd, r->page_size);
 	if (tmp == MAP_FAILED) {
 		err = -errno;
 		pr_warn("ringbuf: failed to mmap data pages for map fd=%d: %s\n",
 			map_fd, errstr(err));
-		goto err_out;
+		return err;
 	}
 	r->producer_pos = tmp;
-	r->data = tmp + rb->page_size;
+	r->data = tmp + r->page_size;
+	/*
+	 * overwrite_pos is the third unsigned long in the producer page, after
+	 * producer_pos and pending_pos. A 32-bit libbpf doesn't use it: on a
+	 * 64-bit kernel it is at a different offset.
+	 */
+	if (r->overwrite && sizeof(unsigned long) == sizeof(__u64))
+		r->overwrite_pos = r->producer_pos + 2;
+	r->next_pos = smp_load_acquire(r->consumer_pos);
+	r->prod_pos = r->next_pos;
+
+	return 0;
+}
+
+/* Add extra RINGBUF maps to this ring buffer manager */
+int ring_buffer__add(struct ring_buffer *rb, int map_fd,
+		     ring_buffer_sample_fn sample_cb, void *ctx)
+{
+	struct epoll_event *e;
+	struct ring *r;
+	void *tmp;
+	int err;
+
+	r = calloc(1, sizeof(*r));
+	if (!r)
+		return libbpf_err(-ENOMEM);
+
+	r->page_size = rb->page_size;
+	r->sample_cb = sample_cb;
+	r->ctx = ctx;
+
+	err = ringbuf_map_ring(r, map_fd);
+	if (err)
+		goto err_out;
+
+	tmp = libbpf_reallocarray(rb->rings, rb->ring_cnt + 1, sizeof(*rb->rings));
+	if (!tmp) {
+		err = -ENOMEM;
+		goto err_out;
+	}
+	rb->rings = tmp;
+
+	tmp = libbpf_reallocarray(rb->events, rb->ring_cnt + 1, sizeof(*rb->events));
+	if (!tmp) {
+		err = -ENOMEM;
+		goto err_out;
+	}
+	rb->events = tmp;
 
 	e = &rb->events[rb->ring_cnt];
 	memset(e, 0, sizeof(*e));
@@ -163,12 +198,51 @@ int ring_buffer__add(struct ring_buffer *rb, int map_fd,
 		goto err_out;
 	}
 
+	rb->rings[rb->ring_cnt] = r;
 	rb->ring_cnt++;
 	return 0;
 
 err_out:
-	ringbuf_free_ring(rb, r);
+	ringbuf_free_ring(r);
 	return libbpf_err(err);
+}
+
+struct ring *ring__new(int map_fd, const struct ring_opts *opts)
+{
+	struct ring *r;
+	int err;
+
+	if (!OPTS_VALID(opts, ring_opts))
+		return errno = EINVAL, NULL;
+
+	r = calloc(1, sizeof(*r));
+	if (!r)
+		return errno = ENOMEM, NULL;
+
+	r->page_size = getpagesize();
+	r->standalone = true;
+
+	err = ringbuf_map_ring(r, map_fd);
+	if (err) {
+		ringbuf_free_ring(r);
+		return errno = -err, NULL;
+	}
+
+	return r;
+}
+
+void ring__free(struct ring *r)
+{
+	if (!r)
+		return;
+
+	if (!r->standalone) {
+		pr_warn("ringbuf: ring__free() called for a ring owned by ring_buffer, map fd=%d\n",
+			r->map_fd);
+		return;
+	}
+
+	ringbuf_free_ring(r);
 }
 
 void ring_buffer__free(struct ring_buffer *rb)
@@ -179,7 +253,7 @@ void ring_buffer__free(struct ring_buffer *rb)
 		return;
 
 	for (i = 0; i < rb->ring_cnt; ++i)
-		ringbuf_free_ring(rb, rb->rings[i]);
+		ringbuf_free_ring(rb->rings[i]);
 	if (rb->epoll_fd >= 0)
 		close(rb->epoll_fd);
 
@@ -378,9 +452,9 @@ int ring_buffer__poll(struct ring_buffer *rb, int timeout_ms)
 	if (err)
 		return libbpf_err(err);
 
-	cnt = epoll_wait(rb->epoll_fd, rb->events, rb->ring_cnt, timeout_ms);
+	cnt = ring_buffer__wait(rb, timeout_ms);
 	if (cnt < 0)
-		return libbpf_err(-errno);
+		return cnt;
 
 	for (i = 0; i < cnt; i++) {
 		__u32 ring_id = rb->events[i].data.fd;
@@ -394,6 +468,18 @@ int ring_buffer__poll(struct ring_buffer *rb, int timeout_ms)
 	if (res > INT_MAX)
 		res = INT_MAX;
 	return res;
+}
+
+/* Wait for data in the ring(s) without consuming it */
+int ring_buffer__wait(struct ring_buffer *rb, int timeout_ms)
+{
+	int cnt;
+
+	cnt = epoll_wait(rb->epoll_fd, rb->events, rb->ring_cnt, timeout_ms);
+	if (cnt < 0)
+		return libbpf_err(-errno);
+
+	return cnt;
 }
 
 /* Get an fd that can be used to sleep until data is available in the ring(s) */
@@ -412,7 +498,7 @@ struct ring *ring_buffer__ring(struct ring_buffer *rb, unsigned int idx)
 
 unsigned long ring__consumer_pos(const struct ring *r)
 {
-	/* Synchronizes with smp_store_release() in ringbuf_process_ring(). */
+	/* Synchronizes with smp_store_release() in ringbuf_process_ring() and ring__release(). */
 	return smp_load_acquire(r->consumer_pos);
 }
 
@@ -426,11 +512,19 @@ unsigned long ring__producer_pos(const struct ring *r)
 
 size_t ring__avail_data_size(const struct ring *r)
 {
-	unsigned long cons_pos, prod_pos;
+	unsigned long cons_pos, prod_pos, over_pos;
 
 	cons_pos = ring__consumer_pos(r);
+	if (!r->overwrite_pos)
+		return ring__producer_pos(r) - cons_pos;
+
+	/*
+	 * Records before overwrite_pos are gone. Load it before producer_pos, like
+	 * the kernel does, so that it can't be ahead of producer_pos.
+	 */
+	over_pos = smp_load_acquire(r->overwrite_pos);
 	prod_pos = ring__producer_pos(r);
-	return prod_pos - cons_pos;
+	return min(prod_pos - cons_pos, prod_pos - over_pos);
 }
 
 size_t ring__size(const struct ring *r)
@@ -457,6 +551,178 @@ int ring__consume_n(struct ring *r, size_t n)
 int ring__consume(struct ring *r)
 {
 	return ring__consume_n(r, INT_MAX);
+}
+
+/* ring__next() and friends can't be mixed with callbacks on the same ring */
+static int ringbuf_validate_rec_api(const struct ring *r)
+{
+	/*
+	 * A 32-bit libbpf can run on a 64-bit kernel, where it would access
+	 * only half of each position.
+	 */
+	if (sizeof(unsigned long) != sizeof(__u64))
+		return -EOPNOTSUPP;
+	if (unlikely(r->sample_cb))
+		return -EINVAL;
+	return 0;
+}
+
+/*
+ * Overwrite mode: check that whatever was read at pos, and at later positions,
+ * was not overwritten while we were reading it. The producer can overwrite pos
+ * once producer_pos is at least a ring buffer size ahead of pos.
+ *
+ * The caller's reads have to be ordered before the producer_pos load here: by
+ * loading a record header with smp_load_acquire(), or by smp_rmb() after
+ * reading record data.
+ */
+static bool ringbuf_pos_valid(const struct ring *r, unsigned long pos, unsigned long *prod_pos)
+{
+	*prod_pos = smp_load_acquire(r->producer_pos);
+	return *prod_pos - pos <= r->mask;
+}
+
+/* ring__next() for overwritable ring buffers */
+static const struct ring_rec *ringbuf_overwrite_next(struct ring *r)
+{
+	unsigned long pos = r->next_pos, prod_pos;
+	__u32 *len_ptr, len;
+
+	prod_pos = smp_load_acquire(r->producer_pos);
+	for (;;) {
+		if (prod_pos - pos > r->mask) {
+			/*
+			 * The producer lapped us, continue from the oldest record.
+			 * overwrite_pos is never ahead of a producer_pos that is
+			 * loaded after it.
+			 */
+			pos = smp_load_acquire(r->overwrite_pos);
+			prod_pos = smp_load_acquire(r->producer_pos);
+			continue;
+		}
+		r->next_pos = pos;
+		if (pos == prod_pos)
+			return NULL;
+
+		len_ptr = r->data + (pos & r->mask);
+		len = smp_load_acquire(len_ptr);
+		/* if the producer lapped us, this is not a record header */
+		if (!ringbuf_pos_valid(r, pos, &prod_pos))
+			continue;
+		/* record is not committed yet */
+		if (len & BPF_RINGBUF_BUSY_BIT)
+			return NULL;
+
+		r->next_pos = pos + roundup_len(len);
+		if (len & BPF_RINGBUF_DISCARD_BIT) {
+			pos = r->next_pos;
+			continue;
+		}
+		r->rec.data = (void *)len_ptr + BPF_RINGBUF_HDR_SZ;
+		r->rec.pos = pos;
+		r->rec.len = len;
+		return &r->rec;
+	}
+}
+
+const struct ring_rec *ring__next(struct ring *r)
+{
+	unsigned long pos, prod_pos;
+	__u32 *len_ptr, len, rec_sz;
+	int err;
+
+	err = ringbuf_validate_rec_api(r);
+	if (err)
+		return libbpf_err_ptr(err);
+
+	if (unlikely(r->overwrite))
+		return ringbuf_overwrite_next(r);
+
+	pos = r->next_pos;
+	prod_pos = r->prod_pos;
+	for (;;) {
+		if (pos == prod_pos) {
+			prod_pos = smp_load_acquire(r->producer_pos);
+			if (pos == prod_pos)
+				return NULL;
+		}
+
+		len_ptr = r->data + (pos & r->mask);
+		len = smp_load_acquire(len_ptr);
+		/* record is not committed yet */
+		if (len & BPF_RINGBUF_BUSY_BIT)
+			return NULL;
+
+		rec_sz = roundup_len(len);
+		r->next_pos = pos + rec_sz;
+		r->prod_pos = prod_pos;
+		if (!(len & BPF_RINGBUF_DISCARD_BIT)) {
+			r->rec.data = (void *)len_ptr + BPF_RINGBUF_HDR_SZ;
+			r->rec.pos = pos;
+			r->rec.len = len;
+			return &r->rec;
+		}
+		pos += rec_sz;
+	}
+}
+
+bool ring__invalidated(const struct ring *r)
+{
+	unsigned long prod_pos;
+
+	/* rec.data is NULL until ring__next() returns a record */
+	if (!r->overwrite || !r->rec.data)
+		return false;
+
+	/*
+	 * Order the caller's reads of record data before the producer_pos load.
+	 * Pairs with smp_wmb() after the producer_pos update in the kernel.
+	 */
+	smp_rmb();
+	return !ringbuf_pos_valid(r, r->rec.pos, &prod_pos);
+}
+
+int ring__release(struct ring *r)
+{
+	unsigned long pos = r->next_pos, prod_pos;
+	__u32 len;
+	int err;
+
+	err = ringbuf_validate_rec_api(r);
+	if (err)
+		return libbpf_err(err);
+
+	smp_store_release(r->consumer_pos, pos);
+	/*
+	 * bpf_ringbuf_commit() clears the busy bit of a record and then checks
+	 * consumer_pos to see if it has to wake us up. We update consumer_pos
+	 * and then check the record, so without a full barrier in between both
+	 * sides can miss each other's update.
+	 */
+	smp_mb();
+
+	r->prod_pos = smp_load_acquire(r->producer_pos);
+	if (pos == r->prod_pos)
+		return 0;
+	len = smp_load_acquire((__u32 *)(r->data + (pos & r->mask)));
+	if (!(len & BPF_RINGBUF_BUSY_BIT))
+		return 1;
+	/*
+	 * A busy record wakes us up when it is committed, so return 0. In
+	 * overwrite mode return 1 if the producer lapped us, as len was not
+	 * read from a record header then.
+	 */
+	return r->overwrite && !ringbuf_pos_valid(r, pos, &prod_pos);
+}
+
+void ring__rewind(struct ring *r)
+{
+	r->next_pos = smp_load_acquire(r->consumer_pos);
+	/*
+	 * consumer_pos can be ahead of the cached producer_pos if it was updated
+	 * by another consumer of the ring buffer; make ring__next() reload it.
+	 */
+	r->prod_pos = r->next_pos;
 }
 
 static void user_ringbuf_unmap_ring(struct user_ring_buffer *rb)
