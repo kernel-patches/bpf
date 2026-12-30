@@ -56,6 +56,7 @@
 #include <linux/kernel.h>
 #include <linux/string.h>
 #include <linux/errno.h>
+#include <linux/overflow.h>
 #include <linux/skbuff.h>
 #include <linux/units.h>
 
@@ -138,7 +139,15 @@ static int cbs_enqueue(struct sk_buff *skb, struct Qdisc *sch,
 /* timediff is in ns, slope is in bytes/s */
 static s64 timediff_to_credits(s64 timediff, s64 slope)
 {
-	return div64_s64(timediff * slope, NSEC_PER_SEC);
+	s64 prod;
+
+	if (unlikely(timediff <= 0 || slope <= 0))
+		return 0;
+
+	if (unlikely(check_mul_overflow(timediff, slope, &prod)))
+		return S64_MAX / NSEC_PER_SEC;
+
+	return div64_s64(prod, NSEC_PER_SEC);
 }
 
 static s64 delay_from_credits(s64 credits, s64 slope)
