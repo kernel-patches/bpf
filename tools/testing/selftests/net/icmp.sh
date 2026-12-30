@@ -62,6 +62,14 @@ ip netns exec $NS1 tc filter add dev veth0 ingress \
 	src_ip 192.0.0.8 ip_proto icmp type 3 code 0 \
 	action pass
 
+# The IPv4 ping below cannot resolve its IPv6 nexthop while the link-local
+# address of veth0 is tentative. Resolve it first with an IPv6 ping, whose
+# solicitations are sourced from the nodad address.
+if ! slowwait 10 ip netns exec $NS1 ping -6 -c 1 -W 1 $H2_IP6 >/dev/null 2>&1; then
+    echo "FAIL - $H2_IP6 not reachable from $NS1"
+    exit 1
+fi
+
 # Send ping to trigger ICMP unreachable from ns2
 ip netns exec $NS1 ping -c 1 $PINGADDR >/dev/null 2>&1
 
