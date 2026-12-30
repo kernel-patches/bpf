@@ -8606,7 +8606,8 @@ void perf_output_sample(struct perf_output_handle *handle,
 			perf_output_sample_regs(handle,
 						data->regs_user.regs,
 						mask);
-			if (abi & PERF_SAMPLE_REGS_ABI_SIMD) {
+			if (IS_ENABLED(CONFIG_HAVE_PERF_SIMD_REGS) &&
+			    (abi & PERF_SAMPLE_REGS_ABI_SIMD)) {
 				perf_output_sample_simd_regs(handle, event,
 							     data->regs_user.regs,
 							     attr->sample_simd_vec_reg_user,
@@ -8645,7 +8646,8 @@ void perf_output_sample(struct perf_output_handle *handle,
 			perf_output_sample_regs(handle,
 						data->regs_intr.regs,
 						mask);
-			if (abi & PERF_SAMPLE_REGS_ABI_SIMD) {
+			if (IS_ENABLED(CONFIG_HAVE_PERF_SIMD_REGS) &&
+			    (abi & PERF_SAMPLE_REGS_ABI_SIMD)) {
 				perf_output_sample_simd_regs(handle, event,
 							     data->regs_intr.regs,
 							     attr->sample_simd_vec_reg_intr,
@@ -8853,6 +8855,7 @@ static __always_inline u64 __cond_set(u64 flags, u64 s, u64 d)
 	return d * !!(flags & s);
 }
 
+#ifdef CONFIG_HAVE_PERF_SIMD_REGS
 u64 perf_update_xregs_size(struct perf_event *event, bool intr)
 {
 	u16 pred_qwords = event->attr.sample_simd_pred_reg_qwords;
@@ -8875,6 +8878,7 @@ u64 perf_update_xregs_size(struct perf_event *event, bool intr)
 
 	return size;
 }
+#endif /* CONFIG_HAVE_PERF_SIMD_REGS */
 
 void perf_prepare_sample(struct perf_sample_data *data,
 			 struct perf_event *event,
@@ -8942,7 +8946,8 @@ void perf_prepare_sample(struct perf_sample_data *data,
 			u64 mask = event->attr.sample_regs_user;
 
 			size += hweight64(mask) * sizeof(u64);
-			if (event_has_simd_regs(event)) {
+			if (IS_ENABLED(CONFIG_HAVE_PERF_SIMD_REGS) &&
+			    event_has_simd_regs(event)) {
 				size += perf_update_xregs_size(event, false);
 				data->regs_user.abi |= PERF_SAMPLE_REGS_ABI_SIMD;
 			}
@@ -9010,7 +9015,8 @@ void perf_prepare_sample(struct perf_sample_data *data,
 			u64 mask = event->attr.sample_regs_intr;
 
 			size += hweight64(mask) * sizeof(u64);
-			if (event_has_simd_regs(event)) {
+			if (IS_ENABLED(CONFIG_HAVE_PERF_SIMD_REGS) &&
+			    event_has_simd_regs(event)) {
 				size += perf_update_xregs_size(event, true);
 				data->regs_intr.abi |= PERF_SAMPLE_REGS_ABI_SIMD;
 			}
