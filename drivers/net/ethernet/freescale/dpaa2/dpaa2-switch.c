@@ -4001,6 +4001,9 @@ static void dpaa2_switch_remove(struct fsl_mc_device *sw_dev)
 
 	dpsw_disable(ethsw->mc_io, 0, ethsw->dpsw_handle);
 
+	for (i = 0; i < ethsw->sw_attr.num_ifs; i++)
+		dpaa2_switch_port_disconnect_mac(ethsw->ports[i]);
+
 	/* Unregister all the netdevs so that they are brought down and the
 	 * shared NAPI instances gets disabled.
 	 */
@@ -4210,9 +4213,11 @@ static int dpaa2_switch_probe(struct fsl_mc_device *sw_dev)
 	return 0;
 
 err_unregister_ports:
-	while (registered_ports)
-		unregister_netdev(ethsw->ports[--registered_ports]->netdev);
 	dpaa2_switch_teardown_irqs(sw_dev);
+	while (registered_ports--) {
+		dpaa2_switch_port_disconnect_mac(ethsw->ports[registered_ports]);
+		unregister_netdev(ethsw->ports[registered_ports]->netdev);
+	}
 err_stop:
 	dpsw_disable(ethsw->mc_io, 0, ethsw->dpsw_handle);
 	for (i = 0; i < DPAA2_SWITCH_RX_NUM_FQS; i++)
