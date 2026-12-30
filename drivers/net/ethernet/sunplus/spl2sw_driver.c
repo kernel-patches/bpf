@@ -10,6 +10,7 @@
 #include <linux/spinlock.h>
 #include <linux/of_net.h>
 #include <linux/reset.h>
+#include <linux/rtnetlink.h>
 #include <linux/clk.h>
 #include <linux/of.h>
 
@@ -29,6 +30,10 @@ static int spl2sw_ethernet_open(struct net_device *ndev)
 	u32 mask;
 
 	netdev_dbg(ndev, "Open port = %x\n", mac->lan_port);
+
+	/* Probe connects the PHY under rtnl, after registering the netdev. */
+	if (!ndev->phydev)
+		return -ENODEV;
 
 	comm->enable |= mac->lan_port;
 
@@ -482,12 +487,30 @@ static int spl2sw_probe(struct platform_device *pdev)
 	}
 	of_node_put(eth_ports_np);
 
+	/* Hold rtnl so that no port opens before its PHY and NAPI are ready. */
+	rtnl_lock();
+
+	/* Connect the PHYs. Remove a port whose PHY does not connect. */
+	for (i = 0; i < MAX_NETDEV_NUM; i++) {
+		ndev = comm->ndev[i];
+		if (!ndev || !spl2sw_phy_connect(ndev))
+			continue;
+
+		netdev_err(ndev, "Failed to connect phy, removing the port!\n");
+		mac = netdev_priv(ndev);
+		spl2sw_mac_addr_del(mac);
+		unregister_netdevice(ndev);
+		of_node_put(mac->phy_node);
+		comm->ndev[i] = NULL;
+	}
+
 	/* Find first valid net device. */
 	for (i = 0; i < MAX_NETDEV_NUM; i++) {
 		if (comm->ndev[i])
 			break;
 	}
 	if (i >= MAX_NETDEV_NUM) {
+		rtnl_unlock();
 		dev_err(&pdev->dev, "No valid ethernet port!\n");
 		ret = -ENODEV;
 		goto out_free_mdio;
@@ -496,23 +519,18 @@ static int spl2sw_probe(struct platform_device *pdev)
 	/* Save first valid net device */
 	ndev = comm->ndev[i];
 
-	ret = spl2sw_phy_connect(comm);
-	if (ret) {
-		netdev_err(ndev, "Failed to connect phy!\n");
-		goto out_unregister_dev;
-	}
-
 	/* Add and enable napi. */
 	netif_napi_add(ndev, &comm->rx_napi, spl2sw_rx_poll);
 	napi_enable(&comm->rx_napi);
 	netif_napi_add_tx(ndev, &comm->tx_napi, spl2sw_tx_poll);
 	napi_enable(&comm->tx_napi);
+
+	rtnl_unlock();
 	return 0;
 
 out_put_ports:
 	of_node_put(eth_ports_np);
 
-out_unregister_dev:
 	for (i = 0; i < MAX_NETDEV_NUM; i++) {
 		if (comm->ndev[i]) {
 			mac = netdev_priv(comm->ndev[i]);
