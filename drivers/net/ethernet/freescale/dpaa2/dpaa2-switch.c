@@ -906,6 +906,7 @@ static int dpaa2_switch_port_stop(struct net_device *netdev)
 		netif_tx_stop_all_queues(netdev);
 		netif_carrier_off(netdev);
 	}
+	port_priv->link_state = 0;
 
 	mutex_unlock(&port_priv->mac_lock);
 
