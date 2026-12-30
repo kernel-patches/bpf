@@ -1830,6 +1830,7 @@ static void dpaa2_switch_teardown_irqs(struct fsl_mc_device *sw_dev)
 {
 	struct device *dev = &sw_dev->dev;
 	struct ethsw_core *ethsw = dev_get_drvdata(dev);
+	struct fsl_mc_device_irq *irq = sw_dev->irqs[DPSW_IRQ_INDEX_IF];
 	int err;
 
 	err = dpsw_set_irq_enable(ethsw->mc_io, 0, ethsw->dpsw_handle,
@@ -1837,6 +1838,7 @@ static void dpaa2_switch_teardown_irqs(struct fsl_mc_device *sw_dev)
 	if (err)
 		dev_err(dev, "dpsw_set_irq_enable err %d\n", err);
 
+	devm_free_irq(dev, irq->virq, dev);
 	fsl_mc_free_irqs(sw_dev);
 }
 
