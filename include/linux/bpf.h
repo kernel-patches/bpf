@@ -2776,6 +2776,24 @@ static inline bool map_type_contains_progs(struct bpf_map *map)
 bool bpf_prog_map_compatible(struct bpf_map *map, const struct bpf_prog *fp);
 int bpf_prog_calc_tag(struct bpf_prog *fp);
 
+#ifdef CONFIG_BPF_EVENTS
+bool bpf_d_path_allowed(const struct bpf_prog *prog);
+#else
+static inline bool bpf_d_path_allowed(const struct bpf_prog *prog)
+{
+	return false;
+}
+#endif
+
+#if defined(CONFIG_NET) && defined(CONFIG_BPF_SYSCALL)
+bool bpf_sk_storage_tracing_allowed(const struct bpf_prog *prog);
+#else
+static inline bool bpf_sk_storage_tracing_allowed(const struct bpf_prog *prog)
+{
+	return false;
+}
+#endif
+
 const struct bpf_func_proto *bpf_get_trace_printk_proto(void);
 const struct bpf_func_proto *bpf_get_trace_vprintk_proto(void);
 
