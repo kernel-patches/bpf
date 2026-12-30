@@ -1825,6 +1825,7 @@ static int nv_alloc_rx(struct net_device *dev)
 			if (unlikely(dma_mapping_error(&np->pci_dev->dev,
 						       np->put_rx_ctx->dma))) {
 				kfree_skb(skb);
+				np->put_rx_ctx->skb = NULL;
 				goto packet_dropped;
 			}
 			np->put_rx_ctx->dma_len = skb_tailroom(skb);
@@ -1866,6 +1867,7 @@ static int nv_alloc_rx_optimized(struct net_device *dev)
 			if (unlikely(dma_mapping_error(&np->pci_dev->dev,
 						       np->put_rx_ctx->dma))) {
 				kfree_skb(skb);
+				np->put_rx_ctx->skb = NULL;
 				goto packet_dropped;
 			}
 			np->put_rx_ctx->dma_len = skb_tailroom(skb);
