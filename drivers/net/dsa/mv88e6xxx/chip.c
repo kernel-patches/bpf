@@ -3348,7 +3348,14 @@ static int mv88e6xxx_setup_upstream_port(struct mv88e6xxx_chip *chip, int port)
 			return err;
 	}
 
-	if (port == upstream_port) {
+	/* The ingress and egress monitor destinations and, on most families,
+	 * the CPU destination for trapped frames are switch wide. Every CPU
+	 * port is its own upstream port, so with several of them, initialize
+	 * these from the default one only, rather than from whichever is set
+	 * up last. The 6393X family uses the per port CPU destination set
+	 * above.
+	 */
+	if (port == upstream_port && port == dsa_switch_upstream_port(ds)) {
 		if (chip->info->ops->set_cpu_port) {
 			err = chip->info->ops->set_cpu_port(chip,
 							    upstream_port);
