@@ -556,6 +556,16 @@ static void spl2sw_remove(struct platform_device *pdev)
 
 	comm = platform_get_drvdata(pdev);
 
+	/* Stop the interfaces while their PHYs are still attached. */
+	rtnl_lock();
+	for (i = 0; i < MAX_NETDEV_NUM; i++) {
+		if (comm->ndev[i]) {
+			netif_device_detach(comm->ndev[i]);
+			dev_close(comm->ndev[i]);
+		}
+	}
+	rtnl_unlock();
+
 	spl2sw_phy_remove(comm);
 
 	/* Unregister and free net device. */
