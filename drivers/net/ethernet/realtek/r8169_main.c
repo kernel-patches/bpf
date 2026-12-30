@@ -5187,6 +5187,9 @@ static netdev_features_t rtl8169_features_check(struct sk_buff *skb,
 		if (tp->mac_version == RTL_GIGA_MAC_VER_34)
 			features = rtl8168evl_fix_tso(skb, features);
 
+		if (skb_shinfo(skb)->gso_size > TD_MSS_MAX)
+			features &= ~NETIF_F_ALL_TSO;
+
 		if (skb_transport_offset(skb) > GTTCPHO_MAX &&
 		    rtl_chip_supports_csum_v2(tp))
 			features &= ~NETIF_F_ALL_TSO;
