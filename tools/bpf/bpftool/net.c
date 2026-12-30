@@ -717,6 +717,11 @@ static int do_attach(int argc, char **argv)
 		goto cleanup;
 	}
 
+	if (argc && !**argv) {
+		p_err("empty attach option");
+		err = -EINVAL;
+		goto cleanup;
+	}
 	if (argc) {
 		if (is_prefix(*argv, "overwrite")) {
 			if (attach_type != NET_ATTACH_TYPE_XDP &&
@@ -738,6 +743,11 @@ static int do_attach(int argc, char **argv)
 			prepend = true;
 		} else {
 			p_err("expected 'overwrite' or 'prepend', got: '%s'?", *argv);
+			err = -EINVAL;
+			goto cleanup;
+		}
+		if (argc > 1) {
+			p_err("unexpected argument: '%s'", argv[1]);
 			err = -EINVAL;
 			goto cleanup;
 		}
