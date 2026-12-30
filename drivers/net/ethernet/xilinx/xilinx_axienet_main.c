@@ -2409,17 +2409,20 @@ static void axienet_ethtools_get_ethtool_stats(struct net_device *dev,
 	struct axienet_local *lp = netdev_priv(dev);
 	unsigned int start;
 
+	if (!(lp->features & XAE_FEATURE_STATS))
+		return;
+
 	do {
 		start = read_seqcount_begin(&lp->hw_stats_seqcount);
 		data[0] = axienet_stat(lp, STAT_RX_BYTES);
 		data[1] = axienet_stat(lp, STAT_TX_BYTES);
 		data[2] = axienet_stat(lp, STAT_RX_VLAN_FRAMES);
 		data[3] = axienet_stat(lp, STAT_TX_VLAN_FRAMES);
-		data[6] = axienet_stat(lp, STAT_TX_PFC_FRAMES);
-		data[7] = axienet_stat(lp, STAT_RX_PFC_FRAMES);
-		data[8] = axienet_stat(lp, STAT_USER_DEFINED0);
-		data[9] = axienet_stat(lp, STAT_USER_DEFINED1);
-		data[10] = axienet_stat(lp, STAT_USER_DEFINED2);
+		data[4] = axienet_stat(lp, STAT_TX_PFC_FRAMES);
+		data[5] = axienet_stat(lp, STAT_RX_PFC_FRAMES);
+		data[6] = axienet_stat(lp, STAT_USER_DEFINED0);
+		data[7] = axienet_stat(lp, STAT_USER_DEFINED1);
+		data[8] = axienet_stat(lp, STAT_USER_DEFINED2);
 	} while (read_seqcount_retry(&lp->hw_stats_seqcount, start));
 }
 
@@ -2437,6 +2440,11 @@ static const char axienet_ethtool_stats_strings[][ETH_GSTRING_LEN] = {
 
 static void axienet_ethtools_get_strings(struct net_device *dev, u32 stringset, u8 *data)
 {
+	struct axienet_local *lp = netdev_priv(dev);
+
+	if (!(lp->features & XAE_FEATURE_STATS))
+		return;
+
 	switch (stringset) {
 	case ETH_SS_STATS:
 		memcpy(data, axienet_ethtool_stats_strings,
