@@ -9566,6 +9566,7 @@ static bool is_bpf_cast_to_kern_ctx_kfunc(const struct bpf_call_arg_meta *meta);
 static bool is_bpf_dynptr_clone_kfunc(const struct bpf_call_arg_meta *meta);
 static bool is_bpf_iter_css_task_new_kfunc(const struct bpf_call_arg_meta *meta);
 static bool is_kfunc_dynptr_write(struct bpf_call_arg_meta *meta);
+static bool is_kfunc_dynptr_data_rw_arg(struct bpf_call_arg_meta *meta, u32 arg);
 static bool is_bpf_obj_drop_kfunc(u32 func_id);
 static bool is_bpf_percpu_obj_drop_kfunc(u32 func_id);
 static bool is_bpf_rbtree_add_kfunc(u32 func_id);
@@ -10642,6 +10643,14 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 arg, u32 slot, u32 p
 			return err;
 		if (!arg && is_kfunc_dynptr_write(meta))
 			meta->dynptr_write_type = meta->dynptr.type;
+		/*
+		 * The kfunc writes to the head of the skb where it is, and
+		 * all clones of the skb share the head. Like a direct write
+		 * that takes bpf_unclone_prologue().
+		 */
+		if (is_kfunc_dynptr_data_rw_arg(meta, arg) &&
+		    dynptr_write_changes_pkt_data(meta->dynptr.type))
+			may_access_direct_pkt_data(env, NULL, BPF_WRITE);
 		break;
 	}
 	case ARG_PTR_TO_ITER:
@@ -15130,6 +15139,24 @@ static bool is_kfunc_dynptr_write(struct bpf_call_arg_meta *meta)
 {
 	return meta->btf == btf_vmlinux &&
 	       btf_id_set_contains(&dynptr_write_kfuncs, meta->func_id);
+}
+
+/*
+ * These get a pointer from __bpf_dynptr_data_rw() and write to it: the output
+ * goes to what their third argument, a dynptr, points to, and the next IV to
+ * what their fourth points to. The head of an skb stays where it is.
+ */
+BTF_SET_START(dynptr_data_rw_kfuncs)
+#ifdef CONFIG_BPF_CRYPTO
+BTF_ID(func, bpf_crypto_decrypt)
+BTF_ID(func, bpf_crypto_encrypt)
+#endif
+BTF_SET_END(dynptr_data_rw_kfuncs)
+
+static bool is_kfunc_dynptr_data_rw_arg(struct bpf_call_arg_meta *meta, u32 arg)
+{
+	return (arg == 2 || arg == 3) && meta->btf == btf_vmlinux &&
+	       btf_id_set_contains(&dynptr_data_rw_kfuncs, meta->func_id);
 }
 
 /*
