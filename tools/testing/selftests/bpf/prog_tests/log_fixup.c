@@ -30,6 +30,10 @@ static void bad_core_relo(size_t log_buf_size, enum trunc_type trunc_type)
 	if (!ASSERT_ERR(err, "load_fail"))
 		goto cleanup;
 
+	/* the rest of log_buf is zeroed, so check the terminator explicitly */
+	if (!ASSERT_OK_PTR(memchr(log_buf, 0, log_buf_size ?: sizeof(log_buf)), "log_buf_nul"))
+		goto cleanup;
+
 	ASSERT_HAS_SUBSTR(log_buf,
 			  "0: <invalid CO-RE relocation>\n"
 			  "failed to resolve CO-RE relocation <byte_sz> ",
