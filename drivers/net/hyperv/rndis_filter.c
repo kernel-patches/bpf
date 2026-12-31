@@ -1118,7 +1118,9 @@ static int rndis_filter_init_device(struct rndis_device *dev,
 	if (status == RNDIS_STATUS_SUCCESS) {
 		dev->state = RNDIS_DEV_INITIALIZED;
 		nvdev->max_pkt = init_complete->max_pkt_per_msg;
-		nvdev->pkt_align = 1 << init_complete->pkt_alignment_factor;
+		nvdev->pkt_align = 1 << min_t(u32,
+					      init_complete->pkt_alignment_factor,
+					      ilog2(PAGE_SIZE));
 		ret = 0;
 	} else {
 		dev->state = RNDIS_DEV_UNINITIALIZED;
