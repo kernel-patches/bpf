@@ -2080,7 +2080,7 @@ static int xgene_enet_probe(struct platform_device *pdev)
 			INIT_DELAYED_WORK(&pdata->link_work, link_state);
 
 		if (ret)
-			goto err1;
+			goto err_rings;
 	}
 
 	spin_lock_init(&pdata->stats_lock);
@@ -2103,13 +2103,16 @@ err1:
 	 * the effects of xgene_enet_napi_add()'s calls to netif_napi_add().
 	 */
 
+	if (!pdata->mdio_driver &&
+	    phy_interface_mode_is_rgmii(pdata->phy_mode))
+		xgene_enet_mdio_remove(pdata);
+
+err_rings:
 	xgene_enet_delete_desc_rings(pdata);
 
 err2:
 	if (pdata->mdio_driver)
 		xgene_enet_phy_disconnect(pdata);
-	else if (phy_interface_mode_is_rgmii(pdata->phy_mode))
-		xgene_enet_mdio_remove(pdata);
 err:
 	xgene_enet_gpiod_put(pdata);
 	free_netdev(ndev);
