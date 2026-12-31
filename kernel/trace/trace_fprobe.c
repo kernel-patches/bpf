@@ -1304,17 +1304,36 @@ static int parse_symbol_and_return(int argc, const char *argv[],
 
 	/* If there is $retval, this should be a return fprobe. */
 	for (i = 2; i < argc; i++) {
-		tmp = strstr(argv[i], "$retval");
-		if (tmp && !isalnum(tmp[7]) && tmp[7] != '_') {
-			if (is_tracepoint) {
-				trace_probe_log_set_index(i);
-				trace_probe_log_err(tmp - argv[i], RETVAL_ON_PROBE);
-				kfree(*symbol);
-				*symbol = NULL;
-				return -EINVAL;
+		const char *p = argv[i];
+
+		/* Skip immediate string arguments (\"..." or NAME=\"..."). */
+		if (!strncmp(p, "\\\"", 2))
+			continue;
+		tmp = strchr(p, '=');
+		if (tmp) {
+			p = tmp + 1;
+			if (!strncmp(p, "\\\"", 2))
+				continue;
+		}
+
+		while ((tmp = strstr(p, "$retval")) != NULL) {
+			bool prev_ok = (tmp == argv[i]) ||
+				       (!isalnum(tmp[-1]) && tmp[-1] != '_');
+			bool next_ok = !isalnum(tmp[7]) && tmp[7] != '_';
+
+			if (prev_ok && next_ok) {
+				if (is_tracepoint) {
+					trace_probe_log_set_index(i);
+					trace_probe_log_err(tmp - argv[i],
+							    RETVAL_ON_PROBE);
+					kfree(*symbol);
+					*symbol = NULL;
+					return -EINVAL;
+				}
+				*is_return = true;
+				return 0;
 			}
-			*is_return = true;
-			break;
+			p = tmp + 7;
 		}
 	}
 	return 0;
