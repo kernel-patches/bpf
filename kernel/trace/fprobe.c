@@ -186,20 +186,53 @@ static int del_fprobe_hash(struct fprobe *fp)
 #define FPROBE_HEADER_FLAG		BIT_ULL(63)
 #define FPROBE_HEADER_SIZE_IN_LONG	SIZE_IN_LONG(sizeof(u64))
 
+/*
+ * Shadow stack slots are aligned to unsigned long, so split 64-bit headers
+ * into two words on 32-bit kernels while preserving native u64 word order
+ * so FPROBE_HEADER_FLAG stays aligned with bit 63 of native timestamps.
+ */
+static nokprobe_inline void write_fprobe_header_raw(unsigned long *stack,
+						    u64 header)
+{
+#ifdef CONFIG_64BIT
+	*stack = header;
+#elif defined(CONFIG_CPU_BIG_ENDIAN)
+	stack[0] = (unsigned long)(header >> 32);
+	stack[1] = (unsigned long)header;
+#else
+	stack[0] = (unsigned long)header;
+	stack[1] = (unsigned long)(header >> 32);
+#endif
+}
+
+static nokprobe_inline u64 read_fprobe_header_raw(unsigned long *stack)
+{
+#ifdef CONFIG_64BIT
+	return *stack;
+#elif defined(CONFIG_CPU_BIG_ENDIAN)
+	return ((u64)stack[0] << 32) | stack[1];
+#else
+	return ((u64)stack[1] << 32) | stack[0];
+#endif
+}
+
 static inline bool write_fprobe_header(unsigned long *stack,
 					struct fprobe *fp, unsigned int size_words)
 {
+	u64 header;
+
 	if (WARN_ON_ONCE(size_words > MAX_FPROBE_DATA_SIZE_WORD))
 		return false;
 
-	*(u64 *)stack = FPROBE_HEADER_FLAG | (fp->id << FPROBE_DATA_SIZE_BITS) | size_words;
+	header = FPROBE_HEADER_FLAG | (fp->id << FPROBE_DATA_SIZE_BITS) | size_words;
+	write_fprobe_header_raw(stack, header);
 	return true;
 }
 
 static inline bool read_fprobe_header(unsigned long *stack, u64 *id,
 				      unsigned int *size_words)
 {
-	u64 header = *(u64 *)stack;
+	u64 header = read_fprobe_header_raw(stack);
 
 	*id = (header & ~FPROBE_HEADER_FLAG) >> FPROBE_DATA_SIZE_BITS;
 	*size_words = header & MAX_FPROBE_DATA_SIZE_WORD;
@@ -675,7 +708,7 @@ static int fprobe_fgraph_entry(struct ftrace_graph_ent *trace, struct fgraph_ops
 
 	/* Terminate the list, fgraph_reserve_data() does not clear it. */
 	if (used && used + FPROBE_HEADER_SIZE_IN_LONG <= reserved_words)
-		*(u64 *)&fgraph_data[used] = 0;
+		write_fprobe_header_raw(&fgraph_data[used], 0);
 
 	/* If any exit_handler is set, data must be used. */
 	return used != 0;
