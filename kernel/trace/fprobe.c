@@ -1176,13 +1176,17 @@ EXPORT_SYMBOL_GPL(register_fprobe_ips);
 /**
  * register_fprobe_syms() - Register fprobe to ftrace by symbols.
  * @fp: A fprobe data structure to be registered.
- * @syms: An array of target symbols.
+ * @syms: An array of target symbols. Note that this array is sorted in place.
  * @num: The number of entries of @syms.
  *
  * Register @fp to the symbols given by @syms array. This will be useful if
  * you are sure the symbols exist in the kernel.
  *
- * Return 0 if @fp is registered successfully, -errno if not.
+ * Note that @syms is sorted in place before symbol lookup, so callers must
+ * pass a writable array and must not rely on its element order being
+ * preserved.
+ *
+ * Return: 0 if @fp is registered successfully, -errno if not.
  */
 int register_fprobe_syms(struct fprobe *fp, const char **syms, int num)
 {
