@@ -4669,9 +4669,8 @@ static int fec_enet_bpf(struct net_device *dev, struct netdev_bpf *bpf)
 		if (old_prog)
 			bpf_prog_put(old_prog);
 
-		fec_restart(dev);
-
 		if (is_run) {
+			fec_restart(dev);
 			napi_enable(&fep->napi);
 			netif_tx_start_all_queues(dev);
 		}
