@@ -2222,11 +2222,14 @@ dsa_user_dcbnl_set_default_prio(struct net_device *dev, struct dcb_app *app)
 	if (!ds->ops->port_set_default_prio)
 		return -EOPNOTSUPP;
 
+	if (app->priority >= IEEE_8021QAZ_MAX_TCS)
+		return -EINVAL;
+
 	err = dcb_ieee_setapp(dev, app);
 	if (err)
 		return err;
 
-	mask = dcb_ieee_getapp_mask(dev, app);
+	mask = dcb_ieee_getapp_default_prio_mask(dev);
 	new_prio = __fls(mask);
 
 	err = ds->ops->port_set_default_prio(ds, port, new_prio);
@@ -2369,7 +2372,7 @@ dsa_user_dcbnl_del_default_prio(struct net_device *dev, struct dcb_app *app)
 	if (err)
 		return err;
 
-	mask = dcb_ieee_getapp_mask(dev, app);
+	mask = dcb_ieee_getapp_default_prio_mask(dev);
 	new_prio = mask ? __fls(mask) : 0;
 
 	err = ds->ops->port_set_default_prio(ds, port, new_prio);
