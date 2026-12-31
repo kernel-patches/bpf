@@ -2445,6 +2445,40 @@ static int replace_nexthop_single_notify(struct net *net,
 	return -EINVAL;
 }
 
+static void nh_res_group_cancel_upkeep(struct nexthop *nh)
+{
+	struct nh_grp_entry *nhge;
+
+	list_for_each_entry(nhge, &nh->grp_list, nh_list) {
+		struct nexthop *nhp = nhge->nh_parent;
+		struct nh_res_table *res_table;
+		struct nh_group *nhg;
+
+		nhg = rtnl_dereference(nhp->nh_grp);
+		if (!nhg->resilient)
+			continue;
+		res_table = rtnl_dereference(nhg->res_table);
+		nh_res_table_cancel_upkeep(res_table);
+	}
+}
+
+static void nh_res_group_resume_upkeep(struct nexthop *nh)
+{
+	struct nh_grp_entry *nhge;
+
+	list_for_each_entry(nhge, &nh->grp_list, nh_list) {
+		struct nexthop *nhp = nhge->nh_parent;
+		struct nh_res_table *res_table;
+		struct nh_group *nhg;
+
+		nhg = rtnl_dereference(nhp->nh_grp);
+		if (!nhg->resilient)
+			continue;
+		res_table = rtnl_dereference(nhg->res_table);
+		nh_res_table_upkeep(res_table, true, true);
+	}
+}
+
 static int replace_nexthop_single(struct net *net, struct nexthop *old,
 				  struct nexthop *new,
 				  struct netlink_ext_ack *extack)
@@ -2469,6 +2503,8 @@ static int replace_nexthop_single(struct net *net, struct nexthop *old,
 	err = call_nexthop_notifiers(net, NEXTHOP_EVENT_REPLACE, new, extack);
 	if (err)
 		return err;
+
+	nh_res_group_cancel_upkeep(old);
 
 	/* Hardware flags were set on 'old' as 'new' is not in the red-black
 	 * tree. Therefore, inherit the flags from 'old' to 'new'.
@@ -2513,6 +2549,7 @@ static int replace_nexthop_single(struct net *net, struct nexthop *old,
 		}
 	}
 
+	nh_res_group_resume_upkeep(old);
 	return 0;
 
 err_notify:
@@ -2528,6 +2565,7 @@ err_notify:
 		replace_nexthop_single_notify(net, nhp, old, newi, oldi, NULL);
 	}
 	call_nexthop_notifiers(net, NEXTHOP_EVENT_REPLACE, old, extack);
+	nh_res_group_resume_upkeep(old);
 	return err;
 }
 
