@@ -823,6 +823,7 @@ struct mt7530_fdb {
  * @pm:		The matrix used to show all connections with the port.
  * @pvid:	The VLAN specified is to be considered a PVID at ingress.  Any
  *		untagged frames will be assigned to the related VLAN.
+ * @tbf_handle:	Handle of the TBF qdisc that last set the egress rate limit
  * @sgmii_pcs:	Pointer to PCS instance for SerDes ports
  * @stats:	Cached port statistics for MDIO-connected switches
  */
@@ -831,6 +832,7 @@ struct mt7530_port {
 	bool isolated;
 	u32 pm;
 	u16 pvid;
+	u32 tbf_handle;
 	struct phylink_pcs *sgmii_pcs;
 	struct rtnl_link_stats64 stats;
 };
