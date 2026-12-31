@@ -358,7 +358,7 @@ struct sk_buff *
 tls_validate_xmit_skb_sw(struct sock *sk, struct net_device *dev,
 			 struct sk_buff *skb);
 
-static inline bool tls_is_skb_tx_device_offloaded(const struct sk_buff *skb)
+static inline bool tls_skb_tx_device_bound(const struct sk_buff *skb)
 {
 #ifdef CONFIG_TLS_DEVICE
 	struct sock *sk = skb->sk;
@@ -369,6 +369,11 @@ static inline bool tls_is_skb_tx_device_offloaded(const struct sk_buff *skb)
 #else
 	return false;
 #endif
+}
+
+static inline bool tls_is_skb_tx_device_offloaded(const struct sk_buff *skb)
+{
+	return tls_skb_tx_device_bound(skb) && skb_is_decrypted(skb);
 }
 
 static inline struct tls_context *tls_get_ctx(const struct sock *sk)
