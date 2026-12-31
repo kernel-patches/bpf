@@ -154,7 +154,7 @@ void *ipvlan_get_L3_hdr(struct ipvl_port *port, struct sk_buff *skb, int *type)
 	case htons(ETH_P_ARP): {
 		struct arphdr *arph;
 
-		if (unlikely(!pskb_may_pull(skb, arp_hdr_len(port->dev))))
+		if (unlikely(!pskb_network_may_pull(skb, arp_hdr_len(port->dev))))
 			return NULL;
 
 		arph = arp_hdr(skb);
@@ -166,7 +166,7 @@ void *ipvlan_get_L3_hdr(struct ipvl_port *port, struct sk_buff *skb, int *type)
 		u32 pktlen;
 		struct iphdr *ip4h;
 
-		if (unlikely(!pskb_may_pull(skb, sizeof(*ip4h))))
+		if (unlikely(!pskb_network_may_pull(skb, sizeof(*ip4h))))
 			return NULL;
 
 		ip4h = ip_hdr(skb);
@@ -184,7 +184,7 @@ void *ipvlan_get_L3_hdr(struct ipvl_port *port, struct sk_buff *skb, int *type)
 	case htons(ETH_P_IPV6): {
 		struct ipv6hdr *ip6h;
 
-		if (unlikely(!pskb_may_pull(skb, sizeof(*ip6h))))
+		if (unlikely(!pskb_network_may_pull(skb, sizeof(*ip6h))))
 			return NULL;
 
 		ip6h = ipv6_hdr(skb);
@@ -198,7 +198,7 @@ void *ipvlan_get_L3_hdr(struct ipvl_port *port, struct sk_buff *skb, int *type)
 		    ip6h->nexthdr == NEXTHDR_ICMP) {
 			struct icmp6hdr	*icmph;
 
-			if (unlikely(!pskb_may_pull(skb, sizeof(*ip6h) + sizeof(*icmph))))
+			if (unlikely(!pskb_network_may_pull(skb, sizeof(*ip6h) + sizeof(*icmph))))
 				return NULL;
 
 			ip6h = ipv6_hdr(skb);
@@ -206,8 +206,9 @@ void *ipvlan_get_L3_hdr(struct ipvl_port *port, struct sk_buff *skb, int *type)
 
 			if (icmph->icmp6_type == NDISC_NEIGHBOUR_SOLICITATION) {
 				/* Need to access the ipv6 address in body */
-				if (unlikely(!pskb_may_pull(skb, sizeof(*ip6h) + sizeof(*icmph)
-						+ sizeof(struct in6_addr))))
+				if (unlikely(!pskb_network_may_pull(skb, sizeof(*ip6h) +
+							    sizeof(*icmph) +
+							    sizeof(struct in6_addr))))
 					return NULL;
 
 				ip6h = ipv6_hdr(skb);
