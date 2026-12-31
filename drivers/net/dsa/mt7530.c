@@ -3358,6 +3358,9 @@ static int mt753x_tc_setup_qdisc_tbf(struct dsa_switch *ds, int port,
 		      FIELD_PREP(ERLCR_EXP_MASK, tick) |
 		      ERLCR_TBF_MODE_MASK |
 		      FIELD_PREP(ERLCR_MANT_MASK, 0xf);
+		/* MT7531 selects the token bucket with another bit. */
+		if (priv->id == ID_MT7531 || priv->id == ID_MT7988)
+			val ^= ERLCR_TBF_MODE_MASK | MT7531_ERLCR_TBF_MODE;
 		regmap_write(priv->regmap, MT753X_ERLCR_P(port), val);
 		break;
 	}

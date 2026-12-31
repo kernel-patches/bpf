@@ -260,6 +260,8 @@ enum mt7530_vlan_egress_attr {
 #define MT753X_ERLCR_P(x)		(0x1040 + ((x) * 0x100))
 #define  ERLCR_CIR_MASK			GENMASK(31, 16)
 #define  ERLCR_EN_MASK			BIT(15)
+/* Token bucket mode of MT7531 and of the MT7988 switch */
+#define  MT7531_ERLCR_TBF_MODE		BIT(14)
 #define  ERLCR_EXP_MASK			GENMASK(11, 8)
 #define  ERLCR_TBF_MODE_MASK		BIT(7)
 #define  ERLCR_MANT_MASK		GENMASK(6, 0)
