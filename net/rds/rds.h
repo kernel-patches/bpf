@@ -63,6 +63,8 @@ void rdsdebug(char *fmt, ...)
 struct rds_cong_map {
 	struct rb_node		m_rb_node;
 	struct in6_addr		m_addr;
+	u64			m_net_cookie;
+	refcount_t		m_refcount;
 	wait_queue_head_t	m_waitq;
 	struct list_head	m_conn_list;
 	unsigned long		m_page_addrs[RDS_CONG_MAP_PAGES];
@@ -829,7 +831,9 @@ int rds_bind_lock_init(void);
 void rds_bind_lock_destroy(void);
 
 /* cong.c */
+int rds_cong_init(void);
 int rds_cong_get_maps(struct rds_connection *conn);
+void rds_cong_put_maps(struct rds_connection *conn);
 void rds_cong_add_conn(struct rds_connection *conn);
 void rds_cong_remove_conn(struct rds_connection *conn);
 void rds_cong_set_bit(struct rds_cong_map *map, __be16 port);
