@@ -789,11 +789,10 @@ static int __register_tracepoint_fprobe(struct trace_fprobe *tf)
 		return -ENOMEM;
 
 	/* Register fprobe only if the tracepoint is loaded. */
-	if (tuser->tpoint) {
-		ip = tracepoint_user_ip(tuser);
-		if (WARN_ON_ONCE(!ip))
-			return -ENOENT;
-
+	mutex_lock(&tracepoint_user_mutex);
+	ip = tracepoint_user_ip(tuser);
+	mutex_unlock(&tracepoint_user_mutex);
+	if (ip) {
 		ret = register_fprobe_ips(&tf->fp, &ip, 1);
 		if (ret < 0)
 			return ret;
@@ -1070,8 +1069,13 @@ static bool tracepoint_user_within_module(struct tracepoint_user *tuser,
 static int tracepoint_user_register_again(struct tracepoint_user *tuser,
 					  struct tracepoint *tpoint)
 {
+	int ret;
+
 	tuser->tpoint = tpoint;
-	return tracepoint_user_register(tuser);
+	ret = tracepoint_user_register(tuser);
+	if (ret)
+		tuser->tpoint = NULL;
+	return ret;
 }
 
 static void tracepoint_user_unregister_clear(struct tracepoint_user *tuser)
@@ -1094,6 +1098,9 @@ static int __tracepoint_probe_module_cb(struct notifier_block *self,
 	mutex_lock(&tracepoint_user_mutex);
 	for_each_tracepoint_user(tuser) {
 		if (val == MODULE_STATE_COMING) {
+			/* Keep existing tracepoint if already registered. */
+			if (tuser->tpoint)
+				continue;
 			/* This is not a tracepoint in this module. Skip it. */
 			tpoint = find_tracepoint_in_module(tp_mod->mod, tuser->name);
 			if (!tpoint)
@@ -1127,15 +1134,20 @@ static int __tprobe_event_module_cb(struct notifier_block *self,
 
 	mutex_lock(&event_mutex);
 	for_each_trace_fprobe(tf, pos) {
+		unsigned long ip;
+
 		/* Skip fprobe and disabled tprobe events. */
 		if (!trace_fprobe_is_tracepoint(tf) || !tf->tuser)
 			continue;
 
+		mutex_lock(&tracepoint_user_mutex);
+		ip = tracepoint_user_ip(tf->tuser);
+		mutex_unlock(&tracepoint_user_mutex);
+
 		/* Before this notification, tracepoint notifier has already done. */
 		if (val == MODULE_STATE_COMING &&
-		    tracepoint_user_within_module(tf->tuser, mod)) {
-			unsigned long ip = tracepoint_user_ip(tf->tuser);
-
+		    !trace_fprobe_is_registered(tf) &&
+		    within_module(ip, mod)) {
 			WARN_ON_ONCE(register_fprobe_ips(&tf->fp, &ip, 1));
 		} else if (val == MODULE_STATE_GOING &&
 			   /*
@@ -1146,7 +1158,7 @@ static int __tprobe_event_module_cb(struct notifier_block *self,
 			    * must be adjusted anyway.
 			    */
 			    trace_fprobe_is_registered(tf) &&
-			    !tf->tuser->tpoint) {
+			    !ip) {
 			unregister_fprobe(&tf->fp);
 		}
 	}
