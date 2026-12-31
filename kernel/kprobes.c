@@ -50,7 +50,7 @@
 #include <asm/errno.h>
 #include <linux/uaccess.h>
 
-#define KPROBE_HASH_BITS 6
+#define KPROBE_HASH_BITS CONFIG_KPROBE_HASH_BITS
 #define KPROBE_TABLE_SIZE (1 << KPROBE_HASH_BITS)
 
 #if !defined(CONFIG_OPTPROBES) || !defined(CONFIG_SYSCTL)
@@ -415,6 +415,20 @@ static inline void copy_kprobe(struct kprobe *ap, struct kprobe *p)
 {
 	memcpy(&p->opcode, &ap->opcode, sizeof(kprobe_opcode_t));
 	memcpy(&p->ainsn, &ap->ainsn, sizeof(struct arch_specific_insn));
+}
+
+/*
+ * Architectures can put the breakpoint without waiting for other CPUs
+ * in arch_arm_kprobe_nosync() and do the wait for all the breakpoints
+ * at once in arch_sync_kprobe_arming().
+ */
+void __weak arch_arm_kprobe_nosync(struct kprobe *p)
+{
+	arch_arm_kprobe(p);
+}
+
+void __weak arch_sync_kprobe_arming(void)
+{
 }
 
 #ifdef CONFIG_OPTPROBES
@@ -1381,7 +1395,7 @@ static bool kprobe_queued_unopt(struct kprobe *p)
 }
 
 /* Put a breakpoint for a probe. */
-static void __arm_kprobe(struct kprobe *p)
+static void __arm_kprobe(struct kprobe *p, bool sync)
 {
 	struct kprobe *_p;
 
@@ -1393,8 +1407,12 @@ static void __arm_kprobe(struct kprobe *p)
 		/* Fallback to unoptimized kprobe */
 		unoptimize_kprobe(_p, true);
 
-	if (!kprobe_queued_unopt(p))
-		arch_arm_kprobe(p);
+	if (!kprobe_queued_unopt(p)) {
+		if (sync)
+			arch_arm_kprobe(p);
+		else
+			arch_arm_kprobe_nosync(p);
+	}
 	optimize_kprobe(p);	/* Try to optimize (add kprobe to a list) */
 	if (unlikely(kprobe_queued_unopt(p)))
 		unoptimize_kprobe(p, true);
@@ -1451,7 +1469,8 @@ static void __init init_optprobe(void)
 #define kill_optimized_kprobe(p)		do {} while (0)
 #define prepare_optimized_kprobe(p)		do {} while (0)
 #define try_to_optimize_kprobe(p)		do {} while (0)
-#define __arm_kprobe(p)				arch_arm_kprobe(p)
+#define __arm_kprobe(p, sync)			\
+	((sync) ? arch_arm_kprobe(p) : arch_arm_kprobe_nosync(p))
 #define __disarm_kprobe(p, o)			arch_disarm_kprobe(p)
 #define kprobe_disarmed(p)			kprobe_disabled(p)
 #define wait_for_kprobe_optimizer_locked()			\
@@ -1606,15 +1625,30 @@ static int prepare_kprobe(struct kprobe *p)
 	return arch_prepare_kprobe(p);
 }
 
-static int arm_kprobe(struct kprobe *kp)
+/*
+ * Without 'sync' the breakpoint is installed without waiting for other
+ * CPUs and the caller needs to call arch_sync_kprobe_arming() afterwards.
+ * It makes no difference for ftrace based kprobes.
+ */
+static int do_arm_kprobe(struct kprobe *kp, bool sync)
 {
 	if (unlikely(kprobe_ftrace(kp)))
 		return arm_kprobe_ftrace(kp);
 
 	guard(cpus_read_lock)();
 	guard(mutex)(&text_mutex);
-	__arm_kprobe(kp);
+	__arm_kprobe(kp, sync);
 	return 0;
+}
+
+static int arm_kprobe(struct kprobe *kp)
+{
+	return do_arm_kprobe(kp, true);
+}
+
+static int arm_kprobe_nosync(struct kprobe *kp)
+{
+	return do_arm_kprobe(kp, false);
 }
 
 static int disarm_kprobe(struct kprobe *kp, bool reopt)
@@ -1886,6 +1920,47 @@ bool within_kprobe_blacklist(unsigned long addr)
 	}
 	return false;
 }
+
+#ifdef CONFIG_DYNAMIC_FTRACE
+static bool __within_notrace_func(unsigned long addr)
+{
+	unsigned long offset, size;
+
+	if (!addr || !kallsyms_lookup_size_offset(addr, &size, &offset))
+		return false;
+
+	/* Get the entry address of the target function */
+	addr -= offset;
+
+	/*
+	 * Since ftrace_location_range() does inclusive range check, we need
+	 * to subtract 1 byte from the end address.
+	 */
+	return !ftrace_location_range(addr, addr + size - 1);
+}
+
+/* Check whether @addr is inside of function that ftrace can't trace. */
+bool kprobe_within_notrace_func(unsigned long addr)
+{
+	char symname[KSYM_NAME_LEN], *p;
+
+	if (!__within_notrace_func(addr))
+		return false;
+
+	/* Check if the address is on a suffixed-symbol */
+	if (!lookup_symbol_name(addr, symname)) {
+		p = strchr(symname, '.');
+		if (!p)
+			return true;
+		*p = '\0';
+		addr = (unsigned long)kprobe_lookup_name(symname, 0);
+		if (addr)
+			return __within_notrace_func(addr);
+	}
+
+	return true;
+}
+#endif
 
 /*
  * arch_adjust_kprobe_addr - adjust the address
@@ -2886,13 +2961,16 @@ int disable_kprobe(struct kprobe *kp)
 }
 EXPORT_SYMBOL_GPL(disable_kprobe);
 
-/* Enable one kprobe */
-int enable_kprobe(struct kprobe *kp)
+/*
+ * Enable 'kp' and arm its aggregator kprobe 'p' if needed.
+ *
+ * Without 'sync' the caller is responsible for calling
+ * arch_sync_kprobe_arming() when it's done with all the kprobes.
+ */
+static int __enable_kprobe(struct kprobe *kp, bool sync)
 {
 	int ret = 0;
 	struct kprobe *p;
-
-	guard(mutex)(&kprobe_mutex);
 
 	/*
 	 * When globally disarmed, wait for pending optprobe cooling/freeing
@@ -2916,7 +2994,7 @@ int enable_kprobe(struct kprobe *kp)
 	if (kprobe_disabled(p)) {
 		p->flags &= ~KPROBE_FLAG_DISABLED;
 		if (!kprobes_all_disarmed) {
-			ret = arm_kprobe(p);
+			ret = sync ? arm_kprobe(p) : arm_kprobe_nosync(p);
 			if (ret) {
 				p->flags |= KPROBE_FLAG_DISABLED;
 				if (p != kp)
@@ -2926,7 +3004,44 @@ int enable_kprobe(struct kprobe *kp)
 	}
 	return ret;
 }
+
+/* Enable one kprobe */
+int enable_kprobe(struct kprobe *kp)
+{
+	guard(mutex)(&kprobe_mutex);
+
+	return __enable_kprobe(kp, true);
+}
 EXPORT_SYMBOL_GPL(enable_kprobe);
+
+/*
+ * Enable @num kprobes in @kps. The breakpoints are installed for all
+ * of them first and other CPUs are synced just once at the end, instead
+ * of once per kprobe as enable_kprobe() does.
+ *
+ * On error some of the kprobes might be already enabled.
+ */
+int enable_kprobes(struct kprobe **kps, int num)
+{
+	int i, ret = 0;
+
+	if (num <= 0)
+		return -EINVAL;
+
+	guard(mutex)(&kprobe_mutex);
+
+	for (i = 0; i < num; i++) {
+		ret = __enable_kprobe(kps[i], false);
+		if (ret)
+			break;
+		cond_resched();
+	}
+
+	/* Sync also on error, some breakpoints might be already installed. */
+	arch_sync_kprobe_arming();
+	return ret;
+}
+EXPORT_SYMBOL_GPL(enable_kprobes);
 
 /* Caller must NOT call this in usual path. This is only for critical case */
 void dump_kprobe(struct kprobe *kp)

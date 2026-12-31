@@ -272,6 +272,8 @@ extern struct kretprobe_blackpoint kretprobe_blacklist[];
 
 extern int arch_prepare_kprobe(struct kprobe *p);
 extern void arch_arm_kprobe(struct kprobe *p);
+extern void arch_arm_kprobe_nosync(struct kprobe *p);
+extern void arch_sync_kprobe_arming(void);
 extern void arch_disarm_kprobe(struct kprobe *p);
 extern int arch_init_kprobes(void);
 extern void kprobes_inc_nmissed_count(struct kprobe *p);
@@ -280,6 +282,14 @@ extern int arch_populate_kprobe_blacklist(void);
 extern int kprobe_on_func_entry(kprobe_opcode_t *addr, const char *sym, unsigned long offset);
 
 extern bool within_kprobe_blacklist(unsigned long addr);
+#ifdef CONFIG_DYNAMIC_FTRACE
+extern bool kprobe_within_notrace_func(unsigned long addr);
+#else
+static inline bool kprobe_within_notrace_func(unsigned long addr)
+{
+	return false;
+}
+#endif
 extern int kprobe_add_ksym_blacklist(unsigned long entry);
 extern int kprobe_add_area_blacklist(unsigned long start, unsigned long end);
 
@@ -423,6 +433,7 @@ void kprobe_free_init_mem(void);
 
 int disable_kprobe(struct kprobe *kp);
 int enable_kprobe(struct kprobe *kp);
+int enable_kprobes(struct kprobe **kps, int num);
 
 void dump_kprobe(struct kprobe *kp);
 
@@ -498,6 +509,10 @@ static inline int disable_kprobe(struct kprobe *kp)
 {
 	return -EOPNOTSUPP;
 }
+static inline int enable_kprobes(struct kprobe **kps, int num)
+{
+	return -EOPNOTSUPP;
+}
 static inline int enable_kprobe(struct kprobe *kp)
 {
 	return -EOPNOTSUPP;
@@ -506,6 +521,10 @@ static inline int enable_kprobe(struct kprobe *kp)
 static inline bool within_kprobe_blacklist(unsigned long addr)
 {
 	return true;
+}
+static inline bool kprobe_within_notrace_func(unsigned long addr)
+{
+	return false;
 }
 static inline int kprobe_get_kallsym(unsigned int symnum, unsigned long *value,
 				     char *type, char *sym)

@@ -207,7 +207,11 @@ __recover_probed_insn(kprobe_opcode_t *buf, unsigned long addr)
 	bool faddr;
 
 	kp = get_kprobe((void *)addr);
-	faddr = ftrace_location(addr) == addr;
+	/*
+	 * Only the exact ftrace location matters, so skip the symbol
+	 * lookup ftrace_location() does to map sym+0 to its location.
+	 */
+	faddr = ftrace_location_range(addr, addr) == addr;
 	/*
 	 * Use the current code if it is not modified by Kprobe
 	 * and it cannot be modified by ftrace.
@@ -787,6 +791,19 @@ void arch_arm_kprobe(struct kprobe *p)
 	text_poke(p->addr, &int3, 1);
 	smp_text_poke_sync_each_cpu();
 	perf_event_text_poke(p->addr, &p->opcode, 1, &int3, 1);
+}
+
+void arch_arm_kprobe_nosync(struct kprobe *p)
+{
+	u8 int3 = INT3_INSN_OPCODE;
+
+	text_poke(p->addr, &int3, 1);
+	perf_event_text_poke(p->addr, &p->opcode, 1, &int3, 1);
+}
+
+void arch_sync_kprobe_arming(void)
+{
+	smp_text_poke_sync_each_cpu();
 }
 
 void arch_disarm_kprobe(struct kprobe *p)
