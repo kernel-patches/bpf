@@ -7,6 +7,7 @@
 #include <linux/cleanup.h>
 #include <linux/err.h>
 #include <linux/fprobe.h>
+#include <linux/jhash.h>
 #include <linux/kallsyms.h>
 #include <linux/kprobes.h>
 #include <linux/list.h>
@@ -18,9 +19,6 @@
 
 #include "ftrace_internal.h"
 #include "trace.h"
-
-#define FPROBE_IP_HASH_BITS 8
-#define FPROBE_IP_TABLE_SIZE (1 << FPROBE_IP_HASH_BITS)
 
 #define FPROBE_HASH_BITS 6
 #define FPROBE_TABLE_SIZE (1 << FPROBE_HASH_BITS)
@@ -54,8 +52,19 @@ DEFINE_LOCK_GUARD_0(rcu_sched_notrace,
 
 static u32 fprobe_node_hashfn(const void *data, u32 len, u32 seed)
 {
-	return hash_ptr(*(unsigned long **)data, 32);
+	unsigned long addr = *(const unsigned long *)data;
+	u32 a = JHASH_INITVAL + len + seed;
+	u32 b = a;
+	u32 c = a;
+
+	a += (u32)addr;
+#ifdef CONFIG_64BIT
+	b += (u32)(addr >> 32);
+#endif
+	__jhash_final(a, b, c);
+	return c;
 }
+NOKPROBE_SYMBOL(fprobe_node_hashfn);
 
 static int fprobe_node_cmp(struct rhashtable_compare_arg *arg,
 			   const void *ptr)
@@ -65,20 +74,13 @@ static int fprobe_node_cmp(struct rhashtable_compare_arg *arg,
 
 	return n->addr != key;
 }
-
-static u32 fprobe_node_obj_hashfn(const void *data, u32 len, u32 seed)
-{
-	const struct fprobe_hlist_node *n = data;
-
-	return hash_ptr((void *)n->addr, 32);
-}
+NOKPROBE_SYMBOL(fprobe_node_cmp);
 
 static const struct rhashtable_params fprobe_rht_params = {
 	.head_offset		= offsetof(struct fprobe_hlist_node, hlist),
 	.key_offset		= offsetof(struct fprobe_hlist_node, addr),
 	.key_len		= sizeof_field(struct fprobe_hlist_node, addr),
 	.hashfn			= fprobe_node_hashfn,
-	.obj_hashfn		= fprobe_node_obj_hashfn,
 	.obj_cmpfn		= fprobe_node_cmp,
 	.automatic_shrinking	= true,
 };
