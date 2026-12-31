@@ -942,6 +942,18 @@ static void fprobe_fail_cleanup(struct fprobe *fp)
 	fp->hlist_array = NULL;
 }
 
+static int fprobe_node_addr_cmp(const void *a, const void *b)
+{
+	const struct fprobe_hlist_node *na = a;
+	const struct fprobe_hlist_node *nb = b;
+
+	if (na->addr < nb->addr)
+		return -1;
+	if (na->addr > nb->addr)
+		return 1;
+	return 0;
+}
+
 /* Initialize the fprobe data structure. */
 static int fprobe_init(struct fprobe *fp, unsigned long *addrs, int num)
 {
@@ -972,6 +984,21 @@ static int fprobe_init(struct fprobe *fp, unsigned long *addrs, int num)
 			return -ENOENT;
 		}
 		hlist_array->array[i].addr = addr;
+	}
+
+	/* Deduplicate normalized ftrace locations to avoid duplicate callbacks. */
+	if (num > 1) {
+		int unique = 1;
+
+		sort(hlist_array->array, num, sizeof(hlist_array->array[0]),
+		     fprobe_node_addr_cmp, NULL);
+		for (i = 1; i < num; i++) {
+			if (hlist_array->array[i].addr !=
+			    hlist_array->array[unique - 1].addr)
+				hlist_array->array[unique++].addr =
+					hlist_array->array[i].addr;
+		}
+		hlist_array->size = unique;
 	}
 
 	fp->entry_data_size = size;
