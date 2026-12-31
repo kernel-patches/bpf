@@ -532,6 +532,7 @@ static int ipvlan_process_v6_outbound(struct sk_buff *skb)
 #else
 static int ipvlan_process_v6_outbound(struct sk_buff *skb)
 {
+	kfree_skb(skb);
 	return NET_XMIT_DROP;
 }
 #endif
