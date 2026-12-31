@@ -583,8 +583,6 @@ static int br2684_regvcc(struct atm_vcc *atmvcc, void __user * arg)
 		else
 			dev_addr_mod(net_dev, 2, &one, 1);
 	}
-	list_add(&brvcc->brvccs, &brdev->brvccs);
-	write_unlock_irq(&devs_lock);
 	brvcc->device = net_dev;
 	brvcc->atmvcc = atmvcc;
 	atmvcc->user_back = brvcc;
@@ -598,6 +596,10 @@ static int br2684_regvcc(struct atm_vcc *atmvcc, void __user * arg)
 	atmvcc->pop = br2684_pop;
 	atmvcc->release_cb = br2684_release_cb;
 	atmvcc->owner = THIS_MODULE;
+
+	/* br2684_start_xmit() uses the vcc as soon as it is on the list */
+	list_add(&brvcc->brvccs, &brdev->brvccs);
+	write_unlock_irq(&devs_lock);
 
 	/* initialize netdev carrier state */
 	if (atmvcc->dev->signal == ATM_PHY_SIG_LOST)
