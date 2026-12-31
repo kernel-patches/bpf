@@ -1119,6 +1119,20 @@ void tcp_rate_check_app_limited(struct sock *sk)
 }
 EXPORT_SYMBOL_GPL(tcp_rate_check_app_limited);
 
+/* TLS sets record bounds before queuing data. A writer that waited for
+ * the socket lock or for memory must not take sequence space in a record.
+ * PSP also sets sk_validate_xmit_skb but doesn't use MSG_SENDPAGE_DECRYPTED.
+ */
+static bool tcp_sendmsg_bypasses_offload(const struct sock *sk, int flags)
+{
+#ifdef CONFIG_SOCK_VALIDATE_XMIT
+	return unlikely(READ_ONCE(sk->sk_validate_xmit_skb)) &&
+	       !(flags & MSG_SENDPAGE_DECRYPTED) && !psp_sk_assoc(sk);
+#else
+	return false;
+#endif
+}
+
 int tcp_sendmsg_locked(struct sock *sk, struct msghdr *msg, size_t size)
 {
 	struct net_devmem_dmabuf_binding *binding = NULL;
@@ -1242,6 +1256,10 @@ restart:
 
 	err = -EPIPE;
 	if (READ_ONCE(sk->sk_err) || (sk->sk_shutdown & SEND_SHUTDOWN))
+		goto do_error;
+
+	err = -EBUSY;
+	if (tcp_sendmsg_bypasses_offload(sk, flags))
 		goto do_error;
 
 	while (msg_data_left(msg)) {
@@ -1427,6 +1445,10 @@ wait_for_space:
 
 		err = sk_stream_wait_memory(sk, &timeo);
 		if (err != 0)
+			goto do_error;
+
+		err = -EBUSY;
+		if (tcp_sendmsg_bypasses_offload(sk, flags))
 			goto do_error;
 
 		mss_now = tcp_send_mss(sk, &size_goal, flags);
