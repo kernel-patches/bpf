@@ -81,7 +81,6 @@ static void qlcnic_82xx_dev_request_reset(struct qlcnic_adapter *, u32);
 static irqreturn_t qlcnic_82xx_clear_legacy_intr(struct qlcnic_adapter *);
 static pci_ers_result_t qlcnic_82xx_io_slot_reset(struct pci_dev *);
 static int qlcnic_82xx_start_firmware(struct qlcnic_adapter *);
-static void qlcnic_82xx_io_resume(struct pci_dev *);
 static void qlcnic_82xx_set_mac_filter_count(struct qlcnic_adapter *);
 static pci_ers_result_t qlcnic_82xx_io_error_detected(struct pci_dev *,
 						      pci_channel_state_t);
@@ -588,7 +587,6 @@ static struct qlcnic_hardware_ops qlcnic_hw_ops = {
 	.read_phys_port_id		= qlcnic_82xx_read_phys_port_id,
 	.io_error_detected		= qlcnic_82xx_io_error_detected,
 	.io_slot_reset			= qlcnic_82xx_io_slot_reset,
-	.io_resume			= qlcnic_82xx_io_resume,
 	.get_beacon_state		= qlcnic_82xx_get_beacon_state,
 	.enable_sds_intr		= qlcnic_82xx_enable_sds_intr,
 	.disable_sds_intr		= qlcnic_82xx_disable_sds_intr,
@@ -2106,6 +2104,10 @@ int qlcnic_diag_alloc_res(struct net_device *netdev, int test)
 	int ring;
 	int ret;
 
+	/* A PCI error has disabled the adapter */
+	if (test_bit(__QLCNIC_AER, &adapter->state))
+		return -EIO;
+
 	netif_device_detach(netdev);
 
 	if (netif_running(netdev))
@@ -2746,7 +2748,8 @@ static void qlcnic_remove(struct pci_dev *pdev)
 	qlcnic_release_firmware(adapter);
 
 	pci_release_regions(pdev);
-	pci_disable_device(pdev);
+	if (pci_is_enabled(pdev))
+		pci_disable_device(pdev);
 
 	if (adapter->qlcnic_wq) {
 		destroy_workqueue(adapter->qlcnic_wq);
@@ -2763,7 +2766,8 @@ static void qlcnic_shutdown(struct pci_dev *pdev)
 	if (__qlcnic_shutdown(pdev))
 		return;
 
-	pci_disable_device(pdev);
+	if (pci_is_enabled(pdev))
+		pci_disable_device(pdev);
 }
 
 static int __maybe_unused qlcnic_suspend(struct device *dev_d)
@@ -3731,89 +3735,6 @@ reschedule:
 	qlcnic_schedule_work(adapter, qlcnic_fw_poll_work, FW_POLL_DELAY);
 }
 
-static int qlcnic_is_first_func(struct pci_dev *pdev)
-{
-	struct pci_dev *oth_pdev;
-	int val = pdev->devfn;
-
-	while (val-- > 0) {
-		oth_pdev = pci_get_domain_bus_and_slot(pci_domain_nr
-			(pdev->bus), pdev->bus->number,
-			PCI_DEVFN(PCI_SLOT(pdev->devfn), val));
-		if (!oth_pdev)
-			continue;
-
-		if (oth_pdev->current_state != PCI_D3cold) {
-			pci_dev_put(oth_pdev);
-			return 0;
-		}
-		pci_dev_put(oth_pdev);
-	}
-	return 1;
-}
-
-static int qlcnic_attach_func(struct pci_dev *pdev)
-{
-	int err, first_func;
-	struct qlcnic_adapter *adapter = pci_get_drvdata(pdev);
-	struct net_device *netdev = adapter->netdev;
-
-	err = pci_enable_device(pdev);
-	if (err)
-		return err;
-
-	pci_set_master(pdev);
-	pci_restore_state(pdev);
-
-	first_func = qlcnic_is_first_func(pdev);
-
-	if (qlcnic_api_lock(adapter))
-		return -EINVAL;
-
-	if (adapter->ahw->op_mode != QLCNIC_NON_PRIV_FUNC && first_func) {
-		adapter->need_fw_reset = 1;
-		set_bit(__QLCNIC_START_FW, &adapter->state);
-		QLC_SHARED_REG_WR32(adapter, QLCNIC_CRB_DEV_STATE,
-				    QLCNIC_DEV_INITIALIZING);
-		QLCDB(adapter, DRV, "Restarting fw\n");
-	}
-	qlcnic_api_unlock(adapter);
-
-	err = qlcnic_start_firmware(adapter);
-	if (err)
-		return err;
-
-	qlcnic_clr_drv_state(adapter);
-	kfree(adapter->msix_entries);
-	adapter->msix_entries = NULL;
-	err = qlcnic_setup_intr(adapter);
-
-	if (err) {
-		kfree(adapter->msix_entries);
-		netdev_err(netdev, "failed to setup interrupt\n");
-		return err;
-	}
-
-	if (netif_running(netdev)) {
-		err = qlcnic_attach(adapter);
-		if (err) {
-			qlcnic_clr_all_drv_state(adapter, 1);
-			clear_bit(__QLCNIC_AER, &adapter->state);
-			netif_device_attach(netdev);
-			return err;
-		}
-
-		err = qlcnic_up(adapter, netdev);
-		if (err)
-			goto done;
-
-		qlcnic_restore_indev_addr(netdev, NETDEV_UP);
-	}
- done:
-	netif_device_attach(netdev);
-	return err;
-}
-
 static pci_ers_result_t qlcnic_82xx_io_error_detected(struct pci_dev *pdev,
 						      pci_channel_state_t state)
 {
@@ -3826,47 +3747,40 @@ static pci_ers_result_t qlcnic_82xx_io_error_detected(struct pci_dev *pdev,
 	if (state == pci_channel_io_normal)
 		return PCI_ERS_RESULT_RECOVERED;
 
-	set_bit(__QLCNIC_AER, &adapter->state);
-	netif_device_detach(netdev);
+	/* There is no recovery, so the bit is never cleared */
+	if (test_and_set_bit(__QLCNIC_AER, &adapter->state))
+		return PCI_ERS_RESULT_DISCONNECT;
 
+	dev_err(&pdev->dev, "PCI error, disabling the adapter\n");
+
+	/* The work can attach the interface again, so stop it first */
 	cancel_delayed_work_sync(&adapter->fw_work);
 
+	rtnl_lock();
+	netif_device_detach(netdev);
+
 	if (netif_running(netdev))
-		qlcnic_down(adapter, netdev);
+		__qlcnic_down(adapter, netdev);
 
 	qlcnic_detach(adapter);
 	qlcnic_teardown_intr(adapter);
+	rtnl_unlock();
 
 	clear_bit(__QLCNIC_RESETTING, &adapter->state);
 
-	pci_save_state(pdev);
 	pci_disable_device(pdev);
 
-	return PCI_ERS_RESULT_NEED_RESET;
+	return PCI_ERS_RESULT_DISCONNECT;
 }
 
 static pci_ers_result_t qlcnic_82xx_io_slot_reset(struct pci_dev *pdev)
 {
-	pci_ers_result_t res;
+	/* Another function asked for the reset. Make sure that this one is
+	 * stopped, and don't let its vote fail the recovery of the others.
+	 */
+	qlcnic_82xx_io_error_detected(pdev, pci_channel_io_frozen);
 
-	rtnl_lock();
-	res = qlcnic_attach_func(pdev) ? PCI_ERS_RESULT_DISCONNECT :
-					 PCI_ERS_RESULT_RECOVERED;
-	rtnl_unlock();
-
-	return res;
-}
-
-static void qlcnic_82xx_io_resume(struct pci_dev *pdev)
-{
-	u32 state;
-	struct qlcnic_adapter *adapter = pci_get_drvdata(pdev);
-
-	state = QLC_SHARED_REG_RD32(adapter, QLCNIC_CRB_DEV_STATE);
-	if (state == QLCNIC_DEV_READY && test_and_clear_bit(__QLCNIC_AER,
-							    &adapter->state))
-		qlcnic_schedule_work(adapter, qlcnic_fw_poll_work,
-				     FW_POLL_DELAY);
+	return PCI_ERS_RESULT_NONE;
 }
 
 static pci_ers_result_t qlcnic_io_error_detected(struct pci_dev *pdev,
@@ -3903,8 +3817,6 @@ static void qlcnic_io_resume(struct pci_dev *pdev)
 
 	if (hw_ops->io_resume)
 		hw_ops->io_resume(pdev);
-	else
-		dev_err(&pdev->dev, "AER resume handler not registered.\n");
 }
 
 
