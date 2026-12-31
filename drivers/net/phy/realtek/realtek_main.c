@@ -747,6 +747,12 @@ static int rtl821x_probe(struct phy_device *phydev)
 		return dev_err_probe(dev, PTR_ERR(priv->clk),
 				     "failed to get phy clock\n");
 
+	/* The PHY needs a reset once its input clock is running */
+	if (priv->clk) {
+		phy_device_reset(phydev, 1);
+		phy_device_reset(phydev, 0);
+	}
+
 	priv->enable_aldps = of_property_read_bool(dev->of_node,
 						   "realtek,aldps-enable");
 	priv->disable_clk_out = of_property_read_bool(dev->of_node,
