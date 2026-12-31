@@ -1144,19 +1144,68 @@ EXPORT_SYMBOL_GPL(register_fprobe_ips);
  */
 int register_fprobe_syms(struct fprobe *fp, const char **syms, int num)
 {
-	unsigned long *addrs;
-	int ret;
+	struct module **mods __free(kfree) = NULL;
+	unsigned long *addrs __free(kfree) = NULL;
+	unsigned long *verify_addrs __free(kfree) = NULL;
+	bool has_mod = false;
+	int i, ret;
 
 	if (!fp || !syms || num <= 0)
 		return -EINVAL;
+
+	mods = kzalloc_objs(*mods, num);
+	if (!mods)
+		return -ENOMEM;
 
 	addrs = get_ftrace_locations(syms, num);
 	if (IS_ERR(addrs))
 		return PTR_ERR(addrs);
 
-	ret = register_fprobe_ips(fp, addrs, num);
+	/*
+	 * Pin owning live modules so they cannot unload before registration
+	 * completes, and reject init text or vanished module addresses.
+	 */
+	ret = 0;
+	scoped_guard(rcu) {
+		for (i = 0; i < num; i++) {
+			struct module *mod = __module_text_address(addrs[i]);
 
-	kfree(addrs);
+			if (mod) {
+				if (READ_ONCE(mod->state) != MODULE_STATE_LIVE ||
+				    !within_module_core(addrs[i], mod) ||
+				    !try_module_get(mod)) {
+					ret = -ENOENT;
+					break;
+				}
+				mods[i] = mod;
+				has_mod = true;
+			} else if (!core_kernel_text(addrs[i])) {
+				ret = -ENOENT;
+				break;
+			}
+		}
+	}
+
+	/*
+	 * Re-verify resolved addresses after pinning modules to close any
+	 * module-unload/reload address-reuse window after lookup.
+	 */
+	if (!ret && has_mod) {
+		verify_addrs = kzalloc_objs(*verify_addrs, num);
+		if (!verify_addrs) {
+			ret = -ENOMEM;
+		} else if (ftrace_lookup_symbols(syms, num, verify_addrs) ||
+			   memcmp(addrs, verify_addrs, num * sizeof(*addrs))) {
+			ret = -ENOENT;
+		}
+	}
+
+	if (!ret)
+		ret = register_fprobe_ips(fp, addrs, num);
+	for (i = 0; i < num; i++) {
+		if (mods[i])
+			module_put(mods[i]);
+	}
 
 	return ret;
 }
