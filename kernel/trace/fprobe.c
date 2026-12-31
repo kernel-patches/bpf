@@ -958,25 +958,25 @@ static int fprobe_init(struct fprobe *fp, unsigned long *addrs, int num)
 	size = ALIGN(fp->entry_data_size, sizeof(long));
 	if (size > MAX_FPROBE_DATA_SIZE)
 		return -E2BIG;
-	fp->entry_data_size = size;
 
 	hlist_array = kzalloc_flex(*hlist_array, array, num);
 	if (!hlist_array)
 		return -ENOMEM;
 
-	fp->nmissed = 0;
-
 	hlist_array->size = num;
-	fp->hlist_array = hlist_array;
 	hlist_array->fp = fp;
 	for (i = 0; i < num; i++) {
 		addr = ftrace_location(addrs[i]);
 		if (!addr) {
-			fprobe_fail_cleanup(fp);
+			kfree(hlist_array);
 			return -ENOENT;
 		}
 		hlist_array->array[i].addr = addr;
 	}
+
+	fp->entry_data_size = size;
+	fp->nmissed = 0;
+	fp->hlist_array = hlist_array;
 	return 0;
 }
 
