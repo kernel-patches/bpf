@@ -79,6 +79,15 @@ expect the addresses to work immediately afterwards. IPv6 needs help::
 Without those the address is flushed when the link goes down, or spends
 a second unusable while waiting for DAD to finish.
 
+Dedicated NETIF
+~~~~~~~~~~~~~~~
+
+The TLS bond tests require a dedicated ``NETIF`` with an on-link peer.
+They move the configured ``LOCAL_V4`` and ``LOCAL_V6`` addresses to a
+temporary bond and restore only those addresses. Do not stack other
+devices on ``NETIF``, even in another network namespace: the tests can
+only check their own.
+
 LOCAL_PREFIX_V6
 ~~~~~~~~~~~~~~~
 

@@ -24,6 +24,8 @@
 #include <netdb.h>
 #include <linux/tls.h>
 
+#include "../../../net/lib/ksft.h"
+
 #ifndef SOL_TLS
 #define SOL_TLS 282
 #endif
@@ -82,13 +84,25 @@ static int random_size_max;
  */
 static int verbose;
 
+static int pause_mid;
+static int cap_rto;
+
 /* Upper bound on a helper's lifetime, enforced by SIGALRM. The harness
  * waits for both helpers with the default 20s cmd()/bkg() timeout and
  * cannot signal the one on the remote, so each must exit on its own first.
  * A normal run takes a few seconds; the socket timeouts catch most stalls
- * sooner and with a better error.
+ * sooner and with a better error. -T scales this bound with the socket
+ * timeouts for tests that pause the echo.
  */
 #define HELPER_TIMEOUT_S	15
+#define IO_TIMEOUT_S		8
+static int io_timeout_s = IO_TIMEOUT_S;
+static int helper_timeout_s = HELPER_TIMEOUT_S;
+
+#define PAUSE_RTO_MAX_MS	5000
+#ifndef TCP_RTO_MAX_MS
+#define TCP_RTO_MAX_MS		44
+#endif
 
 static const char *cipher_name(int cipher)
 {
@@ -152,10 +166,27 @@ static void configure_echo_socket(int fd, int payload)
  */
 static void set_io_timeouts(int fd)
 {
-	struct timeval tv = { .tv_sec = 8, .tv_usec = 0 };
+	struct timeval tv = { .tv_sec = io_timeout_s, .tv_usec = 0 };
 
 	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
+static int set_pause_rto(int fd)
+{
+	/* With a capped RTO, tcp_retries2 could expire before the I/O timeout. */
+	unsigned int user_timeout = helper_timeout_s * 1000;
+	int rto_max = PAUSE_RTO_MAX_MS;
+
+	if (setsockopt(fd, IPPROTO_TCP, TCP_RTO_MAX_MS, &rto_max,
+		       sizeof(rto_max)) < 0 ||
+	    setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &user_timeout,
+		       sizeof(user_timeout)) < 0) {
+		printf("SETUP ERROR: capping the RTO failed: %s\n",
+		       strerror(errno));
+		return -1;
+	}
+	return 0;
 }
 
 /* Send the whole buffer, looping over short counts. A blocking SOCK_STREAM
@@ -298,6 +329,8 @@ static int client_connect_tls(void)
 	set_io_timeouts(csk);
 	configure_echo_socket(csk, random_size_max > 0 ?
 				    random_size_max : send_size);
+	if (cap_rto && set_pause_rto(csk) < 0)
+		goto err;
 
 	return csk;
 err:
@@ -388,6 +421,13 @@ static int do_client(void)
 			printf("Sent %zd bytes (iteration %d)\n", n, i);
 		if (client_recv_echo(csk, buf, echo_buf, n) < 0)
 			goto out;
+
+		if (pause_mid && i == num_iterations / 2) {
+			printf("Pausing after iteration %d\n", i);
+			ksft_ready();
+			ksft_wait();
+			printf("Resumed\n");
+		}
 	}
 
 	test_result = 0;
@@ -751,6 +791,12 @@ static void print_usage(const char *prog)
 	printf("  -c <cipher>   Cipher: 128 or 256 (default: 128)\n");
 	printf("  -n <N>        Send/echo iterations (default: 100)\n");
 	printf("  -t <type>     Record type test: 21=alert, 22=handshake\n");
+	printf("  -P            Pause halfway (client): ksft_ready(), ksft_wait()\n");
+	printf("  -R            With -P, cap the RTO at %d ms (client, v6.15+)\n",
+	       PAUSE_RTO_MAX_MS);
+	printf("  -T <sec>      Send/recv timeout, 1..120 (default: %d)\n"
+	       "                Lifetime bound: %ds, or 2 * <sec> + 15 with -T\n",
+	       IO_TIMEOUT_S, HELPER_TIMEOUT_S);
 	printf("  -V            Verbose: log every iteration\n");
 	printf("  -h            Show this help message\n");
 	printf("\nExample:\n");
@@ -779,7 +825,6 @@ int main(int argc, char *argv[])
 	 * is not lost in the stdio buffer.
 	 */
 	setvbuf(stdout, NULL, _IOLBF, 0);
-	alarm(HELPER_TIMEOUT_S);
 
 	if (argc < 2 ||
 	    (strcmp(argv[1], "server") && strcmp(argv[1], "client"))) {
@@ -789,13 +834,25 @@ int main(int argc, char *argv[])
 	is_server = !strcmp(argv[1], "server");
 
 	optind = 2; /* skip subcommand */
-	while ((opt = getopt(argc, argv, "s:p:b:r:c:v:n:t:V46h")) != -1) {
+	while ((opt = getopt(argc, argv, "s:p:b:r:c:v:n:t:T:PRV46h")) != -1) {
 		switch (opt) {
 		case 's':
 			server_ip = optarg;
 			break;
 		case 'V':
 			verbose = 1;
+			break;
+		case 'P':
+			pause_mid = 1;
+			break;
+		case 'R':
+			cap_rto = 1;
+			break;
+		case 'T':
+			if (parse_int_arg(optarg, 1, 120, "timeout",
+					  &io_timeout_s) < 0)
+				return 1;
+			helper_timeout_s = 2 * io_timeout_s + 15;
 			break;
 		case '4':
 			if (force_family == AF_INET6) {
@@ -865,6 +922,16 @@ int main(int argc, char *argv[])
 		return 1;
 	}
 
+	if (pause_mid && (test_record_type || num_iterations < 2)) {
+		printf("ERROR: -P needs echo mode and -n >= 2\n");
+		return 1;
+	}
+
+	if (cap_rto && !pause_mid) {
+		printf("ERROR: -R needs -P\n");
+		return 1;
+	}
+
 	if (test_record_type && random_size_max) {
 		printf("ERROR: -t cannot be combined with -r\n");
 		return 1;
@@ -879,12 +946,22 @@ int main(int argc, char *argv[])
 			printf("warning: -r is ignored in server mode\n");
 			random_size_max = 0;
 		}
+		if (pause_mid) {
+			printf("warning: -P is ignored in server mode\n");
+			pause_mid = 0;
+		}
+		if (cap_rto) {
+			printf("warning: -R is ignored in server mode\n");
+			cap_rto = 0;
+		}
 	} else {
 		if (!server_ip) {
 			printf("ERROR: Client requires -s <ip> option\n");
 			return 1;
 		}
 	}
+
+	alarm(helper_timeout_s);
 
 	printf("TLS Version: %s\n", version_name(tls_version));
 	printf("Cipher: %s\n", cipher_name(cipher_type));
