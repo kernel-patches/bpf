@@ -50,11 +50,11 @@ err_tx:
 	netdev_dbg(dev, "transmission failed\n");
 }
 
-static netdev_tx_t
+static int
 ieee802154_tx(struct ieee802154_local *local, struct sk_buff *skb)
 {
 	struct net_device *dev = skb->dev;
-	int ret;
+	int ret = 0;
 
 	if (!(local->hw.flags & IEEE802154_HW_TX_OMIT_CKSUM)) {
 		struct sk_buff *nskb;
@@ -97,7 +97,7 @@ ieee802154_tx(struct ieee802154_local *local, struct sk_buff *skb)
 		queue_work(local->workqueue, &local->sync_tx_work);
 	}
 
-	return NETDEV_TX_OK;
+	return 0;
 
 err_wake_netif_queue:
 	ieee802154_release_queue(local);
@@ -105,7 +105,7 @@ err_wake_netif_queue:
 		wake_up(&local->phy->sync_txq);
 err_free_skb:
 	kfree_skb(skb);
-	return NETDEV_TX_OK;
+	return ret;
 }
 
 static int ieee802154_sync_queue(struct ieee802154_local *local)
@@ -141,6 +141,8 @@ int ieee802154_mlme_tx_locked(struct ieee802154_local *local,
 			      struct ieee802154_sub_if_data *sdata,
 			      struct sk_buff *skb)
 {
+	int ret;
+
 	/* Avoid possible calls to ->ndo_stop() when we asynchronously perform
 	 * MLME transmissions.
 	 */
@@ -160,7 +162,10 @@ int ieee802154_mlme_tx_locked(struct ieee802154_local *local,
 		return -ENETDOWN;
 	}
 
-	ieee802154_tx(local, skb);
+	ret = ieee802154_tx(local, skb);
+	if (ret)
+		return ret;
+
 	return ieee802154_sync_queue(local);
 }
 
@@ -208,7 +213,8 @@ ieee802154_hot_tx(struct ieee802154_local *local, struct sk_buff *skb)
 	 */
 	WARN_ON_ONCE(ieee802154_queue_is_stopped(local));
 
-	return ieee802154_tx(local, skb);
+	ieee802154_tx(local, skb);
+	return NETDEV_TX_OK;
 }
 
 netdev_tx_t
