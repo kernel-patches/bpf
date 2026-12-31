@@ -384,7 +384,7 @@ static long ptp_sys_offset_extended(struct ptp_clock *ptp, void __user *arg,
 				    ptp_gettimex_fn gettimex_fn)
 {
 	struct ptp_sys_offset_extended *extoff __free(kfree) = NULL;
-	struct ptp_system_timestamp sts;
+	struct ptp_system_timestamp sts = {};
 
 	if (!gettimex_fn)
 		return -EOPNOTSUPP;
