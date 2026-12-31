@@ -17,11 +17,16 @@
 #include <time.h>
 #include <sys/time.h>
 #include <signal.h>
+#include <pthread.h>
+#include <poll.h>
+#include <arpa/inet.h>
+#include <sys/ioctl.h>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <netdb.h>
+#include <linux/sockios.h>
 #include <linux/tls.h>
 
 #include "../../../net/lib/ksft.h"
@@ -86,6 +91,21 @@ static int verbose;
 
 static int pause_mid;
 static int cap_rto;
+static int send_race;
+
+#define RACE_PLAIN_LEN		(1 << 20)
+#define RACE_TLS_LEN		16384
+#define RACE_BUF_SIZE		65536
+#define RACE_PLAIN_BYTE		0x5a
+#define RACE_TLS_BYTE		0xa5
+#define RACE_EXIT_PRECOND	2
+
+/* Only ACCEPTED travels on the data connection. */
+#define RACE_CTL_ACCEPTED	'R'
+#define RACE_CTL_GO		'G'	/* Server may read plaintext. */
+#define RACE_CTL_TLS		'T'	/* Plaintext length, then TLS data. */
+#define RACE_CTL_MORE		'M'	/* Client may send the second record. */
+#define RACE_CTL_ABORT		'A'
 
 /* Upper bound on a helper's lifetime, enforced by SIGALRM. The harness
  * waits for both helpers with the default 20s cmd()/bkg() timeout and
@@ -271,13 +291,7 @@ static int install_tls_key(int fd, int direction, int cipher)
 	return 0;
 }
 
-/* Open a TCP connection to server_ip:server_port, switch to the TLS
- * ULP, and install initial TX/RX keys. Works over IPv4 or
- * IPv6: getaddrinfo() resolves server_ip (honouring any -4/-6 forced
- * family and %zone scope IDs in link-local addresses). Returns the fd on
- * success, -1 on error (with the fd already closed).
- */
-static int client_connect_tls(void)
+static int client_connect(void)
 {
 	struct addrinfo hints = {0}, *res, *rp;
 	char port_str[16];
@@ -318,6 +332,16 @@ static int client_connect_tls(void)
 		return -1;
 	}
 	printf("Connected!\n");
+	return csk;
+}
+
+static int client_connect_tls(void)
+{
+	int csk;
+
+	csk = client_connect();
+	if (csk < 0)
+		return -1;
 
 	if (setup_tls_ulp(csk) < 0)
 		goto err;
@@ -441,13 +465,8 @@ out:
 	return test_result;
 }
 
-/* Bind/listen on server_port, accept one client, switch to the TLS ULP
- * and install initial keys.
- * Returns the connected fd on success and writes the listener fd to
- * *lsk_out so the caller can close it. Returns -1 on error, with all
- * intermediate fds already closed and *lsk_out left at -1.
- */
-static int server_accept_tls(int *lsk_out)
+/* On success the caller owns both the connected fd and *lsk_out. */
+static int server_accept(int *lsk_out)
 {
 	struct addrinfo hints = {0}, *res, *rp;
 	int lsk = -1, csk, one = 1;
@@ -491,6 +510,16 @@ static int server_accept_tls(int *lsk_out)
 		return -1;
 	}
 
+	/* The receive buffer affects window scale negotiation. */
+	if (send_race) {
+		int want = RACE_BUF_SIZE;
+
+		if (setsockopt(lsk, SOL_SOCKET, SO_RCVBUFFORCE, &want,
+			       sizeof(want)) < 0)
+			setsockopt(lsk, SOL_SOCKET, SO_RCVBUF, &want,
+				   sizeof(want));
+	}
+
 	if (listen(lsk, 1) < 0) {
 		printf("SETUP ERROR: listen failed: %s\n", strerror(errno));
 		close(lsk);
@@ -522,6 +551,18 @@ static int server_accept_tls(int *lsk_out)
 		return -1;
 	}
 	printf("Client connected!\n");
+	*lsk_out = lsk;
+	return csk;
+}
+
+static int server_accept_tls(int *lsk_out)
+{
+	int lsk, csk;
+
+	*lsk_out = -1;
+	csk = server_accept(&lsk);
+	if (csk < 0)
+		return -1;
 
 	if (setup_tls_ulp(csk) < 0)
 		goto err;
@@ -730,6 +771,444 @@ out:
 	return test_result;
 }
 
+struct race_sender {
+	int fd;
+	const char *buf;
+	ssize_t ret;
+	int err;
+	int entered;
+	int done;
+};
+
+/* Retrying a short write would send the remaining plaintext through kTLS. */
+static void *race_send(void *arg)
+{
+	struct race_sender *s = arg;
+
+	__atomic_store_n(&s->entered, 1, __ATOMIC_RELEASE);
+	s->ret = send(s->fd, s->buf, RACE_PLAIN_LEN, 0);
+	s->err = errno;
+	__atomic_store_n(&s->done, 1, __ATOMIC_RELEASE);
+	return NULL;
+}
+
+/* A stalled, nonempty queue suggests send() is blocked. */
+static int race_wait_blocked(int fd, struct race_sender *s)
+{
+	int prev = -1, stable = 0;
+	int i, queued;
+
+	for (i = 0; i < 50 && stable < 5; i++) {
+		usleep(100000);
+		if (__atomic_load_n(&s->done, __ATOMIC_ACQUIRE))
+			break;
+		if (!__atomic_load_n(&s->entered, __ATOMIC_ACQUIRE))
+			continue;
+		if (ioctl(fd, SIOCOUTQ, &queued) < 0) {
+			printf("SETUP ERROR: SIOCOUTQ failed: %s\n",
+			       strerror(errno));
+			return -1;
+		}
+		if (queued > 0 && queued == prev) {
+			stable++;
+		} else {
+			prev = queued;
+			stable = 0;
+		}
+	}
+	if (__atomic_load_n(&s->done, __ATOMIC_ACQUIRE) && s->ret < 0) {
+		printf("FAIL: plaintext send failed: %s\n", strerror(s->err));
+		return -1;
+	}
+	if (stable < 5 || __atomic_load_n(&s->done, __ATOMIC_ACQUIRE))
+		return 1;
+	return 0;
+}
+
+static int race_set_cork(int fd, int on)
+{
+	if (setsockopt(fd, IPPROTO_TCP, TCP_CORK, &on, sizeof(on)) < 0) {
+		printf("SETUP ERROR: TCP_CORK failed: %s\n", strerror(errno));
+		return -1;
+	}
+	return 0;
+}
+
+static int race_ctl_send(int ctl, char c)
+{
+	if (send(ctl, &c, 1, 0) != 1) {
+		printf("FAIL: control send failed: %s\n", strerror(errno));
+		return -1;
+	}
+	return 0;
+}
+
+static int race_ctl_send_len(int ctl, ssize_t len)
+{
+	char msg[5] = { RACE_CTL_TLS };
+	uint32_t be = htonl(len);
+
+	memcpy(msg + 1, &be, sizeof(be));
+	if (send_all(ctl, msg, sizeof(msg)) < 0) {
+		printf("FAIL: control send failed\n");
+		return -1;
+	}
+	return 0;
+}
+
+static int race_ctl_recv(int ctl, const char **why)
+{
+	unsigned char c;
+	ssize_t n;
+
+	n = recv(ctl, &c, 1, 0);
+	if (n != 1) {
+		*why = n ? strerror(errno) : "EOF";
+		return -1;
+	}
+	return c;
+}
+
+static int race_client(void)
+{
+	struct race_sender s = { .fd = -1 };
+	char *plain = NULL, *tls = NULL;
+	int want = RACE_BUF_SIZE;
+	int test_result = -1;
+	const char *precond;
+	pthread_t sender;
+	int started = 0;
+	int ctl = -1;
+	int unsent;
+	int ret;
+	char c;
+
+	plain = malloc(RACE_PLAIN_LEN);
+	tls = malloc(RACE_TLS_LEN);
+	if (!plain || !tls) {
+		printf("SETUP ERROR: failed to allocate buffers\n");
+		goto out;
+	}
+	memset(plain, RACE_PLAIN_BYTE, RACE_PLAIN_LEN);
+	memset(tls, RACE_TLS_BYTE, RACE_TLS_LEN);
+	s.buf = plain;
+
+	s.fd = client_connect();
+	if (s.fd < 0)
+		goto out;
+	set_io_timeouts(s.fd);
+	/* Don't let the server accept the control connection first. */
+	ret = recv(s.fd, &c, 1, 0);
+	if (ret != 1 || c != RACE_CTL_ACCEPTED) {
+		printf("SETUP ERROR: no accept notice from the server: %s\n",
+		       ret < 0 ? strerror(errno) :
+		       ret ? "unexpected byte" : "EOF");
+		goto out;
+	}
+	ctl = client_connect();
+	if (ctl < 0)
+		goto out;
+	set_io_timeouts(ctl);
+
+	if (setup_tls_ulp(s.fd) < 0 || race_set_cork(s.fd, 1) < 0)
+		goto out;
+	if (setsockopt(s.fd, SOL_SOCKET, SO_SNDBUFFORCE, &want,
+		       sizeof(want)) < 0)
+		setsockopt(s.fd, SOL_SOCKET, SO_SNDBUF, &want, sizeof(want));
+
+	if (pthread_create(&sender, NULL, race_send, &s)) {
+		printf("SETUP ERROR: pthread_create failed\n");
+		goto out;
+	}
+	started = 1;
+
+	ret = race_wait_blocked(s.fd, &s);
+	if (ret < 0)
+		goto out;
+	if (ret) {
+		precond = "plaintext send() did not block";
+		goto precond;
+	}
+
+	if (install_tls_key(s.fd, TLS_TX, cipher_type) < 0 ||
+	    race_ctl_send(ctl, RACE_CTL_GO) < 0)
+		goto out;
+
+	pthread_join(sender, NULL);
+	started = 0;
+	if (s.ret < 0) {
+		printf("FAIL: plaintext send failed: %s\n", strerror(s.err));
+		goto out;
+	}
+	if (!s.ret) {
+		printf("FAIL: plaintext send() made no progress\n");
+		goto out;
+	}
+	if (s.ret < RACE_PLAIN_LEN) {
+		printf("Plaintext send() stopped after %zd of %d bytes; sending TLS data\n",
+		       s.ret, RACE_PLAIN_LEN);
+	} else {
+		/* Coalescing requires unsent plaintext. */
+		if (ioctl(s.fd, SIOCOUTQNSD, &unsent) < 0) {
+			printf("SETUP ERROR: SIOCOUTQNSD failed: %s\n",
+			       strerror(errno));
+			goto out;
+		}
+		if (!unsent) {
+			precond = "no unsent plaintext for TLS to join";
+			goto precond;
+		}
+		printf("Plaintext sent, %d bytes unsent; sending TLS data\n",
+		       unsent);
+	}
+
+	if (race_ctl_send_len(ctl, s.ret) < 0 ||
+	    send_all(s.fd, tls, RACE_TLS_LEN) < 0 ||
+	    race_set_cork(s.fd, 0) < 0)
+		goto out;
+
+	/* If the first record triggers an async TX resync, the next push
+	 * services it. Wait for the peer before sending the second record.
+	 */
+	ret = race_ctl_recv(ctl, &precond);
+	if (ret != RACE_CTL_MORE) {
+		printf("FAIL: no request for the second record: %s\n",
+		       ret < 0 ? precond : "unexpected byte");
+		goto out;
+	}
+	if (send_all(s.fd, tls, RACE_TLS_LEN) < 0)
+		goto out;
+
+	if (recv(s.fd, &c, 1, 0) != 0) {
+		printf("FAIL: expected EOF from the server: %s\n",
+		       strerror(errno));
+		goto out;
+	}
+	test_result = 0;
+	goto out;
+
+precond:
+	printf("PRECONDITION: %s\n", precond);
+	race_ctl_send(ctl, RACE_CTL_ABORT);
+	test_result = RACE_EXIT_PRECOND;
+out:
+	if (started) {
+		shutdown(s.fd, SHUT_RDWR);
+		pthread_join(sender, NULL);
+	}
+	if (ctl >= 0)
+		close(ctl);
+	if (s.fd >= 0)
+		close(s.fd);
+	free(plain);
+	free(tls);
+	return test_result;
+}
+
+/* Return -1 on a data mismatch, 1 if the stream ended or stalled early. */
+static int race_recv_expect(int fd, unsigned char byte, int len,
+			    const char *what)
+{
+	char buf[4096];
+	int total = 0;
+	ssize_t n;
+	int i;
+
+	while (total < len) {
+		n = recv(fd, buf, len - total < (int)sizeof(buf) ?
+			 len - total : (int)sizeof(buf), 0);
+		if (n <= 0) {
+			printf("%s recv stopped after %d bytes: %s\n",
+			       what, total, n ? strerror(errno) : "EOF");
+			return 1;
+		}
+		for (i = 0; i < n; i++) {
+			if ((unsigned char)buf[i] != byte) {
+				printf("FAIL: %s mismatch at byte %d\n",
+				       what, total + i);
+				return -1;
+			}
+		}
+		total += n;
+	}
+	return 0;
+}
+
+static int race_ctl_recv_len(int ctl, long long *len)
+{
+	const char *why;
+	uint32_t be;
+	ssize_t n;
+	int c;
+
+	c = race_ctl_recv(ctl, &why);
+	if (c == RACE_CTL_ABORT) {
+		printf("PRECONDITION: client could not set up the race\n");
+		return RACE_EXIT_PRECOND;
+	}
+	if (c != RACE_CTL_TLS) {
+		printf("FAIL: %s waiting for the plaintext length\n",
+		       c < 0 ? why : "unexpected control byte");
+		return -1;
+	}
+	n = recv(ctl, &be, sizeof(be), MSG_WAITALL);
+	if (n != sizeof(be)) {
+		printf("FAIL: short plaintext length: %s\n",
+		       n < 0 ? strerror(errno) : "EOF");
+		return -1;
+	}
+	*len = ntohl(be);
+	return 0;
+}
+
+/* Drain plaintext so send() can return its length. Until the length arrives,
+ * stop at the first non-fill byte to leave the TLS header for kTLS.
+ */
+static int race_recv_plain(int csk, int ctl)
+{
+	struct pollfd pfd[2] = {
+		{ .fd = csk, .events = POLLIN },
+		{ .fd = ctl, .events = POLLIN },
+	};
+	long long got = 0, want = -1;
+	unsigned char buf[4096];
+	int tls_seen = 0;
+	ssize_t n;
+	int i, ret;
+
+	while (want < 0) {
+		ret = poll(pfd, 2, io_timeout_s * 1000);
+		if (ret < 0) {
+			printf("FAIL: poll failed: %s\n", strerror(errno));
+			return -1;
+		}
+		if (!ret) {
+			printf("FAIL: plaintext stalled after %lld bytes\n",
+			       got);
+			return -1;
+		}
+		if (pfd[1].revents) {
+			ret = race_ctl_recv_len(ctl, &want);
+			if (ret)
+				return ret;
+			break;
+		}
+		if (!pfd[0].revents)
+			continue;
+		n = recv(csk, buf, sizeof(buf), MSG_PEEK);
+		if (n <= 0) {
+			printf("FAIL: plaintext recv stopped after %lld bytes: %s\n",
+			       got, n ? strerror(errno) : "EOF");
+			return -1;
+		}
+		for (i = 0; i < n && buf[i] == RACE_PLAIN_BYTE; i++)
+			;
+		if (i && recv(csk, buf, i, 0) != i) {
+			printf("FAIL: plaintext recv failed: %s\n",
+			       strerror(errno));
+			return -1;
+		}
+		got += i;
+		if (i < n) {
+			tls_seen = 1;
+			pfd[0].fd = -1;
+		}
+	}
+
+	if (want > RACE_PLAIN_LEN || want < got ||
+	    (tls_seen && want != got)) {
+		printf("FAIL: read %lld plaintext bytes, client sent %lld\n",
+		       got, want);
+		return -1;
+	}
+	printf("Client sent %lld plaintext bytes\n", want);
+	ret = race_recv_expect(csk, RACE_PLAIN_BYTE, want - got, "plaintext");
+	return ret ? -1 : 0;
+}
+
+/* With stall_ok, a missing go-ahead means setup failed, not TLS. */
+static int race_ctl_expect(int ctl, int want, int stall_ok)
+{
+	const char *why;
+	int c;
+
+	c = race_ctl_recv(ctl, &why);
+	if (c == want)
+		return 0;
+	if (c == RACE_CTL_ABORT) {
+		printf("PRECONDITION: client could not set up the race\n");
+		return RACE_EXIT_PRECOND;
+	}
+	if (c >= 0) {
+		printf("FAIL: unexpected control byte %#x\n", c);
+		return -1;
+	}
+	if (stall_ok) {
+		printf("PRECONDITION: no go-ahead from the client: %s\n", why);
+		return RACE_EXIT_PRECOND;
+	}
+	printf("FAIL: control recv failed: %s\n", why);
+	return -1;
+}
+
+static int race_server(void)
+{
+	int lsk = -1, csk, ctl;
+	int test_result;
+
+	csk = server_accept(&lsk);
+	if (csk < 0)
+		return -1;
+	set_io_timeouts(csk);
+	if (send(csk, &(char){ RACE_CTL_ACCEPTED }, 1, 0) != 1) {
+		printf("SETUP ERROR: accept notice failed: %s\n",
+		       strerror(errno));
+		close(csk);
+		close(lsk);
+		return -1;
+	}
+	set_io_timeouts(lsk);
+	ctl = accept(lsk, NULL, NULL);
+	if (ctl < 0) {
+		int stalled = errno == EAGAIN || errno == EWOULDBLOCK;
+
+		printf("%s: control accept failed: %s\n",
+		       stalled ? "PRECONDITION" : "SETUP ERROR",
+		       strerror(errno));
+		close(csk);
+		close(lsk);
+		return stalled ? RACE_EXIT_PRECOND : -1;
+	}
+	set_io_timeouts(ctl);
+
+	test_result = race_ctl_expect(ctl, RACE_CTL_GO, 1);
+	if (test_result)
+		goto out;
+	test_result = -1;
+
+	test_result = race_recv_plain(csk, ctl);
+	if (test_result)
+		goto out;
+	test_result = -1;
+	printf("Plaintext received; installing TLS_RX\n");
+
+	if (setup_tls_ulp(csk) < 0 ||
+	    install_tls_key(csk, TLS_RX, cipher_type) < 0)
+		goto out;
+
+	if (race_recv_expect(csk, RACE_TLS_BYTE, RACE_TLS_LEN, "TLS") ||
+	    race_ctl_send(ctl, RACE_CTL_MORE) < 0 ||
+	    race_recv_expect(csk, RACE_TLS_BYTE, RACE_TLS_LEN, "second TLS"))
+		goto out;
+	printf("TLS data received\n");
+	test_result = 0;
+out:
+	close(ctl);
+	close(csk);
+	close(lsk);
+	return test_result;
+}
+
 static int parse_int_arg(const char *arg, int min, int max,
 			 const char *name, int *out)
 {
@@ -797,6 +1276,9 @@ static void print_usage(const char *prog)
 	printf("  -T <sec>      Send/recv timeout, 1..120 (default: %d)\n"
 	       "                Lifetime bound: %ds, or 2 * <sec> + 15 with -T\n",
 	       IO_TIMEOUT_S, HELPER_TIMEOUT_S);
+	printf("  -L            Install TLS_TX while a send() is blocked;\n"
+	       "                exit %d if that could not be set up\n",
+	       RACE_EXIT_PRECOND);
 	printf("  -V            Verbose: log every iteration\n");
 	printf("  -h            Show this help message\n");
 	printf("\nExample:\n");
@@ -834,13 +1316,16 @@ int main(int argc, char *argv[])
 	is_server = !strcmp(argv[1], "server");
 
 	optind = 2; /* skip subcommand */
-	while ((opt = getopt(argc, argv, "s:p:b:r:c:v:n:t:T:PRV46h")) != -1) {
+	while ((opt = getopt(argc, argv, "s:p:b:r:c:v:n:t:T:LPRV46h")) != -1) {
 		switch (opt) {
 		case 's':
 			server_ip = optarg;
 			break;
 		case 'V':
 			verbose = 1;
+			break;
+		case 'L':
+			send_race = 1;
 			break;
 		case 'P':
 			pause_mid = 1;
@@ -932,6 +1417,12 @@ int main(int argc, char *argv[])
 		return 1;
 	}
 
+	if (send_race && (test_record_type || random_size_max ||
+			  pause_mid || send_size_set)) {
+		printf("ERROR: -L cannot be combined with -t, -r, -P or -b\n");
+		return 1;
+	}
+
 	if (test_record_type && random_size_max) {
 		printf("ERROR: -t cannot be combined with -r\n");
 		return 1;
@@ -977,6 +1468,12 @@ int main(int argc, char *argv[])
 
 	if (test_record_type)
 		return test_pending_record(is_server) ? 1 : 0;
+
+	if (send_race) {
+		int ret = is_server ? race_server() : race_client();
+
+		return ret < 0 ? 1 : ret;
+	}
 
 	if (is_server)
 		return do_server() ? 1 : 0;

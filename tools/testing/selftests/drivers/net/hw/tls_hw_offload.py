@@ -376,6 +376,83 @@ def test_tls_offload_record_type(cfg, record_type):
     run_tls_test(cfg, record_type=record_type)
 
 
+RACE_EXIT_PRECOND = 2
+RACE_ATTEMPTS = 3
+RACE_RUNS = 5
+RACE_SHORT_WRITE = "Plaintext send() stopped after"
+
+
+def run_send_race(cfg):
+    """Collect both helpers even if one fails."""
+    port = rand_port()
+    with bkg(f"{cfg.bin_remote} server -L -p {port} -4", host=cfg.remote,
+             exit_wait=True, fail=False) as server:
+        wait_port_listen(port, host=cfg.remote)
+        client = cmd(f"{cfg.bin_local} client -L "
+                     f"-s {cfg.remote_addr_v['4']} -p {port} -4",
+                     fail=False)
+    return client, server
+
+
+def run_send_race_checked(cfg, run):
+    """Retry only setup failures.
+
+    Return whether the passing attempt had a short write with hardware TX.
+    """
+    for attempt in range(1, RACE_ATTEMPTS + 1):
+        before = read_tls_stats()
+        client, server = run_send_race(cfg)
+        if client.ret == 0 and server.ret == 0:
+            hw = stat_diff(before, read_tls_stats(), 'TlsTxDevice') >= 1
+            short = RACE_SHORT_WRITE in client.stdout
+            ksft_pr(f"run {run}: HW TX {'yes' if hw else 'no'}, plaintext "
+                    f"send() {'stopped short' if short else 'completed'}")
+            return hw and short
+        # Before GO the server can't distinguish a client crash from a retry.
+        if (client.ret == RACE_EXIT_PRECOND and
+                server.ret == RACE_EXIT_PRECOND):
+            ksft_pr(f"run {run} attempt {attempt}: race not set up, "
+                    f"retrying")
+            ksft_pr(client)
+            continue
+        raise KsftFailEx(f"run {run} failed\n{client}\n{server}")
+    raise KsftFailEx(f"run {run}: send() race not set up in "
+                     f"{RACE_ATTEMPTS} attempts, TLS not tested\n{client}\n"
+                     f"{server}")
+
+
+def test_tls_offload_tx_send_race(cfg):
+    """A plaintext send racing TLS_TX must not corrupt the TLS records."""
+    require_tls_setup(cfg)
+    if 'Tx' not in cfg.tls_hw_directions:
+        raise KsftSkipEx("send() race requires DUT TLS TX offload")
+    cfg.require_ipver("4")
+
+    stats_before_local = read_tls_stats()
+    stats_before_remote = read_tls_stats(host=cfg.remote)
+    nic_before = read_nic_stats(cfg)
+
+    gated = 0
+    for run in range(1, RACE_RUNS + 1):
+        gated += run_send_race_checked(cfg, run)
+    ksft_ge(gated, 1, comment="no run on HW TX offload had its plaintext "
+                              "send() stopped short")
+
+    cfg.wait_hw_stats_settle()
+    stats_after_local = read_tls_stats()
+    stats_after_remote = read_tls_stats(host=cfg.remote)
+    nic_after = read_nic_stats(cfg)
+
+    check_path(stats_before_local, stats_after_local, 'Tx', 'DUT',
+               require_hw=True)
+    check_hw_crypto(cfg, nic_before, nic_after, ('Tx',))
+    check_path(stats_before_remote, stats_after_remote, 'Rx', 'Peer',
+               require_hw=False)
+    ksft_eq(stat_diff(stats_before_remote, stats_after_remote,
+                      'TlsDecryptError'), 0,
+            comment="Peer: TlsDecryptError expected 0")
+
+
 PENDING_KILL_WAIT_S = 5
 
 
@@ -920,6 +997,7 @@ def main() -> None:
         # Run link flaps last to allow for slow retraining.
         ksft_run([test_tls_offload, test_tls_offload_sizes,
                   test_tls_offload_record_type,
+                  test_tls_offload_tx_send_race,
                   test_tls_offload_upper_reroute, test_tls_offload_bond,
                   test_tls_offload_bond_bounce], args=(cfg, ))
     ksft_exit()
