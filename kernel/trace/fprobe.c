@@ -439,20 +439,22 @@ static int insert_fprobe_node(struct fprobe_hlist_node *node, struct fprobe *fp)
 	return ret;
 }
 
-static void delete_fprobe_node(struct fprobe_hlist_node *node)
+static bool delete_fprobe_node(struct fprobe_hlist_node *node)
 {
 	struct fprobe *fp;
 
 	lockdep_assert_held(&fprobe_mutex);
 
 	fp = READ_ONCE(node->fp);
-	if (fp) {
-		if (fprobe_is_ftrace(fp))
-			nr_ftrace_fprobes--;
-		else
-			nr_fgraph_fprobes--;
-	}
+	if (!fp)
+		return false;
+
+	if (fprobe_is_ftrace(fp))
+		nr_ftrace_fprobes--;
+	else
+		nr_fgraph_fprobes--;
 	__delete_fprobe_node(node);
+	return true;
 }
 
 static bool fprobe_exists_on_hash(unsigned long ip, bool ftrace)
@@ -509,16 +511,19 @@ static int insert_fprobe_node(struct fprobe_hlist_node *node, struct fprobe *fp)
 	return ret;
 }
 
-static void delete_fprobe_node(struct fprobe_hlist_node *node)
+static bool delete_fprobe_node(struct fprobe_hlist_node *node)
 {
 	struct fprobe *fp;
 
 	lockdep_assert_held(&fprobe_mutex);
 
 	fp = READ_ONCE(node->fp);
-	if (fp)
-		nr_fgraph_fprobes--;
+	if (!fp)
+		return false;
+
+	nr_fgraph_fprobes--;
 	__delete_fprobe_node(node);
+	return true;
 }
 
 static bool fprobe_exists_on_hash(unsigned long ip, bool ftrace __maybe_unused)
@@ -1018,7 +1023,7 @@ int register_fprobe(struct fprobe *fp, const char *filter, const char *notfilter
 }
 EXPORT_SYMBOL_GPL(register_fprobe);
 
-static int unregister_fprobe_nolock(struct fprobe *fp);
+static int unregister_fprobe_nolock(struct fprobe *fp, bool remove_all);
 
 /**
  * register_fprobe_ips() - Register fprobe to ftrace by address.
@@ -1066,7 +1071,7 @@ int register_fprobe_ips(struct fprobe *fp, unsigned long *addrs, int num)
 		ret = insert_fprobe_node(&hlist_array->array[i], fp);
 
 	if (ret) {
-		unregister_fprobe_nolock(fp);
+		unregister_fprobe_nolock(fp, true);
 		/* In error case, wait for clean up safely. */
 		synchronize_rcu();
 	}
@@ -1113,7 +1118,7 @@ bool fprobe_is_registered(struct fprobe *fp)
 	return true;
 }
 
-static int unregister_fprobe_nolock(struct fprobe *fp)
+static int unregister_fprobe_nolock(struct fprobe *fp, bool remove_all)
 {
 	struct fprobe_hlist *hlist_array = fp->hlist_array;
 	unsigned long *addrs = NULL;
@@ -1129,12 +1134,18 @@ static int unregister_fprobe_nolock(struct fprobe *fp)
 	if (!addrs)
 		pr_warn("Failed to allocate working array. ftrace_ops may not sync.\n");
 
-	/* Remove non-synonim ips from table and hash */
+	/* Remove non-synonym ips from table and hash */
 	count = 0;
 	for (i = 0; i < hlist_array->size; i++) {
-		delete_fprobe_node(&hlist_array->array[i]);
-		if (addrs && !fprobe_exists_on_hash(hlist_array->array[i].addr,
-						    fprobe_is_ftrace(fp)))
+		bool deleted = delete_fprobe_node(&hlist_array->array[i]);
+
+		/*
+		 * Skip nodes already removed on module unload so stale IPs do
+		 * not abort ftrace_set_filter_ips() for live kernel IPs.
+		 */
+		if ((deleted || remove_all) && addrs &&
+		    !fprobe_exists_on_hash(hlist_array->array[i].addr,
+					   fprobe_is_ftrace(fp)))
 			addrs[count++] = hlist_array->array[i].addr;
 	}
 	del_fprobe_hash(fp);
@@ -1166,7 +1177,7 @@ int unregister_fprobe_async(struct fprobe *fp)
 	if (!fp || !fprobe_registered(fp))
 		return -EINVAL;
 
-	return unregister_fprobe_nolock(fp);
+	return unregister_fprobe_nolock(fp, false);
 }
 
 /**
