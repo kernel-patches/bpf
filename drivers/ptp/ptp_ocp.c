@@ -3171,14 +3171,14 @@ ptp_ocp_fb_board_init(struct ptp_ocp *bp, struct ocp_resource *r)
 	ptp_ocp_nmea_out_init(bp);
 	ptp_ocp_signal_init(bp);
 
-	err = ptp_ocp_attr_group_add(bp, fb_timecard_groups);
-	if (err)
-		return err;
-
 	err = ptp_ocp_set_pins(bp);
 	if (err)
 		return err;
 	ptp_ocp_sma_init(bp);
+
+	err = ptp_ocp_attr_group_add(bp, fb_timecard_groups);
+	if (err)
+		return err;
 
 	return ptp_ocp_init_clock(bp, r->extra);
 }
@@ -3388,10 +3388,6 @@ ptp_ocp_adva_board_init(struct ptp_ocp *bp, struct ocp_resource *r)
 	ptp_ocp_nmea_out_init(bp);
 	ptp_ocp_signal_init(bp);
 
-	err = ptp_ocp_attr_group_add(bp, info->attr_groups);
-	if (err)
-		return err;
-
 	/* boards without user-accessible SMA connectors have no sma_op */
 	if (bp->sma_op) {
 		err = ptp_ocp_set_pins(bp);
@@ -3399,6 +3395,10 @@ ptp_ocp_adva_board_init(struct ptp_ocp *bp, struct ocp_resource *r)
 			return err;
 		ptp_ocp_sma_init(bp);
 	}
+
+	err = ptp_ocp_attr_group_add(bp, info->attr_groups);
+	if (err)
+		return err;
 
 	bp->has_cpld = info->has_cpld;
 
