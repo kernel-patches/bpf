@@ -861,6 +861,10 @@ static int filter_match_callback(void *data, const char *name, unsigned long add
 	if (match->addrs) {
 		struct module *mod;
 
+		/* Retry if new symbols appeared since the count pass. */
+		if (match->index >= match->size)
+			return -EAGAIN;
+
 		guard(rcu)();
 		mod = __module_text_address(addr);
 		if (mod && !try_module_get(mod))
@@ -868,9 +872,11 @@ static int filter_match_callback(void *data, const char *name, unsigned long add
 
 		match->mods[match->index] = mod;
 		match->addrs[match->index] = addr;
+	} else if (match->index >= match->size) {
+		return -E2BIG;
 	}
 	match->index++;
-	return match->index == match->size;
+	return 0;
 }
 
 /*
@@ -946,25 +952,15 @@ static int fprobe_init(struct fprobe *fp, unsigned long *addrs, int num)
 	return 0;
 }
 
-#define FPROBE_IPS_MAX	INT_MAX
+#define FPROBE_IPS_MAX		INT_MAX
+#define FPROBE_FILTER_RETRIES	5
 
 int fprobe_count_ips_from_filter(const char *filter, const char *notfilter)
 {
 	return get_ips_from_filter(filter, notfilter, NULL, NULL, FPROBE_IPS_MAX);
 }
 
-/**
- * register_fprobe() - Register fprobe to ftrace by pattern.
- * @fp: A fprobe data structure to be registered.
- * @filter: A wildcard pattern of probed symbols.
- * @notfilter: A wildcard pattern of NOT probed symbols.
- *
- * Register @fp to ftrace for enabling the probe on the symbols matched to @filter.
- * If @notfilter is not NULL, the symbols matched the @notfilter are not probed.
- *
- * Return 0 if @fp is registered successfully, -errno if not.
- */
-int register_fprobe(struct fprobe *fp, const char *filter, const char *notfilter)
+static int __register_fprobe(struct fprobe *fp, const char *filter, const char *notfilter)
 {
 	unsigned long *addrs __free(kfree) = NULL;
 	struct module **mods __free(kfree) = NULL;
@@ -992,6 +988,29 @@ int register_fprobe(struct fprobe *fp, const char *filter, const char *notfilter
 	for (int i = 0; i < num; i++) {
 		if (mods[i])
 			module_put(mods[i]);
+	}
+	return ret;
+}
+
+/**
+ * register_fprobe() - Register fprobe to ftrace by pattern.
+ * @fp: A fprobe data structure to be registered.
+ * @filter: A wildcard pattern of probed symbols.
+ * @notfilter: A wildcard pattern of NOT probed symbols.
+ *
+ * Register @fp to ftrace for enabling the probe on the symbols matched to @filter.
+ * If @notfilter is not NULL, the symbols matched the @notfilter are not probed.
+ *
+ * Return 0 if @fp is registered successfully, -errno if not.
+ */
+int register_fprobe(struct fprobe *fp, const char *filter, const char *notfilter)
+{
+	int ret, retries;
+
+	for (retries = 0; retries < FPROBE_FILTER_RETRIES; retries++) {
+		ret = __register_fprobe(fp, filter, notfilter);
+		if (ret != -EAGAIN)
+			break;
 	}
 	return ret;
 }
