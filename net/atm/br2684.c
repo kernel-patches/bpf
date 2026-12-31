@@ -121,7 +121,8 @@ static inline struct br2684_vcc *list_entry_brvcc(const struct list_head *le)
 }
 
 /* Caller should hold read_lock(&devs_lock) */
-static struct net_device *br2684_find_dev(const struct br2684_if_spec *s)
+static struct net_device *br2684_find_dev(struct net *net,
+					  const struct br2684_if_spec *s)
 {
 	struct list_head *lh;
 	struct net_device *net_dev;
@@ -136,7 +137,8 @@ static struct net_device *br2684_find_dev(const struct br2684_if_spec *s)
 	case BR2684_FIND_BYIFNAME:
 		list_for_each(lh, &br2684_devs) {
 			net_dev = list_entry_brdev(lh);
-			if (!strncmp(net_dev->name, s->spec.ifname, IFNAMSIZ))
+			if (net_eq(dev_net(net_dev), net) &&
+			    !strncmp(net_dev->name, s->spec.ifname, IFNAMSIZ))
 				return net_dev;
 		}
 		break;
@@ -368,9 +370,12 @@ static int br2684_setfilt(struct atm_vcc *atmvcc, void __user * arg)
 		 * This is really a per-vcc thing, but we can also search
 		 * by device.
 		 */
+		struct net_device *net_dev;
 		struct br2684_dev *brdev;
+
 		read_lock(&devs_lock);
-		brdev = BRPRIV(br2684_find_dev(&fs.ifspec));
+		net_dev = br2684_find_dev(sock_net(sk_atm(atmvcc)), &fs.ifspec);
+		brdev = net_dev ? BRPRIV(net_dev) : NULL;
 		if (brdev == NULL || list_empty(&brdev->brvccs) ||
 		    brdev->brvccs.next != brdev->brvccs.prev)	/* >1 VCC */
 			brvcc = NULL;
@@ -548,7 +553,7 @@ static int br2684_regvcc(struct atm_vcc *atmvcc, void __user * arg)
 	 */
 	atomic_set(&brvcc->qspace, 2);
 	write_lock_irq(&devs_lock);
-	net_dev = br2684_find_dev(&be.ifspec);
+	net_dev = br2684_find_dev(sock_net(sk_atm(atmvcc)), &be.ifspec);
 	if (net_dev == NULL) {
 		pr_err("tried to attach to non-existent device\n");
 		err = -ENXIO;
