@@ -100,6 +100,17 @@ void rds_inc_put(struct rds_incoming *inc)
 }
 EXPORT_SYMBOL_GPL(rds_inc_put);
 
+/* The congestion map that holds the receiving socket's port.  The loop
+ * transport delivers on the sending connection with the addresses swapped,
+ * so the receiving address is the connection's far address there.
+ */
+static struct rds_cong_map *rds_recv_cong_map(struct rds_incoming *inc)
+{
+	if (inc->i_conn->c_trans->t_type == RDS_TRANS_LOOP)
+		return inc->i_conn->c_fcong;
+	return inc->i_conn->c_lcong;
+}
+
 static void rds_recv_rcvbuf_delta(struct rds_sock *rs, struct sock *sk,
 				  struct rds_cong_map *map,
 				  int delta, __be16 port)
@@ -114,10 +125,6 @@ static void rds_recv_rcvbuf_delta(struct rds_sock *rs, struct sock *sk,
 		rds_stats_add(s_recv_bytes_added_to_socket, delta);
 	else
 		rds_stats_add(s_recv_bytes_removed_from_socket, -delta);
-
-	/* loop transport doesn't send/recv congestion updates */
-	if (rs->rs_transport->t_type == RDS_TRANS_LOOP)
-		return;
 
 	now_congested = rs->rs_rcv_bytes > rds_sk_rcvbuf(rs);
 
@@ -450,7 +457,7 @@ void rds_recv_incoming(struct rds_connection *conn, struct in6_addr *saddr,
 	if (!sock_flag(sk, SOCK_DEAD)) {
 		rdsdebug("adding inc %p to rs %p's recv queue\n", inc, rs);
 		rds_stats_inc(s_recv_queued);
-		rds_recv_rcvbuf_delta(rs, sk, inc->i_conn->c_lcong,
+		rds_recv_rcvbuf_delta(rs, sk, rds_recv_cong_map(inc),
 				      be32_to_cpu(inc->i_hdr.h_len),
 				      inc->i_hdr.h_dport);
 		if (sock_flag(sk, SOCK_RCVTSTAMP))
@@ -504,7 +511,7 @@ static int rds_still_queued(struct rds_sock *rs, struct rds_incoming *inc,
 	if (!list_empty(&inc->i_item)) {
 		ret = 1;
 		if (drop) {
-			rds_recv_rcvbuf_delta(rs, sk, inc->i_conn->c_lcong,
+			rds_recv_rcvbuf_delta(rs, sk, rds_recv_cong_map(inc),
 					      -be32_to_cpu(inc->i_hdr.h_len),
 					      inc->i_hdr.h_dport);
 			list_del_init(&inc->i_item);
@@ -847,7 +854,7 @@ void rds_clear_recv_queue(struct rds_sock *rs)
 
 	write_lock_irqsave(&rs->rs_recv_lock, flags);
 	list_for_each_entry_safe(inc, tmp, &rs->rs_recv_queue, i_item) {
-		rds_recv_rcvbuf_delta(rs, sk, inc->i_conn->c_lcong,
+		rds_recv_rcvbuf_delta(rs, sk, rds_recv_cong_map(inc),
 				      -be32_to_cpu(inc->i_hdr.h_len),
 				      inc->i_hdr.h_dport);
 		list_move(&inc->i_item, &to_drop);
