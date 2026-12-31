@@ -134,17 +134,42 @@ static void
 fsm_expire_timer(struct timer_list *t)
 {
 	fsm_timer *this = timer_container_of(this, t, tl);
+	unsigned long flags;
+	int event;
+	void *arg;
+
 #if FSM_TIMER_DEBUG
 	printk(KERN_DEBUG "fsm(%s): Timer %p expired\n",
 	       this->fi->name, this);
 #endif
-	fsm_event(this->fi, this->expire_event, this->event_arg);
+	/*
+	 * The latest arm owns the stored pair.  If the timer is pending
+	 * again, it was re-armed while this expiry was in flight; let the
+	 * new arm deliver the pair when it expires.  fsm_deltimer() clears
+	 * ->armed under the same lock, so an arm cancelled before this
+	 * callback claims it is never delivered; a delivery already started
+	 * is not waited for.  A timer cannot run concurrently with itself,
+	 * so the next expiry runs only after this callback has returned.
+	 */
+	spin_lock_irqsave(&this->lock, flags);
+	if (!this->armed || timer_pending(&this->tl)) {
+		spin_unlock_irqrestore(&this->lock, flags);
+		return;
+	}
+	this->armed = false;
+	event = this->expire_event;
+	arg = this->event_arg;
+	spin_unlock_irqrestore(&this->lock, flags);
+
+	fsm_event(this->fi, event, arg);
 }
 
 void
 fsm_settimer(fsm_instance *fi, fsm_timer *this)
 {
 	this->fi = fi;
+	spin_lock_init(&this->lock);
+	this->armed = false;
 #if FSM_TIMER_DEBUG
 	printk(KERN_DEBUG "fsm(%s): Create timer %p\n", fi->name,
 	       this);
@@ -155,25 +180,34 @@ fsm_settimer(fsm_instance *fi, fsm_timer *this)
 void
 fsm_deltimer(fsm_timer *this)
 {
+	unsigned long flags;
+
 #if FSM_TIMER_DEBUG
 	printk(KERN_DEBUG "fsm(%s): Delete timer %p\n", this->fi->name,
 		this);
 #endif
+	spin_lock_irqsave(&this->lock, flags);
+	this->armed = false;
 	timer_delete(&this->tl);
+	spin_unlock_irqrestore(&this->lock, flags);
 }
 
 int
 fsm_addtimer(fsm_timer *this, int millisec, int event, void *arg)
 {
+	unsigned long flags;
 
 #if FSM_TIMER_DEBUG
 	printk(KERN_DEBUG "fsm(%s): Add timer %p %dms\n",
 	       this->fi->name, this, millisec);
 #endif
 
+	spin_lock_irqsave(&this->lock, flags);
 	this->expire_event = event;
 	this->event_arg = arg;
+	this->armed = true;
 	mod_timer(&this->tl, jiffies + msecs_to_jiffies(millisec));
+	spin_unlock_irqrestore(&this->lock, flags);
 	return 0;
 }
 
@@ -181,15 +215,19 @@ fsm_addtimer(fsm_timer *this, int millisec, int event, void *arg)
 void
 fsm_modtimer(fsm_timer *this, int millisec, int event, void *arg)
 {
+	unsigned long flags;
 
 #if FSM_TIMER_DEBUG
 	printk(KERN_DEBUG "fsm(%s): Restart timer %p %dms\n",
 		this->fi->name, this, millisec);
 #endif
 
+	spin_lock_irqsave(&this->lock, flags);
 	this->expire_event = event;
 	this->event_arg = arg;
+	this->armed = true;
 	mod_timer(&this->tl, jiffies + msecs_to_jiffies(millisec));
+	spin_unlock_irqrestore(&this->lock, flags);
 }
 
 EXPORT_SYMBOL(init_fsm);
