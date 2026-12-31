@@ -10,6 +10,7 @@
 #include <linux/types.h>
 #include <linux/phy/phy.h>
 #include <linux/netdevice.h>
+#include <linux/etherdevice.h>
 #include <linux/phy.h>
 #include <linux/if_vlan.h>
 #include <linux/bitmap.h>
@@ -115,6 +116,11 @@ enum sparx5_feature {
 
 #define XTR_QUEUE     0
 #define INJ_QUEUE     0
+
+/* Last octet of the reserved 01:80:c2:00:00:0x destination address. */
+#define SPX5_BPDU_STP		0x00
+#define SPX5_BPDU_PAUSE		0x01
+#define SPX5_BPDU_LLDP		0x0e
 
 #define FDMA_XTR_CHANNEL		6
 #define FDMA_INJ_CHANNEL		0
@@ -842,6 +848,19 @@ int sparx5_mirror_add(struct sparx5_mall_entry *entry);
 void sparx5_mirror_del(struct sparx5_mall_entry *entry);
 void sparx5_mirror_stats(struct sparx5_mall_entry *entry,
 			 struct flow_stats *fstats);
+
+static inline bool sparx5_skb_offloaded(const struct sparx5_port *port,
+					const struct sk_buff *skb)
+{
+	const u8 *dest = eth_hdr(skb)->h_dest;
+
+	/* The switch redirects these frames instead of forwarding them. */
+	if (unlikely(is_link_local_ether_addr(dest)) &&
+	    (dest[5] == SPX5_BPDU_STP || dest[5] == SPX5_BPDU_LLDP))
+		return false;
+
+	return test_bit(port->portno, port->sparx5->bridge_mask);
+}
 
 /* Clock period in picoseconds */
 static inline u32 sparx5_clk_period(enum sparx5_core_clockfreq cclock)
