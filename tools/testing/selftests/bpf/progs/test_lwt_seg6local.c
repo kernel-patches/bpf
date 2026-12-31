@@ -425,4 +425,29 @@ int __inspect_t(struct __sk_buff *skb)
 	return BPF_REDIRECT;
 }
 
+static __always_inline int end_dt6(struct __sk_buff *skb)
+{
+	int table = 118;
+
+	if (bpf_lwt_seg6_action(skb, SEG6_LOCAL_ACTION_END_DT6,
+				&table, sizeof(table)))
+		return BPF_DROP;
+
+	return BPF_REDIRECT;
+}
+
+SEC("end_dt6")
+int __end_dt6(struct __sk_buff *skb)
+{
+	return end_dt6(skb);
+}
+
+SEC("end_dt6_cb")
+int __end_dt6_cb(struct __sk_buff *skb)
+{
+	/* Exercise BPF control block save and restore. */
+	skb->cb[0] = 0;
+	return end_dt6(skb);
+}
+
 char __license[] SEC("license") = "GPL";
