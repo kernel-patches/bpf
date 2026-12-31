@@ -41,6 +41,7 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
+#include <net/ip.h>
 
 #include <asm/processor.h>
 #include <asm/io.h>
@@ -1412,6 +1413,19 @@ static int emac_close(struct net_device *ndev)
 	netif_carrier_off(ndev);
 
 	return 0;
+}
+
+static netdev_features_t emac_features_check(struct sk_buff *skb,
+					     struct net_device *ndev,
+					     netdev_features_t features)
+{
+	/* The TAH aborts IPv4 packets with IP options */
+	if (skb->ip_summed == CHECKSUM_PARTIAL &&
+	    vlan_get_protocol(skb) == htons(ETH_P_IP) &&
+	    ip_hdrlen(skb) != sizeof(struct iphdr))
+		features &= ~(NETIF_F_CSUM_MASK | NETIF_F_GSO_MASK);
+
+	return vlan_features_check(skb, features);
 }
 
 static inline u16 emac_tx_csum(struct emac_instance *dev,
@@ -2989,6 +3003,7 @@ static const struct net_device_ops emac_netdev_ops = {
 	.ndo_validate_addr	= eth_validate_addr,
 	.ndo_set_mac_address	= emac_set_mac_address,
 	.ndo_start_xmit		= emac_start_xmit,
+	.ndo_features_check	= emac_features_check,
 };
 
 static const struct net_device_ops emac_gige_netdev_ops = {
@@ -3001,6 +3016,7 @@ static const struct net_device_ops emac_gige_netdev_ops = {
 	.ndo_validate_addr	= eth_validate_addr,
 	.ndo_set_mac_address	= emac_set_mac_address,
 	.ndo_start_xmit		= emac_start_xmit_sg,
+	.ndo_features_check	= emac_features_check,
 	.ndo_change_mtu		= emac_change_mtu,
 };
 
