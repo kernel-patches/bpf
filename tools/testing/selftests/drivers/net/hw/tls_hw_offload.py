@@ -235,7 +235,8 @@ def verify_tls_counters(stats_before, stats_after, is_dut, hw_directions=()):
 
 def run_tls_test(cfg, cipher="128", tls_version="1.2",
                  buffer_size=None, random_max=None, ipver="4",
-                 record_type=None, pause=None, cap_rto=False):
+                 record_type=None, pause=None, cap_rto=False,
+                 num_iterations=None):
     """Run the TLS offload test.
 
     The DUT runs the TLS client and the remote runs the echo server.
@@ -288,6 +289,8 @@ def run_tls_test(cfg, cipher="128", tls_version="1.2",
         client_parts.append(f"-r {random_max}")
     elif buffer_size:
         client_parts.append(f"-b {buffer_size}")
+    if num_iterations:
+        client_parts.append(f"-n {num_iterations}")
     if record_type:
         client_parts.append(f"-t {record_type}")
     if pause:
@@ -357,14 +360,16 @@ def test_tls_offload(cfg, cipher, tls_version, ipver):
 
 
 @ksft_variants([
-    KsftNamedVariant("small_buf", 512),
+    KsftNamedVariant("small_buf", 512, None, 1000),
     KsftNamedVariant("large_buf", 2097152),
     KsftNamedVariant("random_buf", None, 8192),
 ])
-def test_tls_offload_sizes(cfg, buffer_size=None, random_max=None):
-    """Echo-mode TLS 1.2 across a range of buffer sizes."""
+def test_tls_offload_sizes(cfg, buffer_size=None, random_max=None,
+                           num_iterations=None):
+    """Vary echo sizes, giving small_buf time for RX setup and resync."""
     run_tls_test(cfg, cipher="128", tls_version="1.2",
-                 buffer_size=buffer_size, random_max=random_max)
+                 buffer_size=buffer_size, random_max=random_max,
+                 num_iterations=num_iterations)
 
 
 @ksft_variants([
