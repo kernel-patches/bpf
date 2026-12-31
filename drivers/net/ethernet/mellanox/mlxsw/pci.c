@@ -1730,8 +1730,10 @@ static int mlxsw_pci_fw_area_init(struct mlxsw_pci *mlxsw_pci, char *mbox,
 		mlxsw_cmd_mbox_map_fa_log2size_set(mbox, nent, 0); /* 1 page */
 		if (++nent == MLXSW_CMD_MAP_FA_VPM_ENTRIES_MAX) {
 			err = mlxsw_cmd_map_fa(mlxsw_pci->core, mbox, nent);
-			if (err)
+			if (err) {
+				i++;
 				goto err_cmd_map_fa;
+			}
 			nent = 0;
 			mlxsw_cmd_mbox_zero(mbox);
 		}
@@ -1747,6 +1749,7 @@ static int mlxsw_pci_fw_area_init(struct mlxsw_pci *mlxsw_pci, char *mbox,
 
 err_cmd_map_fa:
 err_alloc:
+	mlxsw_cmd_unmap_fa(mlxsw_pci->core);
 	for (i--; i >= 0; i--) {
 		mem_item = &mlxsw_pci->fw_area.items[i];
 
