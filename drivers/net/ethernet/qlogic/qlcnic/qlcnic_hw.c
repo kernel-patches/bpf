@@ -1673,11 +1673,8 @@ int qlcnic_82xx_resume(struct qlcnic_adapter *adapter)
 		return err;
 	}
 
-	if (netif_running(netdev)) {
-		err = qlcnic_up(adapter, netdev);
-		if (!err)
-			qlcnic_restore_indev_addr(netdev, NETDEV_UP);
-	}
+	if (netif_running(netdev))
+		err = qlcnic_up_and_restore_addr(adapter, netdev);
 
 	netif_device_attach(netdev);
 	qlcnic_schedule_work(adapter, qlcnic_fw_poll_work, FW_POLL_DELAY);
