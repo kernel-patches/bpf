@@ -8957,6 +8957,7 @@ static void patch_log(char *buf, size_t buf_sz, size_t log_sz,
 	/* size of the remaining log content to the right from the to-be-replaced part */
 	size_t rem_sz = (buf + log_sz) - (orig + orig_sz);
 	size_t patch_sz = strlen(patch);
+	bool truncated = false;
 
 	if (patch_sz != orig_sz) {
 		/* If patch line(s) are longer than original piece of verifier log,
@@ -8976,9 +8977,11 @@ static void patch_log(char *buf, size_t buf_sz, size_t log_sz,
 				/* patch is big enough to cover remaining space completely */
 				patch_sz -= (orig + patch_sz) - (buf + buf_sz) + 1;
 				rem_sz = 0;
+				truncated = true;
 			} else if (patch_sz - orig_sz > buf_sz - log_sz) {
 				/* patch causes part of remaining log to be truncated */
 				rem_sz -= (patch_sz - orig_sz) - (buf_sz - log_sz);
+				truncated = true;
 			}
 		}
 		/* shift remaining log to the right by calculated amount */
@@ -8986,6 +8989,10 @@ static void patch_log(char *buf, size_t buf_sz, size_t log_sz,
 	}
 
 	memcpy(orig, patch, patch_sz);
+
+	/* truncation dropped the log's terminating zero, put it back */
+	if (truncated)
+		buf[buf_sz - 1] = '\0';
 }
 
 static void fixup_log_failed_core_relo(struct bpf_program *prog,
