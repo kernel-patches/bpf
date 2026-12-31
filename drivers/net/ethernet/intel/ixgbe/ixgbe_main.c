@@ -10058,8 +10058,8 @@ static int ixgbe_configure_clsu32_del_hnode(struct ixgbe_adapter *adapter,
 #ifdef CONFIG_NET_CLS_ACT
 struct upper_walk_data {
 	struct ixgbe_adapter *adapter;
+	struct net_device *target;
 	u64 action;
-	int ifindex;
 	u8 queue;
 };
 
@@ -10070,12 +10070,10 @@ static int get_macvlan_queue(struct net_device *upper,
 		struct ixgbe_fwd_adapter *vadapter = macvlan_accel_priv(upper);
 		struct ixgbe_adapter *adapter;
 		struct upper_walk_data *data;
-		int ifindex;
 
 		data = (struct upper_walk_data *)priv->data;
-		ifindex = data->ifindex;
 		adapter = data->adapter;
-		if (vadapter && upper->ifindex == ifindex) {
+		if (vadapter && upper == data->target) {
 			data->queue = adapter->rx_ring[vadapter->rx_base_queue]->reg_idx;
 			data->action = data->queue;
 			return 1;
@@ -10085,7 +10083,8 @@ static int get_macvlan_queue(struct net_device *upper,
 	return 0;
 }
 
-static int handle_redirect_action(struct ixgbe_adapter *adapter, int ifindex,
+static int handle_redirect_action(struct ixgbe_adapter *adapter,
+				  struct net_device *target,
 				  u8 *queue, u64 *action)
 {
 	struct ixgbe_ring_feature *vmdq = &adapter->ring_feature[RING_F_VMDQ];
@@ -10097,7 +10096,7 @@ static int handle_redirect_action(struct ixgbe_adapter *adapter, int ifindex,
 	/* redirect to a SRIOV VF */
 	for (vf = 0; vf < num_vfs; ++vf) {
 		upper = pci_get_drvdata(adapter->vfinfo[vf].vfdev);
-		if (upper->ifindex == ifindex) {
+		if (upper == target) {
 			*queue = vf * __ALIGN_MASK(1, ~vmdq->mask);
 			*action = vf + 1;
 			*action <<= ETHTOOL_RX_FLOW_SPEC_RING_VF_OFF;
@@ -10107,7 +10106,7 @@ static int handle_redirect_action(struct ixgbe_adapter *adapter, int ifindex,
 
 	/* redirect to a offloaded macvlan netdev */
 	data.adapter = adapter;
-	data.ifindex = ifindex;
+	data.target = target;
 	data.action = 0;
 	data.queue = 0;
 	priv.data = (void *)&data;
@@ -10145,7 +10144,7 @@ static int parse_tc_actions(struct ixgbe_adapter *adapter,
 
 			if (!dev)
 				return -EINVAL;
-			return handle_redirect_action(adapter, dev->ifindex,
+			return handle_redirect_action(adapter, dev,
 						      queue, action);
 		}
 
