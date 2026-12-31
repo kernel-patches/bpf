@@ -7171,7 +7171,7 @@ BPF_CALL_4(bpf_lwt_seg6_action, struct sk_buff *, skb,
 		__skb_pull(skb, hdroff);
 		skb_postpull_rcsum(skb, skb_network_header(skb), hdroff);
 		skb_reset_network_header(skb);
-		skb_reset_transport_header(skb);
+		skb_set_transport_header(skb, sizeof(struct ipv6hdr));
 		skb->encapsulation = 0;
 		srh_state->reset_ip6cb = true;
 
