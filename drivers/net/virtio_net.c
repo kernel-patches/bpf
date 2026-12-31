@@ -7390,6 +7390,14 @@ static __maybe_unused int virtnet_freeze(struct virtio_device *vdev)
 	virtnet_freeze_down(vdev);
 	remove_vq_common(vi);
 
+	/* The XDP programs are gone, so give their queues back */
+	rtnl_lock();
+	vi->curr_queue_pairs -= vi->xdp_queue_pairs;
+	vi->xdp_queue_pairs = 0;
+	vi->xdp_enabled = false;
+	netif_set_real_num_rx_queues(vi->dev, vi->curr_queue_pairs);
+	rtnl_unlock();
+
 	return 0;
 }
 
