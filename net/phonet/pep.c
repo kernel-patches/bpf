@@ -339,7 +339,11 @@ static int pipe_do_rcv(struct sock *sk, struct sk_buff *skb)
 	struct sk_buff_head *queue;
 	int err = 0;
 
-	BUG_ON(sk->sk_state == TCP_CLOSE_WAIT);
+	if (sk->sk_state == TCP_CLOSE_WAIT) {
+		sk_drops_inc(sk);
+		kfree_skb(skb);
+		return NET_RX_DROP;
+	}
 
 	switch (hdr->message_id) {
 	case PNS_PEP_CONNECT_REQ:
