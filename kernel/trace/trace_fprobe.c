@@ -885,7 +885,7 @@ static int __register_trace_fprobe(struct trace_fprobe *tf)
 			return ret;
 	}
 
-	tf->fp.flags &= ~FPROBE_FL_DISABLED;
+	enable_fprobe(&tf->fp);
 
 	if (trace_fprobe_is_tracepoint(tf))
 		return __register_tracepoint_fprobe(tf);

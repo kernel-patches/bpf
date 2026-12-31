@@ -215,6 +215,12 @@ static inline bool read_fprobe_header(unsigned long *stack, u64 *id,
  * the shadow stack with its entry data size.
  *
  */
+static inline void fprobe_inc_nmissed(struct fprobe *fp)
+{
+	/* Best-effort statistics counter updated from concurrent callbacks. */
+	WRITE_ONCE(fp->nmissed, READ_ONCE(fp->nmissed) + 1);
+}
+
 static inline int __fprobe_handler(unsigned long ip, unsigned long parent_ip,
 				   struct fprobe *fp, struct ftrace_regs *fregs,
 				   void *data)
@@ -237,7 +243,7 @@ static inline int __fprobe_kprobe_handler(unsigned long ip, unsigned long parent
 	 * See 'Share the callbacks with kprobes' in Documentation/trace/fprobe.rst.
 	 */
 	if (unlikely(kprobe_running())) {
-		fp->nmissed++;
+		fprobe_inc_nmissed(fp);
 		return -EBUSY;
 	}
 
@@ -257,7 +263,7 @@ static nokprobe_inline void __fprobe_kprobe_exit_handler(unsigned long ip, unsig
 	 * on return or nest inside this exit handler from interrupt context.
 	 */
 	if (unlikely(kprobe_running())) {
-		fp->nmissed++;
+		fprobe_inc_nmissed(fp);
 		return;
 	}
 
@@ -615,7 +621,7 @@ static int fprobe_fgraph_entry(struct ftrace_graph_ent *trace, struct fgraph_ops
 					continue;
 				fp = READ_ONCE(node->fp);
 				if (fp && !fprobe_disabled(fp) && !fprobe_is_ftrace(fp))
-					fp->nmissed++;
+					fprobe_inc_nmissed(fp);
 			}
 			return 0;
 		}
@@ -645,7 +651,7 @@ static int fprobe_fgraph_entry(struct ftrace_graph_ent *trace, struct fgraph_ops
 		 */
 		if (fp->exit_handler &&
 		    used + FPROBE_HEADER_SIZE_IN_LONG + SIZE_IN_LONG(data_size) > reserved_words) {
-			fp->nmissed++;
+			fprobe_inc_nmissed(fp);
 			continue;
 		}
 		if (data_size && fp->exit_handler)
@@ -1004,7 +1010,7 @@ static int fprobe_init(struct fprobe *fp, unsigned long *addrs, int num)
 	}
 
 	fp->entry_data_size = size;
-	fp->nmissed = 0;
+	WRITE_ONCE(fp->nmissed, 0);
 	fp->hlist_array = hlist_array;
 	return 0;
 }
