@@ -229,13 +229,13 @@ static inline int __fprobe_kprobe_handler(unsigned long ip, unsigned long parent
 	int ret;
 	/*
 	 * This user handler is shared with other kprobes and is not expected to be
-	 * called recursively. So if any other kprobe handler is running, this will
-	 * exit as kprobe does. See the section 'Share the callbacks with kprobes'
-	 * in Documentation/trace/fprobe.rst for more information.
+	 * called recursively. Unlike kretprobe, skipping the entry handler does not
+	 * automatically skip the exit handler, so return non-zero to cancel it too.
+	 * See 'Share the callbacks with kprobes' in Documentation/trace/fprobe.rst.
 	 */
 	if (unlikely(kprobe_running())) {
 		fp->nmissed++;
-		return 0;
+		return -EBUSY;
 	}
 
 	kprobe_busy_begin();
