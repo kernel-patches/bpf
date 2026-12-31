@@ -14,11 +14,13 @@
 #include <linux/if_vlan.h>
 #include <net/netdev_lock.h>
 #include <net/failover.h>
+#include <net/net_namespace.h>
 
 static LIST_HEAD(failover_list);
 static DEFINE_SPINLOCK(failover_lock);
 
-static struct net_device *failover_get_bymac(u8 *mac, struct failover_ops **ops)
+static struct net_device *failover_get_bymac(struct net *net, const u8 *mac,
+					     struct failover_ops **ops)
 {
 	struct net_device *failover_dev;
 	struct failover *failover;
@@ -26,7 +28,8 @@ static struct net_device *failover_get_bymac(u8 *mac, struct failover_ops **ops)
 	spin_lock(&failover_lock);
 	list_for_each_entry(failover, &failover_list, list) {
 		failover_dev = rtnl_dereference(failover->failover_dev);
-		if (ether_addr_equal(failover_dev->perm_addr, mac)) {
+		if (net_eq(dev_net(failover_dev), net) &&
+		    ether_addr_equal(failover_dev->perm_addr, mac)) {
 			*ops = rtnl_dereference(failover->ops);
 			spin_unlock(&failover_lock);
 			return failover_dev;
@@ -56,7 +59,8 @@ static int failover_slave_register(struct net_device *slave_dev)
 
 	ASSERT_RTNL();
 
-	failover_dev = failover_get_bymac(slave_dev->perm_addr, &fops);
+	failover_dev = failover_get_bymac(dev_net(slave_dev),
+					  slave_dev->perm_addr, &fops);
 	if (!failover_dev)
 		goto done;
 
@@ -112,7 +116,8 @@ int failover_slave_unregister(struct net_device *slave_dev)
 
 	ASSERT_RTNL();
 
-	failover_dev = failover_get_bymac(slave_dev->perm_addr, &fops);
+	failover_dev = failover_get_bymac(dev_net(slave_dev),
+					  slave_dev->perm_addr, &fops);
 	if (!failover_dev)
 		goto done;
 
@@ -143,7 +148,8 @@ static int failover_slave_link_change(struct net_device *slave_dev)
 
 	ASSERT_RTNL();
 
-	failover_dev = failover_get_bymac(slave_dev->perm_addr, &fops);
+	failover_dev = failover_get_bymac(dev_net(slave_dev),
+					  slave_dev->perm_addr, &fops);
 	if (!failover_dev)
 		goto done;
 
@@ -168,7 +174,8 @@ static int failover_slave_name_change(struct net_device *slave_dev)
 
 	ASSERT_RTNL();
 
-	failover_dev = failover_get_bymac(slave_dev->perm_addr, &fops);
+	failover_dev = failover_get_bymac(dev_net(slave_dev),
+					  slave_dev->perm_addr, &fops);
 	if (!failover_dev)
 		goto done;
 
