@@ -5448,7 +5448,8 @@ static int virtnet_coal_params_supported(struct ethtool_coalesce *ec)
 	/* usecs coalescing is supported only if VIRTIO_NET_F_NOTF_COAL
 	 * or VIRTIO_NET_F_VQ_NOTF_COAL feature is negotiated.
 	 */
-	if (ec->rx_coalesce_usecs || ec->tx_coalesce_usecs)
+	if (ec->rx_coalesce_usecs || ec->tx_coalesce_usecs ||
+	    ec->use_adaptive_rx_coalesce)
 		return -EOPNOTSUPP;
 
 	if (ec->tx_max_coalesced_frames > 1 ||
