@@ -3014,8 +3014,11 @@ ptp_ocp_sma_fb_init(struct ptp_ocp *bp)
 	 */
 	reg = ioread32(&bp->sma_map2->gpio2);
 	if (reg == 0xffffffff) {
-		for (i = 0; i < OCP_SMA_NUM; i++)
+		for (i = 0; i < OCP_SMA_NUM; i++) {
 			bp->sma[i].fixed_dir = true;
+			bp->sma[i].dpll_prop.capabilities &=
+				~DPLL_PIN_CAPABILITIES_DIRECTION_CAN_CHANGE;
+		}
 	} else {
 		reg = ioread32(&bp->sma_map1->gpio1);
 		bp->sma[0].mode = reg & BIT(15) ? SMA_MODE_IN : SMA_MODE_OUT;
