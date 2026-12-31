@@ -265,7 +265,19 @@ static bool symbol_match(struct elf_sym_iter *iter, int sh_type, struct elf_sym 
  */
 static unsigned long elf_sym_offset(struct elf_sym *sym)
 {
-	return sym->sym.st_value - sym->sh.sh_addr + sym->sh.sh_offset;
+	unsigned long offset = sym->sym.st_value;
+
+#if defined(__powerpc64__) && defined(_CALL_ELF) && _CALL_ELF == 2
+	/*
+	 * On PPC64 ELFv2, st_value points to the global entry point, which
+	 * sets up the TOC pointer (r2) before falling through to the local
+	 * entry point. Calls within the same binary branch directly to the
+	 * local entry and would bypass a uprobe at the global entry. Use
+	 * the local entry so that all callers are intercepted.
+	 */
+	offset += PPC64_LOCAL_ENTRY_OFFSET(sym->sym.st_other);
+#endif
+	return offset - sym->sh.sh_addr + sym->sh.sh_offset;
 }
 
 /* Find offset of function name in the provided ELF object. "binary_path" is
