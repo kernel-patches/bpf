@@ -268,8 +268,10 @@ struct phy_device *xgene_enet_phy_register(struct mii_bus *bus, int phy_addr)
 	if (!phy_dev || IS_ERR(phy_dev))
 		return NULL;
 
-	if (phy_device_register(phy_dev))
+	if (phy_device_register(phy_dev)) {
 		phy_device_free(phy_dev);
+		return NULL;
+	}
 
 	return phy_dev;
 }
