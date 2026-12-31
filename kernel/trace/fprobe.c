@@ -44,6 +44,7 @@
  */
 static struct hlist_head fprobe_table[FPROBE_TABLE_SIZE];
 static struct rhltable fprobe_ip_table;
+static bool fprobe_initialized;
 static DEFINE_MUTEX(fprobe_mutex);
 static struct fgraph_ops fprobe_graph_ops;
 
@@ -832,12 +833,6 @@ static struct notifier_block fprobe_module_nb = {
 	.notifier_call = fprobe_module_callback,
 	.priority = 0,
 };
-
-static int __init init_fprobe_module(void)
-{
-	return register_module_notifier(&fprobe_module_nb);
-}
-early_initcall(init_fprobe_module);
 #endif
 
 static int symbols_cmp(const void *a, const void *b)
@@ -1066,6 +1061,9 @@ int register_fprobe_ips(struct fprobe *fp, unsigned long *addrs, int num)
 	struct fprobe_hlist *hlist_array;
 	int ret, i;
 
+	if (!fprobe_initialized)
+		return -ENODEV;
+
 	guard(mutex)(&fprobe_mutex);
 
 	/* fprobe_graph_wait_cleanup() may release fprobe_mutex. */
@@ -1224,7 +1222,21 @@ EXPORT_SYMBOL_GPL(unregister_fprobe);
 
 static int __init fprobe_initcall(void)
 {
-	rhltable_init(&fprobe_ip_table, &fprobe_rht_params);
+	int ret;
+
+	ret = rhltable_init(&fprobe_ip_table, &fprobe_rht_params);
+	if (ret)
+		return ret;
+
+#ifdef CONFIG_MODULES
+	ret = register_module_notifier(&fprobe_module_nb);
+	if (ret) {
+		rhltable_destroy(&fprobe_ip_table);
+		return ret;
+	}
+#endif
+
+	fprobe_initialized = true;
 	return 0;
 }
-core_initcall(fprobe_initcall);
+early_initcall(fprobe_initcall);
