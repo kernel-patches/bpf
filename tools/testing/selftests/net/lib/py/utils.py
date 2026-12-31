@@ -27,9 +27,17 @@ class CmdExitZeroFailure(CmdExitFailure):
     """ Command succeeded (returned zero exit code), but expected failure. """
 
 
+def _check_wait_timeout(timeout):
+    if timeout is not None and timeout < 0:
+        raise ValueError("timeout must be non-negative")
+
+
 def fd_read_timeout(fd, timeout):
-    rlist, _, _ = select.select([fd], [], [], timeout)
-    if rlist:
+    _check_wait_timeout(timeout)
+    # select() rejects FDs >= FD_SETSIZE.
+    poller = select.poll()
+    poller.register(fd, select.POLLIN)
+    if poller.poll(None if timeout is None else timeout * 1000):
         return os.read(fd, 1024)
     raise TimeoutError("Timeout waiting for fd read")
 
@@ -75,6 +83,7 @@ class cmd:
             pass_fds = []
             env = os.environ.copy()
             if ksft_wait is not None:
+                _check_wait_timeout(ksft_wait)
                 wait_fd, self.ksft_term_fd = os.pipe()
                 pass_fds.append(wait_fd)
                 env["KSFT_WAIT_FD"]  = str(wait_fd)
@@ -91,23 +100,67 @@ class cmd:
                 os.close(wait_fd)
             if ksft_ready is not None:
                 os.close(ready_fd)
-                msg = fd_read_timeout(rfd, ksft_wait)
-                os.close(rfd)
+                try:
+                    msg = fd_read_timeout(rfd, ksft_wait)
+                    if not msg:
+                        self._reap(kill=False, timeout=1)
+                except TimeoutError:
+                    msg = None
+                    self._reap(kill=True, timeout=1)
+                except (KeyboardInterrupt, SystemExit):
+                    self._reap(kill=True, timeout=1)
+                    raise
+                finally:
+                    os.close(rfd)
                 if not msg:
-                    terminate = self.proc.poll() is None
-                    self._process_terminate(terminate=terminate, timeout=1)
                     raise CmdInitFailure("Did not receive ready message", self)
         if not background:
             self.process(terminate=False, fail=fail, expect_fail=expect_fail,
                          timeout=timeout)
 
+    def _reap(self, kill, timeout):
+        """Reap without releasing a helper waiting in ksft_wait().
+
+        Bound waits: descendants may hold pipes open and a stuck task
+        may not exit even after SIGKILL.
+        """
+        if self.proc.poll() is None:
+            if kill:
+                self.proc.kill()
+            else:
+                self.proc.terminate()
+        try:
+            stdout, stderr = self.proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired as e:
+            stdout, stderr = e.stdout or b"", e.stderr or b""
+            self.proc.kill()
+            try:
+                self.proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+            if self.proc.returncode is not None:
+                try:
+                    stdout, stderr = self.proc.communicate(timeout=1)
+                except subprocess.TimeoutExpired as e:
+                    stdout, stderr = e.stdout or b"", e.stderr or b""
+        self.stdout = stdout.decode("utf-8", "replace")
+        self.stderr = stderr.decode("utf-8", "replace")
+        self.proc.stdout.close()
+        self.proc.stderr.close()
+        self.ret = self.proc.returncode
+        self._close_term_fd()
+
+    def _close_term_fd(self):
+        """EOF resumes a helper in ksft_wait()."""
+        if self.ksft_term_fd is not None:
+            os.close(self.ksft_term_fd)
+            self.ksft_term_fd = None
+
     def _process_terminate(self, terminate, timeout):
         if terminate:
             self.proc.terminate()
         stdout, stderr = self.proc.communicate(timeout=timeout)
-        if self.ksft_term_fd is not None:
-            os.close(self.ksft_term_fd)
-            self.ksft_term_fd = None
+        self._close_term_fd()
         self.stdout = stdout.decode("utf-8")
         self.stderr = stderr.decode("utf-8")
         self.proc.stdout.close()
@@ -120,8 +173,13 @@ class cmd:
         if fail is None:
             fail = not terminate
 
-        if self.ksft_term_fd:
-            os.write(self.ksft_term_fd, b"1")
+        # A resume byte can race SIGTERM.
+        if self.ksft_term_fd and not terminate:
+            try:
+                os.write(self.ksft_term_fd, b"1")
+            except BrokenPipeError:
+                # Still collect the child's exit status.
+                pass
 
         stdout, stderr = self._process_terminate(terminate=terminate,
                                                  timeout=timeout)
@@ -188,7 +246,6 @@ class bkg(cmd):
                          ns=ns, host=host, ksft_ready=ksft_ready,
                          ksft_wait=ksft_wait)
         self.terminate = not exit_wait and not ksft_wait
-        self._exit_wait = exit_wait
         self.check_fail = fail
         self.expect_fail = expect_fail
 
@@ -200,13 +257,16 @@ class bkg(cmd):
         return self
 
     def __exit__(self, ex_type, ex_value, ex_tb):
-        terminate = self.terminate
-        # Force termination on exception, but only if bkg() didn't already exit
-        # since forcing termination silences failures with fail=None
-        if self.proc.poll() is None:
-            terminate = terminate or (self._exit_wait and ex_type is not None)
-        return self.process(terminate=terminate, fail=self.check_fail,
-                            expect_fail=self.expect_fail)
+        try:
+            # Preserve the exception unless the command already exited.
+            if ex_type is not None and self.proc.poll() is None:
+                self._reap(kill=False, timeout=20)
+                return
+            return self.process(terminate=self.terminate, fail=self.check_fail,
+                                expect_fail=self.expect_fail)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt, SystemExit):
+            self._reap(kill=True, timeout=1)
+            raise
 
 
 GLOBAL_DEFER_QUEUE = []
