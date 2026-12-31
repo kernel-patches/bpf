@@ -331,6 +331,7 @@ struct ocp_sma_op {
 	u32 (*get)(struct ptp_ocp *bp, int sma_nr);
 	int (*set_inputs)(struct ptp_ocp *bp, int sma_nr, u32 val);
 	int (*set_output)(struct ptp_ocp *bp, int sma_nr, u32 val);
+	int (*set_mux)(struct ptp_ocp *bp, int sma_nr, u32 val);
 };
 
 #define OCP_CAP_BASIC	BIT(0)
@@ -3316,8 +3317,7 @@ static const struct ocp_sma_op ocp_art_sma_op = {
 	.tbl		= { ptp_ocp_art_sma_in, ptp_ocp_art_sma_out },
 	.init		= ptp_ocp_art_sma_init,
 	.get		= ptp_ocp_art_sma_get,
-	.set_inputs	= ptp_ocp_art_sma_set,
-	.set_output	= ptp_ocp_art_sma_set,
+	.set_mux	= ptp_ocp_art_sma_set,
 };
 
 /* ART specific board initializers; last "resource" registered. */
@@ -3543,6 +3543,7 @@ static int
 ptp_ocp_sma_store_val(struct ptp_ocp *bp, int val, enum ptp_ocp_sma_mode mode, int sma_nr)
 {
 	struct ptp_ocp_sma_connector *sma = &bp->sma[sma_nr - 1];
+	int err;
 
 	if (sma->fixed_dir && (mode != sma->mode || val & SMA_DISABLE))
 		return -EOPNOTSUPP;
@@ -3550,6 +3551,17 @@ ptp_ocp_sma_store_val(struct ptp_ocp *bp, int val, enum ptp_ocp_sma_mode mode, i
 	if (sma->fixed_fcn) {
 		if (val != sma->default_fcn)
 			return -EOPNOTSUPP;
+		return 0;
+	}
+
+	if (bp->sma_op->set_mux) {
+		if (val & SMA_DISABLE)
+			return -EOPNOTSUPP;
+		err = bp->sma_op->set_mux(bp, sma_nr, val);
+		if (err)
+			return err;
+		sma->mode = mode;
+		sma->disabled = false;
 		return 0;
 	}
 
