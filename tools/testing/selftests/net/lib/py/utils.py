@@ -240,11 +240,12 @@ class bkg(cmd):
     """
     def __init__(self, comm, shell=None, fail=None, expect_fail=None,
                  ns=None, host=None, exit_wait=False, ksft_ready=None,
-                 ksft_wait=None):
+                 ksft_wait=None, timeout=20):
         super().__init__(comm, background=True,
                          shell=shell, fail=fail, expect_fail=expect_fail,
                          ns=ns, host=host, ksft_ready=ksft_ready,
                          ksft_wait=ksft_wait)
+        self.timeout = timeout
         self.terminate = not exit_wait and not ksft_wait
         self.check_fail = fail
         self.expect_fail = expect_fail
@@ -260,10 +261,11 @@ class bkg(cmd):
         try:
             # Preserve the exception unless the command already exited.
             if ex_type is not None and self.proc.poll() is None:
-                self._reap(kill=False, timeout=20)
+                self._reap(kill=False, timeout=self.timeout)
                 return
             return self.process(terminate=self.terminate, fail=self.check_fail,
-                                expect_fail=self.expect_fail)
+                                expect_fail=self.expect_fail,
+                                timeout=self.timeout)
         except (subprocess.TimeoutExpired, KeyboardInterrupt, SystemExit):
             self._reap(kill=True, timeout=1)
             raise
