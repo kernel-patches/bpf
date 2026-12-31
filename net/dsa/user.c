@@ -21,6 +21,7 @@
 #include <linux/if_bridge.h>
 #include <linux/if_hsr.h>
 #include <net/dcbnl.h>
+#include <net/dscp.h>
 #include <linux/netpoll.h>
 #include <linux/string.h>
 
@@ -2293,49 +2294,87 @@ err_try_to_restore:
 	return err;
 }
 
-static int __maybe_unused
-dsa_user_dcbnl_add_dscp_prio(struct net_device *dev, struct dcb_app *app)
+static int dsa_user_dcbnl_program_dscp_prio(struct dsa_port *dp,
+					    struct dcb_app *app, u8 mask)
+{
+	struct dsa_switch *ds = dp->ds;
+
+	if (mask) {
+		if (!ds->ops->port_add_dscp_prio)
+			return -EOPNOTSUPP;
+
+		return ds->ops->port_add_dscp_prio(ds, dp->index, app->protocol,
+						  __fls(mask));
+	}
+
+	if (!ds->ops->port_del_dscp_prio)
+		return -EOPNOTSUPP;
+
+	return ds->ops->port_del_dscp_prio(ds, dp->index, app->protocol,
+					  app->priority);
+}
+
+static int dsa_user_dcbnl_change_dscp_prio(struct net_device *dev,
+					   struct dcb_app *app, bool del)
 {
 	struct dsa_port *dp = dsa_user_to_port(dev);
 	struct dsa_switch *ds = dp->ds;
-	unsigned long mask, new_prio;
-	int err, port = dp->index;
-	u8 dscp = app->protocol;
+	bool hw_changed = false;
+	u8 old_mask, new_mask;
+	int err, restore_err;
 
-	if (!ds->ops->port_add_dscp_prio)
+	if ((del && !ds->ops->port_del_dscp_prio) ||
+	    (!del && !ds->ops->port_add_dscp_prio))
 		return -EOPNOTSUPP;
 
-	if (dscp >= 64) {
-		netdev_err(dev, "DSCP APP entry with protocol value %u is invalid\n",
-			   dscp);
+	if (app->protocol >= DSCP_MAX || app->priority >= IEEE_8021QAZ_MAX_TCS)
 		return -EINVAL;
-	}
 
-	err = dcb_ieee_setapp(dev, app);
+	err = del ? dcb_ieee_delapp(dev, app) : dcb_ieee_setapp(dev, app);
 	if (err)
 		return err;
 
-	mask = dcb_ieee_getapp_mask(dev, app);
-	new_prio = __fls(mask);
+	/* Only replicated APP tables describe the entire shared mapping.
+	 * Otherwise pass the individual change to the driver as before.
+	 */
+	if (ds->dscp_prio_mapping_is_global) {
+		struct dcb_ieee_app_dscp_map map;
 
-	err = ds->ops->port_add_dscp_prio(ds, port, dscp, new_prio);
-	if (err) {
-		dcb_ieee_delapp(dev, app);
-		return err;
+		dcb_ieee_getapp_dscp_prio_mask_map(dev, &map);
+		new_mask = map.map[app->protocol];
+	} else {
+		new_mask = del ? 0 : BIT(app->priority);
+	}
+
+	/* A successful APP insertion or deletion toggled exactly one bit. */
+	old_mask = new_mask ^ BIT(app->priority);
+	if (fls(old_mask) != fls(new_mask)) {
+		err = dsa_user_dcbnl_program_dscp_prio(dp, app, new_mask);
+		if (err)
+			goto restore;
+
+		hw_changed = true;
 	}
 
 	if (!ds->dscp_prio_mapping_is_global)
 		return 0;
 
-	err = dsa_user_dcbnl_ieee_global_dscp_setdel(dev, app, false);
-	if (err) {
-		if (ds->ops->port_del_dscp_prio)
-			ds->ops->port_del_dscp_prio(ds, port, dscp, new_prio);
-		dcb_ieee_delapp(dev, app);
-		return err;
+	err = dsa_user_dcbnl_ieee_global_dscp_setdel(dev, app, del);
+	if (!err)
+		return 0;
+
+restore:
+	restore_err = del ? dcb_ieee_setapp(dev, app) : dcb_ieee_delapp(dev, app);
+	if (restore_err)
+		netdev_err(dev, "Failed to restore DSCP APP entry\n");
+
+	if (hw_changed) {
+		restore_err = dsa_user_dcbnl_program_dscp_prio(dp, app, old_mask);
+		if (restore_err)
+			netdev_err(dev, "Failed to restore DSCP priority mapping\n");
 	}
 
-	return 0;
+	return err;
 }
 
 static int __maybe_unused dsa_user_dcbnl_ieee_setapp(struct net_device *dev,
@@ -2351,7 +2390,7 @@ static int __maybe_unused dsa_user_dcbnl_ieee_setapp(struct net_device *dev,
 		}
 		break;
 	case IEEE_8021QAZ_APP_SEL_DSCP:
-		return dsa_user_dcbnl_add_dscp_prio(dev, app);
+		return dsa_user_dcbnl_change_dscp_prio(dev, app, false);
 	default:
 		return -EOPNOTSUPP;
 	}
@@ -2384,42 +2423,6 @@ dsa_user_dcbnl_del_default_prio(struct net_device *dev, struct dcb_app *app)
 	return 0;
 }
 
-static int __maybe_unused
-dsa_user_dcbnl_del_dscp_prio(struct net_device *dev, struct dcb_app *app)
-{
-	struct dsa_port *dp = dsa_user_to_port(dev);
-	struct dsa_switch *ds = dp->ds;
-	int err, port = dp->index;
-	u8 dscp = app->protocol;
-
-	if (!ds->ops->port_del_dscp_prio)
-		return -EOPNOTSUPP;
-
-	err = dcb_ieee_delapp(dev, app);
-	if (err)
-		return err;
-
-	err = ds->ops->port_del_dscp_prio(ds, port, dscp, app->priority);
-	if (err) {
-		dcb_ieee_setapp(dev, app);
-		return err;
-	}
-
-	if (!ds->dscp_prio_mapping_is_global)
-		return 0;
-
-	err = dsa_user_dcbnl_ieee_global_dscp_setdel(dev, app, true);
-	if (err) {
-		if (ds->ops->port_add_dscp_prio)
-			ds->ops->port_add_dscp_prio(ds, port, dscp,
-						    app->priority);
-		dcb_ieee_setapp(dev, app);
-		return err;
-	}
-
-	return 0;
-}
-
 static int __maybe_unused dsa_user_dcbnl_ieee_delapp(struct net_device *dev,
 						     struct dcb_app *app)
 {
@@ -2433,7 +2436,7 @@ static int __maybe_unused dsa_user_dcbnl_ieee_delapp(struct net_device *dev,
 		}
 		break;
 	case IEEE_8021QAZ_APP_SEL_DSCP:
-		return dsa_user_dcbnl_del_dscp_prio(dev, app);
+		return dsa_user_dcbnl_change_dscp_prio(dev, app, true);
 	default:
 		return -EOPNOTSUPP;
 	}
