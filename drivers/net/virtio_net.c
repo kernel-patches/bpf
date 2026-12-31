@@ -3790,6 +3790,12 @@ static void virtnet_rss_update_by_qpairs(struct virtnet_info *vi, u16 queue_pair
 	vi->rss_trailer.max_tx_vq = cpu_to_le16(queue_pairs);
 }
 
+static bool virtnet_can_set_queues(struct virtnet_info *vi)
+{
+	return vi->has_cvq &&
+	       (virtio_has_feature(vi->vdev, VIRTIO_NET_F_MQ) || vi->has_rss);
+}
+
 static int virtnet_set_queues(struct virtnet_info *vi, u16 queue_pairs)
 {
 	struct virtio_net_ctrl_mq *mq __free(kfree) = NULL;
@@ -3798,8 +3804,8 @@ static int virtnet_set_queues(struct virtnet_info *vi, u16 queue_pairs)
 	struct net_device *dev = vi->dev;
 	struct scatterlist sg;
 
-	if (!vi->has_cvq || !virtio_has_feature(vi->vdev, VIRTIO_NET_F_MQ))
-		return 0;
+	if (!virtnet_can_set_queues(vi))
+		return queue_pairs == vi->curr_queue_pairs ? 0 : -EOPNOTSUPP;
 
 	/* Firstly check if we need update rss. Do updating if both (1) rss enabled and
 	 * (2) no user configuration.
@@ -3831,6 +3837,19 @@ static int virtnet_set_queues(struct virtnet_info *vi, u16 queue_pairs)
 			return -EINVAL;
 		}
 		devm_kfree(&vi->vdev->dev, old_rss_hdr);
+		goto succ;
+	}
+
+	/* Only max_tx_vq changes, the indirection table is set by the user */
+	if (!virtio_has_feature(vi->vdev, VIRTIO_NET_F_MQ)) {
+		old_rss_trailer = vi->rss_trailer;
+		vi->rss_trailer.max_tx_vq = cpu_to_le16(queue_pairs);
+		if (!virtnet_commit_rss_command(vi)) {
+			vi->rss_trailer = old_rss_trailer;
+			dev_warn(&dev->dev, "Fail to set num of queue pairs to %d, because committing RSS failed\n",
+				 queue_pairs);
+			return -EINVAL;
+		}
 		goto succ;
 	}
 
@@ -6165,7 +6184,7 @@ static int virtnet_xdp_set(struct net_device *dev, struct bpf_prog *prog,
 	unsigned int max_sz = PAGE_SIZE - room - ETH_HLEN;
 	struct virtnet_info *vi = netdev_priv(dev);
 	struct bpf_prog *old_prog;
-	u16 xdp_qp = 0, curr_qp;
+	u16 xdp_qp = 0, curr_qp, max_qp;
 	int i, err;
 
 	if (!virtio_has_feature(vi->vdev, VIRTIO_NET_F_CTRL_GUEST_OFFLOADS)
@@ -6195,10 +6214,12 @@ static int virtnet_xdp_set(struct net_device *dev, struct bpf_prog *prog,
 	if (prog)
 		xdp_qp = nr_cpu_ids;
 
+	max_qp = virtnet_can_set_queues(vi) ? vi->max_queue_pairs : curr_qp;
+
 	/* XDP requires extra queues for XDP_TX */
-	if (curr_qp + xdp_qp > vi->max_queue_pairs) {
+	if (curr_qp + xdp_qp > max_qp) {
 		netdev_warn_once(dev, "XDP request %i queues but max is %i. XDP_TX and XDP_REDIRECT will operate in a slower locked tx mode.\n",
-				 curr_qp + xdp_qp, vi->max_queue_pairs);
+				 curr_qp + xdp_qp, max_qp);
 		xdp_qp = 0;
 	}
 
