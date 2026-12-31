@@ -407,6 +407,13 @@ static void sl_encaps(struct slip *sl, unsigned char *icp, int len)
 	 */
 	set_bit(TTY_DO_WRITE_WAKEUP, &sl->tty->flags);
 	actual = sl->tty->ops->write(sl->tty, sl->xbuff, count);
+	if (actual < 0) {
+		clear_bit(TTY_DO_WRITE_WAKEUP, &sl->tty->flags);
+		sl->xleft = 0;
+		sl->dev->stats.tx_errors++;
+		sl_unlock(sl);
+		return;
+	}
 #ifdef SL_CHECK_TRANSMIT
 	netif_trans_update(sl->dev);
 #endif
@@ -442,6 +449,14 @@ static void slip_transmit(struct work_struct *work)
 	}
 
 	actual = sl->tty->ops->write(sl->tty, sl->xhead, sl->xleft);
+	if (actual < 0) {
+		clear_bit(TTY_DO_WRITE_WAKEUP, &sl->tty->flags);
+		sl->xleft = 0;
+		sl->dev->stats.tx_errors++;
+		spin_unlock_bh(&sl->lock);
+		sl_unlock(sl);
+		return;
+	}
 	sl->xleft -= actual;
 	sl->xhead += actual;
 	spin_unlock_bh(&sl->lock);
