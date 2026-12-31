@@ -92,6 +92,7 @@ static int verbose;
 static int pause_mid;
 static int cap_rto;
 static int send_race;
+static int plain_tx;
 
 #define RACE_PLAIN_LEN		(1 << 20)
 #define RACE_TLS_LEN		16384
@@ -346,7 +347,7 @@ static int client_connect_tls(void)
 	if (setup_tls_ulp(csk) < 0)
 		goto err;
 
-	if (install_tls_key(csk, TLS_TX, cipher_type) < 0 ||
+	if ((!plain_tx && install_tls_key(csk, TLS_TX, cipher_type) < 0) ||
 	    install_tls_key(csk, TLS_RX, cipher_type) < 0)
 		goto err;
 
@@ -568,7 +569,7 @@ static int server_accept_tls(int *lsk_out)
 		goto err;
 
 	if (install_tls_key(csk, TLS_TX, cipher_type) < 0 ||
-	    install_tls_key(csk, TLS_RX, cipher_type) < 0)
+	    (!plain_tx && install_tls_key(csk, TLS_RX, cipher_type) < 0))
 		goto err;
 
 	set_io_timeouts(csk);
@@ -611,7 +612,8 @@ static int do_server(void)
 
 	/* Echo everything back; the client verifies each echo. */
 	while (1) {
-		record_type = 0;
+		/* Plain TCP has no record type cmsg. */
+		record_type = plain_tx ? TLS_RECORD_TYPE_DATA : 0;
 		n = recv_tls_message(csk, buf, buf_size, &record_type);
 		if (n == 0) {
 			printf("Connection closed by client\n");
@@ -1279,6 +1281,8 @@ static void print_usage(const char *prog)
 	printf("  -L            Install TLS_TX while a send() is blocked;\n"
 	       "                exit %d if that could not be set up\n",
 	       RACE_EXIT_PRECOND);
+	printf("  -X            The client sends plaintext: it installs only\n"
+	       "                TLS_RX and the server only TLS_TX\n");
 	printf("  -V            Verbose: log every iteration\n");
 	printf("  -h            Show this help message\n");
 	printf("\nExample:\n");
@@ -1316,7 +1320,7 @@ int main(int argc, char *argv[])
 	is_server = !strcmp(argv[1], "server");
 
 	optind = 2; /* skip subcommand */
-	while ((opt = getopt(argc, argv, "s:p:b:r:c:v:n:t:T:LPRV46h")) != -1) {
+	while ((opt = getopt(argc, argv, "s:p:b:r:c:v:n:t:T:LPRVX46h")) != -1) {
 		switch (opt) {
 		case 's':
 			server_ip = optarg;
@@ -1393,6 +1397,9 @@ int main(int argc, char *argv[])
 					  &num_iterations) < 0)
 				return 1;
 			break;
+		case 'X':
+			plain_tx = 1;
+			break;
 		case 'h':
 			print_usage(argv[0]);
 			return 0;
@@ -1420,6 +1427,11 @@ int main(int argc, char *argv[])
 	if (send_race && (test_record_type || random_size_max ||
 			  pause_mid || send_size_set)) {
 		printf("ERROR: -L cannot be combined with -t, -r, -P or -b\n");
+		return 1;
+	}
+
+	if (plain_tx && (test_record_type || send_race)) {
+		printf("ERROR: -X cannot be combined with -t or -L\n");
 		return 1;
 	}
 

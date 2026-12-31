@@ -82,9 +82,9 @@ a second unusable while waiting for DAD to finish.
 Dedicated NETIF
 ~~~~~~~~~~~~~~~
 
-The TLS bond and ipvlan reroute tests require a dedicated ``NETIF``.
-Do not stack other devices on ``NETIF``, even in another network
-namespace: the tests can only check their own.
+The TLS bond, RX-only link flap and ipvlan reroute tests require a
+dedicated ``NETIF``. Do not stack other devices on ``NETIF``, even in
+another network namespace: the tests can only check their own.
 
 The bond and ipvlan tests require an on-link peer. The bond tests move
 the configured ``LOCAL_V4`` and ``LOCAL_V6`` addresses to a temporary

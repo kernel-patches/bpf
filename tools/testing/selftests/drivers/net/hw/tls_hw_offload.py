@@ -215,17 +215,12 @@ def check_path(before, after, direction, role, require_hw):
                         f"(Device={dev}, Sw={sw})")
 
 
-def verify_tls_counters(stats_before, stats_after, is_dut, hw_directions=()):
-    """Verify TLS counters on one side of the connection.
-
-    is_dut: True for the local DUT.
-    hw_directions: DUT directions with enabled HW offload; other directions
-           may use SW kTLS but still undergo activity and error checks.
-    """
+def verify_tls_counters(stats_before, stats_after, is_dut, hw_directions=(),
+                        directions=('Tx', 'Rx')):
+    """Check active kTLS directions, requiring hardware only on the DUT."""
     role = 'DUT' if is_dut else 'Peer'
 
-    # Echo mode drives both directions on both sides.
-    for direction in ('Tx', 'Rx'):
+    for direction in directions:
         check_path(stats_before, stats_after, direction, role,
                    require_hw=is_dut and direction in hw_directions)
 
@@ -236,7 +231,7 @@ def verify_tls_counters(stats_before, stats_after, is_dut, hw_directions=()):
 def run_tls_test(cfg, cipher="128", tls_version="1.2",
                  buffer_size=None, random_max=None, ipver="4",
                  record_type=None, pause=None, cap_rto=False,
-                 num_iterations=None):
+                 num_iterations=None, dut_tx="hw"):
     """Run the TLS offload test.
 
     The DUT runs the TLS client and the remote runs the echo server.
@@ -250,11 +245,8 @@ def run_tls_test(cfg, cipher="128", tls_version="1.2",
            return a background task to reap. Call require_rto_cap()
            before requesting cap_rto.
 
-    The DUT (local) is the kernel under test; the remote is just a traffic
-    source/sink and may run any kernel without HW offload. Both sides run
-    kTLS because TLS is pairwise, but verify_tls_counters() requires HW
-    offload only in enabled DUT directions. The peer and the DUT's other
-    direction may use SW kTLS.
+    dut_tx: 'hw' uses the enabled offloads. For 'sw', the caller must
+            disable TX offload. With 'plain', only the reply uses TLS.
     """
     require_tls_setup(cfg)
 
@@ -263,6 +255,8 @@ def run_tls_test(cfg, cipher="128", tls_version="1.2",
     # Echo exercises both directions, allowing SW in a direction without
     # HW support.
     hw_directions = tuple(d for d in ('Tx', 'Rx') if d in cfg.tls_hw_directions)
+    if dut_tx != "hw":
+        hw_directions = tuple(d for d in hw_directions if d != 'Tx')
 
     if record_type and 'Tx' not in hw_directions:
         raise KsftSkipEx("Record-type regression requires DUT TLS TX offload")
@@ -281,6 +275,8 @@ def run_tls_test(cfg, cipher="128", tls_version="1.2",
         server_parts.append(f"-b {send_size}")
     if record_type:
         server_parts.append(f"-t {record_type}")
+    if dut_tx == "plain":
+        server_parts.append("-X")
     server_cmd = " ".join(server_parts)
 
     client_parts = [f"{cfg.bin_local} client -s {cfg.remote_addr_v[ipver]}",
@@ -297,6 +293,8 @@ def run_tls_test(cfg, cipher="128", tls_version="1.2",
         client_parts += ["-P", io_opt]
     if cap_rto:
         client_parts.append("-R")
+    if dut_tx == "plain":
+        client_parts.append("-X")
     client_cmd = " ".join(client_parts)
 
     stats_before_local = read_tls_stats()
@@ -339,10 +337,17 @@ def run_tls_test(cfg, cipher="128", tls_version="1.2",
     stats_after_remote = read_tls_stats(host=cfg.remote)
     nic_after = nic_paused if pause else read_nic_stats(cfg)
 
+    plain = dut_tx == "plain"
     verify_tls_counters(stats_before_local, stats_after_local, is_dut=True,
-                        hw_directions=hw_directions)
+                        hw_directions=hw_directions,
+                        directions=('Rx',) if plain else ('Tx', 'Rx'))
+    if dut_tx == "sw":
+        dev = stat_diff(stats_before_local, stats_after_local, 'TlsTxDevice')
+        ksft_eq(dev, 0, comment=f"DUT Tx: HW offload engaged ({dev}) "
+                                "although it was turned off")
     check_hw_crypto(cfg, nic_before, nic_after, hw_directions)
-    verify_tls_counters(stats_before_remote, stats_after_remote, is_dut=False)
+    verify_tls_counters(stats_before_remote, stats_after_remote, is_dut=False,
+                        directions=('Tx',) if plain else ('Tx', 'Rx'))
 
 
 # The cipher/version matrix runs over IPv4; the socket setup is the only
@@ -992,6 +997,45 @@ def test_tls_offload_upper_reroute(cfg):
                     f"({sent} bytes)")
 
 
+def bounce_port(cfg, addrs):
+    """Bounce the idle NIC and restore addresses lost on link-down."""
+    def bounce(_cfg, _port):
+        ip(f"link set dev {cfg.ifname} down")
+        restore_port(cfg, addrs, None)
+        # Share one deadline: the server's I/O timeout allows only one.
+        end = time.monotonic() + BOND_READY_DEADLINE_S
+
+        def left():
+            return max(end - time.monotonic(), 0)
+
+        wait_carrier(cfg.ifname, deadline=left())
+        wait_usable(cfg.ifname, addrs, deadline=left())
+        wait_reachable(cfg.ifname, cfg.remote_addr_v["4"],
+                       src=cfg.addr_v["4"], deadline=left())
+    return bounce
+
+
+@ksft_variants([
+    KsftNamedVariant("plain_tx", "plain"),
+    KsftNamedVariant("sw_tx", "sw"),
+])
+@ksft_disruptive
+def test_tls_offload_rx_only_bounce(cfg, dut_tx):
+    """Losing RX offload must not block plaintext or software kTLS TX."""
+    require_tls_setup(cfg)
+    if 'Rx' not in cfg.tls_hw_directions:
+        raise KsftSkipEx("RX-only bounce requires DUT TLS RX offload")
+    cfg.require_ipver("4")
+    addrs = declared_addrs(cfg)
+    require_dedicated_port(cfg, addrs)
+    retry = defer(restore_port, cfg, addrs, None)
+    defer(restore_port, cfg, addrs, retry)
+    if dut_tx == "sw" and 'Tx' in cfg.tls_hw_directions:
+        ethtool(f"-K {cfg.ifname} tls-hw-tx-offload off")
+        defer(ethtool, f"-K {cfg.ifname} tls-hw-tx-offload on")
+    run_tls_test(cfg, pause=bounce_port(cfg, addrs), dut_tx=dut_tx)
+
+
 def main() -> None:
     """Set up the DUT/peer environment and run the offload test suites."""
     with NetDrvEpEnv(__file__) as cfg:
@@ -1003,7 +1047,8 @@ def main() -> None:
         ksft_run([test_tls_offload, test_tls_offload_sizes,
                   test_tls_offload_record_type,
                   test_tls_offload_tx_send_race,
-                  test_tls_offload_upper_reroute, test_tls_offload_bond,
+                  test_tls_offload_upper_reroute,
+                  test_tls_offload_rx_only_bounce, test_tls_offload_bond,
                   test_tls_offload_bond_bounce], args=(cfg, ))
     ksft_exit()
 
