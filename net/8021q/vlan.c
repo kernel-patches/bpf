@@ -264,7 +264,7 @@ static int register_vlan_device(struct net_device *real_dev, u16 vlan_id)
 	/* need 4 bytes for extra VLAN header info,
 	 * hope the underlying device can handle it.
 	 */
-	new_dev->mtu = real_dev->mtu;
+	new_dev->mtu = vlan_max_mtu(real_dev);
 
 	vlan = vlan_dev_priv(new_dev);
 	vlan->vlan_proto = htons(ETH_P_8021Q);
