@@ -138,7 +138,7 @@ Since the entry data is passed via per-task stack and it has limited size,
 the entry data size per probe is limited to `15 * sizeof(long)`. You also need
 to take care that the different fprobes are probing on the same function, this
 limit becomes smaller. The entry data size is aligned to `sizeof(long)` and
-each fprobe which has exit handler uses a `sizeof(long)` space on the stack,
+each fprobe which has exit handler uses a `sizeof(u64)` header on the stack,
 you should keep the number of fprobes on the same function as small as
 possible.
 
@@ -179,20 +179,13 @@ The `fprobe` data structure has `fprobe::nmissed` counter field as same as
 kprobes.
 This counter counts up when;
 
- - fprobe fails to take ftrace_recursion lock. This usually means that a function
-   which is traced by other ftrace users is called from the entry_handler.
+ - fprobe fails to reserve or fit data on the per-task shadow stack for
+   the function exit.
 
- - fprobe fails to setup the function exit because of failing to allocate the
-   data buffer from the per-task shadow stack.
+ - fprobe with `FPROBE_FL_KPROBE_SHARED` skips entry or exit execution
+   because another kprobe handler is already running on the current CPU.
 
-The `fprobe::nmissed` field counts up in both cases. Therefore, the former
-skips both of entry and exit callback and the latter skips the exit
-callback, but in both case the counter will increase by 1.
-
-Note that if you set the FTRACE_OPS_FL_RECURSION and/or FTRACE_OPS_FL_RCU to
-`fprobe::ops::flags` (ftrace_ops::flags) when registering the fprobe, this
-counter may not work correctly, because ftrace skips the fprobe function which
-increase the counter.
+In both cases the counter increases by 1.
 
 
 Functions and structures
