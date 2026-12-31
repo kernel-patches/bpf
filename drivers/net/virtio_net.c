@@ -7341,9 +7341,9 @@ static void virtnet_remove(struct virtio_device *vdev)
 	flush_work(&vi->config_work);
 	disable_rx_mode_work(vi);
 
-	virtnet_free_irq_moder(vi);
-
 	unregister_netdev(vi->dev);
+
+	virtnet_free_irq_moder(vi);
 
 	net_failover_destroy(vi->failover);
 
