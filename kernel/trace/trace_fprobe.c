@@ -23,7 +23,6 @@
 
 #define FPROBE_EVENT_SYSTEM "fprobes"
 #define TRACEPOINT_EVENT_SYSTEM "tracepoints"
-#define RETHOOK_MAXACTIVE_MAX 4096
 
 static int trace_fprobe_create(const char *raw_command);
 static int trace_fprobe_show(struct seq_file *m, struct dyn_event *ev);
@@ -420,9 +419,11 @@ void store_fprobe_entry_data(void *edata, struct trace_probe *tp, struct ftrace_
 		struct fetch_insn *code = &earg->code[i];
 
 		switch (code->op) {
+#ifdef CONFIG_HAVE_FUNCTION_ARG_ACCESS_API
 		case FETCH_OP_ARG:
 			val = ftrace_regs_get_argument(fregs, code->param);
 			break;
+#endif
 		case FETCH_OP_ST_EDATA:
 			*(unsigned long *)((unsigned long)edata + code->offset) = val;
 			break;
@@ -1347,7 +1348,7 @@ static int trace_fprobe_create_internal(int argc, const char *argv[],
 	 *  - Add fentry probe:
 	 *      f[:[GRP/][EVENT]] [MOD:]KSYM [FETCHARGS]
 	 *  - Add fexit probe:
-	 *      f[N][:[GRP/][EVENT]] [MOD:]KSYM%return [FETCHARGS]
+	 *      f[:[GRP/][EVENT]] [MOD:]KSYM%return [FETCHARGS]
 	 *  - Add tracepoint probe:
 	 *      t[:[GRP/][EVENT]] TRACEPOINT [FETCHARGS]
 	 *
