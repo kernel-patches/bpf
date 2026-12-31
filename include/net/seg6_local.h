@@ -23,6 +23,7 @@ struct seg6_bpf_srh_state {
 	struct ipv6_sr_hdr *srh;
 	u16 hdrlen;
 	bool valid;
+	bool reset_ip6cb;
 };
 
 DECLARE_PER_CPU(struct seg6_bpf_srh_state, seg6_bpf_srh_states);

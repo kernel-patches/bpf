@@ -7173,6 +7173,7 @@ BPF_CALL_4(bpf_lwt_seg6_action, struct sk_buff *, skb,
 		skb_reset_network_header(skb);
 		skb_reset_transport_header(skb);
 		skb->encapsulation = 0;
+		srh_state->reset_ip6cb = true;
 
 		bpf_compute_data_pointers(skb);
 		bpf_update_srh_state(skb);

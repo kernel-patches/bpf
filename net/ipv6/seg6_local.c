@@ -251,6 +251,18 @@ static struct ipv6_sr_hdr *get_and_validate_srh(struct sk_buff *skb)
 	return srh;
 }
 
+static void seg6_reset_ip6cb(struct sk_buff *skb)
+{
+	bool l3slave = ipv6_l3mdev_skb(IP6CB(skb)->flags);
+	int iif = IP6CB(skb)->iif;
+
+	memset(IP6CB(skb), 0, sizeof(*IP6CB(skb)));
+	IP6CB(skb)->iif = iif;
+	IP6CB(skb)->nhoff = offsetof(struct ipv6hdr, nexthdr);
+	if (l3slave)
+		IP6CB(skb)->flags |= IP6SKB_L3SLAVE;
+}
+
 static bool decap_and_validate(struct sk_buff *skb, int proto)
 {
 	struct ipv6_sr_hdr *srh;
@@ -287,14 +299,7 @@ static bool decap_and_validate(struct sk_buff *skb, int proto)
 		if (l3slave)
 			IPCB(skb)->flags |= IPSKB_L3SLAVE;
 	} else if (proto == IPPROTO_IPV6) {
-		bool l3slave = ipv6_l3mdev_skb(IP6CB(skb)->flags);
-		int iif = IP6CB(skb)->iif;
-
-		memset(IP6CB(skb), 0, sizeof(*IP6CB(skb)));
-		IP6CB(skb)->iif = iif;
-		IP6CB(skb)->nhoff = offsetof(struct ipv6hdr, nexthdr);
-		if (l3slave)
-			IP6CB(skb)->flags |= IP6SKB_L3SLAVE;
+		seg6_reset_ip6cb(skb);
 	}
 
 	return true;
@@ -1752,6 +1757,7 @@ static int input_action_end_bpf(struct sk_buff *skb,
 	srh_state->srh = srh;
 	srh_state->hdrlen = srh->hdrlen << 3;
 	srh_state->valid = true;
+	srh_state->reset_ip6cb = false;
 
 	rcu_read_lock();
 	bpf_compute_data_pointers(skb);
@@ -1771,6 +1777,9 @@ static int input_action_end_bpf(struct sk_buff *skb,
 
 	if (srh_state->srh && !seg6_bpf_has_valid_srh(skb))
 		goto drop;
+	/* bpf_prog_run_save_cb() can restore stale IP6CB fields. */
+	if (srh_state->reset_ip6cb)
+		seg6_reset_ip6cb(skb);
 	local_unlock_nested_bh(&seg6_bpf_srh_states.bh_lock);
 
 	/* The program may have changed the packet and seg6_bpf_has_valid_srh()
