@@ -626,7 +626,7 @@ static int fprobe_fgraph_entry(struct ftrace_graph_ent *trace, struct fgraph_ops
 	ret_ip = ftrace_regs_get_return_address(fregs);
 	used = 0;
 	rhl_for_each_entry_rcu(node, pos, head, hlist) {
-		int data_size;
+		size_t data_size;
 		void *data;
 
 		if (node->addr != func)
@@ -947,11 +947,14 @@ static int fprobe_init(struct fprobe *fp, unsigned long *addrs, int num)
 {
 	struct fprobe_hlist *hlist_array;
 	unsigned long addr;
-	int size, i;
+	size_t size;
+	int i;
 
 	if (!fp || !addrs || num <= 0)
 		return -EINVAL;
 
+	if (fp->entry_data_size > MAX_FPROBE_DATA_SIZE)
+		return -E2BIG;
 	size = ALIGN(fp->entry_data_size, sizeof(long));
 	if (size > MAX_FPROBE_DATA_SIZE)
 		return -E2BIG;
