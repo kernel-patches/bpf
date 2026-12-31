@@ -244,6 +244,25 @@ static inline int __fprobe_kprobe_handler(unsigned long ip, unsigned long parent
 	return ret;
 }
 
+static nokprobe_inline void __fprobe_kprobe_exit_handler(unsigned long ip, unsigned long ret_ip,
+							 struct fprobe *fp,
+							 struct ftrace_regs *fregs,
+							 void *data)
+{
+	/*
+	 * Even if the entry handler succeeded, another kprobe may be running
+	 * on return or nest inside this exit handler from interrupt context.
+	 */
+	if (unlikely(kprobe_running())) {
+		fp->nmissed++;
+		return;
+	}
+
+	kprobe_busy_begin();
+	fp->exit_handler(fp, ip, ret_ip, fregs, data);
+	kprobe_busy_end();
+}
+
 static int fprobe_fgraph_entry(struct ftrace_graph_ent *trace, struct fgraph_ops *gops,
 			       struct ftrace_regs *fregs);
 static void fprobe_return(struct ftrace_graph_ret *trace,
@@ -683,10 +702,14 @@ static void fprobe_return(struct ftrace_graph_ret *trace,
 		curr += FPROBE_HEADER_SIZE_IN_LONG;
 		fp = find_fprobe(id);
 		if (fp && !fprobe_disabled(fp)) {
+			void *data = size ? fgraph_data + curr : NULL;
+
 			if (WARN_ON_ONCE(curr + size > size_words))
 				break;
-			fp->exit_handler(fp, trace->func, ret_ip, fregs,
-					 size ? fgraph_data + curr : NULL);
+			if (fprobe_shared_with_kprobes(fp))
+				__fprobe_kprobe_exit_handler(trace->func, ret_ip, fp, fregs, data);
+			else
+				fp->exit_handler(fp, trace->func, ret_ip, fregs, data);
 		}
 		curr += size;
 	}
