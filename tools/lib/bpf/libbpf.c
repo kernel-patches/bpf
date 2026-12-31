@@ -14367,6 +14367,8 @@ static const char *arch_specific_lib_paths(void)
 	return "/lib/sparc64-linux-gnu";
 #elif defined(__riscv) && __riscv_xlen == 64
 	return "/lib/riscv64-linux-gnu";
+#elif defined(__loongarch__) && __loongarch_grlen == 64
+	return "/lib/loongarch64-linux-gnu";
 #else
 	return NULL;
 #endif
