@@ -264,7 +264,7 @@ TRACE_EVENT(802154_drv_set_promiscuous_mode,
 		  BOOL_TO_STR(__entry->on))
 );
 
-TRACE_EVENT(802154_new_scan_event,
+DECLARE_EVENT_CLASS(802154_new_scan_event,
 	TP_PROTO(struct ieee802154_coord_desc *desc),
 	TP_ARGS(desc),
 	TP_STRUCT__entry(
