@@ -731,6 +731,11 @@ static int pppol2tp_connect(struct socket *sock, struct sockaddr_unsized *userva
 		 * been connected yet.
 		 */
 		mutex_lock(&ps->sk_lock);
+		if (test_bit(0, &session->dead)) {
+			mutex_unlock(&ps->sk_lock);
+			error = -ENODEV;
+			goto end;
+		}
 		if (rcu_dereference_protected(ps->sk,
 					      lockdep_is_held(&ps->sk_lock)) ||
 		    ps->__sk) {
