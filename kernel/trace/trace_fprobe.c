@@ -282,10 +282,16 @@ static bool trace_fprobe_is_busy(struct dyn_event *ev)
 static bool trace_fprobe_match_command_head(struct trace_fprobe *tf,
 					    int argc, const char **argv)
 {
+	const char *sym = trace_fprobe_symbol(tf);
+	size_t len = strlen(sym);
+
 	if (!argc)
 		return true;
 
-	if (strcmp(trace_fprobe_symbol(tf), argv[0]))
+	if (strncmp(sym, argv[0], len))
+		return false;
+	if (argv[0][len] != '\0' &&
+	    (!trace_fprobe_is_return(tf) || strcmp(argv[0] + len, "%return")))
 		return false;
 	argc--; argv++;
 
