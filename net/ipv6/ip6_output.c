@@ -982,8 +982,12 @@ int ip6_fragment(struct net *net, struct sock *sk, struct sk_buff *skb,
 			    skb_headroom(frag) < (hlen + hroom + sizeof(struct frag_hdr)))
 				goto slow_path_clean;
 
-			/* Partially cloned skb? */
-			if (skb_shared(frag))
+			/* The header of this fragment is written in front of
+			 * its data. Reassembly makes only the first fragment
+			 * private, so a clone can still share the head of a
+			 * member that has a single user.
+			 */
+			if (skb_shared(frag) || skb_cloned(frag))
 				goto slow_path_clean;
 
 			BUG_ON(frag->sk);
