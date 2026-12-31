@@ -253,7 +253,7 @@ static int mi1_wait_until_ready(adapter_t *adapter, int mi1_reg)
 	int attempts = 100, busy;
 
 	do {
-		u32 val;
+		u32 val = ~0;
 
 		__t1_tpi_read(adapter, mi1_reg, &val);
 		busy = val & F_MI1_OP_BUSY;
@@ -288,7 +288,7 @@ static int mi1_mdio_read(struct net_device *dev, int phy_addr, int mmd_addr,
 {
 	struct adapter *adapter = dev->ml_priv;
 	u32 addr = V_MI1_REG_ADDR(reg_addr) | V_MI1_PHY_ADDR(phy_addr);
-	unsigned int val;
+	unsigned int val = ~0;
 
 	spin_lock(&adapter->tpi_lock);
 	__t1_tpi_write(adapter, A_ELMER0_PORT0_MI1_ADDR, addr);
@@ -330,7 +330,7 @@ static int mi1_mdio_ext_read(struct net_device *dev, int phy_addr, int mmd_addr,
 {
 	struct adapter *adapter = dev->ml_priv;
 	u32 addr = V_MI1_REG_ADDR(mmd_addr) | V_MI1_PHY_ADDR(phy_addr);
-	unsigned int val;
+	unsigned int val = ~0;
 
 	spin_lock(&adapter->tpi_lock);
 
