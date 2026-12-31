@@ -6019,6 +6019,9 @@ static int ptp_ocp_dpll_direction_set(const struct dpll_pin *pin,
 		return -EOPNOTSUPP;
 	mode = direction == DPLL_PIN_DIRECTION_INPUT ?
 			    SMA_MODE_IN : SMA_MODE_OUT;
+	if (mode == sma->mode)
+		return 0;
+
 	return ptp_ocp_sma_store_val(bp, 0, mode, sma_nr + 1);
 }
 
