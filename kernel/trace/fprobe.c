@@ -859,8 +859,10 @@ static int filter_match_callback(void *data, const char *name, unsigned long add
 		return 0;
 
 	if (match->addrs) {
-		struct module *mod = __module_text_address(addr);
+		struct module *mod;
 
+		guard(rcu)();
+		mod = __module_text_address(addr);
 		if (mod && !try_module_get(mod))
 			return 0;
 
