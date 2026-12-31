@@ -1271,6 +1271,10 @@ static int parse_symbol_and_return(int argc, const char *argv[],
 		int len = tmp - argv[1];
 
 		if (!is_tracepoint && !strcmp(tmp, "%return")) {
+			if (!len) {
+				trace_probe_log_err(0, BAD_PROBE_ADDR);
+				return -EINVAL;
+			}
 			*is_return = true;
 		} else {
 			trace_probe_log_err(len, BAD_ADDR_SUFFIX);
