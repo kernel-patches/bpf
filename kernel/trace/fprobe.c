@@ -480,14 +480,6 @@ static bool fprobe_exists_on_hash(unsigned long ip, bool ftrace)
 
 	return false;
 }
-
-#ifdef CONFIG_MODULES
-static void fprobe_remove_ips(unsigned long *ips, unsigned int cnt)
-{
-	fprobe_graph_remove_ips(ips, cnt);
-	fprobe_ftrace_remove_ips(ips, cnt);
-}
-#endif
 #else
 static int fprobe_ftrace_add_ips(unsigned long *addrs, int num)
 {
@@ -551,16 +543,6 @@ static bool fprobe_exists_on_hash(unsigned long ip, bool ftrace __maybe_unused)
 
 	return false;
 }
-
-#ifdef CONFIG_MODULES
-static void fprobe_remove_ips(unsigned long *ips, unsigned int cnt)
-{
-	if (!nr_fgraph_fprobes)
-		__fprobe_graph_unregister();
-	else if (cnt)
-		ftrace_set_filter_ips(&fprobe_graph_ops.ops, ips, cnt, 1, 0);
-}
-#endif
 #endif /* !CONFIG_DYNAMIC_FTRACE_WITH_ARGS && !CONFIG_DYNAMIC_FTRACE_WITH_REGS */
 
 /* fgraph_ops callback, this processes fprobes which have exit_handler. */
@@ -717,22 +699,34 @@ struct fprobe_addr_list {
 };
 
 static int fprobe_remove_node_in_module(struct module *mod, struct fprobe_hlist_node *node,
-					 struct fprobe_addr_list *alist)
+					struct fprobe_addr_list *ftrace_alist,
+					struct fprobe_addr_list *fgraph_alist)
 {
+	struct fprobe_addr_list *alist;
+	struct fprobe *fp;
+	bool is_ftrace;
+
 	lockdep_assert_in_rcu_read_lock();
 
 	if (!within_module(node->addr, mod))
 		return 0;
 
+	fp = READ_ONCE(node->fp);
+	if (!fp)
+		return 0;
+
+	is_ftrace = fprobe_is_ftrace(fp);
 	delete_fprobe_node(node);
+
+	alist = is_ftrace ? ftrace_alist : fgraph_alist;
 	/* If no address list is available, we can't track this address. */
 	if (!alist->addrs)
 		return 0;
 	/*
-	 * Don't care the type here, because all fprobes on the same
-	 * address must be removed eventually.
+	 * Track ftrace and fgraph IPs separately because ftrace_set_filter_ips()
+	 * aborts the entire update if any IP is missing from the target hash.
 	 */
-	if (!rhltable_lookup(&fprobe_ip_table, &node->addr, fprobe_rht_params)) {
+	if (!fprobe_exists_on_hash(node->addr, is_ftrace)) {
 		alist->addrs[alist->index++] = node->addr;
 		if (alist->index == alist->size)
 			return -ENOSPC;
@@ -745,7 +739,9 @@ static int fprobe_remove_node_in_module(struct module *mod, struct fprobe_hlist_
 static int fprobe_module_callback(struct notifier_block *nb,
 				  unsigned long val, void *data)
 {
-	struct fprobe_addr_list alist = {.size = FPROBE_IPS_BATCH_INIT};
+	struct fprobe_addr_list ftrace_alist = {.size = FPROBE_IPS_BATCH_INIT};
+	struct fprobe_addr_list fgraph_alist = {.size = FPROBE_IPS_BATCH_INIT};
+	unsigned long *addrs __free(kfree) = NULL;
 	struct fprobe_hlist_node *node;
 	struct rhashtable_iter iter;
 	struct module *mod = data;
@@ -754,26 +750,33 @@ static int fprobe_module_callback(struct notifier_block *nb,
 	if (val != MODULE_STATE_GOING)
 		return NOTIFY_DONE;
 
-	alist.addrs = kzalloc_objs(*alist.addrs, alist.size);
+	addrs = kzalloc_objs(*addrs, FPROBE_IPS_BATCH_INIT * 2);
+	if (addrs) {
+		fgraph_alist.addrs = addrs;
+		ftrace_alist.addrs = addrs + FPROBE_IPS_BATCH_INIT;
+	}
 	/*
 	 * If failed to alloc memory, ftrace_ops will not be able to remove ips from
 	 * hash, but we can still remove nodes from fprobe_ip_table, so we can avoid
 	 * the potential wrong callback. So just print a warning here and try to
 	 * continue without address list.
 	 */
-	WARN_ONCE(!alist.addrs,
+	WARN_ONCE(!addrs,
 		"Failed to allocate memory for fprobe_addr_list, ftrace_ops will not be updated");
 
 	mutex_lock(&fprobe_mutex);
 again:
 	retry = false;
-	alist.index = 0;
+	fgraph_alist.index = 0;
+	ftrace_alist.index = 0;
 	rhltable_walk_enter(&fprobe_ip_table, &iter);
 	do {
 		rhashtable_walk_start(&iter);
 
 		while ((node = rhashtable_walk_next(&iter)) && !IS_ERR(node))
-			if (fprobe_remove_node_in_module(mod, node, &alist) < 0) {
+			if (fprobe_remove_node_in_module(mod, node,
+							 &ftrace_alist,
+							 &fgraph_alist) < 0) {
 				retry = true;
 				break;
 			}
@@ -781,8 +784,9 @@ again:
 		rhashtable_walk_stop(&iter);
 	} while (node == ERR_PTR(-EAGAIN) && !retry);
 	rhashtable_walk_exit(&iter);
-	/* Remove any ips from hash table(s) */
-	fprobe_remove_ips(alist.addrs, alist.index);
+	/* Remove each ops's ips separately from its ftrace filter hash. */
+	fprobe_graph_remove_ips(fgraph_alist.addrs, fgraph_alist.index);
+	fprobe_ftrace_remove_ips(ftrace_alist.addrs, ftrace_alist.index);
 	/*
 	 * If we break rhashtable walk loop except for -EAGAIN, we need
 	 * to restart looping from start for safety. Anyway, this is
@@ -792,8 +796,6 @@ again:
 		goto again;
 
 	mutex_unlock(&fprobe_mutex);
-
-	kfree(alist.addrs);
 
 	return NOTIFY_DONE;
 }
