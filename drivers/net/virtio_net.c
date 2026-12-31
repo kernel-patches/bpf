@@ -6797,6 +6797,15 @@ static bool virtnet_validate_features(struct virtio_device *vdev)
 		return false;
 	}
 
+	if (!virtio_has_feature(vdev, VIRTIO_NET_F_CTRL_VQ)) {
+		if (VIRTNET_FAIL_ON(vdev, VIRTIO_NET_F_DEVICE_STATS,
+				    "VIRTIO_NET_F_CTRL_VQ"))
+			__virtio_clear_bit(vdev, VIRTIO_NET_F_DEVICE_STATS);
+		if (VIRTNET_FAIL_ON(vdev, VIRTIO_NET_F_CTRL_GUEST_OFFLOADS,
+				    "VIRTIO_NET_F_CTRL_VQ"))
+			__virtio_clear_bit(vdev, VIRTIO_NET_F_CTRL_GUEST_OFFLOADS);
+	}
+
 	return true;
 }
 
