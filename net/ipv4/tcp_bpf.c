@@ -488,6 +488,14 @@ more_data:
 		/* The push may sleep without the socket lock, and it may fail */
 		if (!psock->apply_bytes)
 			psock->eval = __SK_NONE;
+		/*
+		 * Another thread can access or free psock->cork while
+		 * tcp_bpf_push() sleeps without the socket lock.
+		 */
+		if (psock->cork == msg) {
+			cork = true;
+			psock->cork = NULL;
+		}
 		origsize = msg->sg.size;
 		ret = tcp_bpf_push(sk, msg, tosend, flags, true);
 		if (unlikely(ret)) {
@@ -502,9 +510,26 @@ more_data:
 				}
 			}
 			*copied -= sk_msg_free(sk, msg);
+			if (cork) {
+				kfree(msg);
+				msg = NULL;
+			}
 			break;
 		}
 		sk_msg_apply_bytes(psock, tosend);
+		/*
+		 * The verdict was for tosend bytes. The rest goes back, unless
+		 * another thread made a new cork while the lock was released.
+		 */
+		if (cork && msg->sg.size && !psock->cork) {
+			psock->cork = msg;
+			cork = false;
+		}
+		if (cork) {
+			sk_msg_free(sk, msg);
+			kfree(msg);
+			msg = NULL;
+		}
 		break;
 	case __SK_REDIRECT:
 		redir_ingress = psock->redir_ingress;
