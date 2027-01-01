@@ -3833,3 +3833,85 @@ __naked void helper_bloom_peek_input(void)
 	:: __imm_addr(bloom_8b), __imm(bpf_map_peek_elem)
 	: __clobber_all);
 }
+
+static __used __naked void lookup_depth_b(void)
+{
+	asm volatile (
+	"r6 = r1;"
+	"call %[bpf_get_prandom_u32];"
+	"if r0 == 0 goto 1f;"
+	"r7 = 0;"
+	"goto 2f;"
+"1:"
+	"r7 = 0;"
+"2:"
+	"r0 = *(u64 *)(r6 + 0);"
+	"r0 += r7;"
+	"exit;"
+	:: __imm(bpf_get_prandom_u32)
+	: __clobber_all);
+}
+
+static __used __naked void lookup_depth_a(void)
+{
+	asm volatile (
+	"call lookup_depth_b;"
+	"exit;"
+	::: __clobber_all);
+}
+
+static __used __naked void lookup_depth_x2(void)
+{
+	asm volatile (
+	"call lookup_depth_a;"
+	"exit;"
+	::: __clobber_all);
+}
+
+static __used __naked void lookup_depth_x(void)
+{
+	asm volatile (
+	"if r1 != 0 goto 1f;"
+	"r0 = 0;"
+	"exit;"
+"1:"
+	"*(u64 *)(r10 - 8) = 42;"
+	"r1 = r10;"
+	"r1 += -8;"
+	"call lookup_depth_a;"
+	"exit;"
+	::: __clobber_all);
+}
+
+/*
+ * Both paths reach the same callsite in a, with b at frame 3. Liveness
+ * analyzes x2 at depth 1 and x at depth 0, so the instances of b have
+ * depths 3 and 2. Selecting the depth 3 instance on the second path makes
+ * x's stack slot appear dead at the join in b.
+ */
+SEC("socket")
+__success
+__naked void lookup_instance_parent_depth(void)
+{
+	asm volatile (
+	"*(u64 *)(r10 - 8) = 42;"
+	"*(u32 *)(r10 - 12) = 0;"
+	"call %[bpf_get_prandom_u32];"
+	"if r0 != 0 goto 1f;"
+	"r1 = r10;"
+	"r1 += -8;"
+	"call lookup_depth_x2;"
+	"exit;"
+"1:"
+	"r1 = %[map] ll;"
+	"r2 = r10;"
+	"r2 += -12;"
+	"call %[bpf_map_lookup_elem];"
+	"r1 = r0;"
+	"call lookup_depth_x;"
+	"exit;"
+	:: __imm(bpf_get_prandom_u32),
+	   __imm(bpf_map_lookup_elem),
+	   __imm_addr(map)
+	: __clobber_all);
+}
