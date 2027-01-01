@@ -4316,6 +4316,41 @@ struct sk_buff *validate_xmit_skb_list(struct sk_buff *skb, struct net_device *d
 }
 EXPORT_SYMBOL_GPL(validate_xmit_skb_list);
 
+/* ip6_rcv() and br_netfilter leave the transport header at the first
+ * IPv6 extension header. Move it to the TCP header.
+ */
+static void skb_gso_fix_tcpv6_header(struct sk_buff *skb)
+{
+	const struct ipv6hdr *ip6h;
+	struct ipv6hdr _ip6h;
+	__be16 frag_off;
+	u8 nexthdr;
+	int offset;
+
+	if (!skb->encapsulation)
+		offset = skb_network_offset(skb);
+	else if (skb_inner_network_header_was_set(skb))
+		offset = skb_inner_network_offset(skb);
+	else
+		return;
+
+	ip6h = skb_header_pointer(skb, offset, sizeof(_ip6h), &_ip6h);
+	if (!ip6h || ip6h->version != 6 || likely(ip6h->nexthdr == IPPROTO_TCP))
+		return;
+
+	nexthdr = ip6h->nexthdr;
+	offset = ipv6_skip_exthdr(skb, offset + sizeof(*ip6h), &nexthdr,
+				  &frag_off);
+	if (offset < 0 || nexthdr != IPPROTO_TCP ||
+	    skb_headroom(skb) + offset > U16_MAX)
+		return;
+
+	if (!skb->encapsulation)
+		skb_set_transport_header(skb, offset);
+	else
+		skb_set_inner_transport_header(skb, offset);
+}
+
 static enum skb_drop_reason qdisc_pkt_len_segs_init(struct sk_buff *skb)
 {
 	struct skb_shared_info *shinfo = skb_shinfo(skb);
@@ -4329,6 +4364,9 @@ static enum skb_drop_reason qdisc_pkt_len_segs_init(struct sk_buff *skb)
 	}
 
 	qdisc_skb_cb(skb)->pkt_segs = gso_segs = shinfo->gso_segs;
+
+	if (shinfo->gso_type & SKB_GSO_TCPV6)
+		skb_gso_fix_tcpv6_header(skb);
 
 	/* To get more precise estimation of bytes sent on wire,
 	 * we add to pkt_len the headers size of all segments
