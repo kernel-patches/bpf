@@ -888,7 +888,7 @@ static void rxrpc_input_soft_ack_tq(struct rxrpc_call *call,
 				    rxrpc_seq_t *lowest_nak)
 {
 	unsigned long prev_sack_mask = 0, flipped, new_acks = 0;
-	unsigned long a_to_n, n_to_a = 0;
+	unsigned long a_to_n = 0, n_to_a = 0;
 	int new, a, n, prev_sack_nr;
 
 	/* The SACK table could be shorter than the previous. */
@@ -957,6 +957,8 @@ static void rxrpc_input_soft_ack_tq(struct rxrpc_call *call,
 	if (summary->acked_serial)
 		rxrpc_input_soft_rtt(call, summary, tq);
 
+	if (unlikely(a_to_n))
+		rxrpc_input_reneged_acks(call, summary, tq, a_to_n);
 	new_acks |= n_to_a;
 	if (new_acks)
 		rxrpc_input_rack(call, summary, tq, new_acks);

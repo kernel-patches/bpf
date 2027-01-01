@@ -143,6 +143,23 @@ void rxrpc_input_rack(struct rxrpc_call *call,
 }
 
 /*
+ * Mark packets that flipped from Acked to Nacked in the SACK table as being
+ * lost.
+ */
+void rxrpc_input_reneged_acks(struct rxrpc_call *call,
+			      struct rxrpc_ack_summary *summary,
+			      struct rxrpc_txqueue *tq,
+			      unsigned long reneged_acks)
+{
+	while (reneged_acks) {
+		unsigned int ix = __ffs(reneged_acks);
+
+		__clear_bit(ix, &reneged_acks);
+		rxrpc_rack_mark_lost(call, tq, ix);
+	}
+}
+
+/*
  * Update the reordering window [RFC8985 6.2 Step 4].  Returns the updated
  * duration of the reordering window.
  *
