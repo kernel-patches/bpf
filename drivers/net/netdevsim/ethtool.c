@@ -202,7 +202,8 @@ static int nsim_get_ts_info(struct net_device *dev,
 {
 	struct netdevsim *ns = netdev_priv(dev);
 
-	info->phc_index = mock_phc_index(ns->phc);
+	if (ns->phc)
+		info->phc_index = mock_phc_index(ns->phc);
 
 	return 0;
 }
