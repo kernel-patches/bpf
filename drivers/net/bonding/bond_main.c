@@ -2651,6 +2651,11 @@ static int __bond_release_one(struct net_device *bond_dev,
 
 	unblock_netpoll_tx();
 	synchronize_rcu();
+
+	if (unrcu_pointer(cmpxchg(&bond->current_arp_slave,
+				  RCU_INITIALIZER(slave), NULL)) == slave)
+		synchronize_rcu();
+
 	WRITE_ONCE(bond->slave_cnt, bond->slave_cnt - 1);
 
 	if (!bond_has_slaves(bond)) {
