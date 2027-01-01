@@ -5758,8 +5758,8 @@ u32 bpf_prog_run_generic_xdp(struct sk_buff *skb, struct xdp_buff *xdp,
 	u32 mac_len, frame_sz;
 	__be16 orig_eth_type;
 	struct ethhdr *eth;
-	u32 metalen, act;
 	int off;
+	u32 act;
 
 	/* The XDP program wants to see the packet starting at the MAC
 	 * header.
@@ -5854,9 +5854,7 @@ u32 bpf_prog_run_generic_xdp(struct sk_buff *skb, struct xdp_buff *xdp,
 		__skb_push(skb, mac_len);
 		break;
 	case XDP_PASS:
-		metalen = xdp->data - xdp->data_meta;
-		if (metalen)
-			skb_metadata_set(skb, metalen);
+		skb_metadata_set(skb, xdp->data - xdp->data_meta);
 		break;
 	}
 
