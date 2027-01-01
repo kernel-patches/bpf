@@ -657,6 +657,7 @@ static struct sk_buff *udp4_ufo_fragment(struct sk_buff *skb,
 	__wsum csum;
 	struct udphdr *uh;
 	struct iphdr *iph;
+	int err;
 
 	if (skb->encapsulation &&
 	    (skb_shinfo(skb)->gso_type &
@@ -677,6 +678,10 @@ static struct sk_buff *udp4_ufo_fragment(struct sk_buff *skb,
 	mss = skb_shinfo(skb)->gso_size;
 	if (unlikely(skb->len <= mss))
 		goto out;
+
+	err = skb_cow_head(skb, 0);
+	if (err < 0)
+		return ERR_PTR(err);
 
 	/* Do software UFO. Complete and fill in the UDP checksum as
 	 * HW cannot do checksum of UDP packets sent as multiple
