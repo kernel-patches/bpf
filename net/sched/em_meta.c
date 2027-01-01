@@ -171,11 +171,9 @@ META_COLLECTOR(var_dev)
 
 META_COLLECTOR(int_vlan_tag)
 {
-	unsigned short tag;
+	u16 tag;
 
-	if (skb_vlan_tag_present(skb))
-		dst->value = skb_vlan_tag_get(skb);
-	else if (!__vlan_get_tag(skb, &tag))
+	if (!tcf_vlan_get_tag(skb, &tag))
 		dst->value = tag;
 	else
 		*err = -1;
