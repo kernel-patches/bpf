@@ -11,6 +11,7 @@
 #include <linux/sched/signal.h>
 #include <linux/ctype.h>
 #include <linux/list.h>
+#include <linux/skbuff_ref.h>
 #include <linux/virtio_vsock.h>
 #include <uapi/linux/vsockmon.h>
 
@@ -2047,6 +2048,50 @@ int virtio_transport_purge_skbs(void *vsk, struct sk_buff_head *queue)
 }
 EXPORT_SYMBOL_GPL(virtio_transport_purge_skbs);
 
+/*
+ * RX skbs are neither shared nor cloned and have no frag_list.
+ * The consumed offset does not exceed skb->len.
+ */
+static void virtio_transport_skb_trim_head(struct sk_buff *skb, u32 offset)
+{
+	struct skb_shared_info *shinfo;
+	u32 headlen = skb_headlen(skb);
+	int i, k = 0;
+	u32 eat;
+
+	if (offset <= headlen) {
+		__skb_pull(skb, offset);
+		return;
+	}
+
+	if (headlen) {
+		__skb_pull(skb, headlen);
+		offset -= headlen;
+	}
+
+	shinfo = skb_shinfo(skb);
+	eat = offset;
+	for (i = 0; i < shinfo->nr_frags; i++) {
+		u32 size = skb_frag_size(&shinfo->frags[i]);
+
+		if (size <= eat) {
+			skb_frag_unref(skb, i);
+			eat -= size;
+		} else {
+			shinfo->frags[k] = shinfo->frags[i];
+			if (eat) {
+				skb_frag_off_add(&shinfo->frags[k], eat);
+				skb_frag_size_sub(&shinfo->frags[k], eat);
+				eat = 0;
+			}
+			k++;
+		}
+	}
+	shinfo->nr_frags = k;
+	skb->data_len -= offset;
+	skb->len -= offset;
+}
+
 int virtio_transport_read_skb(struct vsock_sock *vsk, skb_read_actor_t recv_actor)
 {
 	struct virtio_vsock_sock *vvs = vsk->trans;
@@ -2054,6 +2099,7 @@ int virtio_transport_read_skb(struct vsock_sock *vsk, skb_read_actor_t recv_acto
 	struct virtio_vsock_hdr *hdr;
 	struct sk_buff *skb;
 	u32 bytes_read;
+	u32 consumed;
 	u32 pkt_len;
 	int off = 0;
 	int err;
@@ -2073,9 +2119,15 @@ int virtio_transport_read_skb(struct vsock_sock *vsk, skb_read_actor_t recv_acto
 		vvs->msg_count--;
 
 	pkt_len = le32_to_cpu(hdr->len);
-	bytes_read = skb->len - VIRTIO_VSOCK_SKB_CB(skb)->offset;
+	consumed = VIRTIO_VSOCK_SKB_CB(skb)->offset;
+	bytes_read = skb->len - consumed;
 	virtio_transport_dec_rx_pkt(vvs, bytes_read, pkt_len);
 	spin_unlock_bh(&vvs->rx_lock);
+
+	if (unlikely(consumed)) {
+		virtio_transport_skb_trim_head(skb, consumed);
+		VIRTIO_VSOCK_SKB_CB(skb)->offset = 0;
+	}
 
 	virtio_transport_send_credit_update(vsk);
 
