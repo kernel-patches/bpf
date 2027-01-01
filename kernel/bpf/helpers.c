@@ -1517,6 +1517,11 @@ static int bpf_async_update_prog_callback(struct bpf_async_cb *cb,
 		 */
 		if (prev)
 			bpf_prog_put(prev);
+		/*
+		 * Order the cb->callback_fn store before the retry loads below,
+		 * including when prev is NULL and bpf_prog_put() is skipped.
+		 */
+		smp_mb();
 
 	} while (READ_ONCE(cb->prog) != prog ||
 		 (void __force *)READ_ONCE(cb->callback_fn) != callback_fn);
