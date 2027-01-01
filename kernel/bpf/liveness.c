@@ -127,21 +127,19 @@ static struct func_instance *call_instance(struct bpf_verifier_env *env,
 
 static struct func_instance *lookup_instance(struct bpf_verifier_env *env,
 					     struct bpf_verifier_state *st,
-					     u32 frameno)
+					     u32 frameno,
+					     struct func_instance *parent)
 {
-	u32 callsite, subprog_start;
+	u32 subprog_start = env->subprog_info[st->frame[frameno]->subprogno].start;
 	struct func_instance *f;
-	u32 key, depth;
 
-	subprog_start = env->subprog_info[st->frame[frameno]->subprogno].start;
-	callsite = frameno > 0 ? st->frame[frameno]->callsite : subprog_start;
-
-	for (depth = frameno; ; depth--) {
-		key = depth > 0 ? callsite : subprog_start;
-		f = find_instance(env, key, depth);
-		if (f || depth == 0)
+	if (frameno > 0 && parent) {
+		f = find_instance(env, st->frame[frameno]->callsite,
+				  parent->depth + 1);
+		if (f)
 			return f;
 	}
+	return find_instance(env, subprog_start, 0);
 }
 
 int bpf_stack_liveness_init(struct bpf_verifier_env *env)
@@ -500,7 +498,9 @@ int bpf_live_stack_query_init(struct bpf_verifier_env *env, struct bpf_verifier_
 
 	memset(q, 0, sizeof(*q));
 	for (frame = 0; frame <= st->curframe; frame++) {
-		instance = lookup_instance(env, st, frame);
+		struct func_instance *parent = frame > 0 ? q->instances[frame - 1] : NULL;
+
+		instance = lookup_instance(env, st, frame, parent);
 		if (IS_ERR_OR_NULL(instance))
 			q->instances[frame] = NULL;
 		else
