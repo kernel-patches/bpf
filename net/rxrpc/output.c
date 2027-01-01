@@ -564,7 +564,6 @@ static size_t rxrpc_prepare_data_packet(struct rxrpc_call *call,
 	whdr->_rsvd		= 0;
 	whdr->serviceId		= htons(call->conn->service_id);
 
-	call->tx_last_serial = serial + req->n - 1;
 	call->tx_last_sent = req->now;
 	xmit_ts = rxrpc_prepare_txqueue(tq, req);
 	prefetch(tq->next);
@@ -575,15 +574,26 @@ static size_t rxrpc_prepare_data_packet(struct rxrpc_call *call,
 
 		_debug("prep[%u] tq=%x q=%x", i, tq->qbase, seq);
 
+		if (req->tlp_probe && test_bit(ix, &tq->segment_acked)) {
+			/* Account re-transmission of an already ACK'd packet
+			 * separately as the ACK parser ignores re-ACKs of
+			 * already ACK'd packets.
+			 */
+			if (!call->tlp_in_flight) {
+				call->tlp_in_flight = true;
+				call->tx_in_flight++;
+			}
+		} else if (!__test_and_set_bit(ix, &tq->in_flight)) {
+			call->tx_in_flight++;
+		}
+
 		/* Record (re-)transmission for RACK [RFC8985 6.1]. */
 		if (__test_and_clear_bit(ix, &tq->segment_lost))
 			call->tx_nr_lost--;
 		if (req->retrans) {
 			__set_bit(ix, &tq->ever_retransmitted);
 			__set_bit(ix, &tq->segment_retransmitted);
-			call->tx_nr_resent++;
 		} else {
-			call->tx_nr_sent++;
 			start_tlp = true;
 		}
 		tq->segment_xmit_ts[ix] = xmit_ts;
@@ -607,9 +617,11 @@ static size_t rxrpc_prepare_data_packet(struct rxrpc_call *call,
 	/* Set timeouts */
 	if (req->tlp_probe) {
 		/* Sending TLP loss probe [RFC8985 7.3]. */
-		call->tlp_serial = serial - 1;
-		call->tlp_seq = seq - 1;
-		call->tlp_probing = true;
+		call->tlp_serial	= serial - 1;
+		call->tlp_seq		= seq - 1;
+		call->tlp_lost_at	= ktime_add(req->now, rxrpc_get_rto_backoff(call, false));
+		call->tlp_is_retrans	= req->retrans;
+		call->tlp_probing	= true;
 	} else if (start_tlp) {
 		/* Schedule TLP loss probe [RFC8985 7.2]. */
 		ktime_t pto;

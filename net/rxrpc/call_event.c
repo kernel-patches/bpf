@@ -193,7 +193,7 @@ static void rxrpc_close_tx_phase(struct rxrpc_call *call)
  * (UINT_MAX for no limit).
  */
 static void rxrpc_transmit_fresh_data(struct rxrpc_call *call, unsigned int limit,
-				      enum rxrpc_txdata_trace trace)
+				      bool tlp_probe, enum rxrpc_txdata_trace trace)
 {
 	int space = rxrpc_tx_window_space(call);
 
@@ -205,10 +205,11 @@ static void rxrpc_transmit_fresh_data(struct rxrpc_call *call, unsigned int limi
 
 	while (space > 0) {
 		struct rxrpc_send_data_req req = {
-			.now	= ktime_get_real(),
-			.seq	= call->tx_transmitted + 1,
-			.n	= 0,
-			.trace	= trace,
+			.now		= ktime_get_real(),
+			.seq		= call->tx_transmitted + 1,
+			.n		= 0,
+			.tlp_probe	= tlp_probe,
+			.trace		= trace,
 		};
 		struct rxrpc_txqueue *tq;
 		struct rxrpc_txbuf *txb;
@@ -266,7 +267,7 @@ static void rxrpc_transmit_fresh_data(struct rxrpc_call *call, unsigned int limi
 }
 
 void rxrpc_transmit_some_data(struct rxrpc_call *call, unsigned int limit,
-			      enum rxrpc_txdata_trace trace)
+			      bool tlp_probe, enum rxrpc_txdata_trace trace)
 {
 	switch (__rxrpc_call_state(call)) {
 	case RXRPC_CALL_SERVER_ACK_REQUEST:
@@ -284,7 +285,7 @@ void rxrpc_transmit_some_data(struct rxrpc_call *call, unsigned int limit,
 			rxrpc_inc_stat(call->rxnet, stat_tx_data_underflow);
 			return;
 		}
-		rxrpc_transmit_fresh_data(call, limit, trace);
+		rxrpc_transmit_fresh_data(call, limit, tlp_probe, trace);
 		break;
 	default:
 		return;
@@ -408,7 +409,7 @@ bool rxrpc_input_call_event(struct rxrpc_call *call)
 	if (test_and_clear_bit(RXRPC_CALL_EV_INITIAL_PING, &call->events))
 		rxrpc_send_initial_ping(call);
 
-	rxrpc_transmit_some_data(call, UINT_MAX, rxrpc_txdata_new_data);
+	rxrpc_transmit_some_data(call, UINT_MAX, false, rxrpc_txdata_new_data);
 
 	if (saw_ack)
 		rxrpc_congestion_degrade(call);
