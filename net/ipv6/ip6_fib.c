@@ -646,7 +646,8 @@ static int fib6_dump_table(struct fib6_table *table, struct sk_buff *skb,
 	} else {
 		int sernum = READ_ONCE(w->root->fn_sernum);
 		if (cb->args[5] != sernum) {
-			/* Begin at the root if the tree changed */
+			/* Restarting by count can skip or repeat routes. */
+			cb->answer_flags |= NLM_F_DUMP_INTR;
 			cb->args[5] = sernum;
 			w->state = FWS_INIT;
 			w->node = w->root;
