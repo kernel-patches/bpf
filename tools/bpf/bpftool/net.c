@@ -754,6 +754,11 @@ static int do_attach(int argc, char **argv)
 			err = -EINVAL;
 			goto cleanup;
 		}
+		if (argc > 1) {
+			p_err("unexpected argument: '%s'", argv[1]);
+			err = -EINVAL;
+			goto cleanup;
+		}
 	}
 
 	switch (attach_type) {
