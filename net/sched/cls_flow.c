@@ -271,7 +271,7 @@ static u32 flow_get_vlan_tag(const struct sk_buff *skb)
 {
 	u16 tag;
 
-	if (vlan_get_tag(skb, &tag) < 0)
+	if (tcf_vlan_get_tag(skb, &tag))
 		return 0;
 	return tag & VLAN_VID_MASK;
 }
