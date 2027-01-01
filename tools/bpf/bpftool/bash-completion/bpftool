@@ -1155,12 +1155,28 @@ _bpftool()
                         8)
                             case ${words[3]} in
                                 tcx_ingress|tcx_egress)
-                                    _bpftool_once_attr 'prepend'
+                                    local opt
+                                    for opt in prepend before after; do
+                                        [[ $opt == "$cur"* ]] &&
+                                            COMPREPLY+=("$opt")
+                                    done
                                     ;;
                                 *)
                                     _bpftool_once_attr 'overwrite'
                                     ;;
                             esac
+                            return 0
+                            ;;
+                        9|10)
+                            [[ ${words[3]} == tcx_ingress ||
+                               ${words[3]} == tcx_egress ]] || return 0
+                            [[ ${words[8]} == before ||
+                               ${words[8]} == after ]] || return 0
+                            if [[ $cword -eq 9 ]]; then
+                                [[ id == "$cur"* ]] && COMPREPLY=(id)
+                            elif [[ $prev == id ]]; then
+                                _bpftool_get_prog_ids
+                            fi
                             return 0
                             ;;
                     esac
