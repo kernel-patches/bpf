@@ -1966,13 +1966,16 @@ int rvu_mbox_handler_npc_delete_flow(struct rvu *rvu,
 			}
 		}
 	}
+	/* Clear entry2target_pffunc while holding mcam->lock so runtime
+	 * table swaps in npc_mcam_rsrcs_init() cannot race with this write.
+	 */
+	list_for_each_entry(iter, &del_list, list)
+		mcam->entry2target_pffunc[iter->entry] = 0x0;
 	mutex_unlock(&mcam->lock);
 
 	list_for_each_entry_safe(iter, tmp, &del_list, list) {
 		u16 entry = iter->entry;
 
-		/* clear the mcam entry target pcifunc */
-		mcam->entry2target_pffunc[entry] = 0x0;
 		if (npc_delete_flow(rvu, iter, pcifunc))
 			dev_err(rvu->dev, "rule deletion failed for entry:%u",
 				entry);

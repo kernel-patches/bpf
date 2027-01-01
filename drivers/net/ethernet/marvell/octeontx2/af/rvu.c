@@ -3560,6 +3560,7 @@ static int rvu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
 	struct device *dev = &pdev->dev;
 	struct rvu *rvu;
+	u16 nix_maxlf;
 	int    err;
 
 	if (atomic_cmpxchg(&device_bound, 0, 1) != 0) {
@@ -3681,8 +3682,11 @@ static int rvu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 			  rvu->fwdata->ptp_ext_tstamp);
 
 	/* Alloc CINT and QINT memory */
+	mutex_lock(&rvu->rsrc_lock);
+	nix_maxlf = rvu->hw->block[BLKADDR_NIX0].lf.max;
+	mutex_unlock(&rvu->rsrc_lock);
 	rvu_alloc_cint_qint_mem(rvu, &rvu->pf[RVU_AFPF], BLKADDR_NIX0,
-				(rvu->hw->block[BLKADDR_NIX0].lf.max));
+				nix_maxlf);
 	return 0;
 err_dl:
 	rvu_unregister_dl(rvu);
