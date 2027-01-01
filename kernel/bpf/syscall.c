@@ -4803,6 +4803,12 @@ static int bpf_prog_attach_check_attach_type(const struct bpf_prog *prog,
 		if (prog->type != ptype)
 			return -EINVAL;
 
+		if (prog->aux->token &&
+		    !bpf_token_allow_prog_type(prog->aux->token, prog->type,
+					       attach_type) &&
+		    !bpf_token_capable(NULL, CAP_NET_ADMIN))
+			return -EPERM;
+
 		return prog->enforce_expected_attach_type &&
 			prog->expected_attach_type != attach_type ?
 			-EINVAL : 0;
@@ -4916,9 +4922,13 @@ static int bpf_prog_attach(const union bpf_attr *attr)
 	if (IS_ERR(prog))
 		return PTR_ERR(prog);
 
-	if (bpf_prog_attach_check_attach_type(prog, attr->attach_type)) {
+	ret = bpf_prog_attach_check_attach_type(prog, attr->attach_type);
+	if (ret) {
+		/* Preserve legacy -EINVAL for non-token attach failures. */
+		if (!prog->aux->token)
+			ret = -EINVAL;
 		bpf_prog_put(prog);
-		return -EINVAL;
+		return ret;
 	}
 
 	if (is_cgroup_prog_type(ptype, prog->expected_attach_type, true)) {
