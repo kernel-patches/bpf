@@ -887,12 +887,14 @@ static void rxrpc_input_soft_ack_tq(struct rxrpc_call *call,
 				    rxrpc_seq_t seq,
 				    rxrpc_seq_t *lowest_nak)
 {
-	unsigned long old_reported = 0, flipped, new_acks = 0;
+	unsigned long prev_sack_mask = 0, flipped, new_acks = 0;
 	unsigned long a_to_n, n_to_a = 0;
-	int new, a, n;
+	int new, a, n, prev_sack_nr;
 
-	if (tq->nr_reported_acks > 0)
-		old_reported = ~0UL >> (RXRPC_NR_TXQUEUE - tq->nr_reported_acks);
+	/* The SACK table could be shorter than the previous. */
+	prev_sack_nr = min(tq->nr_reported_acks, nr_reported);
+	if (prev_sack_nr > 0)
+		prev_sack_mask = ~0UL >> (RXRPC_NR_TXQUEUE - prev_sack_nr);
 
 	_enter("{%x,%lx,%d},%lx,%d,%x",
 	       tq->qbase, tq->segment_acked, tq->nr_reported_acks,
@@ -903,7 +905,7 @@ static void rxrpc_input_soft_ack_tq(struct rxrpc_call *call,
 	_debug("sack  %16lx %u", extracted_acks, nr_reported);
 
 	/* See how many previously logged ACKs/NAKs have flipped. */
-	flipped = (tq->segment_acked ^ extracted_acks) & old_reported;
+	flipped = (tq->segment_acked ^ extracted_acks) & prev_sack_mask;
 	if (flipped) {
 		n_to_a = ~tq->segment_acked & flipped; /* Old NAK -> ACK */
 		a_to_n =  tq->segment_acked & flipped; /* Old ACK -> NAK */
@@ -919,9 +921,9 @@ static void rxrpc_input_soft_ack_tq(struct rxrpc_call *call,
 	}
 
 	/* See how many new ACKs/NAKs have been acquired. */
-	new = nr_reported - tq->nr_reported_acks;
+	new = nr_reported - prev_sack_nr;
 	if (new > 0) {
-		new_acks = extracted_acks & ~old_reported;
+		new_acks = extracted_acks & ~prev_sack_mask;
 		if (new_acks) {
 			a = hweight_long(new_acks);
 			n = new - a;
@@ -936,8 +938,13 @@ static void rxrpc_input_soft_ack_tq(struct rxrpc_call *call,
 		}
 	}
 
-	tq->nr_reported_acks = nr_reported;
-	tq->segment_acked = extracted_acks;
+	if (nr_reported > tq->nr_reported_acks) {
+		tq->nr_reported_acks = nr_reported;
+		tq->segment_acked = extracted_acks;
+	} else {
+		tq->segment_acked &= ~prev_sack_mask;
+		tq->segment_acked |= extracted_acks;
+	}
 	trace_rxrpc_apply_acks(call, tq);
 
 	if (extracted_acks != ~0UL) {
