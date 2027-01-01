@@ -1237,9 +1237,21 @@ static int execute_check_pkt_len(struct datapath *dp, struct sk_buff *skb,
 
 static int execute_dec_ttl(struct sk_buff *skb, struct sw_flow_key *key)
 {
+	__be16 eth_type;
 	int err;
 
-	if (skb->protocol == htons(ETH_P_IPV6)) {
+	if (ovs_key_mac_proto(key) == MAC_PROTO_ETHERNET) {
+		if (!is_flow_key_valid(key)) {
+			err = ovs_flow_key_update(skb, key);
+			if (err)
+				return err;
+		}
+		eth_type = key->eth.type;
+	} else {
+		eth_type = skb->protocol;
+	}
+
+	if (eth_type == htons(ETH_P_IPV6)) {
 		struct ipv6hdr *nh;
 
 		err = skb_ensure_writable(skb, skb_network_offset(skb) +
@@ -1252,8 +1264,10 @@ static int execute_dec_ttl(struct sk_buff *skb, struct sw_flow_key *key)
 		if (nh->hop_limit <= 1)
 			return -EHOSTUNREACH;
 
-		key->ip.ttl = --nh->hop_limit;
-	} else if (skb->protocol == htons(ETH_P_IP)) {
+		/* Also fixes up skb->csum for CHECKSUM_COMPLETE. */
+		set_ipv6_ttl(skb, nh, nh->hop_limit - 1, 0xff);
+		key->ip.ttl = nh->hop_limit;
+	} else if (eth_type == htons(ETH_P_IP)) {
 		struct iphdr *nh;
 		u8 old_ttl;
 
@@ -1561,7 +1575,16 @@ static int clone_execute(struct datapath *dp, struct sk_buff *skb,
 	 * Otherwise, try to clone key from the next recursion level of
 	 * 'flow_keys'. If clone is successful, execute the actions
 	 * without deferring.
+	 *
+	 * If the flow key is invalid on a non-last clone, force a key
+	 * clone so nested actions such as recirc() cannot call
+	 * ovs_flow_key_update() on the cloned skb and clear
+	 * SW_FLOW_KEY_INVALID on the shared key while leaving the
+	 * original skb's headers stale.
 	 */
+	if (!last && !is_flow_key_valid(key))
+		clone_flow_key = true;
+
 	clone = clone_flow_key ? clone_key(key) : key;
 	if (clone) {
 		int err = 0;
