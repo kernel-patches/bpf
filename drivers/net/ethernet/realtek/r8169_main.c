@@ -5528,6 +5528,18 @@ release_descriptor:
 	return count;
 }
 
+static void rtl_link_change(struct rtl8169_private *tp)
+{
+	if (tp->phydev) {
+		/* phylib suspends a halted PHY, racing with phy_start() */
+		if (phy_is_started(tp->phydev))
+			phy_mac_interrupt(tp->phydev);
+	} else if (tp->sfp_mode) {
+		phylink_mac_change(tp->phylink,
+				   !!(RTL_R8(tp, PHYstatus) & LinkStatus));
+	}
+}
+
 static irqreturn_t rtl8169_interrupt(int irq, void *dev_instance)
 {
 	struct napi_struct *napi = dev_instance;
@@ -5547,13 +5559,8 @@ static irqreturn_t rtl8169_interrupt(int irq, void *dev_instance)
 		goto out;
 	}
 
-	if (status & LinkChg) {
-		if (tp->phydev)
-			phy_mac_interrupt(tp->phydev);
-		else if (tp->sfp_mode)
-			phylink_mac_change(tp->phylink,
-					   !!(RTL_R8(tp, PHYstatus) & LinkStatus));
-	}
+	if (status & LinkChg)
+		rtl_link_change(tp);
 
 	rtl_irq_disable(tp);
 	napi_schedule(napi);
@@ -5630,11 +5637,8 @@ static irqreturn_t rtl8169_interrupt_other(int irq, void *dev_instance)
 	struct rtl8169_private *tp = dev_instance;
 
 	rtl8169_clear_hw_isr(tp, MSIX_ID_VEC_MAP_LINKCHG);
-	if (tp->phydev)
-		phy_mac_interrupt(tp->phydev);
-	else if (tp->sfp_mode)
-		phylink_mac_change(tp->phylink,
-				   !!(RTL_R8(tp, PHYstatus) & LinkStatus));
+	rtl_link_change(tp);
+
 	return IRQ_HANDLED;
 }
 
