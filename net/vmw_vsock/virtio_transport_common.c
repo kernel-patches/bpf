@@ -974,6 +974,22 @@ static u32 virtio_transport_tx_buf_size(struct virtio_vsock_sock *vvs)
 	return min(vvs->peer_buf_alloc, vvs->buf_alloc);
 }
 
+/* The peer may have a smaller buffer and stop before SO_RCVLOWAT is reached.
+ * Don't wait for more than it can send without a credit update.
+ */
+static bool virtio_transport_is_readable(struct vsock_sock *vsk, size_t target)
+{
+	struct virtio_vsock_sock *vvs = vsk->trans;
+	s64 data = vsock_stream_has_data(vsk);
+	size_t window;
+
+	spin_lock_bh(&vvs->tx_lock);
+	window = virtio_transport_tx_buf_size(vvs);
+	spin_unlock_bh(&vvs->tx_lock);
+
+	return data > 0 && data >= min(target, window);
+}
+
 int
 virtio_transport_seqpacket_enqueue(struct vsock_sock *vsk,
 				   struct msghdr *msg,
@@ -1107,7 +1123,7 @@ virtio_transport_notify_poll_in(struct vsock_sock *vsk,
 				size_t target,
 				bool *data_ready_now)
 {
-	*data_ready_now = vsock_stream_has_data(vsk) >= target;
+	*data_ready_now = virtio_transport_is_readable(vsk, target);
 
 	return 0;
 }
@@ -1602,7 +1618,9 @@ virtio_transport_recv_connected(struct sock *sk,
 			vsock_remove_sock(vsk);
 			break;
 		}
-		vsock_data_ready(sk);
+		if (virtio_transport_is_readable(vsk, sk->sk_rcvlowat) ||
+		    sock_flag(sk, SOCK_DONE))
+			sk->sk_data_ready(sk);
 		return err;
 	case VIRTIO_VSOCK_OP_CREDIT_REQUEST:
 		virtio_transport_send_credit_update(vsk);
