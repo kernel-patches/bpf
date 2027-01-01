@@ -1535,6 +1535,8 @@ found:
 	if (!(pol->flags & XFRM_POLICY_CPU_ACQUIRE) ||
 	    (best && (best->pcpu_num == pcpu_id)))
 		x = best;
+	else
+		x = NULL;
 
 	if (!x && !error && !acquire_in_progress) {
 		if (tmpl->id.spi &&
