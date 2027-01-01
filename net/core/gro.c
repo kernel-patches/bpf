@@ -254,7 +254,7 @@ int skb_gro_receive_list(struct sk_buff *p, struct sk_buff *skb)
 		return -EINVAL;
 
 	skb_gro_frag0_invalidate(skb);
-	if (!pskb_may_pull(skb, skb_gro_offset(skb))) {
+	if (!skb_gro_pull_header(skb, skb_gro_offset(skb))) {
 		NAPI_GRO_CB(skb)->flush = 1;
 		return -ENOMEM;
 	}
@@ -480,7 +480,7 @@ static bool gro_try_pull_from_frag0(struct sk_buff *skb)
 		gro_pull_from_frag0(skb, grow);
 		return true;
 	}
-	return pskb_may_pull(skb, skb_gro_offset(skb));
+	return skb_gro_pull_header(skb, skb_gro_offset(skb));
 }
 
 static void gro_flush_oldest(struct gro_node *gro, struct list_head *head)
