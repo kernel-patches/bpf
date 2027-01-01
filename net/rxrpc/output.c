@@ -609,6 +609,7 @@ static size_t rxrpc_prepare_data_packet(struct rxrpc_call *call,
 		/* Sending TLP loss probe [RFC8985 7.3]. */
 		call->tlp_serial = serial - 1;
 		call->tlp_seq = seq - 1;
+		call->tlp_probing = true;
 	} else if (start_tlp) {
 		/* Schedule TLP loss probe [RFC8985 7.2]. */
 		ktime_t pto;

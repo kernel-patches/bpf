@@ -339,9 +339,11 @@ void rxrpc_tlp_send_probe(struct rxrpc_call *call)
 	 * have taken a new RTT sample since last probe or the start of
 	 * connection.
 	 */
-	if (!call->tlp_serial &&
+	if (!call->tlp_probing &&
 	    call->tlp_rtt_taken != call->rtt_taken) {
-		call->tlp_is_retrans = false;
+		rxrpc_tlp_init(call);
+		call->tlp_rtt_taken = call->rtt_taken;
+
 		if (after(call->send_top, call->tx_transmitted) &&
 		    rxrpc_tx_window_space(call) > 0) {
 			/* Transmit the lowest-sequence unsent DATA */
@@ -349,6 +351,7 @@ void rxrpc_tlp_send_probe(struct rxrpc_call *call)
 			rxrpc_transmit_some_data(call, 1, rxrpc_txdata_tlp_new_data);
 			call->tlp_serial = call->tx_last_serial;
 			call->tlp_seq = call->tx_transmitted;
+			call->tlp_probing = true;
 			trace_rxrpc_tlp_probe(call, rxrpc_tlp_probe_trace_transmit_new);
 			in_flight = rxrpc_tx_in_flight(call);
 		} else {
@@ -356,6 +359,7 @@ void rxrpc_tlp_send_probe(struct rxrpc_call *call)
 			call->tx_last_serial = 0;
 			rxrpc_resend_tlp(call);
 			call->tlp_is_retrans = true;
+			call->tlp_probing = true;
 			trace_rxrpc_tlp_probe(call, rxrpc_tlp_probe_trace_retransmit);
 		}
 	} else {
@@ -374,34 +378,47 @@ void rxrpc_tlp_send_probe(struct rxrpc_call *call)
 
 /*
  * Detect losses using the ACK of a TLP loss probe [RFC8985 7.4].
+ *
+ * This checks for a repair directly effected by the loss probe itself or a
+ * detection of duplicate data with no hole left behind.
  */
 void rxrpc_tlp_process_ack(struct rxrpc_call *call, struct rxrpc_ack_summary *summary)
 {
-	if (!call->tlp_serial || after(call->tlp_seq, call->acks_hard_ack))
+	if (!call->tlp_probing || !after_eq(call->acks_hard_ack, call->tlp_seq))
 		return;
+
+	/* There is a probe in progress and the hard-ACK point has moved such
+	 * that the packet used as the probe has been hard-ACK'd.  Note that
+	 * this does not necessarily mean that the peer has seen the probe yet
+	 * or that we've received an ACK for it.
+	 */
 
 	if (!call->tlp_is_retrans) {
 		/* TLP of new data delivered */
 		trace_rxrpc_tlp_ack(call, summary, rxrpc_tlp_ack_trace_new_data);
-		call->tlp_serial = 0;
+		rxrpc_end_loss_probe(call);
+
 	} else if (summary->ack_reason == RXRPC_ACK_DUPLICATE &&
-		   summary->acked_serial == call->tlp_serial) {
+		   summary->tlp_probe_ack) {
 		/* General Case: Detected packet losses using RACK [7.4.1] */
 		trace_rxrpc_tlp_ack(call, summary, rxrpc_tlp_ack_trace_dup_acked);
-		call->tlp_serial = 0;
+		rxrpc_end_loss_probe(call);
+
 	} else if (after(call->acks_hard_ack, call->tlp_seq)) {
 		/* Repaired the single loss */
 		trace_rxrpc_tlp_ack(call, summary, rxrpc_tlp_ack_trace_hard_beyond);
-		call->tlp_serial = 0;
+		rxrpc_end_loss_probe(call);
 		// TODO: Invoke congestion control to react to the loss
 		// event the probe has repaired
-	} else if (summary->tlp_probe_acked) {
+
+	} else if (summary->tlp_probe_ack) {
 		trace_rxrpc_tlp_ack(call, summary, rxrpc_tlp_ack_trace_acked);
 		/* Special Case: Detected a single loss repaired by the loss
 		 * probe [7.4.2]
 		 */
-		call->tlp_serial = 0;
+		rxrpc_end_loss_probe(call);
 	} else {
+		/* The RFC leaves the default case undefined. */
 		trace_rxrpc_tlp_ack(call, summary, rxrpc_tlp_ack_trace_incomplete);
 	}
 }

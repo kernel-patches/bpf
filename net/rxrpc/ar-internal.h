@@ -832,6 +832,7 @@ struct rxrpc_call {
 	bool			rack_dsack_round_none; /* T if dsack_round is "None" */
 	bool			rack_reordering_seen; /* T if detected reordering event */
 	enum rxrpc_rack_timer_mode rack_timer_mode; /* Current mode of RACK timer */
+	bool			tlp_probing;	/* T if TLP is probing */
 	bool			tlp_is_retrans;	/* T if unacked TLP retransmission */
 	rxrpc_serial_t		tlp_serial;	/* Serial of TLP probe (or 0 if none in progress) */
 	rxrpc_seq_t		tlp_seq;	/* Sequence of TLP probe */
@@ -898,7 +899,7 @@ struct rxrpc_ack_summary {
 	bool		rtt_sample_avail:1;	/* T if RTT sample available */
 	bool		in_fast_or_rto_recovery:1;
 	bool		exiting_fast_or_rto_recovery:1;
-	bool		tlp_probe_acked:1;	/* T if the TLP probe seq was acked */
+	bool		tlp_probe_ack:1;	/* T if this ACK explicitly refs the probe */
 	u8 /*enum rxrpc_congest_change*/ change;
 };
 
@@ -1268,9 +1269,15 @@ void rxrpc_tlp_send_probe(struct rxrpc_call *call);
 void rxrpc_tlp_process_ack(struct rxrpc_call *call, struct rxrpc_ack_summary *summary);
 void rxrpc_rack_timer_expired(struct rxrpc_call *call, ktime_t overran_by);
 
+static inline void rxrpc_end_loss_probe(struct rxrpc_call *call)
+{
+	call->tlp_probing = false;
+}
+
 /* Initialise TLP state [RFC8985 7.1]. */
 static inline void rxrpc_tlp_init(struct rxrpc_call *call)
 {
+	rxrpc_end_loss_probe(call);
 	call->tlp_serial = 0;
 	call->tlp_seq = call->acks_hard_ack;
 	call->tlp_is_retrans = false;
