@@ -1253,7 +1253,8 @@ static void prog_array_map_clear(struct bpf_map *map)
 	struct bpf_array_aux *aux = container_of(map, struct bpf_array,
 						 map)->aux;
 	bpf_map_inc(map);
-	schedule_work(&aux->work);
+	if (!schedule_work(&aux->work))
+		bpf_map_put(map);
 }
 
 static struct bpf_map *prog_array_map_alloc(union bpf_attr *attr)
