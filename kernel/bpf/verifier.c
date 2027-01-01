@@ -12222,6 +12222,12 @@ static bool func_is_on_its_own(struct bpf_verifier_env *env, struct bpf_verifier
 	/* what must not be done in that callback is refused by looking at the frames */
 	if (in_rbtree_lock_required_cb(env))
 		return false;
+	/*
+	 * Keep the frame of the async callback visible to check_unwound_value(). Recursive
+	 * subprogs would run out of frames.
+	 */
+	if (sub->might_throw && !sub->recursive && state->frame[0]->in_async_callback_fn)
+		return false;
 	for (i = BPF_REG_1; i <= BPF_REG_5; i++) {
 		if (!(live & BIT(i)))
 			continue;
