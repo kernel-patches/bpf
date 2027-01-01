@@ -882,6 +882,11 @@ int ixgbe_ipsec_vf_add_sa(struct ixgbe_adapter *adapter, u32 *msgbuf, u32 vf)
 	u32 pfsa;
 	int err;
 
+	if (!ipsec) {
+		err = -EOPNOTSUPP;
+		goto err_out;
+	}
+
 	sam = (struct sa_mbx_msg *)(&msgbuf[1]);
 	if (!adapter->vfinfo[vf].trusted ||
 	    !(adapter->flags2 & IXGBE_FLAG2_VF_IPSEC_ENABLED)) {
@@ -987,6 +992,9 @@ int ixgbe_ipsec_vf_del_sa(struct ixgbe_adapter *adapter, u32 *msgbuf, u32 vf)
 	struct xfrm_state *xs;
 	u32 pfsa = msgbuf[1];
 	u16 sa_idx;
+
+	if (!ipsec)
+		return -EOPNOTSUPP;
 
 	if (!adapter->vfinfo[vf].trusted) {
 		e_err(drv, "vf %d attempted to delete an SA\n", vf);
