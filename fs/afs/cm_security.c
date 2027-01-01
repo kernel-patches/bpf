@@ -73,6 +73,11 @@ static int afs_respond_to_challenge(struct sk_buff *challenge)
 		case FS_SERVICE:
 		case YFS_FS_SERVICE:
 			server = (struct afs_server *)peer_data;
+			/* The service ID comes from the packet, so the peer
+			 * might not be a fileserver that we know about.
+			 */
+			if (!server)
+				break;
 			if (!server->cm_rxgk_appdata.data) {
 				mutex_lock(&server->cm_token_lock);
 				if (!server->cm_rxgk_appdata.data)
