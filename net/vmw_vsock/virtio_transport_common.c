@@ -483,6 +483,7 @@ virtio_transport_collapse_rx_queue(struct virtio_vsock_sock *vvs,
 				   u32 min_to_free)
 {
 	struct sk_buff *skb, *next_skb, *new_skb = NULL;
+	struct sock *sk = sk_vsock(vvs->vsk);
 	struct sk_buff_head new_queue;
 	u32 saved = 0;
 
@@ -540,6 +541,12 @@ virtio_transport_collapse_rx_queue(struct virtio_vsock_sock *vvs,
 					VIRTIO_VSOCK_SKB_HEADROOM, GFP_KERNEL);
 			if (!new_skb)
 				break;
+
+			if (WARN_ON_ONCE(!skb_set_owner_sk_safe(new_skb, sk))) {
+				kfree_skb(new_skb);
+				new_skb = NULL;
+				break;
+			}
 
 			memcpy(virtio_vsock_hdr(new_skb), hdr,
 			       sizeof(struct virtio_vsock_hdr));
