@@ -3663,10 +3663,14 @@ start:
 			err = -EINVAL;
 			goto out;
 		}
+		diff = tcp_skb_pcount(skb);
 		if (tcp_trim_head(sk, skb, tp->snd_una - TCP_SKB_CB(skb)->seq)) {
 			err = -ENOMEM;
 			goto out;
 		}
+		diff -= tcp_skb_pcount(skb);
+		if (diff)
+			tcp_adjust_pcount(sk, skb, diff);
 	}
 
 	if (inet_csk(sk)->icsk_af_ops->rebuild_header(sk)) {
