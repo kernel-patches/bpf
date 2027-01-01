@@ -185,7 +185,7 @@ void rxrpc_congestion_degrade(struct rxrpc_call *call)
 	    __rxrpc_call_state(call) == RXRPC_CALL_CLIENT_AWAIT_REPLY)
 		return;
 
-	rtt = ns_to_ktime(call->srtt_us * (NSEC_PER_USEC / 8));
+	rtt = ns_to_ktime((u64)call->srtt_us * (NSEC_PER_USEC / 8));
 	now = ktime_get_real();
 	time_since = ktime_sub(now, call->tx_last_sent);
 	if (ktime_before(time_since, rtt))
