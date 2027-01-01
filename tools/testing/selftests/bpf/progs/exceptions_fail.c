@@ -447,4 +447,88 @@ int reject_subprog_throw_irq_lock(void *ctx)
 	return 0;
 }
 
+struct async_throw_timer_elem {
+	struct bpf_timer t;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct async_throw_timer_elem);
+} async_throw_timer_map SEC(".maps");
+
+int async_throw_sink;
+
+static __noinline int throw_99(int x)
+{
+	if (x > 5)
+		bpf_throw(99);
+	async_throw_sink += x;
+	return x;
+}
+
+static __noinline int throw_99_recursive(int n)
+{
+	int r;
+
+	if (n <= 0)
+		return 0;
+	throw_99(n);
+	r = throw_99_recursive(n - 1);
+	barrier_var(r);
+	async_throw_sink += r;
+	return r ^ n;
+}
+
+static int throw_99_timer_cb(void *map, int *key, struct bpf_timer *timer)
+{
+	throw_99(bpf_get_prandom_u32());
+	return 0;
+}
+
+static int throw_99_recursive_timer_cb(void *map, int *key, struct bpf_timer *timer)
+{
+	throw_99_recursive(bpf_get_prandom_u32());
+	return 0;
+}
+
+SEC("?cgroup_skb/egress")
+__success
+int async_cb_subprog_throw(struct __sk_buff *skb)
+{
+	struct async_throw_timer_elem *v;
+
+	v = bpf_map_lookup_elem(&async_throw_timer_map, &(__u32){0});
+	if (v)
+		bpf_timer_set_callback(&v->t, throw_99_timer_cb);
+	return 1;
+}
+
+SEC("?cgroup_skb/egress")
+__success
+int async_cb_recursive_subprog_throw(struct __sk_buff *skb)
+{
+	struct async_throw_timer_elem *v;
+
+	v = bpf_map_lookup_elem(&async_throw_timer_map, &(__u32){0});
+	if (v)
+		bpf_timer_set_callback(&v->t, throw_99_recursive_timer_cb);
+	return 1;
+}
+
+/* the value is checked when the main program calls the same subprog */
+SEC("?cgroup_skb/egress")
+__failure __msg("At program exit the register R1 has smin=99 smax=99 should have been in [0, 3]")
+int reject_async_cb_and_main_subprog_throw(struct __sk_buff *skb)
+{
+	struct async_throw_timer_elem *v;
+
+	v = bpf_map_lookup_elem(&async_throw_timer_map, &(__u32){0});
+	if (v)
+		bpf_timer_set_callback(&v->t, throw_99_timer_cb);
+	throw_99(bpf_get_prandom_u32());
+	return 1;
+}
+
 char _license[] SEC("license") = "GPL";

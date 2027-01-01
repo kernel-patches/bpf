@@ -12250,6 +12250,14 @@ static int enter_recursion(struct bpf_verifier_env *env, struct bpf_func_state *
 static int check_held_in_leftover(struct bpf_verifier_env *env,
 				  const struct loop_stack_entry *entry);
 
+/* A subprog that is verified on its own doesn't have the frame of the async callback. */
+static bool in_async_callback(struct bpf_verifier_env *env)
+{
+	const struct bpf_func_state *frame = env->cur_state->frame[0];
+
+	return frame->in_async_callback_fn || frame->from_async_callback;
+}
+
 static int call_func_on_its_own(struct bpf_verifier_env *env, int subprog, int insn_idx)
 {
 	u16 live = env->insn_aux_data[env->subprog_info[subprog].start].live_regs_before;
@@ -12269,6 +12277,7 @@ static int call_func_on_its_own(struct bpf_verifier_env *env, int subprog, int i
 	init_func_state(env, callee, BPF_MAIN_FUNC, 0, subprog);
 	/* the frame that says so is not there when the function is verified */
 	callee->in_rcu_callback_fn = in_rcu_callback(env);
+	callee->from_async_callback = in_async_callback(env);
 	for (i = BPF_REG_1; i <= BPF_REG_5; i++)
 		if (live & BIT(i))
 			callee->regs[i] = caller->regs[i];
@@ -21389,7 +21398,7 @@ static int save_aux_ptr_type(struct bpf_verifier_env *env, enum bpf_reg_type typ
  */
 static int check_unwound_value(struct bpf_verifier_env *env, int regno, const char *reg_name)
 {
-	if (env->cur_state->frame[0]->in_async_callback_fn)
+	if (in_async_callback(env))
 		return 0;
 	if (env->exception_callback_subprog &&
 	    !env->subprog_info[cur_func(env)->subprogno].in_exception_cb)
