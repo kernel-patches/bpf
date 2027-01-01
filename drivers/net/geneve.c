@@ -273,7 +273,8 @@ static struct geneve_dev *geneve_lookup_skb(struct geneve_sock *gs,
 
 /* geneve receive/decap routine */
 static void geneve_rx(struct geneve_dev *geneve, struct geneve_sock *gs,
-		      struct sk_buff *skb, const struct genevehdr *gnvh)
+		      struct sk_buff *skb, const struct genevehdr *gnvh,
+		      int opts_len)
 {
 	struct metadata_dst *tun_dst = NULL;
 	unsigned int len;
@@ -289,7 +290,7 @@ static void geneve_rx(struct geneve_dev *geneve, struct geneve_sock *gs,
 
 		tun_dst = udp_tun_rx_dst(skb, geneve_get_sk_family(gs), flags,
 					 vni_to_tunnel_id(gnvh->vni),
-					 gnvh->opt_len * 4);
+					 opts_len);
 		if (!tun_dst) {
 			dev_dstats_rx_dropped(geneve->dev);
 			goto drop;
@@ -297,9 +298,11 @@ static void geneve_rx(struct geneve_dev *geneve, struct geneve_sock *gs,
 		/* Update tunnel dst according to Geneve options. */
 		ip_tunnel_flags_zero(flags);
 		__set_bit(IP_TUNNEL_GENEVE_OPT_BIT, flags);
+		/* A clone can share the head that holds gnvh, so gnvh->opt_len
+		 * may no longer be the length that was pulled and allocated.
+		 */
 		ip_tunnel_info_opts_set(&tun_dst->u.tun_info,
-					gnvh->options, gnvh->opt_len * 4,
-					flags);
+					gnvh->options, opts_len, flags);
 	} else {
 		/* Drop packets w/ critical options,
 		 * since we don't support any...
@@ -727,7 +730,7 @@ static int geneve_udp_encap_recv(struct sock *sk, struct sk_buff *skb)
 		goto drop;
 	}
 
-	geneve_rx(geneve, gs, skb, geneveh);
+	geneve_rx(geneve, gs, skb, geneveh, opts_len);
 	return 0;
 
 drop:
