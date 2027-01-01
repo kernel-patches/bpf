@@ -983,6 +983,12 @@ void l2tp_recv_common(struct l2tp_session *session, struct sk_buff *skb,
 	L2TP_SKB_CB(skb)->expires = jiffies +
 		(session->reorder_timeout ? session->reorder_timeout : HZ);
 
+	/* The outer route may not be refcounted, and the receiving device is
+	 * not. Both can go away while skb is in reorder_q.
+	 */
+	skb_dst_drop(skb);
+	skb->dev = tunnel->l2tp_net->loopback_dev;
+
 	/* Add packet to the session's receive queue. Reordering is done here, if
 	 * enabled. Saved L2TP protocol info is stored in skb->sb[].
 	 */
