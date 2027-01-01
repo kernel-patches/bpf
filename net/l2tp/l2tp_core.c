@@ -1151,7 +1151,7 @@ static int l2tp_build_l2tpv2_header(struct l2tp_session *session, void *buf,
 	struct l2tp_tunnel *tunnel = session->tunnel;
 	__be16 *bufp = buf;
 	__be16 *optr = buf;
-	u16 flags = L2TP_HDR_VER_2;
+	u16 flags = L2TP_HDR_VER_2 | L2TP_HDRFLAG_O;
 	u32 tunnel_id = tunnel->peer_tunnel_id;
 	u32 session_id = session->peer_session_id;
 
@@ -1169,6 +1169,8 @@ static int l2tp_build_l2tpv2_header(struct l2tp_session *session, void *buf,
 		session->ns &= 0xffff;
 		trace_session_seqnum_update(session);
 	}
+	/* Offset Size = 0 to keep the L2TPv2 header 4-byte aligned. */
+	*bufp++ = 0;
 
 	return bufp - optr;
 }
@@ -1849,7 +1851,7 @@ static void l2tp_session_set_header_len(struct l2tp_session *session, int versio
 					enum l2tp_encap_type encap)
 {
 	if (version == L2TP_HDR_VER_2) {
-		session->hdr_len = 10;
+		session->hdr_len = 12;
 	} else {
 		session->hdr_len = 4 + session->cookie_len;
 		session->hdr_len += l2tp_get_l2specific_len(session);

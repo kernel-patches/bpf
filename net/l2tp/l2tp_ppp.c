@@ -102,14 +102,14 @@
 #define PPPOL2TP_DRV_VERSION	"V2.0"
 
 /* Space for UDP, L2TP and PPP headers */
-#define PPPOL2TP_HEADER_OVERHEAD	40
+#define PPPOL2TP_HEADER_OVERHEAD	44
 
 /* Number of bytes to build transmit L2TP headers.
  * Unfortunately the size is different depending on whether sequence numbers
  * are enabled.
  */
-#define PPPOL2TP_L2TP_HDR_SIZE_SEQ		10
-#define PPPOL2TP_L2TP_HDR_SIZE_NOSEQ		6
+#define PPPOL2TP_L2TP_HDR_SIZE_SEQ		12
+#define PPPOL2TP_L2TP_HDR_SIZE_NOSEQ		8
 
 /* Private data of each session. This data lives at the end of struct
  * l2tp_session, referenced via session->priv[].
