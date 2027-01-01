@@ -1117,6 +1117,7 @@ void smc_switch_link_and_count(struct smc_connection *conn,
 struct smc_link *smc_switch_conns(struct smc_link_group *lgr,
 				  struct smc_link *from_lnk, bool is_dev_err)
 {
+	struct smc_wr_tx_pend_priv *priv;
 	struct smc_link *to_lnk = NULL;
 	struct smc_cdc_tx_pend *pend;
 	struct smc_connection *conn;
@@ -1171,11 +1172,34 @@ again:
 		/* pre-fetch buffer outside of send_lock, might sleep */
 		rc = smc_cdc_get_free_slot(conn, to_lnk, &wr_buf, NULL, &pend);
 		if (!rc) {
-			/* avoid race with smcr_tx_sndbuf_nonempty() */
-			spin_lock_bh(&conn->send_lock);
-			smc_switch_link_and_count(conn, to_lnk);
-			rc = smc_switch_cursor(smc, pend, wr_buf);
-			spin_unlock_bh(&conn->send_lock);
+			priv = (struct smc_wr_tx_pend_priv *)pend;
+			/* smc_conn_free() and smc_conn_kill() can run before
+			 * conns_lock is taken again. Both set their flag under
+			 * send_lock and unregister under conns_lock. send_lock
+			 * also avoids the race with smcr_tx_sndbuf_nonempty().
+			 */
+			read_lock_bh(&lgr->conns_lock);
+			spin_lock(&conn->send_lock);
+			if (!conn->alert_token_local) {
+				/* unregistered: move only the link reference;
+				 * smc_conn_free() puts it if conn->freed is set
+				 */
+				if (!conn->freed) {
+					smcr_link_put(conn->lnk);
+					conn->lnk = to_lnk;
+					smcr_link_hold(conn->lnk);
+				}
+				smc_wr_tx_put_slot(to_lnk, priv);
+			} else if (conn->freed || conn->killed) {
+				/* like the closed states above, send nothing */
+				smc_switch_link_and_count(conn, to_lnk);
+				smc_wr_tx_put_slot(to_lnk, priv);
+			} else {
+				smc_switch_link_and_count(conn, to_lnk);
+				rc = smc_switch_cursor(smc, pend, wr_buf);
+			}
+			spin_unlock(&conn->send_lock);
+			read_unlock_bh(&lgr->conns_lock);
 		}
 		sock_put(&smc->sk);
 		if (rc)
@@ -1286,7 +1310,10 @@ void smc_conn_free(struct smc_connection *conn)
 		return;
 
 	spin_lock_bh(&smc->sk.sk_lock.slock);
+	/* smc_switch_conns() checks conn->freed under send_lock */
+	spin_lock(&conn->send_lock);
 	conn->freed = 1;
+	spin_unlock(&conn->send_lock);
 	spin_unlock_bh(&smc->sk.sk_lock.slock);
 	if (!smc_conn_lgr_valid(conn))
 		/* Connection has already unregistered from
@@ -1559,7 +1586,10 @@ static void smc_conn_kill(struct smc_connection *conn)
 		conn->local_tx_ctrl.conn_state_flags.peer_conn_abort = 1;
 	else
 		smc_close_abort(conn);
-	conn->killed = 1;
+	/* smc_switch_conns() checks conn->killed under send_lock */
+	spin_lock_bh(&conn->send_lock);
+	WRITE_ONCE(conn->killed, 1);
+	spin_unlock_bh(&conn->send_lock);
 	smc->sk.sk_err = ECONNABORTED;
 	smc_sk_wake_ups(smc);
 	if (conn->lgr->is_smcd) {
