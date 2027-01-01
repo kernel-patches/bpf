@@ -447,4 +447,43 @@ int reject_subprog_throw_irq_lock(void *ctx)
 	return 0;
 }
 
+struct async_throw_timer_elem {
+	struct bpf_timer t;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct async_throw_timer_elem);
+} async_throw_timer_map SEC(".maps");
+
+static __noinline int static_subprog_throw_99(int x)
+{
+	if (x)
+		bpf_throw(99);
+	return 0;
+}
+
+static int async_throw_timer_cb(void *map, int *key, struct bpf_timer *timer)
+{
+	return static_subprog_throw_99(1);
+}
+
+SEC("?cgroup_skb/egress")
+__success
+int async_cb_static_subprog_throw(struct __sk_buff *skb)
+{
+	__u32 k = 0;
+	struct async_throw_timer_elem *v;
+
+	v = bpf_map_lookup_elem(&async_throw_timer_map, &k);
+	if (!v)
+		return 1;
+	bpf_timer_init(&v->t, &async_throw_timer_map, 1);
+	bpf_timer_set_callback(&v->t, async_throw_timer_cb);
+	bpf_timer_start(&v->t, 1000, 0);
+	return 1;
+}
+
 char _license[] SEC("license") = "GPL";
