@@ -4,8 +4,10 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -92,6 +94,9 @@ const size_t net_attach_type_size = ARRAY_SIZE(attach_type_strings);
 static enum net_attach_type parse_attach_type(const char *str)
 {
 	enum net_attach_type type;
+
+	if (!*str)
+		return net_attach_type_size;
 
 	for (type = 0; type < net_attach_type_size; type++) {
 		if (attach_type_strings[type] &&
@@ -622,9 +627,10 @@ static int query_flow_dissector(struct bpf_attach_info *attach_info)
 
 static int net_parse_dev(int *argc, char ***argv)
 {
+	const char *arg = **argv;
 	int ifindex;
 
-	if (is_prefix(**argv, "dev")) {
+	if (*arg && is_prefix(arg, "dev")) {
 		NEXT_ARGP();
 
 		ifindex = if_nametoindex(**argv);
@@ -633,7 +639,7 @@ static int net_parse_dev(int *argc, char ***argv)
 
 		NEXT_ARGP();
 	} else {
-		p_err("expected 'dev', got: '%s'?", **argv);
+		p_err("expected 'dev', got: '%s'?", arg);
 		return -1;
 	}
 
@@ -669,17 +675,54 @@ static int get_tcx_type(enum net_attach_type attach_type)
 	}
 }
 
-static int do_attach_tcx(int progfd, enum net_attach_type attach_type, int ifindex, bool prepend)
+static int parse_tcx_opts(int argc, char **argv,
+			  struct bpf_prog_attach_opts *opts)
 {
-	int type = get_tcx_type(attach_type);
+	unsigned long id;
+	char *end;
 
-	if (prepend) {
-		LIBBPF_OPTS(bpf_prog_attach_opts, opts,
-			.flags = BPF_F_BEFORE
-		);
-		return bpf_prog_attach_opts(progfd, ifindex, type, &opts);
+	if (!argc)
+		return 0;
+
+	if (is_prefix(*argv, "prepend")) {
+		if (argc != 1) {
+			p_err("unexpected argument: '%s'", argv[1]);
+			return -EINVAL;
+		}
+		opts->flags = BPF_F_BEFORE;
+		return 0;
 	}
-	return bpf_prog_attach(progfd, ifindex, type, 0);
+
+	if (is_prefix(*argv, "before")) {
+		opts->flags = BPF_F_BEFORE;
+	} else if (is_prefix(*argv, "after")) {
+		opts->flags = BPF_F_AFTER;
+	} else {
+		p_err("expected 'prepend', 'before' or 'after', got: '%s'",
+		      *argv);
+		return -EINVAL;
+	}
+
+	if (argc < 3 || !*argv[1] || !is_prefix(argv[1], "id")) {
+		p_err("expected 'id PROG_ID' after '%s'", *argv);
+		return -EINVAL;
+	}
+	if (argc > 3) {
+		p_err("unexpected argument: '%s'", argv[3]);
+		return -EINVAL;
+	}
+
+	/* A zero relative_id would select the head or tail instead. */
+	errno = 0;
+	id = strtoul(argv[2], &end, 0);
+	if (errno || *end || !isdigit((unsigned char)argv[2][0]) ||
+	    !id || id > UINT32_MAX) {
+		p_err("invalid program ID: '%s'", argv[2]);
+		return -EINVAL;
+	}
+
+	opts->relative_id = id;
+	return 0;
 }
 
 static int do_detach_tcx(int targetfd, enum net_attach_type attach_type)
@@ -693,8 +736,6 @@ static int do_attach(int argc, char **argv)
 {
 	enum net_attach_type attach_type;
 	int progfd, ifindex, err = 0;
-	bool overwrite = false;
-	bool prepend = false;
 
 	/* parse attach args */
 	if (!REQ_ARGS(5))
@@ -707,6 +748,10 @@ static int do_attach(int argc, char **argv)
 	}
 	NEXT_ARG();
 
+	if (!**argv) {
+		p_err("empty program selector");
+		return -EINVAL;
+	}
 	progfd = prog_parse_fd(&argc, &argv);
 	if (progfd < 0)
 		return -EINVAL;
@@ -717,45 +762,41 @@ static int do_attach(int argc, char **argv)
 		goto cleanup;
 	}
 
-	if (argc) {
-		if (is_prefix(*argv, "overwrite")) {
-			if (attach_type != NET_ATTACH_TYPE_XDP &&
-			    attach_type != NET_ATTACH_TYPE_XDP_GENERIC &&
-			    attach_type != NET_ATTACH_TYPE_XDP_DRIVER &&
-			    attach_type != NET_ATTACH_TYPE_XDP_OFFLOAD) {
-				p_err("'overwrite' is only supported for xdp types");
-				err = -EINVAL;
-				goto cleanup;
-			}
-			overwrite = true;
-		} else if (is_prefix(*argv, "prepend")) {
-			if (attach_type != NET_ATTACH_TYPE_TCX_INGRESS &&
-			    attach_type != NET_ATTACH_TYPE_TCX_EGRESS) {
-				p_err("'prepend' is only supported for tcx_ingress/tcx_egress");
-				err = -EINVAL;
-				goto cleanup;
-			}
-			prepend = true;
-		} else {
-			p_err("expected 'overwrite' or 'prepend', got: '%s'?", *argv);
-			err = -EINVAL;
-			goto cleanup;
-		}
+	if (argc && !**argv) {
+		p_err("empty attach option");
+		err = -EINVAL;
+		goto cleanup;
 	}
 
 	switch (attach_type) {
-	/* attach xdp prog */
 	case NET_ATTACH_TYPE_XDP:
 	case NET_ATTACH_TYPE_XDP_GENERIC:
 	case NET_ATTACH_TYPE_XDP_DRIVER:
 	case NET_ATTACH_TYPE_XDP_OFFLOAD:
-		err = do_attach_detach_xdp(progfd, attach_type, ifindex, overwrite);
+		if (argc && !is_prefix(*argv, "overwrite")) {
+			p_err("expected 'overwrite', got: '%s'", *argv);
+			err = -EINVAL;
+			goto cleanup;
+		}
+		if (argc > 1) {
+			p_err("unexpected argument: '%s'", argv[1]);
+			err = -EINVAL;
+			goto cleanup;
+		}
+		err = do_attach_detach_xdp(progfd, attach_type, ifindex,
+					   argc == 1);
 		break;
-	/* attach tcx prog */
 	case NET_ATTACH_TYPE_TCX_INGRESS:
-	case NET_ATTACH_TYPE_TCX_EGRESS:
-		err = do_attach_tcx(progfd, attach_type, ifindex, prepend);
+	case NET_ATTACH_TYPE_TCX_EGRESS: {
+		LIBBPF_OPTS(bpf_prog_attach_opts, opts);
+
+		err = parse_tcx_opts(argc, argv, &opts);
+		if (err)
+			goto cleanup;
+		err = bpf_prog_attach_opts(progfd, ifindex,
+					   get_tcx_type(attach_type), &opts);
 		break;
+	}
 	default:
 		break;
 	}
@@ -1011,13 +1052,15 @@ static int do_help(int argc, char **argv)
 
 	fprintf(stderr,
 		"Usage: %1$s %2$s { show | list } [dev <devname>]\n"
-		"       %1$s %2$s attach ATTACH_TYPE PROG dev <devname> [ overwrite | prepend ]\n"
+		"       %1$s %2$s attach ATTACH_TYPE PROG dev <devname> [ ATTACH_OPT ]\n"
 		"       %1$s %2$s detach ATTACH_TYPE dev <devname>\n"
 		"       %1$s %2$s help\n"
 		"\n"
 		"       " HELP_SPEC_PROGRAM "\n"
 		"       ATTACH_TYPE := { xdp | xdpgeneric | xdpdrv | xdpoffload | tcx_ingress\n"
 		"                        | tcx_egress }\n"
+		"       ATTACH_OPT := { overwrite | prepend |\n"
+		"                       { before | after } id PROG_ID }\n"
 		"       " HELP_SPEC_OPTIONS " }\n"
 		"\n"
 		"Note: Only xdp, tcx, tc, netkit, flow_dissector and netfilter attachments\n"

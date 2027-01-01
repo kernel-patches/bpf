@@ -24,12 +24,14 @@ NET COMMANDS
 ============
 
 | **bpftool** **net** { **show** | **list** } [ **dev** *NAME* ]
-| **bpftool** **net attach** *ATTACH_TYPE* *PROG* **dev** *NAME* [ **overwrite** | **prepend** ]
+| **bpftool** **net attach** *ATTACH_TYPE* *PROG* **dev** *NAME* [*ATTACH_OPT*]
 | **bpftool** **net detach** *ATTACH_TYPE* **dev** *NAME*
 | **bpftool** **net help**
 |
 | *PROG* := { **id** *PROG_ID* | **pinned** *FILE* | **tag** *PROG_TAG* | **name** *PROG_NAME* }
 | *ATTACH_TYPE* := { **xdp** | **xdpgeneric** | **xdpdrv** | **xdpoffload** | **tcx_ingress** | **tcx_egress** }
+| *ATTACH_OPT* := { **overwrite** | **prepend** |
+|     { **before** | **after** } **id** *PROG_ID* }
 
 DESCRIPTION
 ===========
@@ -58,7 +60,7 @@ bpftool net { show | list } [ dev *NAME* ]
     then all bpf programs attached to non clsact qdiscs, and finally all bpf
     programs attached to root and clsact qdisc.
 
-bpftool net attach *ATTACH_TYPE* *PROG* dev *NAME* [ overwrite | prepend ]
+bpftool net attach *ATTACH_TYPE* *PROG* dev *NAME* [*ATTACH_OPT*]
     Attach bpf program *PROG* to network interface *NAME* with type specified
     by *ATTACH_TYPE*.
 
@@ -74,14 +76,22 @@ bpftool net attach *ATTACH_TYPE* *PROG* dev *NAME* [ overwrite | prepend ]
     **xdpoffload**), the **overwrite** option can be used to replace a
     previously attached bpf program.
 
-    For **tcx_ingress** and **tcx_egress** attach types, the **prepend** option
-    can be used to attach the program at the beginning of the chain instead of
-    at the end.
+    For **tcx_ingress** and **tcx_egress**, the program is appended to the
+    chain by default. Use **prepend** to insert it at the beginning.
+    Use **before id** *PROG_ID* or **after id** *PROG_ID* to insert it
+    immediately before or after another program in the same chain.
+    Use the nonzero **prog_id** shown by **bpftool net show dev** *NAME*
+    for the same interface and direction, even when a **link_id** is also
+    shown. If the reference program is absent from this chain, the command
+    fails without attaching *PROG*.
 
 bpftool net detach *ATTACH_TYPE* dev *NAME*
     Detach bpf program attached to network interface *NAME* with type specified
     by *ATTACH_TYPE*. To detach bpf program, same *ATTACH_TYPE* previously used
     for attach must be specified.
+
+    For TCX, this command targets the last program in the chain and fails
+    if that program is attached through a BPF link.
 
 bpftool net help
     Print short help message.
@@ -186,6 +196,21 @@ EXAMPLES
 
       xdp:
 
+Start with an empty TCX ingress chain on **lo**. Attach a single program
+and detach it.
+
+|
+| **# bpftool net attach tcx_ingress name tc_prog dev lo**
+| **# bpftool net detach tcx_ingress dev lo**
+| **# bpftool net**
+|
+
+::
+
+      tc:
+
+Attach two programs to the empty chain and insert a third between them.
+
 |
 | **# bpftool net attach tcx_ingress name tc_prog dev lo**
 | **# bpftool net**
@@ -208,11 +233,16 @@ EXAMPLES
       lo(1) tcx/ingress tc_prog prog_id 29
 
 |
-| **# bpftool net attach tcx_ingress name tc_prog dev lo**
-| **# bpftool net detach tcx_ingress dev lo**
+| **# bpftool net attach tcx_ingress name tc_prog3 dev lo before id 29**
 | **# bpftool net**
 |
 
 ::
 
       tc:
+      lo(1) tcx/ingress tc_prog2 prog_id 30
+      lo(1) tcx/ingress tc_prog3 prog_id 31
+      lo(1) tcx/ingress tc_prog prog_id 29
+
+In this chain, **bpftool net detach** would remove program 29 and leave
+programs 30 and 31 attached.
