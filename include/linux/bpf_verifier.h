@@ -789,6 +789,8 @@ struct bpf_func_state {
 	 * callback and its callees run in an RCU read-side critical section.
 	 */
 	bool in_rcu_callback_fn;
+	/* the subprog is verified on its own, in the context of an async callback */
+	bool from_async_callback;
 	/* parent_id of the args that are gone when this frame returns */
 	u32 frame_id;
 	/*
