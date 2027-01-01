@@ -844,8 +844,8 @@ static struct sk_buff *veth_xdp_rcv_skb(struct veth_rq *rq,
 	struct bpf_prog *xdp_prog;
 	struct veth_xdp_buff vxbuf;
 	struct xdp_buff *xdp = &vxbuf.xdp;
-	u32 act, metalen;
 	int off;
+	u32 act;
 
 	skb_prepare_for_gro(skb);
 
@@ -932,9 +932,7 @@ static struct sk_buff *veth_xdp_rcv_skb(struct veth_rq *rq,
 
 	skb->protocol = eth_type_trans(skb, rq->dev);
 
-	metalen = xdp->data - xdp->data_meta;
-	if (metalen)
-		skb_metadata_set(skb, metalen);
+	skb_metadata_set(skb, xdp->data - xdp->data_meta);
 out:
 	return skb;
 drop:
