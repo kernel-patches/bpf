@@ -93,6 +93,9 @@ static enum net_attach_type parse_attach_type(const char *str)
 {
 	enum net_attach_type type;
 
+	if (!*str)
+		return net_attach_type_size;
+
 	for (type = 0; type < net_attach_type_size; type++) {
 		if (attach_type_strings[type] &&
 		    is_prefix(str, attach_type_strings[type]))
@@ -622,9 +625,10 @@ static int query_flow_dissector(struct bpf_attach_info *attach_info)
 
 static int net_parse_dev(int *argc, char ***argv)
 {
+	const char *arg = **argv;
 	int ifindex;
 
-	if (is_prefix(**argv, "dev")) {
+	if (*arg && is_prefix(arg, "dev")) {
 		NEXT_ARGP();
 
 		ifindex = if_nametoindex(**argv);
@@ -633,7 +637,7 @@ static int net_parse_dev(int *argc, char ***argv)
 
 		NEXT_ARGP();
 	} else {
-		p_err("expected 'dev', got: '%s'?", **argv);
+		p_err("expected 'dev', got: '%s'?", arg);
 		return -1;
 	}
 
@@ -707,6 +711,10 @@ static int do_attach(int argc, char **argv)
 	}
 	NEXT_ARG();
 
+	if (!**argv) {
+		p_err("empty program selector");
+		return -EINVAL;
+	}
 	progfd = prog_parse_fd(&argc, &argv);
 	if (progfd < 0)
 		return -EINVAL;
@@ -717,6 +725,11 @@ static int do_attach(int argc, char **argv)
 		goto cleanup;
 	}
 
+	if (argc && !**argv) {
+		p_err("empty attach option");
+		err = -EINVAL;
+		goto cleanup;
+	}
 	if (argc) {
 		if (is_prefix(*argv, "overwrite")) {
 			if (attach_type != NET_ATTACH_TYPE_XDP &&
