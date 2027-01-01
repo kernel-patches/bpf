@@ -338,12 +338,21 @@ recv_pf_from_vf_mbox_handler(struct hinic_mbox_func_to_func *func_to_func,
 			     u16 *out_size)
 {
 	hinic_pf_mbox_cb cb;
-	u16 vf_id = 0;
+	u16 vf_id;
 	int ret;
 
 	if (recv_mbox->mod >= HINIC_MOD_MAX) {
 		dev_err(&func_to_func->hwif->pdev->dev, "Receive illegal mbox message, mod = %d\n",
 			recv_mbox->mod);
+		return -EINVAL;
+	}
+
+	vf_id = src_func_idx - hinic_glb_pf_vf_offset(func_to_func->hwif);
+	if (vf_id < 1 ||
+	    vf_id > func_to_func->hwdev->nic_cap.max_vf) {
+		dev_warn(&func_to_func->hwif->pdev->dev,
+			 "Receive invalid VF id %u from src func %u\n",
+			 vf_id, src_func_idx);
 		return -EINVAL;
 	}
 
@@ -353,8 +362,6 @@ recv_pf_from_vf_mbox_handler(struct hinic_mbox_func_to_func *func_to_func,
 	cb = func_to_func->pf_mbox_cb[recv_mbox->mod];
 	if (cb && test_bit(HINIC_PF_MBOX_CB_REG,
 			   &func_to_func->pf_mbox_cb_state[recv_mbox->mod])) {
-		vf_id = src_func_idx -
-			hinic_glb_pf_vf_offset(func_to_func->hwif);
 		ret = cb(func_to_func->hwdev, vf_id, recv_mbox->cmd,
 			 recv_mbox->mbox, recv_mbox->mbox_len,
 			 buf_out, out_size);
