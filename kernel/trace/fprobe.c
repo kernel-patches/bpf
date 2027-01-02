@@ -7,23 +7,24 @@
 #include <linux/cleanup.h>
 #include <linux/err.h>
 #include <linux/fprobe.h>
+#include <linux/jhash.h>
 #include <linux/kallsyms.h>
 #include <linux/kprobes.h>
 #include <linux/list.h>
+#include <linux/math.h>
 #include <linux/mutex.h>
 #include <linux/rhashtable.h>
 #include <linux/slab.h>
 #include <linux/sort.h>
+#include <linux/workqueue.h>
 
+#include "ftrace_internal.h"
 #include "trace.h"
-
-#define FPROBE_IP_HASH_BITS 8
-#define FPROBE_IP_TABLE_SIZE (1 << FPROBE_IP_HASH_BITS)
 
 #define FPROBE_HASH_BITS 6
 #define FPROBE_TABLE_SIZE (1 << FPROBE_HASH_BITS)
 
-#define SIZE_IN_LONG(x) ((x + sizeof(long) - 1) >> (sizeof(long) == 8 ? 3 : 2))
+#define SIZE_IN_LONG(x) DIV_ROUND_UP(x, sizeof(long))
 
 /*
  * fprobe_table: hold 'fprobe_hlist::hlist' for checking the fprobe still
@@ -42,6 +43,7 @@
  */
 static struct hlist_head fprobe_table[FPROBE_TABLE_SIZE];
 static struct rhltable fprobe_ip_table;
+static bool fprobe_initialized;
 static DEFINE_MUTEX(fprobe_mutex);
 static struct fgraph_ops fprobe_graph_ops;
 
@@ -51,8 +53,19 @@ DEFINE_LOCK_GUARD_0(rcu_sched_notrace,
 
 static u32 fprobe_node_hashfn(const void *data, u32 len, u32 seed)
 {
-	return hash_ptr(*(unsigned long **)data, 32);
+	unsigned long addr = *(const unsigned long *)data;
+	u32 a = JHASH_INITVAL + len + seed;
+	u32 b = a;
+	u32 c = a;
+
+	a += (u32)addr;
+#ifdef CONFIG_64BIT
+	b += (u32)(addr >> 32);
+#endif
+	__jhash_final(a, b, c);
+	return c;
 }
+NOKPROBE_SYMBOL(fprobe_node_hashfn);
 
 static int fprobe_node_cmp(struct rhashtable_compare_arg *arg,
 			   const void *ptr)
@@ -62,20 +75,13 @@ static int fprobe_node_cmp(struct rhashtable_compare_arg *arg,
 
 	return n->addr != key;
 }
-
-static u32 fprobe_node_obj_hashfn(const void *data, u32 len, u32 seed)
-{
-	const struct fprobe_hlist_node *n = data;
-
-	return hash_ptr((void *)n->addr, 32);
-}
+NOKPROBE_SYMBOL(fprobe_node_cmp);
 
 static const struct rhashtable_params fprobe_rht_params = {
 	.head_offset		= offsetof(struct fprobe_hlist_node, hlist),
 	.key_offset		= offsetof(struct fprobe_hlist_node, addr),
 	.key_len		= sizeof_field(struct fprobe_hlist_node, addr),
 	.hashfn			= fprobe_node_hashfn,
-	.obj_hashfn		= fprobe_node_obj_hashfn,
 	.obj_cmpfn		= fprobe_node_cmp,
 	.automatic_shrinking	= true,
 };
@@ -181,20 +187,53 @@ static int del_fprobe_hash(struct fprobe *fp)
 #define FPROBE_HEADER_FLAG		BIT_ULL(63)
 #define FPROBE_HEADER_SIZE_IN_LONG	SIZE_IN_LONG(sizeof(u64))
 
+/*
+ * Shadow stack slots are aligned to unsigned long, so split 64-bit headers
+ * into two words on 32-bit kernels while preserving native u64 word order
+ * so FPROBE_HEADER_FLAG stays aligned with bit 63 of native timestamps.
+ */
+static nokprobe_inline void write_fprobe_header_raw(unsigned long *stack,
+						    u64 header)
+{
+#ifdef CONFIG_64BIT
+	*stack = header;
+#elif defined(CONFIG_CPU_BIG_ENDIAN)
+	stack[0] = (unsigned long)(header >> 32);
+	stack[1] = (unsigned long)header;
+#else
+	stack[0] = (unsigned long)header;
+	stack[1] = (unsigned long)(header >> 32);
+#endif
+}
+
+static nokprobe_inline u64 read_fprobe_header_raw(unsigned long *stack)
+{
+#ifdef CONFIG_64BIT
+	return *stack;
+#elif defined(CONFIG_CPU_BIG_ENDIAN)
+	return ((u64)stack[0] << 32) | stack[1];
+#else
+	return ((u64)stack[1] << 32) | stack[0];
+#endif
+}
+
 static inline bool write_fprobe_header(unsigned long *stack,
 					struct fprobe *fp, unsigned int size_words)
 {
+	u64 header;
+
 	if (WARN_ON_ONCE(size_words > MAX_FPROBE_DATA_SIZE_WORD))
 		return false;
 
-	*(u64 *)stack = FPROBE_HEADER_FLAG | (fp->id << FPROBE_DATA_SIZE_BITS) | size_words;
+	header = FPROBE_HEADER_FLAG | (fp->id << FPROBE_DATA_SIZE_BITS) | size_words;
+	write_fprobe_header_raw(stack, header);
 	return true;
 }
 
 static inline bool read_fprobe_header(unsigned long *stack, u64 *id,
 				      unsigned int *size_words)
 {
-	u64 header = *(u64 *)stack;
+	u64 header = read_fprobe_header_raw(stack);
 
 	*id = (header & ~FPROBE_HEADER_FLAG) >> FPROBE_DATA_SIZE_BITS;
 	*size_words = header & MAX_FPROBE_DATA_SIZE_WORD;
@@ -210,6 +249,12 @@ static inline bool read_fprobe_header(unsigned long *stack, u64 *id,
  * the shadow stack with its entry data size.
  *
  */
+static inline void fprobe_inc_nmissed(struct fprobe *fp)
+{
+	/* Best-effort statistics counter updated from concurrent callbacks. */
+	WRITE_ONCE(fp->nmissed, READ_ONCE(fp->nmissed) + 1);
+}
+
 static inline int __fprobe_handler(unsigned long ip, unsigned long parent_ip,
 				   struct fprobe *fp, struct ftrace_regs *fregs,
 				   void *data)
@@ -227,19 +272,38 @@ static inline int __fprobe_kprobe_handler(unsigned long ip, unsigned long parent
 	int ret;
 	/*
 	 * This user handler is shared with other kprobes and is not expected to be
-	 * called recursively. So if any other kprobe handler is running, this will
-	 * exit as kprobe does. See the section 'Share the callbacks with kprobes'
-	 * in Documentation/trace/fprobe.rst for more information.
+	 * called recursively. Unlike kretprobe, skipping the entry handler does not
+	 * automatically skip the exit handler, so return non-zero to cancel it too.
+	 * See 'Share the callbacks with kprobes' in Documentation/trace/fprobe.rst.
 	 */
 	if (unlikely(kprobe_running())) {
-		fp->nmissed++;
-		return 0;
+		fprobe_inc_nmissed(fp);
+		return -EBUSY;
 	}
 
 	kprobe_busy_begin();
 	ret = __fprobe_handler(ip, parent_ip, fp, fregs, data);
 	kprobe_busy_end();
 	return ret;
+}
+
+static nokprobe_inline void __fprobe_kprobe_exit_handler(unsigned long ip, unsigned long ret_ip,
+							 struct fprobe *fp,
+							 struct ftrace_regs *fregs,
+							 void *data)
+{
+	/*
+	 * Even if the entry handler succeeded, another kprobe may be running
+	 * on return or nest inside this exit handler from interrupt context.
+	 */
+	if (unlikely(kprobe_running())) {
+		fprobe_inc_nmissed(fp);
+		return;
+	}
+
+	kprobe_busy_begin();
+	fp->exit_handler(fp, ip, ret_ip, fregs, data);
+	kprobe_busy_end();
 }
 
 static int fprobe_fgraph_entry(struct ftrace_graph_ent *trace, struct fgraph_ops *gops,
@@ -256,6 +320,32 @@ static struct fgraph_ops fprobe_graph_ops = {
 static int nr_fgraph_fprobes;
 /* Is fprobe_graph_ops registered? */
 static bool fprobe_graph_registered;
+
+static void fprobe_graph_cleanup_workfn(struct work_struct *work)
+{
+	unregister_ftrace_graph_finish(&fprobe_graph_ops);
+	ftrace_free_filter(&fprobe_graph_ops.ops);
+}
+
+static DECLARE_WORK(fprobe_graph_cleanup_work, fprobe_graph_cleanup_workfn);
+static bool fprobe_graph_cleanup_pending;
+static unsigned int fprobe_graph_cleanup_seq;
+
+/* May release and retake fprobe_mutex. */
+static void fprobe_graph_wait_cleanup(void)
+{
+	lockdep_assert_held(&fprobe_mutex);
+
+	while (fprobe_graph_cleanup_pending) {
+		unsigned int seq = fprobe_graph_cleanup_seq;
+
+		mutex_unlock(&fprobe_mutex);
+		flush_work(&fprobe_graph_cleanup_work);
+		mutex_lock(&fprobe_mutex);
+		if (seq == fprobe_graph_cleanup_seq)
+			fprobe_graph_cleanup_pending = false;
+	}
+}
 
 /* Add @addrs to the ftrace filter and register fgraph if needed. */
 static int fprobe_graph_add_ips(unsigned long *addrs, int num)
@@ -282,8 +372,11 @@ static int fprobe_graph_add_ips(unsigned long *addrs, int num)
 static void __fprobe_graph_unregister(void)
 {
 	if (fprobe_graph_registered) {
-		unregister_ftrace_graph(&fprobe_graph_ops);
-		ftrace_free_filter(&fprobe_graph_ops.ops);
+		if (unregister_ftrace_graph_start(&fprobe_graph_ops)) {
+			fprobe_graph_cleanup_seq++;
+			fprobe_graph_cleanup_pending = true;
+			queue_work(system_dfl_wq, &fprobe_graph_cleanup_work);
+		}
 		fprobe_graph_registered = false;
 	}
 }
@@ -408,20 +501,22 @@ static int insert_fprobe_node(struct fprobe_hlist_node *node, struct fprobe *fp)
 	return ret;
 }
 
-static void delete_fprobe_node(struct fprobe_hlist_node *node)
+static bool delete_fprobe_node(struct fprobe_hlist_node *node)
 {
 	struct fprobe *fp;
 
 	lockdep_assert_held(&fprobe_mutex);
 
 	fp = READ_ONCE(node->fp);
-	if (fp) {
-		if (fprobe_is_ftrace(fp))
-			nr_ftrace_fprobes--;
-		else
-			nr_fgraph_fprobes--;
-	}
+	if (!fp)
+		return false;
+
+	if (fprobe_is_ftrace(fp))
+		nr_ftrace_fprobes--;
+	else
+		nr_fgraph_fprobes--;
 	__delete_fprobe_node(node);
+	return true;
 }
 
 static bool fprobe_exists_on_hash(unsigned long ip, bool ftrace)
@@ -449,14 +544,6 @@ static bool fprobe_exists_on_hash(unsigned long ip, bool ftrace)
 
 	return false;
 }
-
-#ifdef CONFIG_MODULES
-static void fprobe_remove_ips(unsigned long *ips, unsigned int cnt)
-{
-	fprobe_graph_remove_ips(ips, cnt);
-	fprobe_ftrace_remove_ips(ips, cnt);
-}
-#endif
 #else
 static int fprobe_ftrace_add_ips(unsigned long *addrs, int num)
 {
@@ -486,16 +573,19 @@ static int insert_fprobe_node(struct fprobe_hlist_node *node, struct fprobe *fp)
 	return ret;
 }
 
-static void delete_fprobe_node(struct fprobe_hlist_node *node)
+static bool delete_fprobe_node(struct fprobe_hlist_node *node)
 {
 	struct fprobe *fp;
 
 	lockdep_assert_held(&fprobe_mutex);
 
 	fp = READ_ONCE(node->fp);
-	if (fp)
-		nr_fgraph_fprobes--;
+	if (!fp)
+		return false;
+
+	nr_fgraph_fprobes--;
 	__delete_fprobe_node(node);
+	return true;
 }
 
 static bool fprobe_exists_on_hash(unsigned long ip, bool ftrace __maybe_unused)
@@ -520,16 +610,6 @@ static bool fprobe_exists_on_hash(unsigned long ip, bool ftrace __maybe_unused)
 
 	return false;
 }
-
-#ifdef CONFIG_MODULES
-static void fprobe_remove_ips(unsigned long *ips, unsigned int cnt)
-{
-	if (!nr_fgraph_fprobes)
-		__fprobe_graph_unregister();
-	else if (cnt)
-		ftrace_set_filter_ips(&fprobe_graph_ops.ops, ips, cnt, 1, 0);
-}
-#endif
 #endif /* !CONFIG_DYNAMIC_FTRACE_WITH_ARGS && !CONFIG_DYNAMIC_FTRACE_WITH_REGS */
 
 /* fgraph_ops callback, this processes fprobes which have exit_handler. */
@@ -575,7 +655,7 @@ static int fprobe_fgraph_entry(struct ftrace_graph_ent *trace, struct fgraph_ops
 					continue;
 				fp = READ_ONCE(node->fp);
 				if (fp && !fprobe_disabled(fp) && !fprobe_is_ftrace(fp))
-					fp->nmissed++;
+					fprobe_inc_nmissed(fp);
 			}
 			return 0;
 		}
@@ -588,7 +668,7 @@ static int fprobe_fgraph_entry(struct ftrace_graph_ent *trace, struct fgraph_ops
 	ret_ip = ftrace_regs_get_return_address(fregs);
 	used = 0;
 	rhl_for_each_entry_rcu(node, pos, head, hlist) {
-		int data_size;
+		size_t data_size;
 		void *data;
 
 		if (node->addr != func)
@@ -605,7 +685,7 @@ static int fprobe_fgraph_entry(struct ftrace_graph_ent *trace, struct fgraph_ops
 		 */
 		if (fp->exit_handler &&
 		    used + FPROBE_HEADER_SIZE_IN_LONG + SIZE_IN_LONG(data_size) > reserved_words) {
-			fp->nmissed++;
+			fprobe_inc_nmissed(fp);
 			continue;
 		}
 		if (data_size && fp->exit_handler)
@@ -629,7 +709,7 @@ static int fprobe_fgraph_entry(struct ftrace_graph_ent *trace, struct fgraph_ops
 
 	/* Terminate the list, fgraph_reserve_data() does not clear it. */
 	if (used && used + FPROBE_HEADER_SIZE_IN_LONG <= reserved_words)
-		*(u64 *)&fgraph_data[used] = 0;
+		write_fprobe_header_raw(&fgraph_data[used], 0);
 
 	/* If any exit_handler is set, data must be used. */
 	return used != 0;
@@ -665,10 +745,14 @@ static void fprobe_return(struct ftrace_graph_ret *trace,
 		curr += FPROBE_HEADER_SIZE_IN_LONG;
 		fp = find_fprobe(id);
 		if (fp && !fprobe_disabled(fp)) {
+			void *data = size ? fgraph_data + curr : NULL;
+
 			if (WARN_ON_ONCE(curr + size > size_words))
 				break;
-			fp->exit_handler(fp, trace->func, ret_ip, fregs,
-					 size ? fgraph_data + curr : NULL);
+			if (fprobe_shared_with_kprobes(fp))
+				__fprobe_kprobe_exit_handler(trace->func, ret_ip, fp, fregs, data);
+			else
+				fp->exit_handler(fp, trace->func, ret_ip, fregs, data);
 		}
 		curr += size;
 	}
@@ -686,22 +770,34 @@ struct fprobe_addr_list {
 };
 
 static int fprobe_remove_node_in_module(struct module *mod, struct fprobe_hlist_node *node,
-					 struct fprobe_addr_list *alist)
+					struct fprobe_addr_list *ftrace_alist,
+					struct fprobe_addr_list *fgraph_alist)
 {
+	struct fprobe_addr_list *alist;
+	struct fprobe *fp;
+	bool is_ftrace;
+
 	lockdep_assert_in_rcu_read_lock();
 
 	if (!within_module(node->addr, mod))
 		return 0;
 
+	fp = READ_ONCE(node->fp);
+	if (!fp)
+		return 0;
+
+	is_ftrace = fprobe_is_ftrace(fp);
 	delete_fprobe_node(node);
+
+	alist = is_ftrace ? ftrace_alist : fgraph_alist;
 	/* If no address list is available, we can't track this address. */
 	if (!alist->addrs)
 		return 0;
 	/*
-	 * Don't care the type here, because all fprobes on the same
-	 * address must be removed eventually.
+	 * Track ftrace and fgraph IPs separately because ftrace_set_filter_ips()
+	 * aborts the entire update if any IP is missing from the target hash.
 	 */
-	if (!rhltable_lookup(&fprobe_ip_table, &node->addr, fprobe_rht_params)) {
+	if (!fprobe_exists_on_hash(node->addr, is_ftrace)) {
 		alist->addrs[alist->index++] = node->addr;
 		if (alist->index == alist->size)
 			return -ENOSPC;
@@ -714,7 +810,9 @@ static int fprobe_remove_node_in_module(struct module *mod, struct fprobe_hlist_
 static int fprobe_module_callback(struct notifier_block *nb,
 				  unsigned long val, void *data)
 {
-	struct fprobe_addr_list alist = {.size = FPROBE_IPS_BATCH_INIT};
+	struct fprobe_addr_list ftrace_alist = {.size = FPROBE_IPS_BATCH_INIT};
+	struct fprobe_addr_list fgraph_alist = {.size = FPROBE_IPS_BATCH_INIT};
+	unsigned long *addrs __free(kfree) = NULL;
 	struct fprobe_hlist_node *node;
 	struct rhashtable_iter iter;
 	struct module *mod = data;
@@ -723,26 +821,33 @@ static int fprobe_module_callback(struct notifier_block *nb,
 	if (val != MODULE_STATE_GOING)
 		return NOTIFY_DONE;
 
-	alist.addrs = kzalloc_objs(*alist.addrs, alist.size);
+	addrs = kzalloc_objs(*addrs, FPROBE_IPS_BATCH_INIT * 2);
+	if (addrs) {
+		fgraph_alist.addrs = addrs;
+		ftrace_alist.addrs = addrs + FPROBE_IPS_BATCH_INIT;
+	}
 	/*
 	 * If failed to alloc memory, ftrace_ops will not be able to remove ips from
 	 * hash, but we can still remove nodes from fprobe_ip_table, so we can avoid
 	 * the potential wrong callback. So just print a warning here and try to
 	 * continue without address list.
 	 */
-	WARN_ONCE(!alist.addrs,
+	WARN_ONCE(!addrs,
 		"Failed to allocate memory for fprobe_addr_list, ftrace_ops will not be updated");
 
 	mutex_lock(&fprobe_mutex);
 again:
 	retry = false;
-	alist.index = 0;
+	fgraph_alist.index = 0;
+	ftrace_alist.index = 0;
 	rhltable_walk_enter(&fprobe_ip_table, &iter);
 	do {
 		rhashtable_walk_start(&iter);
 
 		while ((node = rhashtable_walk_next(&iter)) && !IS_ERR(node))
-			if (fprobe_remove_node_in_module(mod, node, &alist) < 0) {
+			if (fprobe_remove_node_in_module(mod, node,
+							 &ftrace_alist,
+							 &fgraph_alist) < 0) {
 				retry = true;
 				break;
 			}
@@ -750,8 +855,9 @@ again:
 		rhashtable_walk_stop(&iter);
 	} while (node == ERR_PTR(-EAGAIN) && !retry);
 	rhashtable_walk_exit(&iter);
-	/* Remove any ips from hash table(s) */
-	fprobe_remove_ips(alist.addrs, alist.index);
+	/* Remove each ops's ips separately from its ftrace filter hash. */
+	fprobe_graph_remove_ips(fgraph_alist.addrs, fgraph_alist.index);
+	fprobe_ftrace_remove_ips(ftrace_alist.addrs, ftrace_alist.index);
 	/*
 	 * If we break rhashtable walk loop except for -EAGAIN, we need
 	 * to restart looping from start for safety. Anyway, this is
@@ -762,8 +868,6 @@ again:
 
 	mutex_unlock(&fprobe_mutex);
 
-	kfree(alist.addrs);
-
 	return NOTIFY_DONE;
 }
 
@@ -771,12 +875,6 @@ static struct notifier_block fprobe_module_nb = {
 	.notifier_call = fprobe_module_callback,
 	.priority = 0,
 };
-
-static int __init init_fprobe_module(void)
-{
-	return register_module_notifier(&fprobe_module_nb);
-}
-early_initcall(init_fprobe_module);
 #endif
 
 static int symbols_cmp(const void *a, const void *b)
@@ -828,16 +926,24 @@ static int filter_match_callback(void *data, const char *name, unsigned long add
 		return 0;
 
 	if (match->addrs) {
-		struct module *mod = __module_text_address(addr);
+		struct module *mod;
 
+		/* Retry if new symbols appeared since the count pass. */
+		if (match->index >= match->size)
+			return -EAGAIN;
+
+		guard(rcu)();
+		mod = __module_text_address(addr);
 		if (mod && !try_module_get(mod))
 			return 0;
 
 		match->mods[match->index] = mod;
 		match->addrs[match->index] = addr;
+	} else if (match->index >= match->size) {
+		return -E2BIG;
 	}
 	match->index++;
-	return match->index == match->size;
+	return 0;
 }
 
 /*
@@ -875,7 +981,19 @@ static int get_ips_from_filter(const char *filter, const char *notfilter,
 static void fprobe_fail_cleanup(struct fprobe *fp)
 {
 	kfree(fp->hlist_array);
-	fp->hlist_array = NULL;
+	WRITE_ONCE(fp->hlist_array, NULL);
+}
+
+static int fprobe_node_addr_cmp(const void *a, const void *b)
+{
+	const struct fprobe_hlist_node *na = a;
+	const struct fprobe_hlist_node *nb = b;
+
+	if (na->addr < nb->addr)
+		return -1;
+	if (na->addr > nb->addr)
+		return 1;
+	return 0;
 }
 
 /* Initialize the fprobe data structure. */
@@ -883,55 +1001,63 @@ static int fprobe_init(struct fprobe *fp, unsigned long *addrs, int num)
 {
 	struct fprobe_hlist *hlist_array;
 	unsigned long addr;
-	int size, i;
+	size_t size;
+	int i;
 
 	if (!fp || !addrs || num <= 0)
 		return -EINVAL;
 
+	if (fp->entry_data_size > MAX_FPROBE_DATA_SIZE)
+		return -E2BIG;
 	size = ALIGN(fp->entry_data_size, sizeof(long));
 	if (size > MAX_FPROBE_DATA_SIZE)
 		return -E2BIG;
-	fp->entry_data_size = size;
 
 	hlist_array = kzalloc_flex(*hlist_array, array, num);
 	if (!hlist_array)
 		return -ENOMEM;
 
-	fp->nmissed = 0;
-
 	hlist_array->size = num;
-	fp->hlist_array = hlist_array;
 	hlist_array->fp = fp;
 	for (i = 0; i < num; i++) {
 		addr = ftrace_location(addrs[i]);
 		if (!addr) {
-			fprobe_fail_cleanup(fp);
+			kfree(hlist_array);
 			return -ENOENT;
 		}
 		hlist_array->array[i].addr = addr;
 	}
+
+	/* Deduplicate normalized ftrace locations to avoid duplicate callbacks. */
+	if (num > 1) {
+		int unique = 1;
+
+		sort(hlist_array->array, num, sizeof(hlist_array->array[0]),
+		     fprobe_node_addr_cmp, NULL);
+		for (i = 1; i < num; i++) {
+			if (hlist_array->array[i].addr !=
+			    hlist_array->array[unique - 1].addr)
+				hlist_array->array[unique++].addr =
+					hlist_array->array[i].addr;
+		}
+		hlist_array->size = unique;
+	}
+
+	fp->entry_data_size = size;
+	WRITE_ONCE(fp->nmissed, 0);
+	WRITE_ONCE(fp->hlist_array, hlist_array);
 	return 0;
 }
 
-#define FPROBE_IPS_MAX	INT_MAX
+#define FPROBE_IPS_MAX		INT_MAX
+#define FPROBE_FILTER_RETRIES	5
 
 int fprobe_count_ips_from_filter(const char *filter, const char *notfilter)
 {
 	return get_ips_from_filter(filter, notfilter, NULL, NULL, FPROBE_IPS_MAX);
 }
 
-/**
- * register_fprobe() - Register fprobe to ftrace by pattern.
- * @fp: A fprobe data structure to be registered.
- * @filter: A wildcard pattern of probed symbols.
- * @notfilter: A wildcard pattern of NOT probed symbols.
- *
- * Register @fp to ftrace for enabling the probe on the symbols matched to @filter.
- * If @notfilter is not NULL, the symbols matched the @notfilter are not probed.
- *
- * Return 0 if @fp is registered successfully, -errno if not.
- */
-int register_fprobe(struct fprobe *fp, const char *filter, const char *notfilter)
+static int __register_fprobe(struct fprobe *fp, const char *filter, const char *notfilter)
 {
 	unsigned long *addrs __free(kfree) = NULL;
 	struct module **mods __free(kfree) = NULL;
@@ -962,9 +1088,32 @@ int register_fprobe(struct fprobe *fp, const char *filter, const char *notfilter
 	}
 	return ret;
 }
+
+/**
+ * register_fprobe() - Register fprobe to ftrace by pattern.
+ * @fp: A fprobe data structure to be registered.
+ * @filter: A wildcard pattern of probed symbols.
+ * @notfilter: A wildcard pattern of NOT probed symbols.
+ *
+ * Register @fp to ftrace for enabling the probe on the symbols matched to @filter.
+ * If @notfilter is not NULL, the symbols matched the @notfilter are not probed.
+ *
+ * Return 0 if @fp is registered successfully, -errno if not.
+ */
+int register_fprobe(struct fprobe *fp, const char *filter, const char *notfilter)
+{
+	int ret, retries;
+
+	for (retries = 0; retries < FPROBE_FILTER_RETRIES; retries++) {
+		ret = __register_fprobe(fp, filter, notfilter);
+		if (ret != -EAGAIN)
+			break;
+	}
+	return ret;
+}
 EXPORT_SYMBOL_GPL(register_fprobe);
 
-static int unregister_fprobe_nolock(struct fprobe *fp);
+static int unregister_fprobe_nolock(struct fprobe *fp, bool remove_all);
 
 /**
  * register_fprobe_ips() - Register fprobe to ftrace by address.
@@ -984,7 +1133,15 @@ int register_fprobe_ips(struct fprobe *fp, unsigned long *addrs, int num)
 	struct fprobe_hlist *hlist_array;
 	int ret, i;
 
+	if (!fprobe_initialized)
+		return -ENODEV;
+
 	guard(mutex)(&fprobe_mutex);
+
+	/* fprobe_graph_wait_cleanup() may release fprobe_mutex. */
+	if (fp && !fprobe_is_ftrace(fp) && !fprobe_registered(fp))
+		fprobe_graph_wait_cleanup();
+
 	if (fprobe_registered(fp))
 		return -EEXIST;
 
@@ -1007,7 +1164,7 @@ int register_fprobe_ips(struct fprobe *fp, unsigned long *addrs, int num)
 		ret = insert_fprobe_node(&hlist_array->array[i], fp);
 
 	if (ret) {
-		unregister_fprobe_nolock(fp);
+		unregister_fprobe_nolock(fp, true);
 		/* In error case, wait for clean up safely. */
 		synchronize_rcu();
 	}
@@ -1019,29 +1176,82 @@ EXPORT_SYMBOL_GPL(register_fprobe_ips);
 /**
  * register_fprobe_syms() - Register fprobe to ftrace by symbols.
  * @fp: A fprobe data structure to be registered.
- * @syms: An array of target symbols.
+ * @syms: An array of target symbols. Note that this array is sorted in place.
  * @num: The number of entries of @syms.
  *
  * Register @fp to the symbols given by @syms array. This will be useful if
  * you are sure the symbols exist in the kernel.
  *
- * Return 0 if @fp is registered successfully, -errno if not.
+ * Note that @syms is sorted in place before symbol lookup, so callers must
+ * pass a writable array and must not rely on its element order being
+ * preserved.
+ *
+ * Return: 0 if @fp is registered successfully, -errno if not.
  */
 int register_fprobe_syms(struct fprobe *fp, const char **syms, int num)
 {
-	unsigned long *addrs;
-	int ret;
+	struct module **mods __free(kfree) = NULL;
+	unsigned long *addrs __free(kfree) = NULL;
+	unsigned long *verify_addrs __free(kfree) = NULL;
+	bool has_mod = false;
+	int i, ret;
 
 	if (!fp || !syms || num <= 0)
 		return -EINVAL;
+
+	mods = kzalloc_objs(*mods, num);
+	if (!mods)
+		return -ENOMEM;
 
 	addrs = get_ftrace_locations(syms, num);
 	if (IS_ERR(addrs))
 		return PTR_ERR(addrs);
 
-	ret = register_fprobe_ips(fp, addrs, num);
+	/*
+	 * Pin owning live modules so they cannot unload before registration
+	 * completes, and reject init text or vanished module addresses.
+	 */
+	ret = 0;
+	scoped_guard(rcu) {
+		for (i = 0; i < num; i++) {
+			struct module *mod = __module_text_address(addrs[i]);
 
-	kfree(addrs);
+			if (mod) {
+				if (READ_ONCE(mod->state) != MODULE_STATE_LIVE ||
+				    !within_module_core(addrs[i], mod) ||
+				    !try_module_get(mod)) {
+					ret = -ENOENT;
+					break;
+				}
+				mods[i] = mod;
+				has_mod = true;
+			} else if (!core_kernel_text(addrs[i])) {
+				ret = -ENOENT;
+				break;
+			}
+		}
+	}
+
+	/*
+	 * Re-verify resolved addresses after pinning modules to close any
+	 * module-unload/reload address-reuse window after lookup.
+	 */
+	if (!ret && has_mod) {
+		verify_addrs = kzalloc_objs(*verify_addrs, num);
+		if (!verify_addrs) {
+			ret = -ENOMEM;
+		} else if (ftrace_lookup_symbols(syms, num, verify_addrs) ||
+			   memcmp(addrs, verify_addrs, num * sizeof(*addrs))) {
+			ret = -ENOENT;
+		}
+	}
+
+	if (!ret)
+		ret = register_fprobe_ips(fp, addrs, num);
+	for (i = 0; i < num; i++) {
+		if (mods[i])
+			module_put(mods[i]);
+	}
 
 	return ret;
 }
@@ -1049,12 +1259,10 @@ EXPORT_SYMBOL_GPL(register_fprobe_syms);
 
 bool fprobe_is_registered(struct fprobe *fp)
 {
-	if (!fp || !fp->hlist_array)
-		return false;
-	return true;
+	return fp && READ_ONCE(fp->hlist_array);
 }
 
-static int unregister_fprobe_nolock(struct fprobe *fp)
+static int unregister_fprobe_nolock(struct fprobe *fp, bool remove_all)
 {
 	struct fprobe_hlist *hlist_array = fp->hlist_array;
 	unsigned long *addrs = NULL;
@@ -1070,12 +1278,18 @@ static int unregister_fprobe_nolock(struct fprobe *fp)
 	if (!addrs)
 		pr_warn("Failed to allocate working array. ftrace_ops may not sync.\n");
 
-	/* Remove non-synonim ips from table and hash */
+	/* Remove non-synonym ips from table and hash */
 	count = 0;
 	for (i = 0; i < hlist_array->size; i++) {
-		delete_fprobe_node(&hlist_array->array[i]);
-		if (addrs && !fprobe_exists_on_hash(hlist_array->array[i].addr,
-						    fprobe_is_ftrace(fp)))
+		bool deleted = delete_fprobe_node(&hlist_array->array[i]);
+
+		/*
+		 * Skip nodes already removed on module unload so stale IPs do
+		 * not abort ftrace_set_filter_ips() for live kernel IPs.
+		 */
+		if ((deleted || remove_all) && addrs &&
+		    !fprobe_exists_on_hash(hlist_array->array[i].addr,
+					   fprobe_is_ftrace(fp)))
 			addrs[count++] = hlist_array->array[i].addr;
 	}
 	del_fprobe_hash(fp);
@@ -1086,7 +1300,7 @@ static int unregister_fprobe_nolock(struct fprobe *fp)
 		fprobe_graph_remove_ips(addrs, count);
 
 	kfree_rcu(hlist_array, rcu);
-	fp->hlist_array = NULL;
+	WRITE_ONCE(fp->hlist_array, NULL);
 	kfree(addrs);
 
 	return 0;
@@ -1107,7 +1321,7 @@ int unregister_fprobe_async(struct fprobe *fp)
 	if (!fp || !fprobe_registered(fp))
 		return -EINVAL;
 
-	return unregister_fprobe_nolock(fp);
+	return unregister_fprobe_nolock(fp, false);
 }
 
 /**
@@ -1131,7 +1345,21 @@ EXPORT_SYMBOL_GPL(unregister_fprobe);
 
 static int __init fprobe_initcall(void)
 {
-	rhltable_init(&fprobe_ip_table, &fprobe_rht_params);
+	int ret;
+
+	ret = rhltable_init(&fprobe_ip_table, &fprobe_rht_params);
+	if (ret)
+		return ret;
+
+#ifdef CONFIG_MODULES
+	ret = register_module_notifier(&fprobe_module_nb);
+	if (ret) {
+		rhltable_destroy(&fprobe_ip_table);
+		return ret;
+	}
+#endif
+
+	fprobe_initialized = true;
 	return 0;
 }
-core_initcall(fprobe_initcall);
+early_initcall(fprobe_initcall);

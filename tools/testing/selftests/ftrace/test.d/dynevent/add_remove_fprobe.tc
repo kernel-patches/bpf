@@ -47,7 +47,7 @@ if [ $cnt -eq $cnt2 ]; then
 fi
 
 echo 0 > events/fprobes/myevent2/enable
-echo "-:myevent2" >> dynamic_events
+echo "-:fprobes/myevent2 $PLACE%return" >> dynamic_events
 
 grep -q myevent1 dynamic_events
 ! grep -q myevent2 dynamic_events

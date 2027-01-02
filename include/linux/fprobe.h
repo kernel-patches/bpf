@@ -85,12 +85,12 @@ struct fprobe {
 
 static inline bool fprobe_disabled(struct fprobe *fp)
 {
-	return (fp) ? fp->flags & FPROBE_FL_DISABLED : false;
+	return (fp) ? READ_ONCE(fp->flags) & FPROBE_FL_DISABLED : false;
 }
 
 static inline bool fprobe_shared_with_kprobes(struct fprobe *fp)
 {
-	return (fp) ? fp->flags & FPROBE_FL_KPROBE_SHARED : false;
+	return (fp) ? READ_ONCE(fp->flags) & FPROBE_FL_KPROBE_SHARED : false;
 }
 
 #ifdef CONFIG_FPROBE
@@ -142,7 +142,7 @@ static inline int fprobe_count_ips_from_filter(const char *filter, const char *n
 static inline void disable_fprobe(struct fprobe *fp)
 {
 	if (fp)
-		fp->flags |= FPROBE_FL_DISABLED;
+		WRITE_ONCE(fp->flags, READ_ONCE(fp->flags) | FPROBE_FL_DISABLED);
 }
 
 /**
@@ -154,7 +154,7 @@ static inline void disable_fprobe(struct fprobe *fp)
 static inline void enable_fprobe(struct fprobe *fp)
 {
 	if (fp)
-		fp->flags &= ~FPROBE_FL_DISABLED;
+		WRITE_ONCE(fp->flags, READ_ONCE(fp->flags) & ~FPROBE_FL_DISABLED);
 }
 
 /* The entry data size is 4 bits (=16) * sizeof(long) in maximum */

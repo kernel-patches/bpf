@@ -94,6 +94,7 @@ fi
 
 # %return suffix errors
 check_error 'f vfs_read^%hoge'		# BAD_ADDR_SUFFIX
+check_error 'f ^%return'		# BAD_PROBE_ADDR
 
 # BTF arguments errors
 if grep -q "<argname>" README; then

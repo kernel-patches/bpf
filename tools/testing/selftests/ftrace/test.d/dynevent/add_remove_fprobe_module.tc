@@ -89,8 +89,55 @@ echo "-:fprobes/test2" >> dynamic_events
 funcs=`count_enabled_functions`
 test $funcs -eq 0
 
+:;: "Add mixed entry/return events on kernel and test module" ;:
+modprobe trace-events-sample
+echo "f:k_ent vfs_read" >> dynamic_events
+echo "f:k_ret vfs_write%return" >> dynamic_events
+echo "f:m_ent foo_bar_reg" >> dynamic_events
+echo "f:m_ret foo_bar_unreg%return" >> dynamic_events
+echo 1 > events/fprobes/k_ent/enable
+echo 1 > events/fprobes/k_ret/enable
+echo 1 > events/fprobes/m_ent/enable
+echo 1 > events/fprobes/m_ret/enable
+funcs=`count_enabled_functions`
+test $funcs -eq 4
+
+:;: "Unload module and verify both ftrace and fgraph filters drop module IPs" ;:
+rmmod trace-events-sample
+funcs=`count_enabled_functions`
+test $funcs -eq 2
+
+:;: "Reload module while kernel probes stay enabled to detect leaked module IPs" ;:
+modprobe trace-events-sample
+funcs=`count_enabled_functions`
+test $funcs -eq 2
+rmmod trace-events-sample
+
 echo 0 > events/fprobes/enable
 echo > dynamic_events
+funcs=`count_enabled_functions`
+test $funcs -eq 0
+
+:;: "Add wildcard fprobe spanning kernel and module functions" ;:
+modprobe trace-events-sample
+echo "f:k_keep vfs_read" >> dynamic_events
+echo "f:mixed simple_*" >> dynamic_events
+echo 1 > events/fprobes/k_keep/enable
+echo 1 > events/fprobes/mixed/enable
+grep -q 'simple_thread' enabled_functions
+ofuncs=`count_enabled_functions`
+test $ofuncs -gt 2
+
+:;: "Unload module then disable mixed fprobe (no core kernel IPs should leak)" ;:
+rmmod trace-events-sample
+echo 0 > events/fprobes/mixed/enable
+funcs=`count_enabled_functions`
+test $funcs -eq 1
+
+echo 0 > events/fprobes/enable
+echo > dynamic_events
+funcs=`count_enabled_functions`
+test $funcs -eq 0
 
 trap "" EXIT
 clear_trace
