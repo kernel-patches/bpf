@@ -1965,6 +1965,7 @@ struct bpf_verifier_env {
 	int err;			/* the first error */
 	u32 err_insn;
 	bool pessimized;		/* see bpf_partition_for_pessimized() */
+	bool raises_bound;		/* an imprecise state may have raised a requirement */
 	bool imprecise;			/* a state before the first error is imprecise */
 	bool over_limit;		/* see bpf_check_limits() */
 	bool too_deep;			/* see failing_path_trip() */
