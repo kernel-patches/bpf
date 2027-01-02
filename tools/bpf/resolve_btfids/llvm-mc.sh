@@ -22,6 +22,7 @@ die()
 case "$1" in
 x86)	target=X86 ;;
 arm64)	target=AArch64 ;;
+loongarch)	target=LoongArch ;;
 *)	die "no text_mc_$1.c" ;;
 esac
 print=$2
