@@ -735,6 +735,7 @@ static netdev_tx_t __gre6_xmit(struct sk_buff *skb,
 	struct ip6_tnl *tunnel = netdev_priv(dev);
 	IP_TUNNEL_DECLARE_FLAGS(flags);
 	__be16 protocol;
+	int err;
 
 	if (dev->type == ARPHRD_ETHER)
 		IPCB(skb)->flags = 0;
@@ -773,6 +774,11 @@ static netdev_tx_t __gre6_xmit(struct sk_buff *skb,
 		ip_tunnel_flags_and(flags, flags, key->tun_flags);
 		tun_hlen = gre_calc_hlen(flags);
 
+		err = gre_handle_offloads(skb, test_bit(IP_TUNNEL_CSUM_BIT,
+							flags));
+		if (err)
+			return err;
+
 		if (skb_cow_head(skb, dev->needed_headroom ?: tun_hlen + tunnel->encap_hlen))
 			return -ENOMEM;
 
@@ -784,10 +790,15 @@ static netdev_tx_t __gre6_xmit(struct sk_buff *skb,
 				 0);
 
 	} else {
+		ip_tunnel_flags_copy(flags, tunnel->parms.o_flags);
+
+		err = gre_handle_offloads(skb, test_bit(IP_TUNNEL_CSUM_BIT,
+							flags));
+		if (err)
+			return err;
+
 		if (skb_cow_head(skb, dev->needed_headroom ?: tunnel->hlen))
 			return -ENOMEM;
-
-		ip_tunnel_flags_copy(flags, tunnel->parms.o_flags);
 
 		gre_build_header(skb, tunnel->tun_hlen, flags,
 				 protocol, tunnel->parms.o_key,
@@ -814,11 +825,6 @@ static inline int ip6gre_xmit_ipv4(struct sk_buff *skb, struct net_device *dev)
 	if (!t->parms.collect_md)
 		prepare_ip6gre_xmit_ipv4(skb, dev, &fl6,
 					 &dsfield, &encap_limit);
-
-	err = gre_handle_offloads(skb, test_bit(IP_TUNNEL_CSUM_BIT,
-						t->parms.o_flags));
-	if (err)
-		return -1;
 
 	err = __gre6_xmit(skb, dev, dsfield, &fl6, encap_limit, &mtu,
 			  skb->protocol);
@@ -855,10 +861,6 @@ static inline int ip6gre_xmit_ipv6(struct sk_buff *skb, struct net_device *dev)
 	    prepare_ip6gre_xmit_ipv6(skb, dev, &fl6, &dsfield, &encap_limit))
 		return -1;
 
-	if (gre_handle_offloads(skb, test_bit(IP_TUNNEL_CSUM_BIT,
-					      t->parms.o_flags)))
-		return -1;
-
 	err = __gre6_xmit(skb, dev, dsfield, &fl6, encap_limit,
 			  &mtu, skb->protocol);
 	if (err != 0) {
@@ -883,10 +885,6 @@ static int ip6gre_xmit_other(struct sk_buff *skb, struct net_device *dev)
 	    prepare_ip6gre_xmit_other(skb, dev, &fl6, &dsfield, &encap_limit))
 		return -1;
 
-	err = gre_handle_offloads(skb, test_bit(IP_TUNNEL_CSUM_BIT,
-						t->parms.o_flags));
-	if (err)
-		return err;
 	err = __gre6_xmit(skb, dev, dsfield, &fl6, encap_limit, &mtu, skb->protocol);
 
 	return err;
