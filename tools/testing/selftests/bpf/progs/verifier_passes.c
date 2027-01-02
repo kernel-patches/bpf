@@ -3293,6 +3293,81 @@ __naked void join_raises_ctx_size(void)
 	:: __imm(bpf_get_prandom_u32), __imm(bpf_probe_read_kernel) : __clobber_all);
 }
 
+/*
+ * r8 + r9 is at most 100, a join raises it to 200. The pass that keeps them apart prunes a trip,
+ * and has no trip count. But the pass before has one.
+ */
+SEC("syscall")
+__description("pessimized: a loop that is proven to end gets no may_goto later")
+__success __log_level(2)
+__msg("has trip count") __msg("pass 1") __not_msg("has no trip count")
+__naked void retry_keeps_trip_count(void)
+{
+	asm volatile (
+	"r6 = r1;"
+	"call %[bpf_get_prandom_u32];"
+	"r7 = r0;"
+	"r7 &= 255;"
+	"r8 = 0;"
+	"r9 = 100;"
+"1:	if r7 == 0 goto 9f;"
+	"r7 -= 1;"
+	"r1 = r6;"
+	"r1 += r8;"
+	"r1 += r9;"
+	"r2 = 1;"
+	"r3 = 0;"
+	"call %[bpf_probe_read_kernel];"
+	"if r8 == 0 goto 2f;"
+	"if r8 == 100 goto 3f;"
+	"r8 = 0;"
+	"r9 = 100;"
+	"goto 1b;"
+"2:	r8 = 100;"
+	"r9 = 0;"
+	"goto 1b;"
+"3:	r8 = 30;"
+	"r9 = 30;"
+	"goto 1b;"
+"9:	r0 = 0;"
+	"exit;"
+	:: __imm(bpf_get_prandom_u32), __imm(bpf_probe_read_kernel) : __clobber_all);
+}
+
+/* The same, but no pass can show that the loop ends */
+SEC("syscall")
+__description("pessimized: a loop that is not proven to end gets may_goto")
+__success __log_level(2) __msg("has no trip count")
+__naked void retry_keeps_may_goto(void)
+{
+	asm volatile (
+	"r6 = r1;"
+	"r8 = 0;"
+	"r9 = 100;"
+"1:	call %[bpf_get_prandom_u32];"
+	"if r0 == 0 goto 9f;"
+	"r1 = r6;"
+	"r1 += r8;"
+	"r1 += r9;"
+	"r2 = 1;"
+	"r3 = 0;"
+	"call %[bpf_probe_read_kernel];"
+	"if r8 == 0 goto 2f;"
+	"if r8 == 100 goto 3f;"
+	"r8 = 0;"
+	"r9 = 100;"
+	"goto 1b;"
+"2:	r8 = 100;"
+	"r9 = 0;"
+	"goto 1b;"
+"3:	r8 = 30;"
+	"r9 = 30;"
+	"goto 1b;"
+"9:	r0 = 0;"
+	"exit;"
+	:: __imm(bpf_get_prandom_u32), __imm(bpf_probe_read_kernel) : __clobber_all);
+}
+
 SEC("raw_tp")
 __description("pessimized: a join does not change a constant offset")
 __success __log_level(2) __not_msg("pass 1")

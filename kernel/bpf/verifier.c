@@ -23297,8 +23297,10 @@ static int do_check_block(struct bpf_verifier_env *env, int prev_insn_idx)
 		new_requirements = get_prog_requirements(env);
 		/* a join adds values only to a range */
 		if ((ranges || stack_args || again) &&
-		    memcmp(&prog_requirements, &new_requirements, sizeof(new_requirements)))
+		    memcmp(&prog_requirements, &new_requirements, sizeof(new_requirements))) {
 			note_pessimized_insn(env, prev_insn_idx);
+			env->raises_bound |= env->imprecise;
+		}
 		/* a call or an exit gave the state to the flow, the error is from there */
 		if (err < 0 && !state->frame[0])
 			return err;
@@ -25440,7 +25442,7 @@ static int do_check_all(struct bpf_verifier_env *env)
 	struct bpf_snapshot *initial, *good_pass = NULL;
 	int ret, more, path_err = 0, err = 0;
 	bool guess = false, real;
-	u64 max_cost = 0, load_max_cost = env->max_cost;
+	u64 max_cost = 0, load_max_cost = env->max_cost, budget;
 
 	initial = save_snapshot(env, NULL);
 	if (!initial || bpf_precision_init(env)) {
@@ -25496,10 +25498,16 @@ static int do_check_all(struct bpf_verifier_env *env)
 				break;
 			max_cost = good_pass ? max_cost : env->max_cost;
 			if (!replayed && !env->for_log && bpf_partition_for_pessimized(env) > 0) {
-				env->max_cost = min(env->max_cost, env->cost + BPF_MIN_BUDGET);
+				/* A raised bound can keep a program from attaching or running. */
+				budget = env->raises_bound ? bpf_precision_first_budget(env) :
+							     BPF_MIN_BUDGET;
+				env->max_cost = min(env->max_cost, env->cost + budget);
 				good_pass = save_snapshot(env, good_pass);
-				if (good_pass)
+				if (good_pass) {
+					if (!offload)
+						bpf_flow_note_proven_loops(env);
 					continue;
+				}
 			}
 			if (!offload || replay) {
 				err = 0;

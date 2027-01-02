@@ -360,13 +360,33 @@ bool bpf_flow_loops_lost_bound(struct bpf_verifier_env *env)
  */
 void bpf_flow_needs_guard(struct bpf_verifier_env *env, struct bpf_loop *loop)
 {
-	if (loop->rt_bounded)
+	if (loop->rt_bounded || loop->proven_to_end)
 		return;
 	loop->no_first_trips_guess = true;
 	if (!loop->this_pass.needs_guard && (env->log.level & BPF_LOG_LEVEL2))
 		verbose(env, "loop at %d has no trip count\n", loop->header);
 	loop->this_pass.needs_guard = loop->guarded = true;
 	env->guards_late |= loop->this_pass.no_guard_edges;
+}
+
+/*
+ * The pass has no error. If a loop needs no may_goto, each entry to it takes a limited number of
+ * trips. That is true for the program, so the loop needs no may_goto in a later pass that can't
+ * show it, see bpf_partition_for_pessimized().
+ * What stops a loop with 'rt_bounded' is checked in each pass.
+ */
+void bpf_flow_note_proven_loops(struct bpf_verifier_env *env)
+{
+	struct bpf_loop *loop;
+	int h;
+
+	bpf_for_each_pass_insn(env, h) {
+		loop = env->insn_aux_data[h].loop;
+		if (loop && loop->header == h && loop->kind == BPF_LOOP_JUMPS &&
+		    env->insn_aux_data[h].seen && !loop->rt_bounded &&
+		    !loop->this_pass.needs_guard)
+			loop->proven_to_end = true;
+	}
 }
 
 /* This pass peels more trips. What the last pass found about @loop can be wrong. */

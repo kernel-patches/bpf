@@ -1241,6 +1241,7 @@ struct bpf_loop {
 	/* to peel all trips, estimated from a partition that was over its budget */
 	u64 full_peel_cost;
 	u16 tried;		/* bits of PARTITION_*, with this budget */
+	bool proven_to_end;	/* see bpf_flow_note_proven_loops() */
 	bool partitioned;	/* the last partition was for this loop */
 	bool peeled_joined;	/* at the start of a peeled trip, against the join rule */
 	bool changed;		/* see flow_forget_loop() */
@@ -1964,6 +1965,7 @@ struct bpf_verifier_env {
 	int err;			/* the first error */
 	u32 err_insn;
 	bool pessimized;		/* see bpf_partition_for_pessimized() */
+	bool raises_bound;		/* an imprecise state may have raised a requirement */
 	bool imprecise;			/* a state before the first error is imprecise */
 	bool over_limit;		/* see bpf_check_limits() */
 	bool too_deep;			/* see failing_path_trip() */
@@ -2456,6 +2458,7 @@ int bpf_flow_deliver(struct bpf_verifier_env *env, struct bpf_verifier_state *st
 		     int insn_idx, int prev_insn_idx, bool again);
 int bpf_flow_next(struct bpf_verifier_env *env, int *prev_insn_idx, u64 *log_pos, u64 *diag_pos);
 void bpf_flow_needs_guard(struct bpf_verifier_env *env, struct bpf_loop *loop);
+void bpf_flow_note_proven_loops(struct bpf_verifier_env *env);
 int bpf_flow_call(struct bpf_verifier_env *env, struct bpf_verifier_state *caller,
 		  struct bpf_verifier_state *entry, int subprog, int call_idx);
 int bpf_flow_exit(struct bpf_verifier_env *env, struct bpf_verifier_state *st, int exit_idx);
