@@ -2052,6 +2052,7 @@ static void sctp_process_ext_param(struct sctp_association *asoc,
 				   union sctp_params param)
 {
 	__u16 num_ext = ntohs(param.p->length) - sizeof(struct sctp_paramhdr);
+	struct sctp_paramhdr *auth_hmacs;
 	int i;
 
 	for (i = 0; i < num_ext; i++) {
@@ -2067,8 +2068,14 @@ static void sctp_process_ext_param(struct sctp_association *asoc,
 		case SCTP_CID_AUTH:
 			/* if the peer reports AUTH, assume that he
 			 * supports AUTH.
+			 *
+			 * ep->auth_enable can be set after this asoc, or the
+			 * cookie it is rebuilt from, was created without the
+			 * AUTH parameters.  Without an HMAC list of its own
+			 * the asoc cannot check an AUTH chunk.
 			 */
-			if (asoc->ep->auth_enable)
+			auth_hmacs = (struct sctp_paramhdr *)asoc->c.auth_hmacs;
+			if (asoc->ep->auth_enable && auth_hmacs->length)
 				asoc->peer.auth_capable = 1;
 			break;
 		case SCTP_CID_ASCONF:
