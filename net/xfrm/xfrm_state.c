@@ -2191,6 +2191,11 @@ struct xfrm_state *xfrm_state_migrate_create(struct xfrm_state *x,
 {
 	struct xfrm_state *xc;
 
+	if (xfrm_state_kern(x)) {
+		NL_SET_ERR_MSG(extack, "SA is in use by tunnels");
+		return NULL;
+	}
+
 	xc = xfrm_state_clone_and_setup(x, m);
 	if (!xc) {
 		NL_SET_ERR_MSG(extack, "Failed to clone and setup state");
