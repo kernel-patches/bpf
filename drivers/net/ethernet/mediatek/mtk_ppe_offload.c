@@ -273,11 +273,12 @@ mtk_flow_is_valid_idev(const struct mtk_eth *eth, const struct net_device *idev)
 }
 
 static int
-mtk_flow_offload_replace(struct mtk_eth *eth, struct flow_cls_offload *f,
-			 int ppe_index)
+mtk_flow_offload_replace(struct mtk_flow_block *block,
+			 struct flow_cls_offload *f, int ppe_index)
 {
 	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
 	struct net_device *idev = NULL, *odev = NULL;
+	struct mtk_eth *eth = block->eth;
 	struct flow_action_entry *act;
 	struct mtk_flow_data data = {};
 	struct mtk_foe_entry foe;
@@ -515,6 +516,8 @@ mtk_flow_offload_replace(struct mtk_eth *eth, struct flow_cls_offload *f,
 	if (err < 0)
 		goto clear;
 
+	hlist_add_head(&entry->block_node, &block->flows);
+
 	return 0;
 
 clear:
@@ -527,21 +530,40 @@ free:
 }
 
 static void
-mtk_flow_offload_update_stats(struct mtk_eth *eth, struct flow_cls_offload *f,
+mtk_flow_offload_update_stats(struct mtk_eth *eth, struct flow_stats *stats,
 			      struct mtk_flow_entry *entry)
 {
 	struct mtk_foe_accounting diff;
 	u32 idle;
 
+	/* On driver removal the clocks go off before the flows are gone. */
+	if (!test_bit(MTK_HW_INIT, &eth->state))
+		return;
+
 	idle = mtk_foe_entry_idle_time(eth->ppe[entry->ppe_index], entry);
-	f->stats.lastused = jiffies - idle * HZ;
+	stats->lastused = jiffies - idle * HZ;
 
 	if (entry->hash != 0xFFFF &&
 	    mtk_foe_entry_get_mib(eth->ppe[entry->ppe_index], entry->hash,
 				  &diff)) {
-		f->stats.pkts += diff.packets;
-		f->stats.bytes += diff.bytes;
+		stats->pkts += diff.packets;
+		stats->bytes += diff.bytes;
 	}
+}
+
+static void
+mtk_flow_offload_remove(struct mtk_eth *eth, struct flow_stats *stats,
+			struct mtk_flow_entry *entry)
+{
+	mtk_flow_offload_update_stats(eth, stats, entry);
+
+	mtk_foe_entry_clear(eth->ppe[entry->ppe_index], entry);
+	rhashtable_remove_fast(&eth->flow_table, &entry->node,
+			       mtk_flow_ht_params);
+	hlist_del(&entry->block_node);
+	if (entry->wed_index >= 0)
+		mtk_wed_flow_remove(entry->wed_index);
+	kfree(entry);
 }
 
 static int
@@ -554,14 +576,7 @@ mtk_flow_offload_destroy(struct mtk_eth *eth, struct flow_cls_offload *f)
 	if (!entry)
 		return -ENOENT;
 
-	mtk_flow_offload_update_stats(eth, f, entry);
-
-	mtk_foe_entry_clear(eth->ppe[entry->ppe_index], entry);
-	rhashtable_remove_fast(&eth->flow_table, &entry->node,
-			       mtk_flow_ht_params);
-	if (entry->wed_index >= 0)
-		mtk_wed_flow_remove(entry->wed_index);
-	kfree(entry);
+	mtk_flow_offload_remove(eth, &f->stats, entry);
 
 	return 0;
 }
@@ -576,22 +591,23 @@ mtk_flow_offload_stats(struct mtk_eth *eth, struct flow_cls_offload *f)
 	if (!entry)
 		return -ENOENT;
 
-	mtk_flow_offload_update_stats(eth, f, entry);
+	mtk_flow_offload_update_stats(eth, &f->stats, entry);
 
 	return 0;
 }
 
 static DEFINE_MUTEX(mtk_flow_offload_mutex);
 
-int mtk_flow_offload_cmd(struct mtk_eth *eth, struct flow_cls_offload *cls,
-			 int ppe_index)
+int mtk_flow_offload_cmd(struct mtk_flow_block *block,
+			 struct flow_cls_offload *cls, int ppe_index)
 {
+	struct mtk_eth *eth = block->eth;
 	int err;
 
 	mutex_lock(&mtk_flow_offload_mutex);
 	switch (cls->command) {
 	case FLOW_CLS_REPLACE:
-		err = mtk_flow_offload_replace(eth, cls, ppe_index);
+		err = mtk_flow_offload_replace(block, cls, ppe_index);
 		break;
 	case FLOW_CLS_DESTROY:
 		err = mtk_flow_offload_destroy(eth, cls);
@@ -608,24 +624,49 @@ int mtk_flow_offload_cmd(struct mtk_eth *eth, struct flow_cls_offload *cls,
 	return err;
 }
 
+/* Remove the flows that the driver was not asked to destroy. netfilter unbinds
+ * the block of a flowtable before it tears down the flows. Call this from the
+ * release callback: nothing can reach the block callback any more, and tc has
+ * already destroyed its filters.
+ */
+void mtk_flow_block_purge(struct mtk_flow_block *block)
+{
+	struct mtk_flow_entry *entry;
+	struct flow_stats stats = {};
+	struct hlist_node *tmp;
+
+	mutex_lock(&mtk_flow_offload_mutex);
+	hlist_for_each_entry_safe(entry, tmp, &block->flows, block_node)
+		mtk_flow_offload_remove(block->eth, &stats, entry);
+	mutex_unlock(&mtk_flow_offload_mutex);
+}
+
+struct mtk_eth_block_priv {
+	struct mtk_flow_block block;
+	struct net_device *dev;
+};
+
+static void mtk_eth_block_release(void *cb_priv)
+{
+	struct mtk_eth_block_priv *priv = cb_priv;
+
+	mtk_flow_block_purge(&priv->block);
+	kfree(priv);
+}
+
 static int
 mtk_eth_setup_tc_block_cb(enum tc_setup_type type, void *type_data, void *cb_priv)
 {
+	struct mtk_eth_block_priv *priv = cb_priv;
 	struct flow_cls_offload *cls = type_data;
-	struct net_device *dev = cb_priv;
-	struct mtk_mac *mac;
-	struct mtk_eth *eth;
 
-	mac = netdev_priv(dev);
-	eth = mac->hw;
-
-	if (!tc_can_offload(dev))
+	if (!tc_can_offload(priv->dev))
 		return -EOPNOTSUPP;
 
 	if (type != TC_SETUP_CLSFLOWER)
 		return -EOPNOTSUPP;
 
-	return mtk_flow_offload_cmd(eth, cls, 0);
+	return mtk_flow_offload_cmd(&priv->block, cls, 0);
 }
 
 static int
@@ -634,6 +675,7 @@ mtk_eth_setup_tc_block(struct net_device *dev, struct flow_block_offload *f)
 	struct mtk_mac *mac = netdev_priv(dev);
 	struct mtk_eth *eth = mac->hw;
 	static LIST_HEAD(block_cb_list);
+	struct mtk_eth_block_priv *priv;
 	struct flow_block_cb *block_cb;
 	flow_setup_cb_t *cb;
 
@@ -653,9 +695,19 @@ mtk_eth_setup_tc_block(struct net_device *dev, struct flow_block_offload *f)
 			flow_block_cb_incref(block_cb);
 			return 0;
 		}
-		block_cb = flow_block_cb_alloc(cb, dev, dev, NULL);
-		if (IS_ERR(block_cb))
+
+		priv = kzalloc_obj(*priv);
+		if (!priv)
+			return -ENOMEM;
+
+		priv->block.eth = eth;
+		priv->dev = dev;
+		block_cb = flow_block_cb_alloc(cb, dev, priv,
+					       mtk_eth_block_release);
+		if (IS_ERR(block_cb)) {
+			kfree(priv);
 			return PTR_ERR(block_cb);
+		}
 
 		flow_block_cb_incref(block_cb);
 		flow_block_cb_add(block_cb, f);

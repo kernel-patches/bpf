@@ -129,6 +129,10 @@ static int mtk_mib_entry_read(struct mtk_ppe *ppe, u16 index, u64 *bytes, u64 *p
 
 static void mtk_ppe_cache_clear(struct mtk_ppe *ppe)
 {
+	/* On driver removal flows can go away after the clocks are off. */
+	if (!test_bit(MTK_HW_INIT, &ppe->eth->state))
+		return;
+
 	ppe_set(ppe, MTK_PPE_CACHE_CTL, MTK_PPE_CACHE_CTL_CLEAR);
 	ppe_clear(ppe, MTK_PPE_CACHE_CTL, MTK_PPE_CACHE_CTL_CLEAR);
 }

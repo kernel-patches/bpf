@@ -1512,8 +1512,18 @@ int mtk_gmac_rgmii_path_setup(struct mtk_eth *eth, int mac_id);
 int mtk_eth_offload_init(struct mtk_eth *eth, u8 id);
 int mtk_eth_setup_tc(struct net_device *dev, enum tc_setup_type type,
 		     void *type_data);
-int mtk_flow_offload_cmd(struct mtk_eth *eth, struct flow_cls_offload *cls,
-			 int ppe_index);
+
+/* Embedded in the private data of a flow block callback. Tracks the flows
+ * which that callback installed.
+ */
+struct mtk_flow_block {
+	struct mtk_eth *eth;
+	struct hlist_head flows;
+};
+
+int mtk_flow_offload_cmd(struct mtk_flow_block *block,
+			 struct flow_cls_offload *cls, int ppe_index);
+void mtk_flow_block_purge(struct mtk_flow_block *block);
 void mtk_flow_offload_cleanup(struct mtk_eth *eth, struct list_head *list);
 void mtk_eth_set_dma_device(struct mtk_eth *eth, struct device *dma_dev);
 

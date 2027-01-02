@@ -52,6 +52,7 @@ static struct mtk_wed_hw *hw_list[3];
 static DEFINE_MUTEX(hw_lock);
 
 struct mtk_wed_flow_block_priv {
+	struct mtk_flow_block block;
 	struct mtk_wed_hw *hw;
 	struct net_device *dev;
 };
@@ -2701,21 +2702,27 @@ out:
 	mutex_unlock(&hw_lock);
 }
 
+static void mtk_wed_flow_block_release(void *cb_priv)
+{
+	struct mtk_wed_flow_block_priv *priv = cb_priv;
+
+	mtk_flow_block_purge(&priv->block);
+	kfree(priv);
+}
+
 static int
 mtk_wed_setup_tc_block_cb(enum tc_setup_type type, void *type_data, void *cb_priv)
 {
 	struct mtk_wed_flow_block_priv *priv = cb_priv;
 	struct flow_cls_offload *cls = type_data;
-	struct mtk_wed_hw *hw = NULL;
 
-	if (!priv || !tc_can_offload(priv->dev))
+	if (!tc_can_offload(priv->dev))
 		return -EOPNOTSUPP;
 
 	if (type != TC_SETUP_CLSFLOWER)
 		return -EOPNOTSUPP;
 
-	hw = priv->hw;
-	return mtk_flow_offload_cmd(hw->eth, cls, hw->index);
+	return mtk_flow_offload_cmd(&priv->block, cls, priv->hw->index);
 }
 
 static int
@@ -2749,9 +2756,11 @@ mtk_wed_setup_tc_block(struct mtk_wed_hw *hw, struct net_device *dev,
 		if (!priv)
 			return -ENOMEM;
 
+		priv->block.eth = eth;
 		priv->hw = hw;
 		priv->dev = dev;
-		block_cb = flow_block_cb_alloc(cb, dev, priv, NULL);
+		block_cb = flow_block_cb_alloc(cb, dev, priv,
+					       mtk_wed_flow_block_release);
 		if (IS_ERR(block_cb)) {
 			kfree(priv);
 			return PTR_ERR(block_cb);
@@ -2769,8 +2778,6 @@ mtk_wed_setup_tc_block(struct mtk_wed_hw *hw, struct net_device *dev,
 		if (!flow_block_cb_decref(block_cb)) {
 			flow_block_cb_remove(block_cb, f);
 			list_del(&block_cb->driver_list);
-			kfree(block_cb->cb_priv);
-			block_cb->cb_priv = NULL;
 		}
 		return 0;
 	default:
