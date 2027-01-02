@@ -5157,6 +5157,8 @@ static const struct bpf_func_proto bpf_skb_set_tunnel_opt_proto = {
 static const struct bpf_func_proto *
 bpf_get_skb_set_tunnel_proto(enum bpf_func_id which)
 {
+	int cpu;
+
 	if (!md_dst) {
 		struct metadata_dst __percpu *tmp;
 
@@ -5165,6 +5167,8 @@ bpf_get_skb_set_tunnel_proto(enum bpf_func_id which)
 						GFP_KERNEL);
 		if (!tmp)
 			return NULL;
+		for_each_possible_cpu(cpu)
+			per_cpu_ptr(tmp, cpu)->dst.flags |= DST_METADATA_SHARED;
 		if (cmpxchg(&md_dst, NULL, tmp))
 			metadata_dst_free_percpu(tmp);
 	}
