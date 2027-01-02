@@ -206,3 +206,29 @@ out:
 		bpf_sys_close(outer_fd);
 	return ret;
 }
+
+/*
+ * Both paths require 64 bytes of context: (off, len) is (0, 64) or (56, 8). Joining the two
+ * ranges raises the bound to 120 bytes. The padding makes one pass cost more than BPF_MIN_BUDGET.
+ */
+SEC("syscall")
+__naked int ctx_size_large_prog(void)
+{
+	asm volatile (
+	"r6 = r1;"
+	".rept 20000;"
+	"r0 = 0;"
+	".endr;"
+	"call %[bpf_get_prandom_u32];"
+	"r1 = 0;"
+	"r2 = 64;"
+	"if r0 s> 0 goto 1f;"
+	"r1 = 56;"
+	"r2 = 8;"
+"1:	r1 += r6;"
+	"r3 = 0;"
+	"call %[bpf_probe_read_kernel];"
+	"r0 = 0;"
+	"exit;"
+	:: __imm(bpf_get_prandom_u32), __imm(bpf_probe_read_kernel) : __clobber_all);
+}

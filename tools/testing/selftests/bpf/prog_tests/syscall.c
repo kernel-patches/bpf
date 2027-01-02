@@ -72,10 +72,33 @@ cleanup:
 	syscall__destroy(skel);
 }
 
+static void test_syscall_ctx_size_large_prog(void)
+{
+	char ctx[64] = {};
+	LIBBPF_OPTS(bpf_test_run_opts, opts,
+		.ctx_in = ctx,
+		.ctx_size_in = sizeof(ctx),
+	);
+	struct syscall *skel;
+	int prog_fd;
+
+	skel = syscall__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "skel_load"))
+		return;
+
+	prog_fd = bpf_program__fd(skel->progs.ctx_size_large_prog);
+	ASSERT_OK(bpf_prog_test_run_opts(prog_fd, &opts), "64 bytes");
+	opts.ctx_size_in = sizeof(ctx) - 8;
+	ASSERT_EQ(bpf_prog_test_run_opts(prog_fd, &opts), -EINVAL, "56 bytes");
+	syscall__destroy(skel);
+}
+
 void test_syscall(void)
 {
 	if (test__start_subtest("load_prog"))
 		test_syscall_load_prog();
 	if (test__start_subtest("update_outer_map"))
 		test_syscall_update_outer_map();
+	if (test__start_subtest("ctx_size_large_prog"))
+		test_syscall_ctx_size_large_prog();
 }
