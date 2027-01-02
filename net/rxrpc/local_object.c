@@ -20,6 +20,8 @@
 #include <net/af_rxrpc.h>
 #include "ar-internal.h"
 
+static DEFINE_SEMAPHORE(rxrpc_local_limiter, 1000);
+
 static void rxrpc_local_rcu(struct rcu_head *);
 
 /*
@@ -107,7 +109,8 @@ static void rxrpc_client_conn_reap_timeout(struct timer_list *timer)
  * Allocate a new local endpoint.
  */
 static struct rxrpc_local *rxrpc_alloc_local(struct net *net,
-					     const struct sockaddr_rxrpc *srx)
+					     const struct sockaddr_rxrpc *srx,
+					     bool kernel)
 {
 	struct rxrpc_local *local;
 	u32 tmp;
@@ -117,6 +120,7 @@ static struct rxrpc_local *rxrpc_alloc_local(struct net *net,
 		refcount_set(&local->ref, 1);
 		atomic_set(&local->active_users, 1);
 		local->net = net;
+		local->kernel = kernel;
 		local->rxnet = rxrpc_net(net);
 		INIT_HLIST_NODE(&local->link);
 		init_completion(&local->io_thread_ready);
@@ -184,10 +188,14 @@ static int rxrpc_open_socket(struct rxrpc_local *local, struct net *net)
 		udp_conf.use_udp6_rx_checksums = true;
 #endif
 	}
+
+	if (!local->kernel && down_trylock(&rxrpc_local_limiter))
+		return -ENFILE;
+
 	ret = udp_sock_create(net, &udp_conf, &local->socket);
 	if (ret < 0) {
 		_leave(" = %d [socket]", ret);
-		return ret;
+		goto error_limiter;
 	}
 
 	tuncfg.encap_type = UDP_ENCAP_RXRPC;
@@ -238,6 +246,9 @@ error_sock:
 	local->socket->sk->sk_user_data = NULL;
 	sock_release(local->socket);
 	local->socket = NULL;
+error_limiter:
+	if (!local->kernel)
+		up(&rxrpc_local_limiter);
 	return ret;
 }
 
@@ -245,7 +256,8 @@ error_sock:
  * Look up or create a new local endpoint using the specified local address.
  */
 struct rxrpc_local *rxrpc_lookup_local(struct net *net,
-				       const struct sockaddr_rxrpc *srx)
+				       const struct sockaddr_rxrpc *srx,
+				       bool kernel)
 {
 	struct rxrpc_local *local;
 	struct rxrpc_net *rxnet = rxrpc_net(net);
@@ -286,7 +298,7 @@ struct rxrpc_local *rxrpc_lookup_local(struct net *net,
 		goto found;
 	}
 
-	local = rxrpc_alloc_local(net, srx);
+	local = rxrpc_alloc_local(net, srx, kernel);
 	if (!local)
 		goto nomem;
 
@@ -450,6 +462,8 @@ void rxrpc_destroy_local(struct rxrpc_local *local)
 	rxrpc_purge_queue(&local->rx_queue);
 	rxrpc_purge_client_connections(local);
 	page_frag_cache_drain(&local->tx_alloc);
+	if (!local->kernel)
+		up(&rxrpc_local_limiter);
 }
 
 /*
