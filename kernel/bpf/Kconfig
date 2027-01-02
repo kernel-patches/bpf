@@ -115,7 +115,7 @@ source "kernel/bpf/preload/Kconfig"
 config BPF_FMODRET_SCAN
 	bool "Find the functions which fmod_ret programs can attach to"
 	depends on BPF_SYSCALL && DEBUG_INFO_BTF
-	depends on X86_64 || ARM64
+	depends on X86_64 || ARM64 || (LOONGARCH && 64BIT)
 	depends on DYNAMIC_FTRACE_WITH_DIRECT_CALLS
 	depends on $(success,$(srctree)/tools/bpf/resolve_btfids/llvm-mc.sh $(SRCARCH))
 	help

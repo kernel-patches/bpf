@@ -20835,8 +20835,8 @@ static int check_fmodret_retval(struct bpf_verifier_env *env, int regno,
 	 * the value for an int function, so its caller sees -22. The low 32 bits
 	 * decide if the high ones are 0. Else the 64 bits have to be in the list.
 	 *
-	 * The trampolines of x86-64, arm64 and s390x do that: look here before
-	 * another architecture is added to CONFIG_BPF_FMODRET_SCAN.
+	 * The trampolines of x86-64, arm64, s390x and LoongArch do that: look here
+	 * before another architecture is added to CONFIG_BPF_FMODRET_SCAN.
 	 *
 	 * A pointer is compared in 64 bits. Its t->size is the id of the type it points to.
 	 */
