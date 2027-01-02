@@ -62,6 +62,25 @@ void rxrpc_notify_socket(struct rxrpc_call *call)
 }
 
 /*
+ * Wake socket waiters if unread calls or out-of-band messages remain queued on
+ * the socket.
+ */
+void rxrpc_notify_socket_if_pending(struct rxrpc_sock *rx)
+{
+	struct sock *sk = &rx->sk;
+	unsigned long flags;
+	bool notify;
+
+	spin_lock_irqsave(&rx->recvmsg_lock, flags);
+	notify = !list_empty(&rx->recvmsg_q) ||
+		 !skb_queue_empty_lockless(&rx->recvmsg_oobq);
+	spin_unlock_irqrestore(&rx->recvmsg_lock, flags);
+
+	if (notify && !sock_flag(sk, SOCK_DEAD))
+		sk->sk_data_ready(sk);
+}
+
+/*
  * Pass a call terminating message to userspace.
  */
 static int rxrpc_recvmsg_term(struct rxrpc_call *call, struct msghdr *msg)
@@ -413,6 +432,7 @@ int rxrpc_recvmsg(struct socket *sock, struct msghdr *msg, size_t len,
 	struct list_head *l;
 	unsigned int call_debug_id = 0;
 	size_t copied = 0;
+	bool pinned;
 	long timeo;
 	int ret;
 
@@ -504,35 +524,82 @@ try_again:
 		rxrpc_put_call(call, rxrpc_call_put_recvmsg);
 		goto try_again;
 	}
-	if (!(flags & MSG_PEEK))
-		list_del_init(&call->recvmsg_link);
-	else
-		rxrpc_get_call(call, rxrpc_call_get_recvmsg);
-	spin_unlock_irq(&rx->recvmsg_lock);
-
 	call_debug_id = call->debug_id;
-	trace_rxrpc_recvmsg(call_debug_id, rxrpc_recvmsg_dequeue, 0);
+	pinned = false;
 
 	/* We're going to drop the socket lock, so we need to lock the call
-	 * against interference by sendmsg.
+	 * against interference by sendmsg.  Try under recvmsg_lock first so
+	 * the uncontended path avoids an extra lock/refcount round-trip, while
+	 * contention leaves the call queued until user_mutex is held.
 	 */
 	if (!mutex_trylock(&call->user_mutex)) {
-		ret = -EWOULDBLOCK;
-		if (flags & MSG_DONTWAIT)
-			goto error_requeue_call;
-		ret = -ERESTARTSYS;
-		if (mutex_lock_interruptible(&call->user_mutex) < 0)
-			goto error_requeue_call;
+		pinned = true;
+		rxrpc_get_call(call, rxrpc_call_get_recvmsg);
+		spin_unlock_irq(&rx->recvmsg_lock);
+
+		if (flags & MSG_DONTWAIT) {
+			WRITE_ONCE(call->recvmsg_contended, 1);
+			/*
+			 * Pairs with smp_mb() in rxrpc_unlock_user_mutex().
+			 */
+			smp_mb();
+			if (!mutex_trylock(&call->user_mutex)) {
+				ret = -EWOULDBLOCK;
+				rxrpc_put_call(call,
+					       rxrpc_call_put_recvmsg_nowait);
+				goto error_no_call;
+			}
+		} else {
+			ret = sock_intr_errno(timeo);
+			if (mutex_lock_interruptible(&call->user_mutex) < 0) {
+				rxrpc_put_call(call, rxrpc_call_put_recvmsg);
+				goto error_wake_next;
+			}
+		}
+
+		spin_lock_irq(&rx->recvmsg_lock);
+	}
+
+	if (unlikely(test_bit(RXRPC_CALL_RELEASED, &call->flags) ||
+		     (!rxrpc_call_is_complete(call) &&
+		      skb_queue_empty_lockless(&call->recvmsg_queue)))) {
+		bool dequeued = !list_empty(&call->recvmsg_link);
+
+		if (test_bit(RXRPC_CALL_RELEASED, &call->flags))
+			rxrpc_see_call(call, rxrpc_call_see_already_released);
+		if (dequeued)
+			list_del_init(&call->recvmsg_link);
+		spin_unlock_irq(&rx->recvmsg_lock);
+		release_sock(&rx->sk);
+		rxrpc_unlock_user_mutex(rx, call);
+		if (dequeued) {
+			trace_rxrpc_recvmsg(call_debug_id,
+					    rxrpc_recvmsg_unqueue, 0);
+			rxrpc_put_call(call, rxrpc_call_put_recvmsg);
+		}
+		if (pinned)
+			rxrpc_put_call(call, rxrpc_call_put_recvmsg);
+		goto try_again;
+	}
+
+	if (!(flags & MSG_PEEK)) {
+		bool dequeued = !list_empty(&call->recvmsg_link);
+
+		if (dequeued)
+			list_del_init(&call->recvmsg_link);
+		spin_unlock_irq(&rx->recvmsg_lock);
+		if (pinned && dequeued)
+			rxrpc_put_call(call, rxrpc_call_put_recvmsg);
+		if (dequeued)
+			trace_rxrpc_recvmsg(call_debug_id,
+					    rxrpc_recvmsg_dequeue, 0);
+	} else {
+		if (!pinned)
+			rxrpc_get_call(call, rxrpc_call_get_recvmsg);
+		spin_unlock_irq(&rx->recvmsg_lock);
 	}
 
 	release_sock(&rx->sk);
-
-	if (test_bit(RXRPC_CALL_RELEASED, &call->flags)) {
-		rxrpc_see_call(call, rxrpc_call_see_already_released);
-		mutex_unlock(&call->user_mutex);
-		rxrpc_put_call(call, rxrpc_call_put_recvmsg);
-		goto try_again;
-	}
 
 	ret = rxrpc_recvmsg_user_id(call, msg, flags);
 	if (ret < 0)
@@ -584,30 +651,16 @@ not_yet_complete:
 	ret = copied;
 
 error_unlock_call:
-	mutex_unlock(&call->user_mutex);
+	rxrpc_unlock_user_mutex(rx, call);
 	rxrpc_put_call(call, rxrpc_call_put_recvmsg);
 	trace_rxrpc_recvmsg(call_debug_id, rxrpc_recvmsg_return, ret);
 	return ret;
 
-error_requeue_call:
-	if (!(flags & MSG_PEEK)) {
-		spin_lock_irq(&rx->recvmsg_lock);
-		if (list_empty(&call->recvmsg_link)) {
-			list_add(&call->recvmsg_link, &rx->recvmsg_q);
-			rxrpc_see_call(call, rxrpc_call_see_recvmsg_requeue);
-			spin_unlock_irq(&rx->recvmsg_lock);
-		} else if (list_is_first(&call->recvmsg_link, &rx->recvmsg_q)) {
-			spin_unlock_irq(&rx->recvmsg_lock);
-			rxrpc_put_call(call, rxrpc_call_see_recvmsg_requeue_first);
-		} else {
-			list_move(&call->recvmsg_link, &rx->recvmsg_q);
-			spin_unlock_irq(&rx->recvmsg_lock);
-			rxrpc_put_call(call, rxrpc_call_see_recvmsg_requeue_move);
-		}
-		trace_rxrpc_recvmsg(call_debug_id, rxrpc_recvmsg_requeue, 0);
-	} else {
-		rxrpc_put_call(call, rxrpc_call_put_recvmsg_peek_nowait);
-	}
+error_wake_next:
+	release_sock(&rx->sk);
+	rxrpc_notify_socket_if_pending(rx);
+	goto error_trace;
+
 error_no_call:
 	release_sock(&rx->sk);
 error_trace:
@@ -618,6 +671,7 @@ wait_interrupted:
 	ret = sock_intr_errno(timeo);
 wait_error:
 	finish_wait(sk_sleep(&rx->sk), &wait);
+	rxrpc_notify_socket_if_pending(rx);
 	call = NULL;
 	goto error_trace;
 }

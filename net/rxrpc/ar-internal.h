@@ -721,6 +721,7 @@ struct rxrpc_call {
 	struct key		*key;		/* Security details */
 	const struct rxrpc_security *security;	/* applied security module */
 	struct mutex		user_mutex;	/* User access mutex */
+	int			recvmsg_contended; /* MSG_DONTWAIT contended */
 	struct sockaddr_rxrpc	dest_srx;	/* Destination address */
 	ktime_t			delay_ack_at;	/* When DELAY ACK needs to happen */
 	ktime_t			rack_timo_at;	/* When ACK is figured as lost */
@@ -1458,6 +1459,24 @@ extern const struct seq_operations rxrpc_local_seq_ops;
  * recvmsg.c
  */
 void rxrpc_notify_socket(struct rxrpc_call *);
+void rxrpc_notify_socket_if_pending(struct rxrpc_sock *rx);
+
+static inline void rxrpc_unlock_user_mutex(struct rxrpc_sock *rx,
+					   struct rxrpc_call *call)
+	__releases(&call->user_mutex)
+{
+	mutex_unlock(&call->user_mutex);
+	if (rx->sk.sk_kern_sock)
+		return;
+	/*
+	 * Order mutex_unlock() before the recvmsg_contended load; pairs with
+	 * WRITE_ONCE() + smp_mb() + mutex_trylock() in rxrpc_recvmsg().
+	 */
+	smp_mb();
+	if (unlikely(READ_ONCE(call->recvmsg_contended)) &&
+	    xchg(&call->recvmsg_contended, 0))
+		rxrpc_notify_socket_if_pending(rx);
+}
 int rxrpc_recvmsg(struct socket *, struct msghdr *, size_t, int);
 
 /*
