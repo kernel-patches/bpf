@@ -5069,6 +5069,13 @@ int __dev_queue_xmit(struct sk_buff *skb, struct net_device *sb_dev)
 
 	trace_net_dev_queue(skb);
 	if (q->enqueue) {
+		if (skb_dst(skb) && (skb_dst(skb)->flags & DST_METADATA_SHARED) &&
+		    !skb_tunnel_info_unclone(skb)) {
+			dev_core_stats_tx_dropped_inc(dev);
+			kfree_skb(skb);
+			rc = -ENOMEM;
+			goto out;
+		}
 		rc = __dev_xmit_skb(skb, q, dev, txq);
 		goto out;
 	}
