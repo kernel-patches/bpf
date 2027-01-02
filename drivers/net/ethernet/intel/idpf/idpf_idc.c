@@ -58,6 +58,7 @@ static int idpf_plug_vport_aux_dev(struct iidc_rdma_core_dev_info *cdev_info,
 	struct iidc_rdma_vport_auxiliary_dev *iadev;
 	char name[IDPF_IDC_MAX_ADEV_NAME_LEN];
 	struct auxiliary_device *adev;
+	struct idpf_adapter *adapter;
 	int ret;
 
 	iadev = kzalloc_obj(*iadev);
@@ -65,7 +66,6 @@ static int idpf_plug_vport_aux_dev(struct iidc_rdma_core_dev_info *cdev_info,
 		return -ENOMEM;
 
 	adev = &iadev->adev;
-	vdev_info->adev = &iadev->adev;
 	iadev->vdev_info = vdev_info;
 
 	ret = ida_alloc(&idpf_idc_ida, GFP_KERNEL);
@@ -87,17 +87,20 @@ static int idpf_plug_vport_aux_dev(struct iidc_rdma_core_dev_info *cdev_info,
 	if (ret)
 		goto err_aux_dev_add;
 
+	adapter = pci_get_drvdata(cdev_info->pdev);
+	mutex_lock(&adapter->vdev_lock);
+	vdev_info->adev = adev;
+	mutex_unlock(&adapter->vdev_lock);
+
 	return 0;
 
 err_aux_dev_add:
 	ida_free(&idpf_idc_ida, adev->id);
-	vdev_info->adev = NULL;
 	auxiliary_device_uninit(adev);
 	return ret;
 err_aux_dev_init:
 	ida_free(&idpf_idc_ida, adev->id);
 err_ida_alloc:
-	vdev_info->adev = NULL;
 	kfree(iadev);
 
 	return ret;
@@ -123,56 +126,66 @@ static int idpf_idc_init_aux_vport_dev(struct idpf_vport *vport)
 	if (!(le16_to_cpu(vport_msg->vport_flags) & VIRTCHNL2_VPORT_ENABLE_RDMA))
 		return 0;
 
-	vport->vdev_info = kzalloc_obj(*vdev_info);
-	if (!vport->vdev_info)
+	vdev_info = kzalloc_obj(*vdev_info);
+	if (!vdev_info)
 		return -ENOMEM;
 
 	cdev_info = vport->adapter->cdev_info;
 
-	vdev_info = vport->vdev_info;
 	vdev_info->vport_id = vport->vport_id;
 	vdev_info->netdev = vport->netdev;
 	vdev_info->core_adev = cdev_info->adev;
 
 	err = idpf_plug_vport_aux_dev(cdev_info, vdev_info);
 	if (err) {
-		vport->vdev_info = NULL;
 		kfree(vdev_info);
 		return err;
 	}
+
+	mutex_lock(&adapter->vdev_lock);
+	vport->vdev_info = vdev_info;
+	mutex_unlock(&adapter->vdev_lock);
 
 	return 0;
 }
 
 /**
  * idpf_idc_vdev_mtu_event - Function to handle IDC vport mtu change events
- * @vdev_info: IDC vport device info pointer
+ * @vport: virtual port data struct
  * @event_type: type of event to pass to handler
  */
-void idpf_idc_vdev_mtu_event(struct iidc_rdma_vport_dev_info *vdev_info,
+void idpf_idc_vdev_mtu_event(struct idpf_vport *vport,
 			     enum iidc_rdma_event_type event_type)
 {
 	struct iidc_rdma_vport_auxiliary_drv *iadrv;
+	struct idpf_adapter *adapter = vport->adapter;
+	struct iidc_rdma_vport_dev_info *vdev_info;
 	struct iidc_rdma_event event = { };
 	struct auxiliary_device *adev;
 
-	if (!vdev_info)
-		/* RDMA is not enabled */
-		return;
-
 	set_bit(event_type, event.type);
 
-	device_lock(&vdev_info->adev->dev);
-	adev = vdev_info->adev;
-	if (!adev || !adev->dev.driver)
+	/* vdev_lock keeps the vport auxiliary device from being unplugged
+	 * and freed while the event is delivered.
+	 */
+	mutex_lock(&adapter->vdev_lock);
+	vdev_info = vport->vdev_info;
+	/* RDMA is not enabled, or the vport auxiliary device is unplugged */
+	if (!vdev_info || !vdev_info->adev)
 		goto unlock;
-	iadrv = container_of(adev->dev.driver,
-			     struct iidc_rdma_vport_auxiliary_drv,
-			     adrv.driver);
-	if (iadrv->event_handler)
-		iadrv->event_handler(vdev_info, &event);
+
+	adev = vdev_info->adev;
+	device_lock(&adev->dev);
+	if (adev->dev.driver) {
+		iadrv = container_of(adev->dev.driver,
+				     struct iidc_rdma_vport_auxiliary_drv,
+				     adrv.driver);
+		if (iadrv->event_handler)
+			iadrv->event_handler(vdev_info, &event);
+	}
+	device_unlock(&adev->dev);
 unlock:
-	device_unlock(&vdev_info->adev->dev);
+	mutex_unlock(&adapter->vdev_lock);
 }
 
 /**
@@ -312,6 +325,15 @@ static int idpf_idc_vport_dev_up(struct idpf_adapter *adapter)
 		else
 			err = idpf_plug_vport_aux_dev(vport->adapter->cdev_info,
 						      vport->vdev_info);
+
+		/* The vport auxiliary device is published only after it has
+		 * been added, so an MTU change during the RDMA driver's probe
+		 * found no device to notify. Let the RDMA driver resync its
+		 * MTU now; it ignores the event if its MTU is already current.
+		 */
+		if (!err)
+			idpf_idc_vdev_mtu_event(vport,
+						IIDC_RDMA_EVENT_AFTER_MTU_CHANGE);
 	}
 
 	return err;
@@ -327,12 +349,17 @@ static void idpf_idc_vport_dev_down(struct idpf_adapter *adapter)
 
 	for (i = 0; i < adapter->num_alloc_vports; i++) {
 		struct idpf_vport *vport = adapter->vports[i];
+		struct auxiliary_device *adev;
 
 		if (!vport || !vport->vdev_info)
 			continue;
 
-		idpf_unplug_aux_dev(vport->vdev_info->adev);
+		mutex_lock(&adapter->vdev_lock);
+		adev = vport->vdev_info->adev;
 		vport->vdev_info->adev = NULL;
+		mutex_unlock(&adapter->vdev_lock);
+
+		idpf_unplug_aux_dev(adev);
 	}
 }
 
@@ -509,14 +536,27 @@ void idpf_idc_deinit_core_aux_device(struct idpf_adapter *adapter)
 
 /**
  * idpf_idc_deinit_vport_aux_device - de-initialize Auxiliary Device(s)
- * @vdev_info: IDC vport device info pointer
+ * @vport: virtual port data struct
  */
-void idpf_idc_deinit_vport_aux_device(struct iidc_rdma_vport_dev_info *vdev_info)
+void idpf_idc_deinit_vport_aux_device(struct idpf_vport *vport)
 {
+	struct idpf_adapter *adapter = vport->adapter;
+	struct iidc_rdma_vport_dev_info *vdev_info;
+	struct auxiliary_device *adev = NULL;
+
+	mutex_lock(&adapter->vdev_lock);
+	vdev_info = vport->vdev_info;
+	vport->vdev_info = NULL;
+	if (vdev_info) {
+		adev = vdev_info->adev;
+		vdev_info->adev = NULL;
+	}
+	mutex_unlock(&adapter->vdev_lock);
+
 	if (!vdev_info)
 		return;
 
-	idpf_unplug_aux_dev(vdev_info->adev);
+	idpf_unplug_aux_dev(adev);
 
 	kfree(vdev_info);
 }

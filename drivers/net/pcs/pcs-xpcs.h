@@ -24,6 +24,13 @@
 #define DW_PSEQ_ST			GENMASK(4, 2)
 #define DW_PSEQ_ST_GOOD			FIELD_PREP(GENMASK(4, 2), 0x4)
 
+/* SR_VSMMD */
+#define DW_SR_VSMMD_PMA_ID1		MDIO_CTRL1
+#define DW_SR_VSMMD_PMA_ID2		MDIO_STAT1
+
+/* PMA Identifier */
+#define DW_PMA_ID_OUI			0xfffffc00	/* OUI Portion of PMA ID */
+
 /* SR_MII */
 #define DW_USXGMII_FULL			BIT(8)
 #define DW_USXGMII_SS_MASK		(BIT(13) | BIT(6) | BIT(5))

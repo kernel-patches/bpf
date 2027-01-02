@@ -10,6 +10,7 @@
 #include <linux/skbuff.h>
 #include <linux/net.h>
 #include <linux/module.h>
+#include <net/gso.h>
 #include <net/ip.h>
 #include <net/ip_tunnels.h>
 #include <net/lwtunnel.h>
@@ -107,12 +108,13 @@ static int nla_put_srh(struct sk_buff *skb, int attrtype,
 	return 0;
 }
 
-static void set_tun_src(struct net *net, struct net_device *dev,
-			struct in6_addr *daddr, struct in6_addr *saddr,
-			struct in6_addr *route_tunsrc)
+static int set_tun_src(struct net *net, struct net_device *dev,
+		       struct in6_addr *daddr, struct in6_addr *saddr,
+		       struct in6_addr *route_tunsrc)
 {
 	struct seg6_pernet_data *sdata = seg6_pernet(net);
 	struct in6_addr *tun_src;
+	int err = 0;
 
 	/* Priority order to select tunnel source address:
 	 *  1. per route source address (if configured)
@@ -128,12 +130,14 @@ static void set_tun_src(struct net *net, struct net_device *dev,
 		if (!ipv6_addr_any(tun_src)) {
 			memcpy(saddr, tun_src, sizeof(struct in6_addr));
 		} else {
-			ipv6_dev_get_saddr(net, dev, daddr,
-					   IPV6_PREFER_SRC_PUBLIC, saddr);
+			err = ipv6_dev_get_saddr(net, dev, daddr,
+						 IPV6_PREFER_SRC_PUBLIC, saddr);
 		}
 
 		rcu_read_unlock();
 	}
+
+	return err;
 }
 
 /* Compute flowlabel for outer IPv6 header */
@@ -164,7 +168,13 @@ static int __seg6_do_srh_encap(struct sk_buff *skb, struct ipv6_sr_hdr *osrh,
 	struct ipv6hdr *hdr, *inner_hdr;
 	struct ipv6_sr_hdr *isrh;
 	int hdrlen, tot_len, err;
+	struct in6_addr saddr;
 	__be32 flowlabel;
+
+	err = set_tun_src(net, dev, &osrh->segments[osrh->first_segment],
+			  &saddr, route_tunsrc);
+	if (unlikely(err))
+		return err;
 
 	hdrlen = (osrh->hdrlen + 1) << 3;
 	tot_len = hdrlen + sizeof(*hdr);
@@ -213,7 +223,7 @@ static int __seg6_do_srh_encap(struct sk_buff *skb, struct ipv6_sr_hdr *osrh,
 	isrh->nexthdr = proto;
 
 	hdr->daddr = isrh->segments[isrh->first_segment];
-	set_tun_src(net, dev, &hdr->daddr, &hdr->saddr, route_tunsrc);
+	hdr->saddr = saddr;
 
 #ifdef CONFIG_IPV6_SEG6_HMAC
 	if (sr_has_hmac(isrh)) {
@@ -251,11 +261,17 @@ static int seg6_do_srh_encap_red(struct sk_buff *skb,
 	int hdrlen = ipv6_optlen(osrh);
 	int red_tlv_offset, tlv_offset;
 	struct ipv6_sr_hdr *isrh;
+	struct in6_addr saddr;
 	bool skip_srh = false;
 	__be32 flowlabel;
 	int tot_len, err;
 	int red_hdrlen;
 	int tlvs_len;
+
+	err = set_tun_src(net, dev, &osrh->segments[first_seg], &saddr,
+			  route_tunsrc);
+	if (unlikely(err))
+		return err;
 
 	if (first_seg > 0) {
 		red_hdrlen = hdrlen - sizeof(struct in6_addr);
@@ -300,11 +316,10 @@ static int seg6_do_srh_encap_red(struct sk_buff *skb,
 	 * always comes in the pushed IPv6 header.
 	 */
 	hdr->daddr = osrh->segments[first_seg];
+	hdr->saddr = saddr;
 
 	if (skip_srh) {
 		hdr->nexthdr = proto;
-
-		set_tun_src(net, dev, &hdr->daddr, &hdr->saddr, route_tunsrc);
 		goto out;
 	}
 
@@ -319,7 +334,7 @@ static int seg6_do_srh_encap_red(struct sk_buff *skb,
 		 * other info.
 		 */
 		memcpy(isrh, osrh, hdrlen);
-		goto srcaddr;
+		goto set_nexthdr;
 	}
 
 	tlv_offset = sizeof(*osrh) + (first_seg + 1) * sizeof(struct in6_addr);
@@ -338,9 +353,8 @@ static int seg6_do_srh_encap_red(struct sk_buff *skb,
 	--isrh->first_segment;
 	isrh->hdrlen -= 2;
 
-srcaddr:
+set_nexthdr:
 	isrh->nexthdr = proto;
-	set_tun_src(net, dev, &hdr->daddr, &hdr->saddr, route_tunsrc);
 
 #ifdef CONFIG_IPV6_SEG6_HMAC
 	if (unlikely(!skip_srh && sr_has_hmac(isrh))) {
@@ -576,8 +590,8 @@ static int seg6_input_finish(struct net *net, struct sock *sk,
 	return dst_input(skb);
 }
 
-static int seg6_input_core(struct net *net, struct sock *sk,
-			   struct sk_buff *skb)
+static int __seg6_input_core(struct net *net, struct sock *sk,
+			     struct sk_buff *skb)
 {
 	struct dst_entry *orig_dst = skb_dst(skb);
 	struct dst_entry *dst = NULL;
@@ -636,6 +650,63 @@ static int seg6_input_core(struct net *net, struct sock *sk,
 drop:
 	kfree_skb(skb);
 	return err;
+}
+
+/* There is no GSO for an Ethernet frame in IPv6, so segment the frame before
+ * it is encapsulated.
+ */
+static int seg6_input_l2_gso(struct net *net, struct sock *sk,
+			     struct sk_buff *skb)
+{
+	unsigned int mac_len = skb->mac_len;
+	struct sk_buff *segs, *next;
+	int err, ret = 0;
+
+	err = -EINVAL;
+	if (!skb_mac_header_was_set(skb))
+		goto drop;
+
+	err = skb_cow_head(skb, mac_len);
+	if (err)
+		goto drop;
+
+	/* each segment needs the MAC header */
+	skb_mac_header_rebuild(skb);
+	skb_push(skb, mac_len);
+
+	segs = __skb_gso_segment(skb, NETIF_F_SG, false, 0);
+	if (IS_ERR_OR_NULL(segs)) {
+		kfree_skb_reason(skb, SKB_DROP_REASON_SKB_GSO_SEG);
+		return segs ? PTR_ERR(segs) : -EINVAL;
+	}
+	consume_skb(skb);
+
+	skb_list_walk_safe(segs, skb, next) {
+		skb_mark_not_on_list(skb);
+		skb_pull(skb, mac_len);
+		err = __seg6_input_core(net, sk, skb);
+		if (err && !ret)
+			ret = err;
+	}
+
+	return ret;
+
+drop:
+	kfree_skb(skb);
+	return err;
+}
+
+static int seg6_input_core(struct net *net, struct sock *sk,
+			   struct sk_buff *skb)
+{
+	struct seg6_iptunnel_encap *tinfo;
+
+	tinfo = seg6_encap_lwtunnel(skb_dst(skb)->lwtstate);
+	if (skb_is_gso(skb) && (tinfo->mode == SEG6_IPTUN_MODE_L2ENCAP ||
+				tinfo->mode == SEG6_IPTUN_MODE_L2ENCAP_RED))
+		return seg6_input_l2_gso(net, sk, skb);
+
+	return __seg6_input_core(net, sk, skb);
 }
 
 static int seg6_input_core_nf(struct net *net, struct sock *sk,

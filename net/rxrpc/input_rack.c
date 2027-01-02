@@ -23,12 +23,13 @@ static bool rxrpc_rack_sent_after(ktime_t t1, rxrpc_seq_t seq1,
 static void rxrpc_rack_mark_lost(struct rxrpc_call *call,
 				 struct rxrpc_txqueue *tq, unsigned int ix)
 {
-	if (__test_and_set_bit(ix, &tq->segment_lost)) {
-		if (__test_and_clear_bit(ix, &tq->segment_retransmitted))
-			call->tx_nr_resent--;
-	} else {
+	if (__test_and_set_bit(ix, &tq->segment_lost))
+		__clear_bit(ix, &tq->segment_retransmitted);
+	else
 		call->tx_nr_lost++;
-	}
+
+	if (__test_and_clear_bit(ix, &tq->in_flight))
+		call->tx_in_flight--;
 	tq->segment_xmit_ts[ix] = UINT_MAX;
 }
 
@@ -140,6 +141,29 @@ void rxrpc_input_rack(struct rxrpc_call *call,
 	}
 
 	trace_rxrpc_rack_update(call, summary);
+}
+
+/*
+ * Mark packets that flipped from Acked to Nacked in the SACK table as being
+ * lost.
+ *
+ * These packets shouldn't currently be accounted in ->tx_in_flight as that
+ * should have been decreased when the ACKs were recorded.  There is an
+ * exception if one gets used as a TLP probe - but that's tracked in
+ * ->tlp_in_flight (with the serial held in ->tlp_serial) and unaccounted in
+ * rxrpc_input_ack(), rxrpc_tlp_init() and rxrpc_tlp_probe_loss().
+ */
+void rxrpc_input_reneged_acks(struct rxrpc_call *call,
+			      struct rxrpc_ack_summary *summary,
+			      struct rxrpc_txqueue *tq,
+			      unsigned long reneged_acks)
+{
+	while (reneged_acks) {
+		unsigned int ix = __ffs(reneged_acks);
+
+		__clear_bit(ix, &reneged_acks);
+		rxrpc_rack_mark_lost(call, tq, ix);
+	}
 }
 
 /*
@@ -289,14 +313,14 @@ static void rxrpc_rack_mark_losses_on_rto(struct rxrpc_call *call)
  */
 ktime_t rxrpc_tlp_calc_pto(struct rxrpc_call *call, ktime_t now)
 {
-	unsigned int flight_size = rxrpc_tx_in_flight(call);
+	unsigned int flight_size = call->tx_in_flight;
 	ktime_t rto_at = ktime_add(call->tx_last_sent,
 				   rxrpc_get_rto_backoff(call, false));
 	ktime_t pto;
 
 	if (call->rtt_count > 0) {
 		/* Use 2*SRTT as the timeout. */
-		pto = ns_to_ktime(call->srtt_us * NSEC_PER_USEC / 4);
+		pto = ns_to_ktime((u64)call->srtt_us * (NSEC_PER_USEC / 4));
 		if (flight_size)
 			pto = ktime_add(pto, call->tlp_max_ack_delay);
 	} else {
@@ -313,8 +337,6 @@ ktime_t rxrpc_tlp_calc_pto(struct rxrpc_call *call, ktime_t now)
  */
 void rxrpc_tlp_send_probe(struct rxrpc_call *call)
 {
-	unsigned int in_flight = rxrpc_tx_in_flight(call);
-
 	if (after_eq(call->acks_hard_ack, call->tx_transmitted))
 		return; /* Everything we transmitted has been acked. */
 
@@ -322,30 +344,26 @@ void rxrpc_tlp_send_probe(struct rxrpc_call *call)
 	 * have taken a new RTT sample since last probe or the start of
 	 * connection.
 	 */
-	if (!call->tlp_serial &&
+	if (!call->tlp_probing &&
 	    call->tlp_rtt_taken != call->rtt_taken) {
-		call->tlp_is_retrans = false;
+		rxrpc_tlp_init(call);
+		call->tlp_rtt_taken = call->rtt_taken;
+
 		if (after(call->send_top, call->tx_transmitted) &&
 		    rxrpc_tx_window_space(call) > 0) {
 			/* Transmit the lowest-sequence unsent DATA */
-			call->tx_last_serial = 0;
-			rxrpc_transmit_some_data(call, 1, rxrpc_txdata_tlp_new_data);
-			call->tlp_serial = call->tx_last_serial;
-			call->tlp_seq = call->tx_transmitted;
+			rxrpc_transmit_some_data(call, 1, true, rxrpc_txdata_tlp_new_data);
 			trace_rxrpc_tlp_probe(call, rxrpc_tlp_probe_trace_transmit_new);
-			in_flight = rxrpc_tx_in_flight(call);
 		} else {
 			/* Retransmit the highest-sequence DATA sent */
-			call->tx_last_serial = 0;
 			rxrpc_resend_tlp(call);
-			call->tlp_is_retrans = true;
 			trace_rxrpc_tlp_probe(call, rxrpc_tlp_probe_trace_retransmit);
 		}
 	} else {
 		trace_rxrpc_tlp_probe(call, rxrpc_tlp_probe_trace_busy);
 	}
 
-	if (in_flight != 0) {
+	if (call->tx_in_flight != 0) {
 		ktime_t rto = rxrpc_get_rto_backoff(call, false);
 
 		call->rack_timer_mode = RXRPC_CALL_RACKTIMER_RTO;
@@ -357,36 +375,72 @@ void rxrpc_tlp_send_probe(struct rxrpc_call *call)
 
 /*
  * Detect losses using the ACK of a TLP loss probe [RFC8985 7.4].
+ *
+ * This checks for a repair directly effected by the loss probe itself or a
+ * detection of duplicate data with no hole left behind.
  */
 void rxrpc_tlp_process_ack(struct rxrpc_call *call, struct rxrpc_ack_summary *summary)
 {
-	if (!call->tlp_serial || after(call->tlp_seq, call->acks_hard_ack))
+	if (!call->tlp_probing || !after_eq(call->acks_hard_ack, call->tlp_seq))
 		return;
+
+	/* There is a probe in progress and the hard-ACK point has moved such
+	 * that the packet used as the probe has been hard-ACK'd.  Note that
+	 * this does not necessarily mean that the peer has seen the probe yet
+	 * or that we've received an ACK for it.
+	 */
 
 	if (!call->tlp_is_retrans) {
 		/* TLP of new data delivered */
 		trace_rxrpc_tlp_ack(call, summary, rxrpc_tlp_ack_trace_new_data);
-		call->tlp_serial = 0;
+		rxrpc_end_loss_probe(call);
+
 	} else if (summary->ack_reason == RXRPC_ACK_DUPLICATE &&
-		   summary->acked_serial == call->tlp_serial) {
+		   summary->tlp_probe_ack) {
 		/* General Case: Detected packet losses using RACK [7.4.1] */
 		trace_rxrpc_tlp_ack(call, summary, rxrpc_tlp_ack_trace_dup_acked);
-		call->tlp_serial = 0;
+		rxrpc_end_loss_probe(call);
+
 	} else if (after(call->acks_hard_ack, call->tlp_seq)) {
 		/* Repaired the single loss */
 		trace_rxrpc_tlp_ack(call, summary, rxrpc_tlp_ack_trace_hard_beyond);
-		call->tlp_serial = 0;
+		rxrpc_end_loss_probe(call);
 		// TODO: Invoke congestion control to react to the loss
 		// event the probe has repaired
-	} else if (summary->tlp_probe_acked) {
+
+	} else if (summary->tlp_probe_ack) {
 		trace_rxrpc_tlp_ack(call, summary, rxrpc_tlp_ack_trace_acked);
 		/* Special Case: Detected a single loss repaired by the loss
 		 * probe [7.4.2]
 		 */
-		call->tlp_serial = 0;
+		rxrpc_end_loss_probe(call);
 	} else {
+		/* The RFC leaves the default case undefined. */
 		trace_rxrpc_tlp_ack(call, summary, rxrpc_tlp_ack_trace_incomplete);
 	}
+}
+
+/*
+ * Handle TLP probe loss.  Note that the probe or its ACK may still be in
+ * flight, even though we concluded the process of probing.
+ */
+static void rxrpc_tlp_probe_loss(struct rxrpc_call *call)
+{
+	ktime_t now;
+
+	if (!call->tlp_serial)
+		return;
+
+	now = ktime_get_real();
+	if (ktime_before(now, call->tlp_lost_at))
+		return;
+
+	/* Presume the probe to be lost.  Cancel it so we can have a new one. */
+	if (call->tlp_in_flight) {
+		call->tlp_in_flight = false;
+		call->tx_in_flight--;
+	}
+	rxrpc_end_loss_probe(call);
 }
 
 /*
@@ -410,6 +464,7 @@ void rxrpc_rack_timer_expired(struct rxrpc_call *call, ktime_t overran_by)
 	case RXRPC_CALL_RACKTIMER_RTO:
 		// Might need to poke the congestion algo in some way
 		rxrpc_rack_mark_losses_on_rto(call);
+		rxrpc_tlp_probe_loss(call);
 		break;
 	//case RXRPC_CALL_RACKTIMER_ZEROWIN:
 	default:

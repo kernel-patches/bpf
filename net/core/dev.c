@@ -4316,6 +4316,41 @@ struct sk_buff *validate_xmit_skb_list(struct sk_buff *skb, struct net_device *d
 }
 EXPORT_SYMBOL_GPL(validate_xmit_skb_list);
 
+/* ip6_rcv() and br_netfilter leave the transport header at the first
+ * IPv6 extension header. Move it to the TCP header.
+ */
+static void skb_gso_fix_tcpv6_header(struct sk_buff *skb)
+{
+	const struct ipv6hdr *ip6h;
+	struct ipv6hdr _ip6h;
+	__be16 frag_off;
+	u8 nexthdr;
+	int offset;
+
+	if (!skb->encapsulation)
+		offset = skb_network_offset(skb);
+	else if (skb_inner_network_header_was_set(skb))
+		offset = skb_inner_network_offset(skb);
+	else
+		return;
+
+	ip6h = skb_header_pointer(skb, offset, sizeof(_ip6h), &_ip6h);
+	if (!ip6h || ip6h->version != 6 || likely(ip6h->nexthdr == IPPROTO_TCP))
+		return;
+
+	nexthdr = ip6h->nexthdr;
+	offset = ipv6_skip_exthdr(skb, offset + sizeof(*ip6h), &nexthdr,
+				  &frag_off);
+	if (offset < 0 || nexthdr != IPPROTO_TCP ||
+	    skb_headroom(skb) + offset > U16_MAX)
+		return;
+
+	if (!skb->encapsulation)
+		skb_set_transport_header(skb, offset);
+	else
+		skb_set_inner_transport_header(skb, offset);
+}
+
 static enum skb_drop_reason qdisc_pkt_len_segs_init(struct sk_buff *skb)
 {
 	struct skb_shared_info *shinfo = skb_shinfo(skb);
@@ -4329,6 +4364,9 @@ static enum skb_drop_reason qdisc_pkt_len_segs_init(struct sk_buff *skb)
 	}
 
 	qdisc_skb_cb(skb)->pkt_segs = gso_segs = shinfo->gso_segs;
+
+	if (shinfo->gso_type & SKB_GSO_TCPV6)
+		skb_gso_fix_tcpv6_header(skb);
 
 	/* To get more precise estimation of bytes sent on wire,
 	 * we add to pkt_len the headers size of all segments
@@ -5069,7 +5107,12 @@ int __dev_queue_xmit(struct sk_buff *skb, struct net_device *sb_dev)
 
 	trace_net_dev_queue(skb);
 	if (q->enqueue) {
+		/* The qdisc may call the driver directly. Count this level, so
+		 * that tunnels stacked below see how deep they really are.
+		 */
+		dev_xmit_qdisc_nest_inc();
 		rc = __dev_xmit_skb(skb, q, dev, txq);
+		dev_xmit_qdisc_nest_dec();
 		goto out;
 	}
 
@@ -5711,11 +5754,12 @@ u32 bpf_prog_run_generic_xdp(struct sk_buff *skb, struct xdp_buff *xdp,
 	void *orig_data, *orig_data_end, *hard_start;
 	struct netdev_rx_queue *rxqueue;
 	bool orig_bcast, orig_host;
+	struct xdp_rxq_info rxq;
 	u32 mac_len, frame_sz;
 	__be16 orig_eth_type;
 	struct ethhdr *eth;
-	u32 metalen, act;
 	int off;
+	u32 act;
 
 	/* The XDP program wants to see the packet starting at the MAC
 	 * header.
@@ -5734,6 +5778,13 @@ u32 bpf_prog_run_generic_xdp(struct sk_buff *skb, struct xdp_buff *xdp,
 	if (skb_is_nonlinear(skb)) {
 		skb_shinfo(skb)->xdp_frags_size = skb->data_len;
 		xdp_buff_set_frags_flag(xdp);
+		/*
+		 * The frags came from skb_pp_cow_data(). xdp_rxq is shared
+		 * with other CPUs and with BPF_PROG_TEST_RUN, so use a copy.
+		 */
+		rxq = rxqueue->xdp_rxq;
+		rxq.mem.type = MEM_TYPE_PAGE_POOL;
+		xdp->rxq = &rxq;
 	} else {
 		xdp_buff_clear_frags_flag(xdp);
 	}
@@ -5746,6 +5797,7 @@ u32 bpf_prog_run_generic_xdp(struct sk_buff *skb, struct xdp_buff *xdp,
 	orig_eth_type = eth->h_proto;
 
 	act = bpf_prog_run_xdp(xdp_prog, xdp);
+	xdp->rxq = &rxqueue->xdp_rxq;
 
 	/* check if bpf_xdp_adjust_head was used */
 	off = xdp->data - orig_data;
@@ -5802,9 +5854,7 @@ u32 bpf_prog_run_generic_xdp(struct sk_buff *skb, struct xdp_buff *xdp,
 		__skb_push(skb, mac_len);
 		break;
 	case XDP_PASS:
-		metalen = xdp->data - xdp->data_meta;
-		if (metalen)
-			skb_metadata_set(skb, metalen);
+		skb_metadata_set(skb, xdp->data - xdp->data_meta);
 		break;
 	}
 
@@ -6140,7 +6190,9 @@ static __latent_entropy void net_tx_action(void)
 			}
 
 			clear_bit(__QDISC_STATE_SCHED, &q->state);
+			dev_xmit_qdisc_nest_inc();
 			to_free = qdisc_run(q);
+			dev_xmit_qdisc_nest_dec();
 			if (root_lock)
 				spin_unlock(root_lock);
 			tcf_kfree_skb_list(to_free, q, NULL, qdisc_dev(q));
@@ -10265,7 +10317,8 @@ EXPORT_SYMBOL(netif_set_mtu);
 int netif_change_tx_queue_len(struct net_device *dev, unsigned long new_len)
 {
 	unsigned int orig_len = dev->tx_queue_len;
-	int res;
+	bool notified = false;
+	int err, res;
 
 	if (new_len > S16_MAX)
 		return -ERANGE;
@@ -10276,6 +10329,7 @@ int netif_change_tx_queue_len(struct net_device *dev, unsigned long new_len)
 		res = notifier_to_errno(res);
 		if (res)
 			goto err_rollback;
+		notified = true;
 		res = dev_qdisc_change_tx_queue_len(dev);
 		if (res)
 			goto err_rollback;
@@ -10286,6 +10340,12 @@ int netif_change_tx_queue_len(struct net_device *dev, unsigned long new_len)
 err_rollback:
 	netdev_err(dev, "refused to change device tx_queue_len\n");
 	WRITE_ONCE(dev->tx_queue_len, orig_len);
+	if (!notified)
+		return res;
+	err = call_netdevice_notifiers(NETDEV_CHANGE_TX_QUEUE_LEN, dev);
+	err = notifier_to_errno(err);
+	if (err)
+		netdev_warn(dev, "tx_queue_len rollback notification failed\n");
 	return res;
 }
 

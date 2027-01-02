@@ -146,8 +146,13 @@ static ssize_t nsim_dev_health_break_write(struct file *file,
 {
 	struct nsim_dev_health *health = file->private_data;
 	struct nsim_dev_dummy_reporter_ctx ctx;
+	struct nsim_dev *nsim_dev;
+	struct devlink *devlink;
 	char *break_msg;
 	int err;
+
+	nsim_dev = container_of(health, struct nsim_dev, health);
+	devlink = priv_to_devlink(nsim_dev);
 
 	if (count == 0 || count > PAGE_SIZE)
 		return -EINVAL;
@@ -158,10 +163,14 @@ static ssize_t nsim_dev_health_break_write(struct file *file,
 	if (break_msg[count - 1] == '\n')
 		break_msg[count - 1] = '\0';
 
-	ctx.break_msg = break_msg;
-	err = devlink_health_report(health->dummy_reporter, break_msg, &ctx);
-	if (err)
+	if (!devl_trylock(devlink)) {
+		err = -EBUSY;
 		goto out;
+	}
+
+	ctx.break_msg = break_msg;
+	err = devl_health_report(health->dummy_reporter, break_msg, &ctx);
+	devl_unlock(devlink);
 
 out:
 	kfree(break_msg);

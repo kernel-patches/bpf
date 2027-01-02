@@ -355,10 +355,12 @@ static inline bool vlan_hw_offload_capable(netdev_features_t features,
  * @vlan_tci: VLAN TCI to insert
  * @mac_len: MAC header length including outer vlan headers
  *
- * Inserts the VLAN tag into @skb as part of the payload at offset mac_len
+ * Inserts the VLAN tag into @skb as part of the payload at offset mac_len.
+ * Expects skb->data to point to the MAC header when mac_header is set.
  * Does not change skb->protocol so this function can be used during receive.
  *
- * Returns: error if skb_cow_head fails.
+ * Return: 0 on success, negative errno on invalid header state or allocation
+ * failure.
  */
 static inline int __vlan_insert_inner_tag(struct sk_buff *skb,
 					  __be16 vlan_proto, u16 vlan_tci,
@@ -366,6 +368,10 @@ static inline int __vlan_insert_inner_tag(struct sk_buff *skb,
 {
 	const u8 meta_len = mac_len > ETH_TLEN ? skb_metadata_len(skb) : 0;
 	struct vlan_ethhdr *veth;
+
+	if (unlikely(skb_mac_header_was_set(skb) &&
+		     skb_mac_header(skb) != skb->data))
+		return -EINVAL;
 
 	if (unlikely(!pskb_may_pull(skb, mac_len)))
 		return -EINVAL;
@@ -408,10 +414,12 @@ static inline int __vlan_insert_inner_tag(struct sk_buff *skb,
  * @vlan_proto: VLAN encapsulation protocol
  * @vlan_tci: VLAN TCI to insert
  *
- * Inserts the VLAN tag into @skb as part of the payload
+ * Inserts the VLAN tag into @skb as part of the payload.
+ * Expects skb->data to point to the MAC header when mac_header is set.
  * Does not change skb->protocol so this function can be used during receive.
  *
- * Returns: error if skb_cow_head fails.
+ * Return: 0 on success, negative errno on invalid header state or allocation
+ * failure.
  */
 static inline int __vlan_insert_tag(struct sk_buff *skb,
 				    __be16 vlan_proto, u16 vlan_tci)

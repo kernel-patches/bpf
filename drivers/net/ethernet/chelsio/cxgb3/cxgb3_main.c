@@ -1328,8 +1328,12 @@ static void cxgb_down(struct adapter *adapter, int on_wq)
 	free_irq_resources(adapter);
 	quiesce_rx(adapter);
 	t3_sge_stop(adapter);
-	if (!on_wq)
-		flush_workqueue(cxgb3_wq);/* wait for external IRQ handler */
+	if (!on_wq) {
+		cancel_work_sync(&adapter->ext_intr_handler_task);
+		cancel_work_sync(&adapter->db_full_task);
+		cancel_work_sync(&adapter->db_empty_task);
+		cancel_work_sync(&adapter->db_drop_task);
+	}
 }
 
 static void schedule_chk_task(struct adapter *adap)
@@ -3425,6 +3429,7 @@ static void remove_one(struct pci_dev *pdev)
 		    if (test_bit(i, &adapter->registered_device_map))
 			unregister_netdev(adapter->port[i]);
 
+		cancel_work_sync(&adapter->fatal_error_handler_task);
 		t3_stop_sge_timers(adapter);
 		t3_free_sge_resources(adapter);
 		cxgb_disable_msi(adapter);

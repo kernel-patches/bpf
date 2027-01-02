@@ -2529,6 +2529,7 @@ ipv4_mangle_test()
 
 	local tmp_file=$(mktemp)
 	ip netns exec $ns2 socat UDP4-LISTEN:54321,fork $tmp_file &
+	wait_local_port_listen $ns2 54321 udp
 
 	# Add a FIB rule and a route that will direct our connection to the
 	# listening server.
@@ -2559,7 +2560,7 @@ ipv4_mangle_test()
 	log_test $? 0 "    Connection with correct parameters - no mangling"
 
 	# Verify connections were indeed successful on server side.
-	[[ $(cat $tmp_file | wc -l) -eq 3 ]]
+	slowwait 5 sh -c "[ \$(wc -l < $tmp_file) -eq 3 ]"
 	log_test $? 0 "    Connection check - server side"
 
 	$IP route del unreachable 172.16.101.2/32
@@ -2587,6 +2588,7 @@ ipv6_mangle_test()
 
 	local tmp_file=$(mktemp)
 	ip netns exec $ns2 socat UDP6-LISTEN:54321,fork $tmp_file &
+	wait_local_port_listen $ns2 54321 udp
 
 	# Add a FIB rule and a route that will direct our connection to the
 	# listening server.
@@ -2617,7 +2619,7 @@ ipv6_mangle_test()
 	log_test $? 0 "    Connection with correct parameters - no mangling"
 
 	# Verify connections were indeed successful on server side.
-	[[ $(cat $tmp_file | wc -l) -eq 3 ]]
+	slowwait 5 sh -c "[ \$(wc -l < $tmp_file) -eq 3 ]"
 	log_test $? 0 "    Connection check - server side"
 
 	$IP -6 route del unreachable 2001:db8:101::2/128

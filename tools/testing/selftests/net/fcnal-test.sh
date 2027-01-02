@@ -2441,6 +2441,14 @@ ipv6_ping_vrf()
 	run_cmd_nsb ${ping6} -c1 -w1 ${a}
 	log_test_addr ${a} $? 1 "ping in"
 
+	# Allow local delivery before the VRF's unreachable default route.
+	# The echo reply still needs the VRF route back to ns-B.
+	setup_cmd ip -6 rule add pref 100 to ${a} lookup local
+	log_start
+	run_cmd_nsb ${ping6} -c1 -w1 ${a}
+	log_test_addr ${a} $? 0 "ping in, local lookup before VRF"
+	setup_cmd ip -6 rule del pref 100 to ${a} lookup local
+
 	#
 	# local traffic, local address
 	#

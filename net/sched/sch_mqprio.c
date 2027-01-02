@@ -471,6 +471,7 @@ static int mqprio_graft(struct Qdisc *sch, unsigned long cl, struct Qdisc *new,
 	if (dev->flags & IFF_UP)
 		dev_deactivate(dev, false);
 
+	dev_reset_queue(dev, dev_queue, NULL);
 	*old = dev_graft_qdisc(dev_queue, new);
 
 	if (new)

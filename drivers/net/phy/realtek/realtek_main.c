@@ -747,6 +747,12 @@ static int rtl821x_probe(struct phy_device *phydev)
 		return dev_err_probe(dev, PTR_ERR(priv->clk),
 				     "failed to get phy clock\n");
 
+	/* The PHY needs a reset once its input clock is running */
+	if (priv->clk) {
+		phy_device_reset(phydev, 1);
+		phy_device_reset(phydev, 0);
+	}
+
 	priv->enable_aldps = of_property_read_bool(dev->of_node,
 						   "realtek,aldps-enable");
 	priv->disable_clk_out = of_property_read_bool(dev->of_node,
@@ -1062,6 +1068,30 @@ static int rtl8211_config_aneg(struct phy_device *phydev)
 	}
 
 	return 0;
+}
+
+static int rtl8211b_config_aneg(struct phy_device *phydev)
+{
+	int ret;
+
+	ret = genphy_config_aneg(phydev);
+	if (ret < 0)
+		return ret;
+
+	if (phydev->autoneg == AUTONEG_DISABLE ||
+	    !linkmode_test_bit(ETHTOOL_LINK_MODE_1000baseT_Full_BIT,
+			       phydev->advertising))
+		return 0;
+
+	/* The PHY links at 1000/Full but passes no received data unless
+	 * 1000/Half is advertised too, even if the MAC can't do 1000/Half.
+	 */
+	ret = phy_modify_changed(phydev, MII_CTRL1000, ADVERTISE_1000HALF,
+				 ADVERTISE_1000HALF);
+	if (ret <= 0)
+		return ret;
+
+	return genphy_restart_aneg(phydev);
 }
 
 static int rtl8211c_config_init(struct phy_device *phydev)
@@ -1412,13 +1442,10 @@ static int rtl8211f_resume(struct phy_device *phydev)
 	if (ret < 0)
 		return ret;
 
-	/* If the device was programmed for a PME event, restore the interrupt
-	 * enable so phylib can receive link state interrupts.
+	/* rtl8211f_suspend() may have left only the PME event enabled, and a
+	 * reset of the PHY during sleep clears the register.
 	 */
-	if (device_may_wakeup(&phydev->mdio.dev))
-		ret = phy_write_paged(phydev, 0xa42, RTL821x_INER, priv->iner);
-
-	return ret;
+	return phy_write_paged(phydev, 0xa42, RTL821x_INER, priv->iner);
 }
 
 static int rtl8211x_led_hw_is_supported(struct phy_device *phydev, u8 index,
@@ -3227,6 +3254,7 @@ static struct phy_driver realtek_drvs[] = {
 	}, {
 		PHY_ID_MATCH_EXACT(0x001cc912),
 		.name		= "RTL8211B Gigabit Ethernet",
+		.config_aneg	= rtl8211b_config_aneg,
 		.config_intr	= &rtl8211b_config_intr,
 		.handle_interrupt = rtl821x_handle_interrupt,
 		.read_mmd	= &genphy_read_mmd_unsupported,

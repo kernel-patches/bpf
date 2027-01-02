@@ -194,6 +194,8 @@ static void complete_skb(struct sk_buff *nskb, struct sk_buff *skb, int headln)
 	skb->destructor = NULL;
 	skb->sk = NULL;
 
+	nskb->decrypted = 0;
+
 	update_chksum(nskb, headln);
 
 	/* sock_efree means skb must gone through skb_orphan_partial() */
@@ -372,6 +374,10 @@ static struct sk_buff *tls_sw_fallback(struct sock *sk, struct sk_buff *skb)
 	int resync_sgs = 0;
 	s32 sync_size = 0;
 	u64 rcd_sn;
+
+	/* Skip pre-offload data and fallback ciphertext. */
+	if (!skb_is_decrypted(skb))
+		return skb;
 
 	/* worst case is:
 	 * MAX_SKB_FRAGS in tls_record_info

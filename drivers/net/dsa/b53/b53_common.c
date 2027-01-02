@@ -1406,6 +1406,16 @@ static int b53_setup(struct dsa_switch *ds)
 	 */
 	ds->untag_bridge_pvid = dev->tag_protocol == DSA_TAG_PROTO_NONE;
 
+	/* b53_setup_port() turns learning off on the CPU port, so let DSA tell
+	 * the switch which stations are behind it. Not without tags: then the
+	 * conduit or a VLAN interface on it is a port of the bridge, which
+	 * learns the stations behind the user ports there. Not tested on the
+	 * BCM5325 and the BCM5365.
+	 */
+	ds->assisted_learning_on_cpu_port =
+		dev->tag_protocol != DSA_TAG_PROTO_NONE &&
+		!is5325(dev) && !is5365(dev);
+
 	/* The switch does not tell us the original VLAN for untagged
 	 * packets, so keep the CPU port always tagged.
 	 */

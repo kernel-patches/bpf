@@ -1276,6 +1276,13 @@ static int mvpp2_cls_c2_build_match(struct mvpp2_rfs_rule *rule)
 		if (match.mask->vlan_dei)
 			return -EOPNOTSUPP;
 
+		/* The classifier cannot tell an 802.1Q tag from an 802.1ad
+		 * tag, so a rule that names the tag type would also match
+		 * the other one.
+		 */
+		if (match.mask->vlan_tpid)
+			return -EOPNOTSUPP;
+
 		/* vlan id and prio always seem to take a full 16-bit slot in
 		 * the Header Extracted Key.
 		 */

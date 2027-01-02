@@ -1103,6 +1103,10 @@ static int bcm_sf2_sw_setup(struct dsa_switch *ds)
 	unsigned int port;
 	int ret;
 
+	/* As in b53_setup() */
+	ds->assisted_learning_on_cpu_port =
+		priv->dev->tag_protocol != DSA_TAG_PROTO_NONE;
+
 	ret = b53_mirror_init(ds);
 	if (ret)
 		return ret;

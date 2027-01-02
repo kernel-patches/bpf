@@ -986,9 +986,13 @@ static int __init rds_init(void)
 	if (ret)
 		goto out;
 
-	ret = rds_conn_init();
+	ret = rds_cong_init();
 	if (ret)
 		goto out_bind;
+
+	ret = rds_conn_init();
+	if (ret)
+		goto out_cong;
 
 	ret = rds_threads_init();
 	if (ret)
@@ -1026,8 +1030,9 @@ out_threads:
 	rds_threads_exit();
 out_conn:
 	rds_conn_exit();
-	rds_cong_exit();
 	rds_page_exit();
+out_cong:
+	rds_cong_exit();
 out_bind:
 	rds_bind_lock_destroy();
 out:

@@ -4167,13 +4167,15 @@ static void mlx4_remove_one(struct pci_dev *pdev)
 
 	devlink_unregister(devlink);
 
-	devl_lock(devlink);
+	mutex_lock(&persist->interface_state_mutex);
 	if (mlx4_is_slave(dev))
 		persist->interface_state |= MLX4_INTERFACE_STATE_NOWAIT;
-
-	mutex_lock(&persist->interface_state_mutex);
 	persist->interface_state |= MLX4_INTERFACE_STATE_DELETION;
 	mutex_unlock(&persist->interface_state_mutex);
+
+	disable_work_sync(&persist->catas_work);
+
+	devl_lock(devlink);
 
 	/* Disabling SR-IOV is not allowed while there are active vf's */
 	if (mlx4_is_master(dev) && dev->flags & MLX4_FLAG_SRIOV) {
@@ -4191,7 +4193,6 @@ static void mlx4_remove_one(struct pci_dev *pdev)
 		mlx4_unload_one(pdev);
 	else
 		mlx4_info(dev, "%s: interface is down\n", __func__);
-	mlx4_catas_end(dev);
 	mlx4_crdump_end(dev);
 	if (dev->flags & MLX4_FLAG_SRIOV && !active_vfs) {
 		mlx4_warn(dev, "Disabling SR-IOV\n");
@@ -4202,8 +4203,9 @@ static void mlx4_remove_one(struct pci_dev *pdev)
 	mlx4_pci_disable_device(dev);
 	devl_params_unregister(devlink, mlx4_devlink_params,
 			       ARRAY_SIZE(mlx4_devlink_params));
-	kfree(dev->persist);
 	devl_unlock(devlink);
+	mlx4_catas_end(dev);
+	kfree(dev->persist);
 	devlink_free(devlink);
 }
 

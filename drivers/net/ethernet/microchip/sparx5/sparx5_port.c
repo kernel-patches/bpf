@@ -24,7 +24,10 @@ enum port_error {
 	SPX5_PERR_IFTYPE,
 };
 
-#define PAUSE_DISCARD        0xC
+/* ANA_CL_CAPTURE_BPDU_CFG has a two-bit action per address. */
+#define SPX5_BPDU_REDIR(slot)	BIT(2 * (slot))
+#define SPX5_BPDU_DISCARD(slot)	(3U << (2 * (slot)))
+
 #define ETH_MAXLEN           (ETH_DATA_LEN + ETH_HLEN + ETH_FCS_LEN)
 
 static void decode_sgmii_word(u16 lp_abil, struct sparx5_port_status *status)
@@ -1156,8 +1159,11 @@ int sparx5_port_init(struct sparx5 *sparx5,
 		 sparx5,
 		 QSYS_PAUSE_CFG(port->portno));
 
-	/* Discard pause frame 01-80-C2-00-00-01 */
-	spx5_wr(PAUSE_DISCARD, sparx5, ANA_CL_CAPTURE_BPDU_CFG(port->portno));
+	/* Redirect STP BPDUs and LLDP to the CPU and discard PAUSE frames. */
+	spx5_wr(SPX5_BPDU_REDIR(SPX5_BPDU_STP) |
+		SPX5_BPDU_DISCARD(SPX5_BPDU_PAUSE) |
+		SPX5_BPDU_REDIR(SPX5_BPDU_LLDP),
+		sparx5, ANA_CL_CAPTURE_BPDU_CFG(port->portno));
 
 	/* Discard SMAC multicast */
 	spx5_rmw(ANA_CL_FILTER_CTRL_FILTER_SMAC_MC_DIS_SET(0),

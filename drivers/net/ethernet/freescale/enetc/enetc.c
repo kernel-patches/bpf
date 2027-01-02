@@ -146,11 +146,17 @@ static void enetc_unmap_tx_buff(struct enetc_bdr *tx_ring,
 	/* For XDP_TX, pages come from RX, whereas for the other contexts where
 	 * we have is_dma_page_set, those come from skb_frag_dma_map. We need
 	 * to match the DMA mapping length, so we need to differentiate those.
+	 *
+	 * The device does not write to TX buffers, so there is nothing to sync
+	 * for the CPU. For XDP_TX, the other half of the page may be owned by
+	 * the stack, and syncing the entire page for the CPU could discard its
+	 * writes. For DMA_TO_DEVICE mappings, skipping the sync is a no-op.
 	 */
 	if (tx_swbd->is_dma_page)
-		dma_unmap_page(tx_ring->dev, tx_swbd->dma,
-			       tx_swbd->is_xdp_tx ? PAGE_SIZE : tx_swbd->len,
-			       tx_swbd->dir);
+		dma_unmap_page_attrs(tx_ring->dev, tx_swbd->dma,
+				     tx_swbd->is_xdp_tx ? PAGE_SIZE :
+				     tx_swbd->len, tx_swbd->dir,
+				     DMA_ATTR_SKIP_CPU_SYNC);
 	else
 		dma_unmap_single(tx_ring->dev, tx_swbd->dma,
 				 tx_swbd->len, tx_swbd->dir);
@@ -166,13 +172,23 @@ static void enetc_free_tx_frame(struct enetc_bdr *tx_ring,
 	if (tx_swbd->dma)
 		enetc_unmap_tx_buff(tx_ring, tx_swbd);
 
-	if (xdp_frame) {
+	if (tx_swbd->is_xdp_tx) {
+		struct enetc_ndev_priv *priv = netdev_priv(tx_ring->ndev);
+		struct enetc_bdr *rx_ring;
+
+		rx_ring = enetc_rx_ring_from_xdp_tx_ring(priv, tx_ring);
+		rx_ring->xdp.xdp_tx_in_flight--;
+		__free_page(tx_swbd->page);
+	} else if (xdp_frame) {
 		xdp_return_frame(tx_swbd->xdp_frame);
-		tx_swbd->xdp_frame = NULL;
 	} else if (skb) {
 		dev_kfree_skb_any(skb);
-		tx_swbd->skb = NULL;
 	}
+
+	/* Like enetc_clean_tx_ring(), scrub the swbd so that no
+	 * stale state is inherited when it is reused during xmit.
+	 */
+	memset(tx_swbd, 0, sizeof(*tx_swbd));
 }
 
 /* Let H/W know BD ring has been updated */
@@ -882,7 +898,6 @@ static int enetc_lso_map_data(struct enetc_bdr *tx_ring, struct sk_buff *skb,
 
 static int enetc_lso_hw_offload(struct enetc_bdr *tx_ring, struct sk_buff *skb)
 {
-	struct enetc_tx_swbd *tx_swbd;
 	struct enetc_lso_t lso = {0};
 	int err, i, count = 0;
 
@@ -906,13 +921,7 @@ static int enetc_lso_hw_offload(struct enetc_bdr *tx_ring, struct sk_buff *skb)
 	return count;
 
 dma_err:
-	do {
-		tx_swbd = &tx_ring->tx_swbd[i];
-		enetc_free_tx_frame(tx_ring, tx_swbd);
-		if (i == 0)
-			i = tx_ring->bd_count;
-		i--;
-	} while (--count);
+	enetc_unwind_tx_frame(tx_ring, count, i);
 
 	return 0;
 }
@@ -1268,13 +1277,18 @@ static void enetc_recycle_xdp_tx_buff(struct enetc_bdr *tx_ring,
 	struct enetc_rx_swbd rx_swbd = {
 		.dma = tx_swbd->dma,
 		.page = tx_swbd->page,
-		.page_offset = tx_swbd->page_offset,
 		.dir = tx_swbd->dir,
-		.len = tx_swbd->len,
 	};
 	struct enetc_bdr *rx_ring;
 
 	rx_ring = enetc_rx_ring_from_xdp_tx_ring(priv, tx_ring);
+
+	/* The BPF program may have moved the start of the TX data anywhere
+	 * within the half page, so restore the RX buffer offset.
+	 */
+	rx_swbd.page_offset = ALIGN_DOWN(tx_swbd->page_offset,
+					 ENETC_RXB_TRUESIZE) +
+			      rx_ring->buffer_offset;
 
 	if (likely(enetc_swbd_unused(rx_ring))) {
 		enetc_reuse_page(rx_ring, &rx_swbd);
@@ -1292,8 +1306,8 @@ static void enetc_recycle_xdp_tx_buff(struct enetc_bdr *tx_ring,
 		 */
 		rx_ring->stats.recycle_failures++;
 
-		dma_unmap_page(rx_ring->dev, rx_swbd.dma, PAGE_SIZE,
-			       rx_swbd.dir);
+		dma_unmap_page_attrs(rx_ring->dev, rx_swbd.dma, PAGE_SIZE,
+				     rx_swbd.dir, DMA_ATTR_SKIP_CPU_SYNC);
 		__free_page(rx_swbd.page);
 	}
 
@@ -1574,8 +1588,13 @@ static void enetc_flip_rx_buff(struct enetc_bdr *rx_ring,
 
 		enetc_put_rx_buff(rx_ring, rx_swbd);
 	} else {
-		dma_unmap_page(rx_ring->dev, rx_swbd->dma, PAGE_SIZE,
-			       rx_swbd->dir);
+		/* The buffer was already synced for the CPU by
+		 * enetc_get_rx_buff(), and the CPU may have written to the
+		 * page since then (skb_shared_info, BPF program, the stack
+		 * owning the other half). Don't let the unmap discard that.
+		 */
+		dma_unmap_page_attrs(rx_ring->dev, rx_swbd->dma, PAGE_SIZE,
+				     rx_swbd->dir, DMA_ATTR_SKIP_CPU_SYNC);
 		rx_swbd->page = NULL;
 	}
 }
@@ -1871,16 +1890,19 @@ int enetc_xdp_xmit(struct net_device *ndev, int num_frames,
 	struct enetc_ndev_priv *priv = netdev_priv(ndev);
 	struct skb_shared_info *shinfo;
 	struct enetc_bdr *tx_ring;
-	int xdp_tx_bd_cnt, i, k;
-	int xdp_tx_frm_cnt = 0;
-
-	if (unlikely(test_bit(ENETC_TX_DOWN, &priv->flags) ||
-		     !netif_carrier_ok(ndev)))
-		return -ENETDOWN;
-
-	enetc_lock_mdio();
+	int xdp_tx_bd_cnt;
+	int i, k = 0;
+	int err = 0;
 
 	tx_ring = priv->xdp_tx_ring[smp_processor_id()];
+
+	if (unlikely(test_bit(ENETC_TX_DOWN, &priv->flags) ||
+		     !netif_carrier_ok(ndev))) {
+		err = -ENETDOWN;
+		goto out;
+	}
+
+	enetc_lock_mdio();
 
 	prefetchw(ENETC_TXBD(*tx_ring, tx_ring->next_to_use));
 
@@ -1902,21 +1924,22 @@ int enetc_xdp_xmit(struct net_device *ndev, int num_frames,
 			for (i = 0; i < xdp_tx_bd_cnt; i++)
 				enetc_unmap_tx_buff(tx_ring,
 						    &xdp_redirect_arr[i]);
-			tx_ring->stats.xdp_tx_drops++;
 			break;
 		}
-
-		xdp_tx_frm_cnt++;
 	}
 
-	if (unlikely((flags & XDP_XMIT_FLUSH) || k != xdp_tx_frm_cnt))
+	if (unlikely((flags & XDP_XMIT_FLUSH) || (k && k < num_frames)))
 		enetc_update_tx_ring_tail(tx_ring);
-
-	tx_ring->stats.xdp_tx += xdp_tx_frm_cnt;
 
 	enetc_unlock_mdio();
 
-	return xdp_tx_frm_cnt;
+out:
+	atomic_long_add(k, &tx_ring->stats.xdp_tx);
+	if (unlikely(num_frames > k))
+		atomic_long_add(num_frames - k,
+				&tx_ring->stats.xdp_tx_drops);
+
+	return err ?: k;
 }
 EXPORT_SYMBOL_GPL(enetc_xdp_xmit);
 
@@ -1925,9 +1948,6 @@ static void enetc_map_rx_buff_to_xdp(struct enetc_bdr *rx_ring, int i,
 {
 	struct enetc_rx_swbd *rx_swbd = enetc_get_rx_buff(rx_ring, i, size);
 	void *hard_start = page_address(rx_swbd->page) + rx_swbd->page_offset;
-
-	/* To be used for XDP_TX */
-	rx_swbd->len = size;
 
 	xdp_prepare_buff(xdp_buff, hard_start - rx_ring->buffer_offset,
 			 rx_ring->buffer_offset, size, false);
@@ -1939,9 +1959,6 @@ static void enetc_add_rx_buff_to_xdp(struct enetc_bdr *rx_ring, int i,
 	struct skb_shared_info *shinfo = xdp_get_shared_info_from_buff(xdp_buff);
 	struct enetc_rx_swbd *rx_swbd = enetc_get_rx_buff(rx_ring, i, size);
 	skb_frag_t *frag;
-
-	/* To be used for XDP_TX */
-	rx_swbd->len = size;
 
 	if (!xdp_buff_has_frags(xdp_buff)) {
 		xdp_buff_set_frags_flag(xdp_buff);
@@ -1990,28 +2007,57 @@ static void enetc_build_xdp_buff(struct enetc_bdr *rx_ring, u32 bd_status,
 }
 
 /* Convert RX buffer descriptors to TX buffer descriptors. These will be
- * recycled back into the RX ring in enetc_clean_tx_ring.
+ * recycled back into the RX ring in enetc_clean_tx_ring. The data offset and
+ * length of each buffer are taken from the xdp_buff, because the BPF program
+ * may have changed them.
  */
 static int enetc_rx_swbd_to_xdp_tx_swbd(struct enetc_tx_swbd *xdp_tx_arr,
 					struct enetc_bdr *rx_ring,
+					struct xdp_buff *xdp_buff,
 					int rx_ring_first, int rx_ring_last)
 {
+	struct skb_shared_info *shinfo = xdp_get_shared_info_from_buff(xdp_buff);
 	int n = 0;
 
 	for (; rx_ring_first != rx_ring_last;
-	     n++, enetc_bdr_idx_inc(rx_ring, &rx_ring_first)) {
+	     enetc_bdr_idx_inc(rx_ring, &rx_ring_first)) {
 		struct enetc_rx_swbd *rx_swbd = &rx_ring->rx_swbd[rx_ring_first];
 		struct enetc_tx_swbd *tx_swbd = &xdp_tx_arr[n];
+		unsigned int page_offset, len;
+
+		if (n == 0) {
+			page_offset = xdp_buff->data -
+				      page_address(rx_swbd->page);
+			len = xdp_buff->data_end - xdp_buff->data;
+		} else {
+			skb_frag_t *frag;
+
+			/* Skip frags released by the BPF program */
+			if (!rx_swbd->page)
+				continue;
+
+			frag = &shinfo->frags[n - 1];
+			page_offset = skb_frag_off(frag);
+			len = skb_frag_size(frag);
+		}
+
+		/* The BPF program may have written to the buffer, including
+		 * to the headroom, which was never synced for the CPU.
+		 */
+		dma_sync_single_range_for_device(rx_ring->dev, rx_swbd->dma,
+						 page_offset, len,
+						 rx_swbd->dir);
 
 		/* No need to dma_map, we already have DMA_BIDIRECTIONAL */
 		tx_swbd->dma = rx_swbd->dma;
 		tx_swbd->dir = rx_swbd->dir;
 		tx_swbd->page = rx_swbd->page;
-		tx_swbd->page_offset = rx_swbd->page_offset;
-		tx_swbd->len = rx_swbd->len;
+		tx_swbd->page_offset = page_offset;
+		tx_swbd->len = len;
 		tx_swbd->is_dma_page = true;
 		tx_swbd->is_xdp_tx = true;
 		tx_swbd->is_eof = false;
+		n++;
 	}
 
 	/* We rely on caller providing an rx_ring_last > rx_ring_first */
@@ -2020,12 +2066,86 @@ static int enetc_rx_swbd_to_xdp_tx_swbd(struct enetc_tx_swbd *xdp_tx_arr,
 	return n;
 }
 
+static int enetc_xdp_buff_nr_frags(struct xdp_buff *xdp_buff)
+{
+	if (likely(!xdp_buff_has_frags(xdp_buff)))
+		return 0;
+
+	return xdp_get_shared_info_from_buff(xdp_buff)->nr_frags;
+}
+
+/* The BPF program may release frags of a multi-buffer xdp_buff, using
+ * bpf_xdp_adjust_tail() or bpf_xdp_pull_data(). These helpers call
+ * __xdp_return() on the frag, which for MEM_TYPE_PAGE_SHARED drops a page
+ * reference. The RX ring still has the page DMA-mapped, so take a temporary
+ * extra reference on the frag pages while the BPF program runs, to ensure that
+ * a released page cannot be freed before the RX ring unmaps it.
+ *
+ * No BPF helper can release the head buffer: bpf_xdp_adjust_head() and
+ * bpf_xdp_adjust_meta() only move pointers within it, bpf_xdp_adjust_tail()
+ * stops shrinking at ETH_HLEN and only moves xdp->data_end once it runs out
+ * of frags, and bpf_xdp_pull_data() copies data into it. So the head buffer
+ * does not need the extra reference, and single-buffer frames, which are the
+ * common case, do not pay for it.
+ */
+static void enetc_xdp_get_frags(struct enetc_bdr *rx_ring, int rx_ring_first,
+				int rx_ring_last)
+{
+	/* Skip the head buffer */
+	enetc_bdr_idx_inc(rx_ring, &rx_ring_first);
+
+	while (rx_ring_first != rx_ring_last) {
+		page_ref_inc(rx_ring->rx_swbd[rx_ring_first].page);
+		enetc_bdr_idx_inc(rx_ring, &rx_ring_first);
+	}
+}
+
+/* Drop the temporary references taken by enetc_xdp_get_frags(). The frags
+ * which were not released keep their relative order, so they can be matched
+ * against the RX software BDs by page. For a released frag, the temporary
+ * reference was already consumed by __xdp_return(), and the RX ring must
+ * forget about the buffer: unmap the page, drop the RX ring's own reference,
+ * and let enetc_refill_rx_ring() allocate a new page in its place.
+ */
+static void enetc_xdp_put_frags(struct enetc_bdr *rx_ring,
+				struct xdp_buff *xdp_buff, int rx_ring_first,
+				int rx_ring_last)
+{
+	struct skb_shared_info *shinfo = xdp_get_shared_info_from_buff(xdp_buff);
+	int f = 0, nr_frags = enetc_xdp_buff_nr_frags(xdp_buff);
+
+	/* Skip the head buffer */
+	enetc_bdr_idx_inc(rx_ring, &rx_ring_first);
+
+	while (rx_ring_first != rx_ring_last) {
+		struct enetc_rx_swbd *rx_swbd = &rx_ring->rx_swbd[rx_ring_first];
+
+		if (f < nr_frags &&
+		    skb_frag_page(&shinfo->frags[f]) == rx_swbd->page) {
+			page_ref_dec(rx_swbd->page);
+			f++;
+		} else {
+			/* The other half of the page may be owned by the stack */
+			dma_unmap_page_attrs(rx_ring->dev, rx_swbd->dma,
+					     PAGE_SIZE, rx_swbd->dir,
+					     DMA_ATTR_SKIP_CPU_SYNC);
+			put_page(rx_swbd->page);
+			rx_swbd->page = NULL;
+		}
+
+		enetc_bdr_idx_inc(rx_ring, &rx_ring_first);
+	}
+}
+
 static void enetc_xdp_drop(struct enetc_bdr *rx_ring, int rx_ring_first,
 			   int rx_ring_last)
 {
 	while (rx_ring_first != rx_ring_last) {
-		enetc_put_rx_buff(rx_ring,
-				  &rx_ring->rx_swbd[rx_ring_first]);
+		struct enetc_rx_swbd *rx_swbd = &rx_ring->rx_swbd[rx_ring_first];
+
+		/* Skip frags released by the BPF program */
+		if (rx_swbd->page)
+			enetc_put_rx_buff(rx_ring, rx_swbd);
 		enetc_bdr_idx_inc(rx_ring, &rx_ring_first);
 	}
 }
@@ -2034,8 +2154,11 @@ static void enetc_bulk_flip_buff(struct enetc_bdr *rx_ring, int rx_ring_first,
 				 int rx_ring_last)
 {
 	while (rx_ring_first != rx_ring_last) {
-		enetc_flip_rx_buff(rx_ring,
-				   &rx_ring->rx_swbd[rx_ring_first]);
+		struct enetc_rx_swbd *rx_swbd = &rx_ring->rx_swbd[rx_ring_first];
+
+		/* Skip frags released by the BPF program */
+		if (rx_swbd->page)
+			enetc_flip_rx_buff(rx_ring, rx_swbd);
 		enetc_bdr_idx_inc(rx_ring, &rx_ring_first);
 	}
 }
@@ -2064,6 +2187,7 @@ static int enetc_clean_rx_ring_xdp(struct enetc_bdr *rx_ring,
 		struct sk_buff *skb;
 		int orig_i, err;
 		u32 bd_status;
+		int nr_frags;
 
 		rxbd = enetc_rxbd(rx_ring, i);
 		bd_status = le32_to_cpu(rxbd->r.lstatus);
@@ -2091,7 +2215,14 @@ static int enetc_clean_rx_ring_xdp(struct enetc_bdr *rx_ring,
 			rx_byte_cnt += VLAN_HLEN;
 		rx_byte_cnt += xdp_get_buff_len(&xdp_buff);
 
+		nr_frags = enetc_xdp_buff_nr_frags(&xdp_buff);
+		if (unlikely(nr_frags))
+			enetc_xdp_get_frags(rx_ring, orig_i, i);
+
 		xdp_act = bpf_prog_run_xdp(prog, &xdp_buff);
+
+		if (unlikely(nr_frags))
+			enetc_xdp_put_frags(rx_ring, &xdp_buff, orig_i, i);
 
 		switch (xdp_act) {
 		default:
@@ -2129,19 +2260,19 @@ static int enetc_clean_rx_ring_xdp(struct enetc_bdr *rx_ring,
 			tx_ring = priv->xdp_tx_ring[rx_ring->index];
 			if (unlikely(test_bit(ENETC_TX_DOWN, &priv->flags))) {
 				enetc_xdp_drop(rx_ring, orig_i, i);
-				tx_ring->stats.xdp_tx_drops++;
+				atomic_long_inc(&tx_ring->stats.xdp_tx_drops);
 				break;
 			}
 
 			xdp_tx_bd_cnt = enetc_rx_swbd_to_xdp_tx_swbd(xdp_tx_arr,
 								     rx_ring,
+								     &xdp_buff,
 								     orig_i, i);
 
 			if (!enetc_xdp_tx(tx_ring, xdp_tx_arr, xdp_tx_bd_cnt)) {
 				enetc_xdp_drop(rx_ring, orig_i, i);
-				tx_ring->stats.xdp_tx_drops++;
+				atomic_long_inc(&tx_ring->stats.xdp_tx_drops);
 			} else {
-				tx_ring->stats.xdp_tx++;
 				rx_ring->xdp.xdp_tx_in_flight += xdp_tx_bd_cnt;
 				xdp_tx_frm_cnt++;
 				/* The XDP_TX enqueue was successful, so we
@@ -2158,14 +2289,21 @@ static int enetc_clean_rx_ring_xdp(struct enetc_bdr *rx_ring,
 			}
 			break;
 		case XDP_REDIRECT:
+			/* The redirect target may free the buffers before
+			 * xdp_do_redirect() returns, so the RX ring must take
+			 * its references to the other page halves, and decide
+			 * whether they are reusable, while the buffers still
+			 * hold their own references.
+			 */
+			enetc_bulk_flip_buff(rx_ring, orig_i, i);
+
 			enetc_unlock_mdio();
 			err = xdp_do_redirect(rx_ring->ndev, &xdp_buff, prog);
 			enetc_lock_mdio();
 			if (unlikely(err)) {
-				enetc_xdp_drop(rx_ring, orig_i, i);
+				xdp_return_buff(&xdp_buff);
 				rx_ring->stats.xdp_redirect_failures++;
 			} else {
-				enetc_bulk_flip_buff(rx_ring, orig_i, i);
 				xdp_redirect_frm_cnt++;
 				rx_ring->stats.xdp_redirect++;
 			}
@@ -2186,8 +2324,10 @@ out:
 		enetc_lock_mdio();
 	}
 
-	if (xdp_tx_frm_cnt)
+	if (xdp_tx_frm_cnt) {
+		atomic_long_add(xdp_tx_frm_cnt, &tx_ring->stats.xdp_tx);
 		enetc_update_tx_ring_tail(tx_ring);
+	}
 
 	if (cleaned_cnt > rx_ring->xdp.xdp_tx_in_flight)
 		enetc_refill_rx_ring(rx_ring, enetc_bd_unused(rx_ring) -
@@ -2539,8 +2679,9 @@ static void enetc_free_rx_ring(struct enetc_bdr *rx_ring)
 		if (!rx_swbd->page)
 			continue;
 
-		dma_unmap_page(rx_ring->dev, rx_swbd->dma, PAGE_SIZE,
-			       rx_swbd->dir);
+		/* The other half of the page may be owned by the stack */
+		dma_unmap_page_attrs(rx_ring->dev, rx_swbd->dma, PAGE_SIZE,
+				     rx_swbd->dir, DMA_ATTR_SKIP_CPU_SYNC);
 		__free_page(rx_swbd->page);
 		rx_swbd->page = NULL;
 	}
@@ -3147,6 +3288,10 @@ void enetc_stop(struct net_device *ndev)
 
 	set_bit(ENETC_TX_DOWN, &priv->flags);
 
+	/* Wait for in-flight .ndo_xdp_xmit() calls to observe ENETC_TX_DOWN */
+	if (ndev->netdev_ops->ndo_xdp_xmit)
+		synchronize_net();
+
 	netif_tx_stop_all_queues(ndev);
 
 	enetc_disable_rx_bdrs(priv);
@@ -3406,6 +3551,7 @@ static int enetc_setup_xdp_prog(struct net_device *ndev, struct bpf_prog *prog,
 	int num_xdp_tx_queues = prog ? num_possible_cpus() : 0;
 	struct enetc_ndev_priv *priv = netdev_priv(ndev);
 	bool extended;
+	int err;
 
 	if (priv->min_num_stack_tx_queues + num_xdp_tx_queues >
 	    priv->num_tx_rings) {
@@ -3417,12 +3563,33 @@ static int enetc_setup_xdp_prog(struct net_device *ndev, struct bpf_prog *prog,
 		return -EBUSY;
 	}
 
+	/* The XDP TX rings used by ndo_xdp_xmit() are handed back to the
+	 * network stack when the XDP program is removed. Stop accepting
+	 * redirected frames, and wait for callers which may have seen us as
+	 * a redirect target to finish, before that happens. If the interface
+	 * is running, enetc_stop() waits. Otherwise, ENETC_TX_DOWN keeps
+	 * these callers out only until the next enetc_open(), so wait here.
+	 */
+	if (!prog) {
+		xdp_features_clear_redirect_target(ndev);
+		if (!netif_running(ndev))
+			synchronize_net();
+	}
+
 	extended = !!(priv->active_offloads & ENETC_F_RX_TSTAMP);
 
 	/* The buffer layout is changing, so we need to drain the old
 	 * RX buffers and seed new ones.
 	 */
-	return enetc_reconfigure(priv, extended, enetc_reconfigure_xdp_cb, prog);
+	err = enetc_reconfigure(priv, extended, enetc_reconfigure_xdp_cb, prog);
+
+	/* Advertise ndo_xdp_xmit() support only while XDP TX rings are
+	 * reserved, i.e. while an XDP program is attached.
+	 */
+	if (priv->xdp_prog)
+		xdp_features_set_redirect_target(ndev, true);
+
+	return err;
 }
 
 int enetc_setup_bpf(struct net_device *ndev, struct netdev_bpf *bpf)

@@ -294,30 +294,35 @@ void bnxt_ulp_stop(struct bnxt *bp)
 
 		aux_priv = bp->aux_priv[i];
 		edev = bp->edev[i];
-		mutex_lock(&edev->en_dev_lock);
 		if (i == BNXT_AUXDEV_FWCTL) {
+			mutex_lock(&edev->en_dev_lock);
 			edev->flags |= BNXT_EN_FLAG_ULP_STOPPED;
 			mutex_unlock(&edev->en_dev_lock);
 			continue;
 		}
+
+		adev = &aux_priv->aux_dev;
+		device_lock(&adev->dev);
+		mutex_lock(&edev->en_dev_lock);
 		if (!bnxt_ulp_registered(edev) ||
 		    (edev->flags & BNXT_EN_FLAG_ULP_STOPPED)) {
 			mutex_unlock(&edev->en_dev_lock);
+			device_unlock(&adev->dev);
 			continue;
 		}
 
 		edev->flags |= BNXT_EN_FLAG_ULP_STOPPED;
+		edev->en_state = bp->state;
+		mutex_unlock(&edev->en_dev_lock);
 
-		adev = &aux_priv->aux_dev;
 		if (adev->dev.driver) {
 			const struct auxiliary_driver *adrv;
 			pm_message_t pm = {};
 
 			adrv = to_auxiliary_drv(adev->dev.driver);
-			edev->en_state = bp->state;
 			adrv->suspend(adev, pm);
 		}
-		mutex_unlock(&edev->en_dev_lock);
+		device_unlock(&adev->dev);
 	}
 	mutex_unlock(&bp->auxdev_lock);
 }
@@ -337,33 +342,49 @@ void bnxt_ulp_start(struct bnxt *bp)
 
 		aux_priv = bp->aux_priv[i];
 		edev = bp->edev[i];
+		if (i == BNXT_AUXDEV_FWCTL) {
+			mutex_lock(&edev->en_dev_lock);
+			edev->flags &= ~BNXT_EN_FLAG_ULP_STOPPED;
+			mutex_unlock(&edev->en_dev_lock);
+			continue;
+		}
+
+		adev = &aux_priv->aux_dev;
+		device_lock(&adev->dev);
 		mutex_lock(&edev->en_dev_lock);
-		if (i == BNXT_AUXDEV_FWCTL || !bnxt_ulp_registered(edev) ||
+		if (!bnxt_ulp_registered(edev) ||
 		    !(edev->flags & BNXT_EN_FLAG_ULP_STOPPED)) {
-			goto clear_flag_continue;
+			edev->flags &= ~BNXT_EN_FLAG_ULP_STOPPED;
+			mutex_unlock(&edev->en_dev_lock);
+			device_unlock(&adev->dev);
+			continue;
 		}
 
 		if (edev->ulp_tbl->msix_requested &&
 		    bnxt_fill_msix_vecs(bp, edev->msix_entries)) {
 			/* Stay stopped if there are no vectors */
 			mutex_unlock(&edev->en_dev_lock);
+			device_unlock(&adev->dev);
 			netdev_warn(bp->dev,
 				    "No IRQ vectors available for auxiliary device type %d during ULP start.\n",
 				    i);
 			continue;
 		}
 
-		adev = &aux_priv->aux_dev;
+		edev->en_state = bp->state;
+		mutex_unlock(&edev->en_dev_lock);
+
 		if (adev->dev.driver) {
 			const struct auxiliary_driver *adrv;
 
 			adrv = to_auxiliary_drv(adev->dev.driver);
-			edev->en_state = bp->state;
 			adrv->resume(adev);
 		}
-clear_flag_continue:
+
+		mutex_lock(&edev->en_dev_lock);
 		edev->flags &= ~BNXT_EN_FLAG_ULP_STOPPED;
 		mutex_unlock(&edev->en_dev_lock);
+		device_unlock(&adev->dev);
 	}
 	mutex_unlock(&bp->auxdev_lock);
 }

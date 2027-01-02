@@ -484,6 +484,9 @@ static int ctrl_cmd_new_server(struct sockaddr_qrtr *from,
 	if (from->sq_node == qrtr_ns.local_node) {
 		node_id = from->sq_node;
 		port = from->sq_port;
+	} else if (node_id == qrtr_ns.local_node) {
+		/* Remote nodes can't change the servers of the local node */
+		return -EINVAL;
 	}
 
 	srv = server_add(service, instance, node_id, port);
@@ -521,6 +524,9 @@ static int ctrl_cmd_del_server(struct sockaddr_qrtr *from,
 	if (from->sq_node == qrtr_ns.local_node) {
 		node_id = from->sq_node;
 		port = from->sq_port;
+	} else if (node_id == qrtr_ns.local_node) {
+		/* Remote nodes can't change the servers of the local node */
+		return -EINVAL;
 	}
 
 	/* Local servers may only unregister themselves */

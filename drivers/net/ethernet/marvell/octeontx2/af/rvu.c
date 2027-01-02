@@ -222,24 +222,35 @@ void rvu_free_bitmap(struct rsrc_bmap *rsrc)
 	kfree(rsrc->bmap);
 }
 
-/* Get block LF's HW index from a PF_FUNC's block slot number */
-int rvu_get_lf(struct rvu *rvu, struct rvu_block *block, u16 pcifunc, u16 slot)
+/* Get block LF's HW index from a PF_FUNC's block slot number.
+ * The caller holds rsrc_lock for as long as it uses the index.
+ */
+int __rvu_get_lf(struct rvu *rvu, struct rvu_block *block, u16 pcifunc,
+		 u16 slot)
 {
 	u16 match = 0;
 	int lf;
 
-	mutex_lock(&rvu->rsrc_lock);
+	lockdep_assert_held(&rvu->rsrc_lock);
+
 	for (lf = 0; lf < block->lf.max; lf++) {
 		if (block->fn_map[lf] == pcifunc) {
-			if (slot == match) {
-				mutex_unlock(&rvu->rsrc_lock);
+			if (slot == match)
 				return lf;
-			}
 			match++;
 		}
 	}
-	mutex_unlock(&rvu->rsrc_lock);
 	return -ENODEV;
+}
+
+int rvu_get_lf(struct rvu *rvu, struct rvu_block *block, u16 pcifunc, u16 slot)
+{
+	int lf;
+
+	mutex_lock(&rvu->rsrc_lock);
+	lf = __rvu_get_lf(rvu, block, pcifunc, slot);
+	mutex_unlock(&rvu->rsrc_lock);
+	return lf;
 }
 
 /* Convert BLOCK_TYPE_E to a BLOCK_ADDR_E.
@@ -3549,6 +3560,7 @@ static int rvu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
 	struct device *dev = &pdev->dev;
 	struct rvu *rvu;
+	u16 nix_maxlf;
 	int    err;
 
 	if (atomic_cmpxchg(&device_bound, 0, 1) != 0) {
@@ -3670,8 +3682,11 @@ static int rvu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 			  rvu->fwdata->ptp_ext_tstamp);
 
 	/* Alloc CINT and QINT memory */
+	mutex_lock(&rvu->rsrc_lock);
+	nix_maxlf = rvu->hw->block[BLKADDR_NIX0].lf.max;
+	mutex_unlock(&rvu->rsrc_lock);
 	rvu_alloc_cint_qint_mem(rvu, &rvu->pf[RVU_AFPF], BLKADDR_NIX0,
-				(rvu->hw->block[BLKADDR_NIX0].lf.max));
+				nix_maxlf);
 	return 0;
 err_dl:
 	rvu_unregister_dl(rvu);

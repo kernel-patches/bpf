@@ -10,6 +10,7 @@
 #include <linux/sched.h>
 #include <linux/string.h>
 #include <linux/atomic.h>
+#include <linux/spinlock.h>
 
 /*
  * Define this to get debugging messages.
@@ -90,6 +91,8 @@ typedef struct {
 typedef struct {
 	fsm_instance *fi;
 	struct timer_list tl;
+	spinlock_t lock;	/* serializes arming against expiry */
+	bool armed;		/* an arm has not been consumed yet */
 	int expire_event;
 	void *event_arg;
 } fsm_timer;
@@ -238,7 +241,9 @@ void fsm_settimer(fsm_instance *fi, fsm_timer *this);
  * fsm_deltimer - Clears a pending timer of an FSM instance
  * @timer: The timer to clear
  *
- * Stops and removes the timer. Safe to call on an inactive timer.
+ * Stops and removes the timer.  An expiry that has not yet claimed the
+ * stored event is not delivered; one that has is not waited for.  Safe to
+ * call on an inactive timer.
  */
 void fsm_deltimer(fsm_timer *timer);
 

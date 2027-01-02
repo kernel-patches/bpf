@@ -297,17 +297,20 @@ static int t7xx_ccmni_wwan_newlink(void *ctxt, struct net_device *dev, u32 if_id
 	if (if_id >= ARRAY_SIZE(ctlb->ccmni_inst))
 		return -EINVAL;
 
+	if (ctlb->ccmni_inst[if_id])
+		return -EBUSY;
+
 	ccmni = wwan_netdev_drvpriv(dev);
 	ccmni->index = if_id;
 	ccmni->ctlb = ctlb;
 	ccmni->dev = dev;
 	atomic_set(&ccmni->usage, 0);
-	WRITE_ONCE(ctlb->ccmni_inst[if_id], ccmni);
 
 	ret = register_netdevice(dev);
 	if (ret)
 		return ret;
 
+	WRITE_ONCE(ctlb->ccmni_inst[if_id], ccmni);
 	netif_device_attach(dev);
 	return 0;
 }
@@ -438,6 +441,7 @@ static void t7xx_ccmni_recv_skb(struct t7xx_ccmni_ctrl *ccmni_ctlb, struct sk_bu
 	else
 		skb->protocol = htons(ETH_P_IP);
 
+	skb_reset_mac_header(skb);
 	skb_len = skb->len;
 	napi_gro_receive(napi, skb);
 	net_dev->stats.rx_packets++;

@@ -5707,6 +5707,44 @@ void tcp_data_ready(struct sock *sk)
 		READ_ONCE(sk->sk_data_ready)(sk);
 }
 
+/* Copies the data of an skb with a frag_list to new pages, to free the memory
+ * held by the skbs in the list.
+ */
+static noinline struct sk_buff *tcp_condense_frag_list(struct sk_buff *skb)
+{
+	int headroom = skb_headroom(skb);
+	int i, err, offset = 0;
+	struct sk_buff *nskb;
+
+	nskb = alloc_skb_with_frags(headroom, skb->len, PAGE_ALLOC_COSTLY_ORDER,
+				    &err, GFP_ATOMIC | __GFP_NOWARN |
+				    __GFP_NOMEMALLOC);
+	if (!nskb)
+		return NULL;
+
+	/* Keep the headers at the same offsets for skb_copy_header() */
+	skb_reserve(nskb, headroom);
+	memcpy(nskb->head, skb->head, headroom);
+
+	nskb->data_len = skb->len;
+	nskb->len = skb->len;
+	for (i = 0; i < skb_shinfo(nskb)->nr_frags; i++) {
+		skb_frag_t *frag = &skb_shinfo(nskb)->frags[i];
+
+		if (skb_copy_bits(skb, offset, skb_frag_address(frag),
+				  skb_frag_size(frag))) {
+			__kfree_skb(nskb);
+			return NULL;
+		}
+		offset += skb_frag_size(frag);
+	}
+
+	skb_copy_header(nskb, skb);
+	*skb_hwtstamps(nskb) = *skb_hwtstamps(skb);
+	__kfree_skb(skb);
+	return nskb;
+}
+
 static void tcp_data_queue(struct sock *sk, struct sk_buff *skb)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
@@ -5766,6 +5804,22 @@ queue_and_out:
 			if (skb_queue_len(&sk->sk_receive_queue) && skb->len) {
 				NET_INC_STATS(sock_net(sk), LINUX_MIB_TCPRCVQDROP);
 				goto drop;
+			}
+			if (skb_has_frag_list(skb) && skb_frags_readable(skb) &&
+			    skb->len <= MAX_SKB_FRAGS * PAGE_SIZE &&
+			    skb->truesize > PAGE_ALIGN(skb->len) +
+					    skb_head_truesize(skb_headroom(skb),
+							      GFP_ATOMIC)) {
+				struct sk_buff *nskb;
+
+				nskb = tcp_condense_frag_list(skb);
+				if (!nskb) {
+					NET_INC_STATS(sock_net(sk),
+						      LINUX_MIB_TCPRCVQDROP);
+					reason = SKB_DROP_REASON_NOMEM;
+					goto drop;
+				}
+				skb = nskb;
 			}
 			sk_forced_mem_schedule(sk, skb->truesize);
 		}

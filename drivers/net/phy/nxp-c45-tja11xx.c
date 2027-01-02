@@ -389,7 +389,13 @@ static int _nxp_c45_ptp_gettimex64(struct ptp_clock_info *ptp,
 	struct nxp_c45_phy *priv = container_of(ptp, struct nxp_c45_phy, caps);
 	const struct nxp_c45_regmap *regmap = nxp_c45_get_regmap(priv->phydev);
 
+	/* Setting ltc_read latches the LTC into the read registers, so this
+	 * write is where the device time is sampled. The reads below only
+	 * fetch the latched value and are outside the pre/post bracket.
+	 */
+	ptp_read_system_prets(sts);
 	nxp_c45_set_reg_field(priv->phydev, &regmap->ltc_read);
+	ptp_read_system_postts(sts);
 	ts->tv_nsec = phy_read_mmd(priv->phydev, MDIO_MMD_VEND1,
 				   regmap->vend1_ltc_rd_nsec_0);
 	ts->tv_nsec |= phy_read_mmd(priv->phydev, MDIO_MMD_VEND1,

@@ -587,8 +587,12 @@ int dpaa2_mac_connect(struct dpaa2_mac *mac)
 			serdes_phy = NULL;
 		else if (IS_ERR(serdes_phy))
 			return PTR_ERR(serdes_phy);
-		else
-			phy_init(serdes_phy);
+
+		err = phy_init(serdes_phy);
+		if (err) {
+			of_phy_put(serdes_phy);
+			return err;
+		}
 	}
 	mac->serdes_phy = serdes_phy;
 
@@ -601,7 +605,8 @@ int dpaa2_mac_connect(struct dpaa2_mac *mac)
 	     mac->if_mode == PHY_INTERFACE_MODE_RGMII_RXID ||
 	     mac->if_mode == PHY_INTERFACE_MODE_RGMII_TXID)) {
 		netdev_err(net_dev, "RGMII delay not supported\n");
-		return -EINVAL;
+		err = -EINVAL;
+		goto err_exit_serdes_phy;
 	}
 
 	if ((mac->attr.link_type == DPMAC_LINK_TYPE_PHY &&
@@ -609,7 +614,7 @@ int dpaa2_mac_connect(struct dpaa2_mac *mac)
 	    mac->attr.link_type == DPMAC_LINK_TYPE_BACKPLANE) {
 		err = dpaa2_pcs_create(mac, dpmac_node, mac->attr.id);
 		if (err)
-			return err;
+			goto err_exit_serdes_phy;
 	}
 
 	memset(&mac->phylink_config, 0, sizeof(mac->phylink_config));
@@ -645,6 +650,10 @@ err_phylink_destroy:
 	phylink_destroy(mac->phylink);
 err_pcs_destroy:
 	dpaa2_pcs_destroy(mac);
+err_exit_serdes_phy:
+	phy_exit(mac->serdes_phy);
+	of_phy_put(mac->serdes_phy);
+	mac->serdes_phy = NULL;
 
 	return err;
 }
@@ -658,6 +667,7 @@ void dpaa2_mac_disconnect(struct dpaa2_mac *mac)
 
 	phylink_destroy(mac->phylink);
 	dpaa2_pcs_destroy(mac);
+	phy_exit(mac->serdes_phy);
 	of_phy_put(mac->serdes_phy);
 	mac->serdes_phy = NULL;
 }

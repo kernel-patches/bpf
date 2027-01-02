@@ -819,7 +819,11 @@ int pneigh_create(struct neigh_table *tbl,
 
 	hash_val = pneigh_hash(pkey, key_len);
 	n->next = tbl->phash_buckets[hash_val];
+	n->flags = flags;
+	n->permanent = permanent;
+	n->protocol = protocol;
 	rcu_assign_pointer(tbl->phash_buckets[hash_val], n);
+	goto out;
 update:
 	WRITE_ONCE(n->flags, flags);
 	n->permanent = permanent;

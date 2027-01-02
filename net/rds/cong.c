@@ -35,6 +35,7 @@
 #include <linux/rbtree.h>
 #include <linux/bitops.h>
 #include <linux/export.h>
+#include <net/netns/generic.h>
 
 #include "rds.h"
 
@@ -99,12 +100,31 @@ static DEFINE_RWLOCK(rds_cong_monitor_lock);
  *  lock masks interrupts.
  */
 static DEFINE_SPINLOCK(rds_cong_lock);
-static struct rb_root rds_cong_tree = RB_ROOT;
+struct rds_cong_net {
+	struct rb_root tree;
+	bool exiting;
+};
 
-static struct rds_cong_map *rds_cong_tree_walk(const struct in6_addr *addr,
+static unsigned int rds_cong_net_id;
+
+static void rds_cong_put_map(struct rds_cong_map *map)
+{
+	unsigned long i;
+
+	if (!map || !refcount_dec_and_test(&map->m_refcount))
+		return;
+
+	for (i = 0; i < RDS_CONG_MAP_PAGES && map->m_page_addrs[i]; i++)
+		free_page(map->m_page_addrs[i]);
+	kfree(map);
+}
+
+static struct rds_cong_map *rds_cong_tree_walk(struct net *net,
+					       const struct in6_addr *addr,
 					       struct rds_cong_map *insert)
 {
-	struct rb_node **p = &rds_cong_tree.rb_node;
+	struct rds_cong_net *rn = net_generic(net, rds_cong_net_id);
+	struct rb_node **p = &rn->tree.rb_node;
 	struct rb_node *parent = NULL;
 	struct rds_cong_map *map;
 
@@ -125,57 +145,57 @@ static struct rds_cong_map *rds_cong_tree_walk(const struct in6_addr *addr,
 
 	if (insert) {
 		rb_link_node(&insert->m_rb_node, parent, p);
-		rb_insert_color(&insert->m_rb_node, &rds_cong_tree);
+		rb_insert_color(&insert->m_rb_node, &rn->tree);
 	}
 	return NULL;
 }
 
 /*
- * There is only ever one bitmap for any address.  Connections try and allocate
- * these bitmaps in the process getting pointers to them.  The bitmaps are only
- * ever freed as the module is removed after all connections have been freed.
+ * The namespace tree owns one reference to each map until netns teardown.
+ * Connections hold their own references until their final free, which can
+ * happen after the transport's netns exit callback has returned.
  */
-static struct rds_cong_map *rds_cong_from_addr(const struct in6_addr *addr)
+static struct rds_cong_map *rds_cong_from_addr(struct net *net,
+					       const struct in6_addr *addr)
 {
+	struct rds_cong_net *rn = net_generic(net, rds_cong_net_id);
+	struct rds_cong_map *ret = ERR_PTR(-ENOMEM);
 	struct rds_cong_map *map;
-	struct rds_cong_map *ret = NULL;
-	unsigned long zp;
-	unsigned long i;
 	unsigned long flags;
+	unsigned long i;
 
 	map = kzalloc_obj(struct rds_cong_map);
 	if (!map)
-		return NULL;
+		return ERR_PTR(-ENOMEM);
 
 	map->m_addr = *addr;
+	map->m_net_cookie = net->net_cookie;
+	refcount_set(&map->m_refcount, 1);
 	init_waitqueue_head(&map->m_waitq);
 	INIT_LIST_HEAD(&map->m_conn_list);
 
 	for (i = 0; i < RDS_CONG_MAP_PAGES; i++) {
-		zp = get_zeroed_page(GFP_KERNEL);
-		if (zp == 0)
+		map->m_page_addrs[i] = get_zeroed_page(GFP_KERNEL);
+		if (!map->m_page_addrs[i])
 			goto out;
-		map->m_page_addrs[i] = zp;
 	}
 
 	spin_lock_irqsave(&rds_cong_lock, flags);
-	ret = rds_cong_tree_walk(addr, map);
+	if (rn->exiting) {
+		ret = ERR_PTR(-ENETDOWN);
+	} else {
+		ret = rds_cong_tree_walk(net, addr, map);
+		if (!ret) {
+			ret = map;
+			map = NULL;
+		}
+		refcount_inc(&ret->m_refcount);
+	}
 	spin_unlock_irqrestore(&rds_cong_lock, flags);
 
-	if (!ret) {
-		ret = map;
-		map = NULL;
-	}
-
 out:
-	if (map) {
-		for (i = 0; i < RDS_CONG_MAP_PAGES && map->m_page_addrs[i]; i++)
-			free_page(map->m_page_addrs[i]);
-		kfree(map);
-	}
-
+	rds_cong_put_map(map);
 	rdsdebug("map %p for addr %pI6c\n", ret, addr);
-
 	return ret;
 }
 
@@ -203,13 +223,32 @@ void rds_cong_remove_conn(struct rds_connection *conn)
 	spin_unlock_irqrestore(&rds_cong_lock, flags);
 }
 
+void rds_cong_put_maps(struct rds_connection *conn)
+{
+	rds_cong_put_map(conn->c_lcong);
+	rds_cong_put_map(conn->c_fcong);
+	conn->c_lcong = NULL;
+	conn->c_fcong = NULL;
+}
+
 int rds_cong_get_maps(struct rds_connection *conn)
 {
-	conn->c_lcong = rds_cong_from_addr(&conn->c_laddr);
-	conn->c_fcong = rds_cong_from_addr(&conn->c_faddr);
+	int ret;
 
-	if (!(conn->c_lcong && conn->c_fcong))
-		return -ENOMEM;
+	conn->c_lcong = rds_cong_from_addr(rds_conn_net(conn), &conn->c_laddr);
+	if (IS_ERR(conn->c_lcong)) {
+		ret = PTR_ERR(conn->c_lcong);
+		conn->c_lcong = NULL;
+		return ret;
+	}
+
+	conn->c_fcong = rds_cong_from_addr(rds_conn_net(conn), &conn->c_faddr);
+	if (IS_ERR(conn->c_fcong)) {
+		ret = PTR_ERR(conn->c_fcong);
+		conn->c_fcong = NULL;
+		rds_cong_put_maps(conn);
+		return ret;
+	}
 
 	return 0;
 }
@@ -267,6 +306,10 @@ void rds_cong_map_updated(struct rds_cong_map *map, uint64_t portmask)
 
 		read_lock_irqsave(&rds_cong_monitor_lock, flags);
 		list_for_each_entry(rs, &rds_cong_monitor, rs_cong_list) {
+			if (sock_net(rds_rs_to_sk(rs))->net_cookie !=
+			    map->m_net_cookie)
+				continue;
+
 			spin_lock(&rs->rs_lock);
 			rs->rs_cong_notify |= (rs->rs_cong_mask & portmask);
 			rs->rs_cong_mask &= ~portmask;
@@ -356,13 +399,17 @@ void rds_cong_remove_socket(struct rds_sock *rs)
 
 	/* update congestion map for now-closed port */
 	spin_lock_irqsave(&rds_cong_lock, flags);
-	map = rds_cong_tree_walk(&rs->rs_bound_addr, NULL);
+	map = rds_cong_tree_walk(sock_net(rds_rs_to_sk(rs)),
+				 &rs->rs_bound_addr, NULL);
+	if (map)
+		refcount_inc(&map->m_refcount);
 	spin_unlock_irqrestore(&rds_cong_lock, flags);
 
 	if (map && rds_cong_test_bit(map, rs->rs_bound_port)) {
 		rds_cong_clear_bit(map, rs->rs_bound_port);
 		rds_cong_queue_updates(map);
 	}
+	rds_cong_put_map(map);
 }
 
 int rds_cong_wait(struct rds_cong_map *map, __be16 port, int nonblock,
@@ -396,20 +443,51 @@ int rds_cong_wait(struct rds_cong_map *map, __be16 port, int nonblock,
 					!rds_cong_test_bit(map, port));
 }
 
+static int __net_init rds_cong_net_init(struct net *net)
+{
+	struct rds_cong_net *rn = net_generic(net, rds_cong_net_id);
+
+	rn->tree = RB_ROOT;
+	return 0;
+}
+
+static void __net_exit rds_cong_net_exit(struct net *net)
+{
+	struct rds_cong_net *rn = net_generic(net, rds_cong_net_id);
+	struct rds_cong_map *map;
+	struct rb_node *node;
+	unsigned long flags;
+
+	spin_lock_irqsave(&rds_cong_lock, flags);
+	rn->exiting = true;
+	while ((node = rb_first(&rn->tree))) {
+		map = rb_entry(node, struct rds_cong_map, m_rb_node);
+		rb_erase(node, &rn->tree);
+		spin_unlock_irqrestore(&rds_cong_lock, flags);
+
+		rds_cong_put_map(map);
+		cond_resched();
+
+		spin_lock_irqsave(&rds_cong_lock, flags);
+	}
+	spin_unlock_irqrestore(&rds_cong_lock, flags);
+}
+
+static struct pernet_operations rds_cong_net_ops = {
+	.init = rds_cong_net_init,
+	.exit = rds_cong_net_exit,
+	.id = &rds_cong_net_id,
+	.size = sizeof(struct rds_cong_net),
+};
+
+int rds_cong_init(void)
+{
+	return register_pernet_subsys(&rds_cong_net_ops);
+}
+
 void rds_cong_exit(void)
 {
-	struct rb_node *node;
-	struct rds_cong_map *map;
-	unsigned long i;
-
-	while ((node = rb_first(&rds_cong_tree))) {
-		map = rb_entry(node, struct rds_cong_map, m_rb_node);
-		rdsdebug("freeing map %p\n", map);
-		rb_erase(&map->m_rb_node, &rds_cong_tree);
-		for (i = 0; i < RDS_CONG_MAP_PAGES && map->m_page_addrs[i]; i++)
-			free_page(map->m_page_addrs[i]);
-		kfree(map);
-	}
+	unregister_pernet_subsys(&rds_cong_net_ops);
 }
 
 /*

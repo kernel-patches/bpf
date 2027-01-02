@@ -98,6 +98,7 @@ static int bnxt_fw_diagnose(struct devlink_health_reporter *reporter,
 {
 	struct bnxt *bp = devlink_health_reporter_priv(reporter);
 	struct bnxt_fw_health *h = bp->fw_health;
+	enum devlink_health_reporter_state state;
 	u32 fw_status, fw_resets;
 
 	if (test_bit(BNXT_STATE_IN_FW_RESET, &bp->state)) {
@@ -119,8 +120,9 @@ static int bnxt_fw_diagnose(struct devlink_health_reporter *reporter,
 			h->severity = SEVERITY_FATAL;
 			h->remedy = REMEDY_POWER_CYCLE_DEVICE;
 			h->diagnoses++;
-			devlink_health_report(h->fw_reporter,
-					      "FW error diagnosed", h);
+			state = DEVLINK_HEALTH_REPORTER_STATE_ERROR;
+			devlink_health_reporter_state_update(h->fw_reporter,
+							     state);
 		}
 		devlink_fmsg_string_pair_put(fmsg, "Status", "error");
 		devlink_fmsg_u32_pair_put(fmsg, "Syndrome", fw_status);

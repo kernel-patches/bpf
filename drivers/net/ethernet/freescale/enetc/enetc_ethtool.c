@@ -407,8 +407,8 @@ static void enetc_get_ethtool_stats(struct net_device *ndev,
 
 	for (i = 0; i < priv->num_tx_rings; i++) {
 		data[o++] = priv->tx_ring[i]->stats.packets;
-		data[o++] = priv->tx_ring[i]->stats.xdp_tx;
-		data[o++] = priv->tx_ring[i]->stats.xdp_tx_drops;
+		data[o++] = atomic_long_read(&priv->tx_ring[i]->stats.xdp_tx);
+		data[o++] = atomic_long_read(&priv->tx_ring[i]->stats.xdp_tx_drops);
 		data[o++] = priv->tx_ring[i]->stats.win_drop;
 	}
 

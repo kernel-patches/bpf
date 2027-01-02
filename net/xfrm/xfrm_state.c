@@ -1535,6 +1535,8 @@ found:
 	if (!(pol->flags & XFRM_POLICY_CPU_ACQUIRE) ||
 	    (best && (best->pcpu_num == pcpu_id)))
 		x = best;
+	else
+		x = NULL;
 
 	if (!x && !error && !acquire_in_progress) {
 		if (tmpl->id.spi &&
@@ -2188,6 +2190,11 @@ struct xfrm_state *xfrm_state_migrate_create(struct xfrm_state *x,
 					     struct netlink_ext_ack *extack)
 {
 	struct xfrm_state *xc;
+
+	if (xfrm_state_kern(x)) {
+		NL_SET_ERR_MSG(extack, "SA is in use by tunnels");
+		return NULL;
+	}
 
 	xc = xfrm_state_clone_and_setup(x, m);
 	if (!xc) {

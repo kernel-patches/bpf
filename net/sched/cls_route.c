@@ -125,7 +125,7 @@ static inline int route4_hash_wild(void)
 		}						\
 		return r;					\
 	} else if (!dont_cache)					\
-		route4_set_fastmap(head, id, iif, f);		\
+		route4_set_fastmap(head, dst->tclassid, iif, f); \
 	return 0;						\
 }
 
@@ -194,7 +194,7 @@ restart:
 	}
 
 	if (!dont_cache)
-		route4_set_fastmap(head, id, iif, ROUTE4_FAILURE);
+		route4_set_fastmap(head, dst->tclassid, iif, ROUTE4_FAILURE);
 failure:
 	return -1;
 }

@@ -1698,7 +1698,7 @@ void smc_llc_send_link_delete_all(struct smc_link_group *lgr, bool ord, u32 rsn)
 static void smc_llc_process_srv_delete_link(struct smc_link_group *lgr)
 {
 	struct smc_llc_msg_del_link *del_llc;
-	struct smc_link *lnk, *lnk_del;
+	struct smc_link *lnk, *lnk_del, *link;
 	struct smc_llc_qentry *qentry;
 	int active_links;
 	int i;
@@ -1755,8 +1755,10 @@ static void smc_llc_process_srv_delete_link(struct smc_link_group *lgr)
 	}
 
 	if (lgr->type == SMC_LGR_SINGLE && !list_empty(&lgr->list)) {
-		/* trigger setup of asymm alt link */
-		smc_llc_add_link_local(lnk);
+		/* trigger setup of asymm alt link over a surviving link */
+		link = smc_llc_usable_link(lgr);
+		if (link)
+			smc_llc_add_link_local(link);
 	}
 out:
 	up_write(&lgr->llc_conf_mutex);

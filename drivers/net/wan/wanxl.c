@@ -24,6 +24,7 @@
 #include <linux/interrupt.h>
 #include <linux/ioport.h>
 #include <linux/netdevice.h>
+#include <linux/rtnetlink.h>
 #include <linux/hdlc.h>
 #include <linux/pci.h>
 #include <linux/dma-mapping.h>
@@ -35,6 +36,8 @@
 static const char *version = "wanXL serial card driver version: 0.48";
 
 #define PLX_CTL_RESET   0x40000000 /* adapter reset */
+#define PLX_INTCSR_PCI_EN	0x00000100 /* PCI interrupt enable */
+#define PLX_INTCSR_PDB_EN	0x00000200 /* PCI doorbell interrupt enable */
 
 #undef DEBUG_PKT
 
@@ -66,7 +69,7 @@ struct card_status {
 
 struct card {
 	int n_ports;		/* 1, 2 or 4 ports */
-	u8 irq;
+	unsigned int irq;
 
 	u8 __iomem *plx;	/* PLX PCI9060 virtual base address */
 	struct pci_dev *pdev;	/* for pci_name(pdev) */
@@ -178,9 +181,12 @@ static inline void wanxl_tx_intr(struct port *port)
 			dev->stats.tx_packets++;
 			dev->stats.tx_bytes += skb->len;
 		}
-		desc->stat = PACKET_EMPTY; /* Free descriptor */
 		dma_unmap_single(&port->card->pdev->dev, desc->address,
 				 skb->len, DMA_TO_DEVICE);
+		port->tx_skbs[port->tx_in] = NULL;
+		/* Order clearing tx_skbs[] before exposing PACKET_EMPTY to wanxl_xmit(). */
+		smp_wmb();
+		desc->stat = PACKET_EMPTY; /* Free descriptor */
 		dev_consume_skb_irq(skb);
 		port->tx_in = (port->tx_in + 1) % TX_BUFFERS;
 	}
@@ -190,16 +196,19 @@ static inline void wanxl_tx_intr(struct port *port)
 static inline void wanxl_rx_intr(struct card *card)
 {
 	desc_t *desc;
+	u32 stat;
 
 	while (desc = &card->status->rx_descs[card->rx_in],
-	       desc->stat != PACKET_EMPTY) {
-		if ((desc->stat & PACKET_PORT_MASK) > card->n_ports) {
+	       (stat = READ_ONCE(desc->stat)) != PACKET_EMPTY) {
+		int port_idx = stat & PACKET_PORT_MASK;
+
+		/* Pairs with smp_store_release() in wanxl_pci_init_one() */
+		if (port_idx >= smp_load_acquire(&card->n_ports)) {
 			pr_crit("%s: received packet for nonexistent port\n",
 				pci_name(card->pdev));
 		} else {
 			struct sk_buff *skb = card->rx_skbs[card->rx_in];
-			struct port *port = &card->ports[desc->stat &
-						    PACKET_PORT_MASK];
+			struct port *port = &card->ports[port_idx];
 			struct net_device *dev = port->dev;
 
 			if (!skb) {
@@ -245,10 +254,14 @@ static irqreturn_t wanxl_intr(int irq, void *dev_id)
 	int handled = 0;
 
 	while ((stat = readl(card->plx + PLX_DOORBELL_FROM_CARD)) != 0) {
+		int n_ports;
+
 		handled = 1;
 		writel(stat, card->plx + PLX_DOORBELL_FROM_CARD);
 
-		for (i = 0; i < card->n_ports; i++) {
+		/* Pairs with smp_store_release() in wanxl_pci_init_one() */
+		n_ports = smp_load_acquire(&card->n_ports);
+		for (i = 0; i < n_ports; i++) {
 			if (stat & (1 << (DOORBELL_FROM_CARD_TX_0 + i)))
 				wanxl_tx_intr(&card->ports[i]);
 			if (stat & (1 << (DOORBELL_FROM_CARD_CABLE_0 + i)))
@@ -435,11 +448,16 @@ static int wanxl_close(struct net_device *dev)
 		desc_t *desc = &get_status(port)->tx_descs[i];
 
 		if (desc->stat != PACKET_EMPTY) {
+			struct sk_buff *skb = port->tx_skbs[i];
+
 			desc->stat = PACKET_EMPTY;
-			dma_unmap_single(&port->card->pdev->dev,
-					 desc->address, port->tx_skbs[i]->len,
-					 DMA_TO_DEVICE);
-			dev_kfree_skb(port->tx_skbs[i]);
+			if (skb) {
+				port->tx_skbs[i] = NULL;
+				dma_unmap_single(&port->card->pdev->dev,
+						 desc->address, skb->len,
+						 DMA_TO_DEVICE);
+				dev_kfree_skb(skb);
+			}
 		}
 	}
 	return 0;
@@ -471,6 +489,15 @@ static int wanxl_puts_command(struct card *card, u32 cmd)
 	return -1;
 }
 
+static void wanxl_disable_irqs(struct card *card)
+{
+	u32 intcsr = readl(card->plx + PLX_INTERRUPT_CS);
+
+	writel(intcsr & ~(PLX_INTCSR_PCI_EN | PLX_INTCSR_PDB_EN),
+	       card->plx + PLX_INTERRUPT_CS);
+	readl(card->plx + PLX_INTERRUPT_CS); /* wait for posted write */
+}
+
 static void wanxl_reset(struct card *card)
 {
 	u32 old_value = readl(card->plx + PLX_CONTROL) & ~PLX_CTL_RESET;
@@ -488,17 +515,46 @@ static void wanxl_pci_remove_one(struct pci_dev *pdev)
 	struct card *card = pci_get_drvdata(pdev);
 	int i;
 
+	if (card->plx)
+		wanxl_disable_irqs(card);
+
+	if (card->irq)
+		free_irq(card->irq, card);
+
 	for (i = 0; i < card->n_ports; i++) {
 		unregister_hdlc_device(card->ports[i].dev);
 		free_netdev(card->ports[i].dev);
 	}
 
-	/* unregister and free all host resources */
-	if (card->irq)
-		free_irq(card->irq, card);
-
-	if (card->plx)
+	/* reset card and free remaining host resources */
+	if (card->plx) {
 		wanxl_reset(card);
+		wanxl_disable_irqs(card);
+		writel(readl(card->plx + PLX_DOORBELL_FROM_CARD),
+		       card->plx + PLX_DOORBELL_FROM_CARD);
+		readl(card->plx + PLX_DOORBELL_FROM_CARD);
+	}
+
+	if (card->status) {
+		for (i = 0; i < card->n_ports; i++) {
+			struct port *port = &card->ports[i];
+			int j;
+
+			for (j = 0; j < TX_BUFFERS; j++) {
+				desc_t *desc = &get_status(port)->tx_descs[j];
+
+				if (port->tx_skbs[j]) {
+					desc->stat = PACKET_EMPTY;
+					dma_unmap_single(&pdev->dev,
+							 desc->address,
+							 port->tx_skbs[j]->len,
+							 DMA_TO_DEVICE);
+					dev_kfree_skb(port->tx_skbs[j]);
+					port->tx_skbs[j] = NULL;
+				}
+			}
+		}
+	}
 
 	for (i = 0; i < RX_QUEUE_LENGTH; i++)
 		if (card->rx_skbs[i]) {
@@ -767,14 +823,18 @@ static int wanxl_pci_init_one(struct pci_dev *pdev,
 		port->card = card;
 		port->node = i;
 		get_status(port)->clocking = CLOCK_EXT;
-		if (register_hdlc_device(dev)) {
+		rtnl_lock();
+		if (register_netdevice(dev)) {
+			rtnl_unlock();
 			pr_err("%s: unable to register hdlc device\n",
 			       pci_name(pdev));
 			free_netdev(dev);
 			wanxl_pci_remove_one(pdev);
 			return -ENOBUFS;
 		}
-		card->n_ports++;
+		/* Pairs with smp_load_acquire() in wanxl_intr()/wanxl_rx_intr() */
+		smp_store_release(&card->n_ports, i + 1);
+		rtnl_unlock();
 	}
 
 	pr_info("%s: port", pci_name(pdev));

@@ -10,6 +10,7 @@
 #include <linux/spinlock.h>
 #include <linux/of_net.h>
 #include <linux/reset.h>
+#include <linux/rtnetlink.h>
 #include <linux/clk.h>
 #include <linux/of.h>
 
@@ -29,6 +30,10 @@ static int spl2sw_ethernet_open(struct net_device *ndev)
 	u32 mask;
 
 	netdev_dbg(ndev, "Open port = %x\n", mac->lan_port);
+
+	/* Probe connects the PHY under rtnl, after registering the netdev. */
+	if (!ndev->phydev)
+		return -ENODEV;
 
 	comm->enable |= mac->lan_port;
 
@@ -400,7 +405,6 @@ static int spl2sw_probe(struct platform_device *pdev)
 	ret = spl2sw_descs_init(comm);
 	if (ret) {
 		dev_err(&pdev->dev, "Fail to initialize mac descriptors!\n");
-		spl2sw_descs_free(comm);
 		goto out_clk_disable;
 	}
 
@@ -432,6 +436,7 @@ static int spl2sw_probe(struct platform_device *pdev)
 		if (of_get_phy_mode(port_np, &phy_mode)) {
 			dev_err(&pdev->dev, "Failed to get phy-mode property of port@%d!\n",
 				i);
+			of_node_put(port_np);
 			continue;
 		}
 
@@ -440,13 +445,16 @@ static int spl2sw_probe(struct platform_device *pdev)
 		if (!phy_np) {
 			dev_err(&pdev->dev, "Failed to get phy-handle property of port@%d!\n",
 				i);
+			of_node_put(port_np);
 			continue;
 		}
 
 		/* Get mac-address from nvmem. */
 		ret = spl2sw_nvmem_get_mac_address(&pdev->dev, port_np, mac_addr);
+		of_node_put(port_np);
 		if (ret == -EPROBE_DEFER) {
-			goto out_unregister_dev;
+			of_node_put(phy_np);
+			goto out_put_ports;
 		} else if (ret) {
 			dev_info(&pdev->dev, "Generate a random mac address!\n");
 			eth_random_addr(mac_addr);
@@ -454,8 +462,10 @@ static int spl2sw_probe(struct platform_device *pdev)
 
 		/* Initialize the net device. */
 		ret = spl2sw_init_netdev(pdev, mac_addr, &ndev);
-		if (ret)
-			goto out_unregister_dev;
+		if (ret) {
+			of_node_put(phy_np);
+			goto out_put_ports;
+		}
 
 		ndev->irq = irq;
 		comm->ndev[i] = ndev;
@@ -471,9 +481,27 @@ static int spl2sw_probe(struct platform_device *pdev)
 		/* Set MAC address */
 		ret = spl2sw_mac_addr_add(mac);
 		if (ret)
-			goto out_unregister_dev;
+			goto out_put_ports;
 
 		spl2sw_mac_rx_mode_set(mac);
+	}
+	of_node_put(eth_ports_np);
+
+	/* Hold rtnl so that no port opens before its PHY and NAPI are ready. */
+	rtnl_lock();
+
+	/* Connect the PHYs. Remove a port whose PHY does not connect. */
+	for (i = 0; i < MAX_NETDEV_NUM; i++) {
+		ndev = comm->ndev[i];
+		if (!ndev || !spl2sw_phy_connect(ndev))
+			continue;
+
+		netdev_err(ndev, "Failed to connect phy, removing the port!\n");
+		mac = netdev_priv(ndev);
+		spl2sw_mac_addr_del(mac);
+		unregister_netdevice(ndev);
+		of_node_put(mac->phy_node);
+		comm->ndev[i] = NULL;
 	}
 
 	/* Find first valid net device. */
@@ -482,6 +510,7 @@ static int spl2sw_probe(struct platform_device *pdev)
 			break;
 	}
 	if (i >= MAX_NETDEV_NUM) {
+		rtnl_unlock();
 		dev_err(&pdev->dev, "No valid ethernet port!\n");
 		ret = -ENODEV;
 		goto out_free_mdio;
@@ -490,28 +519,32 @@ static int spl2sw_probe(struct platform_device *pdev)
 	/* Save first valid net device */
 	ndev = comm->ndev[i];
 
-	ret = spl2sw_phy_connect(comm);
-	if (ret) {
-		netdev_err(ndev, "Failed to connect phy!\n");
-		goto out_unregister_dev;
-	}
-
 	/* Add and enable napi. */
 	netif_napi_add(ndev, &comm->rx_napi, spl2sw_rx_poll);
 	napi_enable(&comm->rx_napi);
 	netif_napi_add_tx(ndev, &comm->tx_napi, spl2sw_tx_poll);
 	napi_enable(&comm->tx_napi);
+
+	rtnl_unlock();
 	return 0;
 
-out_unregister_dev:
-	for (i = 0; i < MAX_NETDEV_NUM; i++)
-		if (comm->ndev[i])
+out_put_ports:
+	of_node_put(eth_ports_np);
+
+	for (i = 0; i < MAX_NETDEV_NUM; i++) {
+		if (comm->ndev[i]) {
+			mac = netdev_priv(comm->ndev[i]);
+			of_node_put(mac->phy_node);
 			unregister_netdev(comm->ndev[i]);
+		}
+	}
 
 out_free_mdio:
 	spl2sw_mdio_remove(comm);
 
 out_clk_disable:
+	spl2sw_mac_hw_stop(comm);
+	spl2sw_descs_free(comm);
 	clk_disable_unprepare(comm->clk);
 	return ret;
 }
@@ -522,6 +555,16 @@ static void spl2sw_remove(struct platform_device *pdev)
 	int i;
 
 	comm = platform_get_drvdata(pdev);
+
+	/* Stop the interfaces while their PHYs are still attached. */
+	rtnl_lock();
+	for (i = 0; i < MAX_NETDEV_NUM; i++) {
+		if (comm->ndev[i]) {
+			netif_device_detach(comm->ndev[i]);
+			dev_close(comm->ndev[i]);
+		}
+	}
+	rtnl_unlock();
 
 	spl2sw_phy_remove(comm);
 

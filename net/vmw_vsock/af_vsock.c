@@ -1989,6 +1989,11 @@ static int vsock_listen(struct socket *sock, int backlog)
 
 	vsk = vsock_sk(sk);
 
+	/* If a transport is inherited from a failed connect(), drop it.
+	 * No point invoking transport->release() for unconnected sockets.
+	 */
+	vsock_deassign_transport(vsk);
+
 	if (!vsock_addr_bound(&vsk->local_addr)) {
 		err = -EINVAL;
 		goto out;

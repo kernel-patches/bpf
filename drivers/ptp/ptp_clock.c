@@ -219,6 +219,7 @@ static void ptp_clock_release(struct device *dev)
 
 	ptp_cleanup_pin_groups(ptp);
 	kfree(ptp->vclock_index);
+	bitmap_free(ptp->extts_enabled);
 	mutex_destroy(&ptp->pincfg_mux);
 	mutex_destroy(&ptp->n_vclocks_mux);
 	/* Delete first entry */
@@ -346,6 +347,14 @@ struct ptp_clock *ptp_clock_register(struct ptp_clock_info *info,
 		goto no_memory;
 	}
 
+	if (info->n_ext_ts > 0) {
+		ptp->extts_enabled = bitmap_zalloc(info->n_ext_ts, GFP_KERNEL);
+		if (!ptp->extts_enabled) {
+			err = -ENOMEM;
+			goto no_extts_bitmap;
+		}
+	}
+
 	err = xa_alloc(&ptp_clocks_map, &index, ptp, xa_limit_31b,
 		       GFP_KERNEL);
 	if (err)
@@ -453,7 +462,10 @@ struct ptp_clock *ptp_clock_register(struct ptp_clock_info *info,
 	ptp->debugfs_root = debugfs_create_dir(debugfsname, NULL);
 
 	/* Create a posix clock and link it to the device. */
-	err = posix_clock_register(&ptp->clock, &ptp->dev);
+	err = posix_clock_register_subclass(&ptp->clock, &ptp->dev,
+					    ptp->is_virtual_clock ?
+					    PTP_LOCK_VIRTUAL :
+					    PTP_LOCK_PHYSICAL);
 	if (err) {
 		if (ptp->pps_source)
 			pps_unregister_source(ptp->pps_source);
@@ -493,6 +505,8 @@ no_memory_bitmap:
 no_memory_queue:
 	xa_erase(&ptp_clocks_map, index);
 no_slot:
+	bitmap_free(ptp->extts_enabled);
+no_extts_bitmap:
 	kfree(ptp);
 no_memory:
 	return ERR_PTR(err);

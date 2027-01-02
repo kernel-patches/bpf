@@ -113,6 +113,7 @@
 #define GMAC_SW_TX_QUEUE_BASE_REG	0x0050
 #define GMAC_HW_TX_QUEUE_BASE_REG	0x0054
 #define GMAC_DMA_RX_FIRST_DESC_REG	0x0058
+#define GMAC_DMA_RX_BUSY		BIT(3)
 #define GMAC_DMA_RX_CURR_DESC_REG	0x005C
 #define GMAC_DMA_RX_DESC_WORD0_REG	0x0060
 #define GMAC_DMA_RX_DESC_WORD1_REG	0x0064
@@ -519,7 +520,7 @@ struct gmac_txdesc {
 union gmac_rxdesc_0 {
 	unsigned int bits32;
 	struct bit_8060 {
-		/* bit 15:0 number of descriptors used for the current frame */
+		/* bit 15:0 transfer buffer size for this descriptor */
 		unsigned int buffer_size:16;
 		/* bit 21:16 number of descriptors used for the current frame */
 		unsigned int desc_count:6;

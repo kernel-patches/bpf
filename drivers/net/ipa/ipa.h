@@ -6,6 +6,7 @@
 #ifndef _IPA_H_
 #define _IPA_H_
 
+#include <linux/mutex.h>
 #include <linux/notifier.h>
 #include <linux/types.h>
 
@@ -66,6 +67,9 @@ struct ipa_smp2p;
  * @channel_map:	Mapping of GSI channel to IPA endpoint
  * @name_map:		Mapping of IPA endpoint name to IPA endpoint
  * @setup_complete:	Flag indicating whether setup stage has completed
+ * @modem_shutdown_pending: Power held until modem shutdown and IPA reset
+ * @modem_powerup_held: Power held until the modem QMI handshake completes
+ * @modem_lock:		Serialize QMI startup with SSR notifications
  * @modem_state:	State of modem (stopped, running)
  * @modem_netdev:	Network device structure used for modem
  * @qmi:		QMI information
@@ -125,7 +129,10 @@ struct ipa {
 	struct ipa_endpoint *name_map[IPA_ENDPOINT_COUNT];
 
 	bool setup_complete;
+	bool modem_shutdown_pending;
+	bool modem_powerup_held;
 
+	struct mutex modem_lock;	/* Protects both modem power votes */
 	atomic_t modem_state;		/* enum ipa_modem_state */
 	struct net_device *modem_netdev;
 	struct ipa_qmi qmi;

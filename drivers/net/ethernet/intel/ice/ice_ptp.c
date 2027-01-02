@@ -345,8 +345,11 @@ static u64 ice_ptp_extend_40b_ts(struct ice_pf *pf, u64 in_tstamp)
 	const u64 mask = GENMASK_ULL(31, 0);
 	unsigned long discard_time;
 
-	/* Discard the hardware timestamp if the cached PHC time is too old */
-	discard_time = pf->ptp.cached_phc_jiffies + msecs_to_jiffies(2000);
+	/* Discard the hardware timestamp if the cached PHC time is too old;
+	 * pairs with smp_store_release() in ice_ptp_update_cached_phctime().
+	 */
+	discard_time = smp_load_acquire(&pf->ptp.cached_phc_jiffies) +
+		       msecs_to_jiffies(2000);
 	if (time_is_before_jiffies(discard_time)) {
 		pf->ptp.tx_hwtstamp_discarded++;
 		return 0;
@@ -970,7 +973,8 @@ static int ice_ptp_update_cached_phctime(struct ice_pf *pf)
 
 	/* Update the cached PHC time stored in the PF structure */
 	WRITE_ONCE(pf->ptp.cached_phc_time, systime);
-	WRITE_ONCE(pf->ptp.cached_phc_jiffies, jiffies);
+	/* Pairs with smp_load_acquire() in ice_ptp_extend_40b_ts(). */
+	smp_store_release(&pf->ptp.cached_phc_jiffies, jiffies);
 
 	if (test_and_set_bit(ICE_CFG_BUSY, pf->state))
 		return -EAGAIN;
@@ -1761,7 +1765,8 @@ static int ice_ptp_write_perout(struct ice_hw *hw, unsigned int chan,
 	wr32(hw, GLTSYN_AUX_OUT(chan, tmr_idx), val);
 
 	/* 4. write GPIO CTL reg */
-	val = GLGEN_GPIO_CTL_PIN_DIR_M;
+	/* TRI_CTL=1 drives SDPs high instead of tristating them */
+	val = GLGEN_GPIO_CTL_PIN_DIR_M | GLGEN_GPIO_CTL_TRI_CTL_M;
 	if (!!period)
 		val |= FIELD_PREP(GLGEN_GPIO_CTL_PIN_FUNC_M,
 				  8 + chan + (tmr_idx * 4));

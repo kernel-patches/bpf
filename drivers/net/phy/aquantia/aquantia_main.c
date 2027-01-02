@@ -1136,19 +1136,29 @@ static int aqr111_get_features(struct phy_device *phydev)
 
 static int aqr113c_get_features(struct phy_device *phydev)
 {
-	/* AQR113C does not correctly report 10G in PMA extended abilities.
-	 * Build on aqr111_get_features() for 5G/2.5G and add 10G explicitly.
-	 */
+	unsigned long *supported = phydev->supported;
 	int ret;
 
-	ret = aqr111_get_features(phydev);
+	/* The PHY can be found via Clause 22, in which case MDIO_DEVS1/2
+	 * haven't been read. Set the MMDs needed to read the abilities.
+	 */
+	phydev->c45_ids.mmds_present |= MDIO_DEVS_PMAPMD | MDIO_DEVS_AN;
+
+	ret = genphy_c45_pma_read_abilities(phydev);
 	if (ret)
 		return ret;
 
-	linkmode_set_bit(ETHTOOL_LINK_MODE_10000baseT_Full_BIT,
-			 phydev->supported);
+	/* The PMA also reports 1000BASE-KX, 10GBASE-KX4 and 10GBASE-KR.
+	 * Only the BASE-T MDI is supported, and aqr_config_aneg() can't
+	 * advertise those, so don't claim them.
+	 */
+	linkmode_clear_bit(ETHTOOL_LINK_MODE_1000baseKX_Full_BIT, supported);
+	linkmode_clear_bit(ETHTOOL_LINK_MODE_10000baseKX4_Full_BIT, supported);
+	linkmode_clear_bit(ETHTOOL_LINK_MODE_10000baseKR_Full_BIT, supported);
+	linkmode_and(phydev->supported_eee, phydev->supported_eee, supported);
 
-	genphy_c45_read_eee_abilities(phydev);
+	linkmode_set_bit(ETHTOOL_LINK_MODE_TP_BIT, supported);
+
 	return 0;
 }
 

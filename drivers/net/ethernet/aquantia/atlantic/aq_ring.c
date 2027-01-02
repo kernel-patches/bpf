@@ -20,6 +20,7 @@
 #include <linux/netdevice.h>
 #include <linux/etherdevice.h>
 #include <linux/rcupdate.h>
+#include <linux/slab.h>
 
 static void aq_get_rxpages_xdp(struct aq_ring_buff_s *buff,
 			       struct xdp_buff *xdp)
@@ -139,7 +140,7 @@ static int aq_ring_alloc(struct aq_ring_s *self,
 	int err = 0;
 
 	self->buff_ring =
-		kzalloc_objs(struct aq_ring_buff_s, self->size);
+		kvzalloc_objs(struct aq_ring_buff_s, self->size);
 
 	if (!self->buff_ring) {
 		err = -ENOMEM;
@@ -991,7 +992,7 @@ void aq_ring_free(struct aq_ring_s *self)
 	if (!self)
 		return;
 
-	kfree(self->buff_ring);
+	kvfree(self->buff_ring);
 	self->buff_ring = NULL;
 
 	if (self->dx_ring) {

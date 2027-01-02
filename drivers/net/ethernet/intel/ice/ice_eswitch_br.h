@@ -4,6 +4,7 @@
 #ifndef _ICE_ESWITCH_BR_H_
 #define _ICE_ESWITCH_BR_H_
 
+#include <linux/netdevice.h>
 #include <linux/rhashtable.h>
 #include <linux/workqueue.h>
 
@@ -61,7 +62,8 @@ struct ice_esw_br {
 	struct rhashtable fdb_ht;
 	struct list_head fdb_list;
 
-	int ifindex;
+	struct net_device *netdev;
+	netdevice_tracker netdev_tracker;
 	u32 flags;
 	unsigned long ageing_time;
 };

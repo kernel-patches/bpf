@@ -331,6 +331,7 @@ struct ocp_sma_op {
 	u32 (*get)(struct ptp_ocp *bp, int sma_nr);
 	int (*set_inputs)(struct ptp_ocp *bp, int sma_nr, u32 val);
 	int (*set_output)(struct ptp_ocp *bp, int sma_nr, u32 val);
+	int (*set_mux)(struct ptp_ocp *bp, int sma_nr, u32 val);
 };
 
 #define OCP_CAP_BASIC	BIT(0)
@@ -1457,7 +1458,7 @@ static const struct ocp_selector ptp_ocp_sma_out[] = {
 	{ .name = "GNSS1",	.value = 0x0004,  .frequency = 1 },
 	{ .name = "GNSS2",	.value = 0x0008,  .frequency = 1 },
 	{ .name = "IRIG",	.value = 0x0010,  .frequency = 10000 },
-	{ .name = "DCF",	.value = 0x0020,  .frequency = 77000 },
+	{ .name = "DCF",	.value = 0x0020,  .frequency = 77500 },
 	{ .name = "GEN1",	.value = 0x0040 },
 	{ .name = "GEN2",	.value = 0x0080 },
 	{ .name = "GEN3",	.value = 0x0100 },
@@ -1469,7 +1470,7 @@ static const struct ocp_selector ptp_ocp_sma_out[] = {
 
 static const struct ocp_selector ptp_ocp_art_sma_in[] = {
 	{ .name = "PPS1",	.value = 0x0001,  .frequency = 1 },
-	{ .name = "10Mhz",	.value = 0x0008,  .frequency = 1000000 },
+	{ .name = "10Mhz",	.value = 0x0008,  .frequency = 10000000 },
 	{ }
 };
 
@@ -2501,7 +2502,6 @@ ptp_ocp_signal_irq(int irq, void *priv)
 static int
 ptp_ocp_signal_set(struct ptp_ocp *bp, int gen, struct ptp_ocp_signal *s)
 {
-	struct ptp_system_timestamp sts;
 	struct timespec64 ts;
 	ktime_t start_ns;
 	int err;
@@ -2512,7 +2512,7 @@ ptp_ocp_signal_set(struct ptp_ocp *bp, int gen, struct ptp_ocp_signal *s)
 	if (!s->pulse)
 		s->pulse = ktime_divns(s->period * s->duty, 100);
 
-	err = ptp_ocp_gettimex(&bp->ptp_info, &ts, &sts);
+	err = ptp_ocp_gettimex(&bp->ptp_info, &ts, NULL);
 	if (err)
 		return err;
 
@@ -3015,8 +3015,11 @@ ptp_ocp_sma_fb_init(struct ptp_ocp *bp)
 	 */
 	reg = ioread32(&bp->sma_map2->gpio2);
 	if (reg == 0xffffffff) {
-		for (i = 0; i < OCP_SMA_NUM; i++)
+		for (i = 0; i < OCP_SMA_NUM; i++) {
 			bp->sma[i].fixed_dir = true;
+			bp->sma[i].dpll_prop.capabilities &=
+				~DPLL_PIN_CAPABILITIES_DIRECTION_CAN_CHANGE;
+		}
 	} else {
 		reg = ioread32(&bp->sma_map1->gpio1);
 		bp->sma[0].mode = reg & BIT(15) ? SMA_MODE_IN : SMA_MODE_OUT;
@@ -3172,14 +3175,14 @@ ptp_ocp_fb_board_init(struct ptp_ocp *bp, struct ocp_resource *r)
 	ptp_ocp_nmea_out_init(bp);
 	ptp_ocp_signal_init(bp);
 
-	err = ptp_ocp_attr_group_add(bp, fb_timecard_groups);
-	if (err)
-		return err;
-
 	err = ptp_ocp_set_pins(bp);
 	if (err)
 		return err;
 	ptp_ocp_sma_init(bp);
+
+	err = ptp_ocp_attr_group_add(bp, fb_timecard_groups);
+	if (err)
+		return err;
 
 	return ptp_ocp_init_clock(bp, r->extra);
 }
@@ -3314,8 +3317,7 @@ static const struct ocp_sma_op ocp_art_sma_op = {
 	.tbl		= { ptp_ocp_art_sma_in, ptp_ocp_art_sma_out },
 	.init		= ptp_ocp_art_sma_init,
 	.get		= ptp_ocp_art_sma_get,
-	.set_inputs	= ptp_ocp_art_sma_set,
-	.set_output	= ptp_ocp_art_sma_set,
+	.set_mux	= ptp_ocp_art_sma_set,
 };
 
 /* ART specific board initializers; last "resource" registered. */
@@ -3389,10 +3391,6 @@ ptp_ocp_adva_board_init(struct ptp_ocp *bp, struct ocp_resource *r)
 	ptp_ocp_nmea_out_init(bp);
 	ptp_ocp_signal_init(bp);
 
-	err = ptp_ocp_attr_group_add(bp, info->attr_groups);
-	if (err)
-		return err;
-
 	/* boards without user-accessible SMA connectors have no sma_op */
 	if (bp->sma_op) {
 		err = ptp_ocp_set_pins(bp);
@@ -3400,6 +3398,10 @@ ptp_ocp_adva_board_init(struct ptp_ocp *bp, struct ocp_resource *r)
 			return err;
 		ptp_ocp_sma_init(bp);
 	}
+
+	err = ptp_ocp_attr_group_add(bp, info->attr_groups);
+	if (err)
+		return err;
 
 	bp->has_cpld = info->has_cpld;
 
@@ -3541,6 +3543,7 @@ static int
 ptp_ocp_sma_store_val(struct ptp_ocp *bp, int val, enum ptp_ocp_sma_mode mode, int sma_nr)
 {
 	struct ptp_ocp_sma_connector *sma = &bp->sma[sma_nr - 1];
+	int err;
 
 	if (sma->fixed_dir && (mode != sma->mode || val & SMA_DISABLE))
 		return -EOPNOTSUPP;
@@ -3548,6 +3551,17 @@ ptp_ocp_sma_store_val(struct ptp_ocp *bp, int val, enum ptp_ocp_sma_mode mode, i
 	if (sma->fixed_fcn) {
 		if (val != sma->default_fcn)
 			return -EOPNOTSUPP;
+		return 0;
+	}
+
+	if (bp->sma_op->set_mux) {
+		if (val & SMA_DISABLE)
+			return -EOPNOTSUPP;
+		err = bp->sma_op->set_mux(bp, sma_nr, val);
+		if (err)
+			return err;
+		sma->mode = mode;
+		sma->disabled = false;
 		return 0;
 	}
 
@@ -5409,7 +5423,9 @@ static int
 ptp_ocp_summary_show(struct seq_file *s, void *data)
 {
 	struct device *dev = s->private;
-	struct ptp_system_timestamp sts;
+	struct ptp_system_timestamp sts = {
+		.clockid = CLOCK_REALTIME,
+	};
 	struct ts_reg __iomem *ts_reg;
 	char *buf, *src, *mac_src;
 	struct timespec64 ts;
@@ -6003,6 +6019,9 @@ static int ptp_ocp_dpll_direction_set(const struct dpll_pin *pin,
 		return -EOPNOTSUPP;
 	mode = direction == DPLL_PIN_DIRECTION_INPUT ?
 			    SMA_MODE_IN : SMA_MODE_OUT;
+	if (mode == sma->mode)
+		return 0;
+
 	return ptp_ocp_sma_store_val(bp, 0, mode, sma_nr + 1);
 }
 

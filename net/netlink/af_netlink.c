@@ -1475,31 +1475,19 @@ static void do_one_broadcast(struct sock *sk,
 		return;
 	}
 
+	if (p->tx_filter && p->tx_filter(sk, p->skb, p->tx_data))
+		return;
+
 	sock_hold(sk);
-	if (p->skb2 == NULL) {
-		if (skb_shared(p->skb)) {
-			p->skb2 = skb_clone(p->skb, p->allocation);
-		} else {
-			p->skb2 = skb_get(p->skb);
-			/*
-			 * skb ownership may have been set when
-			 * delivered to a previous socket.
-			 */
-			skb_orphan(p->skb2);
-		}
-	}
+	/* sk_filter() may trim the skb, other sockets must not see that. */
+	if (p->skb2 == NULL)
+		p->skb2 = skb_clone(p->skb, p->allocation);
 	if (p->skb2 == NULL) {
 		netlink_overrun(sk);
 		/* Clone failed. Notify ALL listeners. */
 		p->failure = 1;
 		if (nlk_test_bit(BROADCAST_SEND_ERROR, sk))
 			p->delivery_failure = 1;
-		goto out;
-	}
-
-	if (p->tx_filter && p->tx_filter(sk, p->skb2, p->tx_data)) {
-		kfree_skb(p->skb2);
-		p->skb2 = NULL;
 		goto out;
 	}
 
@@ -1523,6 +1511,11 @@ static void do_one_broadcast(struct sock *sk,
 		netlink_overrun(sk);
 		if (nlk_test_bit(BROADCAST_SEND_ERROR, sk))
 			p->delivery_failure = 1;
+		/* The next socket can use it unless it was trimmed. */
+		if (p->skb2->len != p->skb->len) {
+			kfree_skb(p->skb2);
+			p->skb2 = NULL;
+		}
 	} else {
 		p->congested |= val;
 		p->delivered = 1;
@@ -1917,7 +1910,7 @@ static int netlink_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
 	err = security_netlink_send(sk, skb);
 	if (err) {
 		kfree_skb(skb);
-		goto out;
+		goto out_revert;
 	}
 
 	if (dst_group) {
@@ -1926,6 +1919,9 @@ static int netlink_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
 	}
 	err = netlink_unicast(sk, skb, dst_portid, msg->msg_flags & MSG_DONTWAIT);
 
+out_revert:
+	if (err < 0)
+		iov_iter_revert(&msg->msg_iter, len);
 out:
 	scm_destroy(&scm);
 	return err;

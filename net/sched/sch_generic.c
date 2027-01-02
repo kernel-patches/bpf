@@ -76,11 +76,20 @@ static void qdisc_maybe_clear_missed(struct Qdisc *q,
 	 * make sure STATE_MISSED is set if the STATE_MISSED
 	 * set by netif_tx_wake_queue()'s rescheduling of
 	 * net_tx_action() is cleared by the above clear_bit().
+	 *
+	 * A locked qdisc does not use STATE_MISSED. If the queue was
+	 * woken after it was seen stopped, netif_tx_wake_queue() may
+	 * have found __QDISC_STATE_SCHED still set and skipped the
+	 * reschedule, so reschedule here instead. The barrier above
+	 * also orders net_tx_action()'s clear of STATE_SCHED before
+	 * this check.
 	 */
-	if (!netif_xmit_frozen_or_stopped(txq))
+	if (netif_xmit_frozen_or_stopped(txq))
+		set_bit(__QDISC_STATE_DRAINING, &q->state);
+	else if (q->flags & TCQ_F_NOLOCK)
 		set_bit(__QDISC_STATE_MISSED, &q->state);
 	else
-		set_bit(__QDISC_STATE_DRAINING, &q->state);
+		__netif_schedule(q);
 }
 
 /* Main transmission queue. */

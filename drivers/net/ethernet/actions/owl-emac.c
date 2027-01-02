@@ -15,6 +15,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm.h>
 #include <linux/reset.h>
+#include <linux/rtnetlink.h>
 
 #include "owl-emac.h"
 
@@ -1200,9 +1201,13 @@ static void owl_emac_reset_task(struct work_struct *work)
 
 	priv = container_of(work, struct owl_emac_priv, mac_reset_task);
 
-	netdev_dbg(priv->netdev, "resetting MAC\n");
-	owl_emac_disable(priv->netdev, false);
-	owl_emac_enable(priv->netdev, false);
+	rtnl_lock();
+	if (netif_running(priv->netdev)) {
+		netdev_dbg(priv->netdev, "resetting MAC\n");
+		owl_emac_disable(priv->netdev, false);
+		owl_emac_enable(priv->netdev, false);
+	}
+	rtnl_unlock();
 }
 
 static struct net_device_stats *
@@ -1508,13 +1513,6 @@ static int owl_emac_probe(struct platform_device *pdev)
 	if (netdev->irq < 0)
 		return netdev->irq;
 
-	ret = devm_request_irq(dev, netdev->irq, owl_emac_handle_irq,
-			       IRQF_SHARED, netdev->name, netdev);
-	if (ret) {
-		dev_err(dev, "failed to request irq: %d\n", netdev->irq);
-		return ret;
-	}
-
 	for (i = 0; i < OWL_EMAC_NCLKS; i++)
 		priv->clks[i].id = owl_emac_clk_names[i];
 
@@ -1566,23 +1564,37 @@ static int owl_emac_probe(struct platform_device *pdev)
 	netdev->ethtool_ops = &owl_emac_ethtool_ops;
 	netif_napi_add(netdev, &priv->napi, owl_emac_poll);
 
-	ret = devm_register_netdev(dev, netdev);
+	ret = devm_request_irq(dev, netdev->irq, owl_emac_handle_irq,
+			       IRQF_SHARED, netdev->name, netdev);
 	if (ret) {
-		netif_napi_del(&priv->napi);
-		phy_disconnect(netdev->phydev);
-		return ret;
+		dev_err(dev, "failed to request irq: %d\n", netdev->irq);
+		goto err_napi_del;
 	}
 
+	ret = register_netdev(netdev);
+	if (ret)
+		goto err_free_irq;
+
 	return 0;
+
+err_free_irq:
+	devm_free_irq(dev, netdev->irq, netdev);
+err_napi_del:
+	netif_napi_del(&priv->napi);
+	phy_disconnect(netdev->phydev);
+	return ret;
 }
 
 static void owl_emac_remove(struct platform_device *pdev)
 {
-	struct owl_emac_priv *priv = platform_get_drvdata(pdev);
+	struct net_device *netdev = platform_get_drvdata(pdev);
+	struct owl_emac_priv *priv = netdev_priv(netdev);
 
+	unregister_netdev(netdev);
+	devm_free_irq(&pdev->dev, netdev->irq, netdev);
+	disable_work_sync(&priv->mac_reset_task);
+	phy_disconnect(netdev->phydev);
 	netif_napi_del(&priv->napi);
-	phy_disconnect(priv->netdev->phydev);
-	cancel_work_sync(&priv->mac_reset_task);
 }
 
 static const struct of_device_id owl_emac_of_match[] = {

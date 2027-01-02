@@ -1631,18 +1631,9 @@ static int rtl8366rb_set_mc_index(struct realtek_priv *priv, int port, int index
 	return ret;
 }
 
-static bool rtl8366rb_is_vlan_valid(struct realtek_priv *priv, unsigned int vlan)
+static bool rtl8366rb_is_vlan_valid(unsigned int vlan)
 {
-	struct rtl8366rb *rb = priv->chip_data;
-	unsigned int max = RTL8366RB_NUM_VLANS - 1;
-
-	if (rb->vlan4k_enabled)
-		max = RTL8366RB_NUM_VIDS - 1;
-
-	if (vlan > max)
-		return false;
-
-	return true;
+	return vlan < RTL8366RB_NUM_VIDS;
 }
 
 static int rtl8366rb_enable_vlan(struct realtek_priv *priv, bool enable)
@@ -1788,7 +1779,7 @@ static int rtl8366rb_set_vlan(struct realtek_priv *priv, int vid, u32 member,
 	int mc;
 	int ret;
 
-	if (!rtl8366rb_is_vlan_valid(priv, vid))
+	if (!rtl8366rb_is_vlan_valid(vid))
 		return -EINVAL;
 
 	dev_dbg(priv->dev,
@@ -1842,7 +1833,7 @@ static int rtl8366rb_set_pvid(struct realtek_priv *priv, unsigned int port,
 	int mc;
 	int ret;
 
-	if (!rtl8366rb_is_vlan_valid(priv, vid))
+	if (!rtl8366rb_is_vlan_valid(vid))
 		return -EINVAL;
 
 	/* Find or allocate a member config for this VID */
@@ -1866,7 +1857,6 @@ static int rtl8366rb_set_pvid(struct realtek_priv *priv, unsigned int port,
 
 static int rtl8366rb_set_vlan4k_enabled(struct realtek_priv *priv, bool enable)
 {
-	struct rtl8366rb *rb = priv->chip_data;
 	int ret;
 
 	/* To enable 4k VLAN, ordinary VLAN must be enabled first,
@@ -1880,17 +1870,11 @@ static int rtl8366rb_set_vlan4k_enabled(struct realtek_priv *priv, bool enable)
 			return ret;
 	}
 
-	ret = rtl8366rb_enable_vlan4k(priv, enable);
-	if (ret)
-		return ret;
-
-	rb->vlan4k_enabled = enable;
-	return 0;
+	return rtl8366rb_enable_vlan4k(priv, enable);
 }
 
 static int rtl8366rb_set_vlan_enabled(struct realtek_priv *priv, bool enable)
 {
-	struct rtl8366rb *rb = priv->chip_data;
 	int ret;
 
 	ret = rtl8366rb_enable_vlan(priv, enable);
@@ -1900,10 +1884,8 @@ static int rtl8366rb_set_vlan_enabled(struct realtek_priv *priv, bool enable)
 	/* If we turn VLAN off, make sure that we turn off
 	 * 4k VLAN as well, if that happened to be on.
 	 */
-	if (!enable) {
-		rb->vlan4k_enabled = false;
+	if (!enable)
 		ret = rtl8366rb_enable_vlan4k(priv, false);
-	}
 
 	return ret;
 }
@@ -1943,7 +1925,7 @@ static int rtl8366rb_vlan_add(struct dsa_switch *ds, int port,
 	u32 untag = 0;
 	int ret;
 
-	if (!rtl8366rb_is_vlan_valid(priv, vlan->vid)) {
+	if (!rtl8366rb_is_vlan_valid(vlan->vid)) {
 		NL_SET_ERR_MSG_MOD(extack, "VLAN ID not valid");
 		return -EINVAL;
 	}

@@ -471,7 +471,7 @@ static int rds_message_zcopy_from_user(struct rds_message *rm, struct iov_iter *
 	INIT_LIST_HEAD(&info->rs_zcookie_next);
 	rm->data.op_mmp_znotifier = &info->znotif;
 	if (mm_account_pinned_pages(&rm->data.op_mmp_znotifier->z_mmp,
-				    length)) {
+				    length, from)) {
 		ret = -ENOMEM;
 		goto err;
 	}

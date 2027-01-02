@@ -1419,8 +1419,6 @@ static netdev_tx_t __dpaa2_eth_tx(struct sk_buff *skb,
 	percpu_extras = this_cpu_ptr(priv->percpu_extras);
 	fd = (this_cpu_ptr(priv->fd))->array;
 
-	needed_headroom = dpaa2_eth_needed_headroom(skb);
-
 	/* We'll be holding a back-reference to the skb until Tx Confirmation;
 	 * we don't want that overwritten by a concurrent Tx with a cloned skb.
 	 */
@@ -1430,6 +1428,8 @@ static netdev_tx_t __dpaa2_eth_tx(struct sk_buff *skb,
 		percpu_stats->tx_dropped++;
 		return NETDEV_TX_OK;
 	}
+
+	needed_headroom = dpaa2_eth_needed_headroom(skb);
 
 	/* Setup the FD fields */
 
@@ -2215,8 +2215,10 @@ static int dpaa2_eth_open(struct net_device *net_dev)
 		goto enable_err;
 	}
 
-	if (dpaa2_eth_is_type_phy(priv))
+	if (dpaa2_eth_is_type_phy(priv)) {
+		netif_tx_start_all_queues(net_dev);
 		dpaa2_mac_start(priv->mac);
+	}
 
 	mutex_unlock(&priv->mac_lock);
 
@@ -4705,9 +4707,16 @@ static int dpaa2_eth_connect_mac(struct dpaa2_eth_priv *priv)
 		}
 	}
 
+	rtnl_lock();
 	mutex_lock(&priv->mac_lock);
 	priv->mac = mac;
 	mutex_unlock(&priv->mac_lock);
+
+	if (dpaa2_mac_is_type_phy(mac) && netif_running(priv->net_dev)) {
+		netif_tx_start_all_queues(priv->net_dev);
+		dpaa2_mac_start(mac);
+	}
+	rtnl_unlock();
 
 	return 0;
 
@@ -4724,10 +4733,20 @@ static void dpaa2_eth_disconnect_mac(struct dpaa2_eth_priv *priv)
 {
 	struct dpaa2_mac *mac;
 
+	rtnl_lock();
 	mutex_lock(&priv->mac_lock);
 	mac = priv->mac;
 	priv->mac = NULL;
 	mutex_unlock(&priv->mac_lock);
+
+	if (dpaa2_mac_is_type_phy(mac) && netif_running(priv->net_dev)) {
+		dpaa2_mac_stop(mac);
+
+		/* dpaa2_mac_stop() turned the carrier off, stop TX queues */
+		netif_tx_stop_all_queues(priv->net_dev);
+		priv->link_state.up = 0;
+	}
+	rtnl_unlock();
 
 	if (!mac)
 		return;
@@ -4747,7 +4766,6 @@ static irqreturn_t dpni_irq0_handler_thread(int irq_num, void *arg)
 	struct fsl_mc_device *dpni_dev = to_fsl_mc_device(dev);
 	struct net_device *net_dev = dev_get_drvdata(dev);
 	struct dpaa2_eth_priv *priv = netdev_priv(net_dev);
-	bool had_mac;
 	int err;
 
 	err = dpni_get_irq_status(dpni_dev->mc_io, 0, dpni_dev->mc_handle,
@@ -4767,12 +4785,14 @@ static irqreturn_t dpni_irq0_handler_thread(int irq_num, void *arg)
 		/* We can avoid locking because the "endpoint changed" IRQ
 		 * handler is the only one who changes priv->mac at runtime,
 		 * so we are not racing with anyone.
+		 *
+		 * Disconnect previous MAC, then connect to current endpoint.
 		 */
-		had_mac = !!priv->mac;
-		if (had_mac)
+		if (priv->mac) {
 			dpaa2_eth_disconnect_mac(priv);
-		else
-			dpaa2_eth_connect_mac(priv);
+			dpaa2_eth_link_state_update(priv);
+		}
+		dpaa2_eth_connect_mac(priv);
 
 		dpaa2_eth_dl_port_check(priv);
 	}
@@ -4824,6 +4844,20 @@ free_mc_irq:
 	fsl_mc_free_irqs(ls_dev);
 
 	return err;
+}
+
+static void dpaa2_eth_teardown_irqs(struct fsl_mc_device *ls_dev)
+{
+	struct fsl_mc_device_irq *irq = ls_dev->irqs[0];
+	int err;
+
+	err = dpni_set_irq_enable(ls_dev->mc_io, 0, ls_dev->mc_handle,
+				  DPNI_IRQ_INDEX, 0);
+	if (err < 0)
+		dev_err(&ls_dev->dev, "dpni_set_irq_enable(): %d\n", err);
+
+	devm_free_irq(&ls_dev->dev, irq->virq, &ls_dev->dev);
+	fsl_mc_free_irqs(ls_dev);
 }
 
 static void dpaa2_eth_add_ch_napi(struct dpaa2_eth_priv *priv)
@@ -5046,7 +5080,7 @@ err_dl_register:
 	if (priv->do_link_poll)
 		kthread_stop(priv->poll_thread);
 	else
-		fsl_mc_free_irqs(dpni_dev);
+		dpaa2_eth_teardown_irqs(dpni_dev);
 err_poll_thread:
 	dpaa2_eth_disconnect_mac(priv);
 err_connect_mac:
@@ -5097,18 +5131,18 @@ static void dpaa2_eth_remove(struct fsl_mc_device *ls_dev)
 	dpaa2_dbg_remove(priv);
 #endif
 
+	if (priv->do_link_poll)
+		kthread_stop(priv->poll_thread);
+	else
+		dpaa2_eth_teardown_irqs(ls_dev);
+
+	dpaa2_eth_disconnect_mac(priv);
 	unregister_netdev(net_dev);
 
 	dpaa2_eth_dl_port_del(priv);
 	dpaa2_eth_dl_traps_unregister(priv);
 	dpaa2_eth_dl_free(priv);
 
-	if (priv->do_link_poll)
-		kthread_stop(priv->poll_thread);
-	else
-		fsl_mc_free_irqs(ls_dev);
-
-	dpaa2_eth_disconnect_mac(priv);
 	dpaa2_eth_free_rings(priv);
 	free_percpu(priv->fd);
 	free_percpu(priv->sgt_cache);
@@ -5166,8 +5200,8 @@ static int __init dpaa2_eth_driver_init(void)
 
 static void __exit dpaa2_eth_driver_exit(void)
 {
-	dpaa2_eth_dbg_exit();
 	fsl_mc_driver_unregister(&dpaa2_eth_driver);
+	dpaa2_eth_dbg_exit();
 }
 
 module_init(dpaa2_eth_driver_init);

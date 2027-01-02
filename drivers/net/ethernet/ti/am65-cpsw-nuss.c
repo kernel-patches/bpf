@@ -2407,6 +2407,9 @@ static void am65_cpsw_nuss_free_rx_chns(void *data)
 
 	if (!IS_ERR_OR_NULL(rx_chn->rx_chn))
 		k3_udma_glue_release_rx_chn(rx_chn->rx_chn);
+
+	rx_chn->desc_pool = NULL;
+	rx_chn->rx_chn = NULL;
 }
 
 static void am65_cpsw_nuss_remove_rx_chns(struct am65_cpsw_common *common)
@@ -2420,9 +2423,11 @@ static void am65_cpsw_nuss_remove_rx_chns(struct am65_cpsw_common *common)
 	flows = rx_chn->flows;
 
 	for (i = 0; i < common->rx_ch_num_flows; i++) {
-		if (!(flows[i].irq < 0))
+		if (flows[i].irq > 0) {
 			devm_free_irq(dev, flows[i].irq, &flows[i]);
-		netif_napi_del(&flows[i].napi_rx);
+			netif_napi_del(&flows[i].napi_rx);
+			flows[i].irq = -EINVAL;
+		}
 	}
 
 	am65_cpsw_nuss_free_rx_chns(common);
@@ -2564,6 +2569,7 @@ err_flow:
 	for (--i; i >= 0; i--) {
 		flow = &rx_chn->flows[i];
 		devm_free_irq(dev, flow->irq, flow);
+		flow->irq = -EINVAL;
 		netif_napi_del(&flow->napi_rx);
 	}
 

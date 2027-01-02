@@ -1521,6 +1521,31 @@ static int mv88e6xxx_set_mac_eee(struct dsa_switch *ds, int port,
 	return 0;
 }
 
+/* Whether flooded frames from a bridged user port, which may be on another
+ * switch, should egress a local CPU port. Every conduit delivers them to the
+ * same user netdev, so only the CPU port that the user port is assigned to
+ * should get them.
+ */
+static bool mv88e6xxx_port_uses_cpu_port(struct dsa_switch *ds,
+					 struct dsa_port *dp,
+					 struct dsa_port *cpu_dp)
+{
+	struct dsa_port *lag_dp;
+
+	/* All ports of a LAG on other switches share a single PVT entry, so
+	 * it must allow the CPU port of each of them.
+	 */
+	if (dp->ds != ds && dp->lag) {
+		dsa_lag_foreach_port(lag_dp, ds->dst, dp->lag)
+			if (lag_dp->ds != ds && lag_dp->cpu_dp == cpu_dp)
+				return true;
+
+		return false;
+	}
+
+	return dp->cpu_dp == cpu_dp;
+}
+
 /* Mask of the local ports allowed to receive frames from a given fabric port */
 static u16 mv88e6xxx_port_vlan(struct mv88e6xxx_chip *chip, int dev, int port)
 {
@@ -1575,14 +1600,25 @@ static u16 mv88e6xxx_port_vlan(struct mv88e6xxx_chip *chip, int dev, int port)
 		return BIT(dsa_switch_upstream_port(ds));
 
 	/* Frames from bridged user ports can egress any local DSA
-	 * links and CPU ports, as well as any local member of their
-	 * bridge group.
+	 * links, any local member of their bridge group, and the CPU
+	 * port they are assigned to, if it is local. Frames from a
+	 * virtual bridge can egress any local CPU port.
+	 *
+	 * A CPU port can be a member of a bridge group too, while its
+	 * conduit joins a LAG, so do not test that for CPU ports.
 	 */
-	dsa_switch_for_each_port(other_dp, ds)
-		if (other_dp->type == DSA_PORT_TYPE_CPU ||
-		    other_dp->type == DSA_PORT_TYPE_DSA ||
-		    dsa_port_bridge_same(dp, other_dp))
-			pvlan |= BIT(other_dp->index);
+	dsa_switch_for_each_port(other_dp, ds) {
+		if (dsa_port_is_cpu(other_dp)) {
+			if (dev <= dst->last_switch &&
+			    !mv88e6xxx_port_uses_cpu_port(ds, dp, other_dp))
+				continue;
+		} else if (!dsa_port_is_dsa(other_dp) &&
+			   !dsa_port_bridge_same(dp, other_dp)) {
+			continue;
+		}
+
+		pvlan |= BIT(other_dp->index);
+	}
 
 	return pvlan;
 }
@@ -2285,6 +2321,17 @@ static int mv88e6xxx_port_db_load_purge(struct mv88e6xxx_chip *chip, int port,
 	if (!entry.state || !ether_addr_equal(entry.mac, addr)) {
 		memset(&entry, 0, sizeof(entry));
 		ether_addr_copy(entry.mac, addr);
+	}
+
+	/* The port vector of a trunk entry holds a trunk ID. There is no port
+	 * to remove from it, and nothing to keep when adding one.
+	 */
+	if (entry.trunk) {
+		if (!state)
+			return 0;
+
+		entry.trunk = false;
+		entry.portvec = 0;
 	}
 
 	/* Purge the ATU entry only if no port is using it anymore */
@@ -3348,7 +3395,14 @@ static int mv88e6xxx_setup_upstream_port(struct mv88e6xxx_chip *chip, int port)
 			return err;
 	}
 
-	if (port == upstream_port) {
+	/* The ingress and egress monitor destinations and, on most families,
+	 * the CPU destination for trapped frames are switch wide. Every CPU
+	 * port is its own upstream port, so with several of them, initialize
+	 * these from the default one only, rather than from whichever is set
+	 * up last. The 6393X family uses the per port CPU destination set
+	 * above.
+	 */
+	if (port == upstream_port && port == dsa_switch_upstream_port(ds)) {
 		if (chip->info->ops->set_cpu_port) {
 			err = chip->info->ops->set_cpu_port(chip,
 							    upstream_port);
@@ -3928,6 +3982,7 @@ static void mv88e6xxx_mdios_unregister(struct mv88e6xxx_chip *chip)
 			mv88e6xxx_g2_irq_mdio_free(chip, bus);
 
 		mdiobus_unregister(bus);
+		list_del(&mdio_bus->list);
 		mdiobus_free(bus);
 	}
 }

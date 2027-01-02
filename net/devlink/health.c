@@ -652,8 +652,9 @@ devlink_health_recover_abort(struct devlink_health_reporter *reporter,
 	return false;
 }
 
-int devlink_health_report(struct devlink_health_reporter *reporter,
-			  const char *msg, void *priv_ctx)
+static int __devlink_health_report(struct devlink_health_reporter *reporter,
+				   const char *msg, void *priv_ctx,
+				   bool lock)
 {
 	enum devlink_health_reporter_state prev_health_state;
 	struct devlink *devlink = reporter->devlink;
@@ -677,20 +678,39 @@ int devlink_health_report(struct devlink_health_reporter *reporter,
 	}
 
 	if (reporter->auto_dump) {
-		devl_lock(devlink);
+		if (lock)
+			devl_lock(devlink);
 		/* store current dump of current error, for later analysis */
 		devlink_health_do_dump(reporter, priv_ctx, NULL);
-		devl_unlock(devlink);
+		if (lock)
+			devl_unlock(devlink);
 	}
 
 	if (!reporter->auto_recover)
 		return 0;
 
-	devl_lock(devlink);
+	if (lock)
+		devl_lock(devlink);
 	ret = devlink_health_reporter_recover(reporter, priv_ctx, NULL);
-	devl_unlock(devlink);
+	if (lock)
+		devl_unlock(devlink);
 
 	return ret;
+}
+
+int devl_health_report(struct devlink_health_reporter *reporter,
+		       const char *msg, void *priv_ctx)
+{
+	devl_assert_locked(reporter->devlink);
+
+	return __devlink_health_report(reporter, msg, priv_ctx, false);
+}
+EXPORT_SYMBOL_GPL(devl_health_report);
+
+int devlink_health_report(struct devlink_health_reporter *reporter,
+			  const char *msg, void *priv_ctx)
+{
+	return __devlink_health_report(reporter, msg, priv_ctx, true);
 }
 EXPORT_SYMBOL_GPL(devlink_health_report);
 

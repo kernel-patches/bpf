@@ -308,17 +308,22 @@ static void mrp_attr_destroy_all(struct mrp_applicant *app)
 
 static int mrp_pdu_init(struct mrp_applicant *app)
 {
+	int hlen = LL_RESERVED_SPACE(app->dev);
 	struct sk_buff *skb;
 	struct mrp_pdu_hdr *ph;
+	unsigned int mtu;
 
-	skb = alloc_skb(app->dev->mtu + LL_RESERVED_SPACE(app->dev),
-			GFP_ATOMIC);
+	/* A tiny MTU must still leave room for one attribute, and a huge
+	 * one must not make the size wrap around.
+	 */
+	mtu = clamp(READ_ONCE(app->dev->mtu), ETH_ZLEN, ETH_MAX_MTU);
+	skb = alloc_skb(mtu + hlen, GFP_ATOMIC);
 	if (!skb)
 		return -ENOMEM;
 
 	skb->dev = app->dev;
 	skb->protocol = app->app->pkttype.type;
-	skb_reserve(skb, LL_RESERVED_SPACE(app->dev));
+	skb_reserve(skb, hlen);
 	skb_reset_network_header(skb);
 	skb_reset_transport_header(skb);
 

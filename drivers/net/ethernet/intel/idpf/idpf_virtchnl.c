@@ -3303,8 +3303,15 @@ void idpf_vc_core_deinit(struct idpf_adapter *adapter)
 	}
 
 	idpf_ptp_release(adapter);
-	idpf_deinit_task(adapter);
+	/* Tear down the RDMA core auxiliary device before the vports. Its
+	 * removal unplugs the RDMA vport auxiliary devices, destroys the CQP
+	 * and releases the PF's HMC function with PUT_HMC_FCN. The device
+	 * rejects PUT_HMC_FCN once the primary vport is gone, which leaves the
+	 * HMC function allocated across a kexec and makes the next CQP create
+	 * time out.
+	 */
 	idpf_idc_deinit_core_aux_device(adapter);
+	idpf_deinit_task(adapter);
 	idpf_rel_rx_pt_lkup(adapter);
 	idpf_intr_rel(adapter);
 

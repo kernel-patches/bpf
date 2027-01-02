@@ -75,6 +75,7 @@ TEST_PROGS := \
 	router_bridge_vlan_upper.sh \
 	router_bridge_vlan_upper_pvid.sh \
 	router_broadcast.sh \
+	router_fraglist_gro.sh \
 	router_mpath_nh.sh \
 	router_mpath_nh_res.sh \
 	router_mpath_seed.sh \

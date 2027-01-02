@@ -129,6 +129,10 @@ static int mtk_mib_entry_read(struct mtk_ppe *ppe, u16 index, u64 *bytes, u64 *p
 
 static void mtk_ppe_cache_clear(struct mtk_ppe *ppe)
 {
+	/* On driver removal flows can go away after the clocks are off. */
+	if (!test_bit(MTK_HW_INIT, &ppe->eth->state))
+		return;
+
 	ppe_set(ppe, MTK_PPE_CACHE_CTL, MTK_PPE_CACHE_CTL_CLEAR);
 	ppe_clear(ppe, MTK_PPE_CACHE_CTL, MTK_PPE_CACHE_CTL_CLEAR);
 }
@@ -584,33 +588,40 @@ mtk_flow_entry_update_l2(struct mtk_ppe *ppe, struct mtk_flow_entry *entry)
 	}
 }
 
-static void
+/* Returns true if the hardware has the flow bound. */
+static bool
 mtk_flow_entry_update(struct mtk_ppe *ppe, struct mtk_flow_entry *entry)
 {
 	struct mtk_foe_entry foe = {};
 	struct mtk_foe_entry *hwe;
 
-	spin_lock_bh(&ppe_lock);
+	lockdep_assert_held(&ppe_lock);
 
 	if (entry->type == MTK_FLOW_TYPE_L2) {
 		mtk_flow_entry_update_l2(ppe, entry);
-		goto out;
+		return !hlist_empty(&entry->l2_flows);
 	}
 
 	if (entry->hash == 0xffff)
-		goto out;
+		return false;
 
 	hwe = mtk_foe_get_entry(ppe, entry->hash);
 	memcpy(&foe, hwe, ppe->eth->soc->foe_entry_size);
 	if (!mtk_flow_entry_match(ppe->eth, entry, &foe)) {
 		entry->hash = 0xffff;
-		goto out;
+		return false;
 	}
+
+	/* The hardware unbinds an entry that aged out but keeps its tuple and
+	 * counters. Keep the slot, but not ib1: the next commit would write an
+	 * unbound entry.
+	 */
+	if (FIELD_GET(MTK_FOE_IB1_STATE, foe.ib1) != MTK_FOE_STATE_BIND)
+		return false;
 
 	entry->data.ib1 = foe.ib1;
 
-out:
-	spin_unlock_bh(&ppe_lock);
+	return true;
 }
 
 static void
@@ -816,9 +827,15 @@ out:
 
 int mtk_foe_entry_idle_time(struct mtk_ppe *ppe, struct mtk_flow_entry *entry)
 {
-	mtk_flow_entry_update(ppe, entry);
+	int idle = -ENOENT;
 
-	return __mtk_foe_entry_idle_time(ppe, entry->data.ib1);
+	spin_lock_bh(&ppe_lock);
+	/* The timestamp is only valid while the hardware has the flow bound. */
+	if (mtk_flow_entry_update(ppe, entry))
+		idle = __mtk_foe_entry_idle_time(ppe, entry->data.ib1);
+	spin_unlock_bh(&ppe_lock);
+
+	return idle;
 }
 
 int mtk_ppe_prepare_reset(struct mtk_ppe *ppe)

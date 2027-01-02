@@ -6754,6 +6754,7 @@ out_unmap:
 
 	np->ops->unmap_single(np->device, rp->tx_buffs[rp->prod].mapping,
 			      skb_headlen(skb), DMA_TO_DEVICE);
+	rp->tx_buffs[rp->prod].skb = NULL;
 
 out_drop:
 	rp->tx_errors++;

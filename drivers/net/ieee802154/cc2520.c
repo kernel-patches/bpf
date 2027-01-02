@@ -1153,7 +1153,7 @@ static int cc2520_probe(struct spi_device *spi)
 	return 0;
 
 err_hw_init:
-	flush_work(&priv->fifop_irqwork);
+	disable_work_sync(&priv->fifop_irqwork);
 	mutex_destroy(&priv->buffer_mutex);
 	return ret;
 }

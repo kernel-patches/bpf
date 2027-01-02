@@ -11,6 +11,7 @@
 #include <linux/sched/signal.h>
 #include <linux/ctype.h>
 #include <linux/list.h>
+#include <linux/skbuff_ref.h>
 #include <linux/virtio_vsock.h>
 #include <uapi/linux/vsockmon.h>
 
@@ -346,7 +347,8 @@ static int virtio_transport_send_pkt_info(struct vsock_sock *vsk,
 			can_zcopy = virtio_transport_can_zcopy(t_ops, info, pkt_len);
 		} else if (sock_flag(sk_vsock(vsk), SOCK_ZEROCOPY)) {
 			uarg = msg_zerocopy_realloc(sk_vsock(vsk), pkt_len,
-						    NULL, false);
+						    NULL, &info->msg->msg_iter,
+						    false);
 			if (!uarg) {
 				virtio_transport_put_credit(vvs, pkt_len);
 				return -ENOMEM;
@@ -483,6 +485,7 @@ virtio_transport_collapse_rx_queue(struct virtio_vsock_sock *vvs,
 				   u32 min_to_free)
 {
 	struct sk_buff *skb, *next_skb, *new_skb = NULL;
+	struct sock *sk = sk_vsock(vvs->vsk);
 	struct sk_buff_head new_queue;
 	u32 saved = 0;
 
@@ -540,6 +543,12 @@ virtio_transport_collapse_rx_queue(struct virtio_vsock_sock *vvs,
 					VIRTIO_VSOCK_SKB_HEADROOM, GFP_KERNEL);
 			if (!new_skb)
 				break;
+
+			if (WARN_ON_ONCE(!skb_set_owner_sk_safe(new_skb, sk))) {
+				kfree_skb(new_skb);
+				new_skb = NULL;
+				break;
+			}
 
 			memcpy(virtio_vsock_hdr(new_skb), hdr,
 			       sizeof(struct virtio_vsock_hdr));
@@ -974,6 +983,22 @@ static u32 virtio_transport_tx_buf_size(struct virtio_vsock_sock *vvs)
 	return min(vvs->peer_buf_alloc, vvs->buf_alloc);
 }
 
+/* The peer may have a smaller buffer and stop before SO_RCVLOWAT is reached.
+ * Don't wait for more than it can send without a credit update.
+ */
+static bool virtio_transport_is_readable(struct vsock_sock *vsk, size_t target)
+{
+	struct virtio_vsock_sock *vvs = vsk->trans;
+	s64 data = vsock_stream_has_data(vsk);
+	size_t window;
+
+	spin_lock_bh(&vvs->tx_lock);
+	window = virtio_transport_tx_buf_size(vvs);
+	spin_unlock_bh(&vvs->tx_lock);
+
+	return data > 0 && data >= min(target, window);
+}
+
 int
 virtio_transport_seqpacket_enqueue(struct vsock_sock *vsk,
 				   struct msghdr *msg,
@@ -1107,7 +1132,7 @@ virtio_transport_notify_poll_in(struct vsock_sock *vsk,
 				size_t target,
 				bool *data_ready_now)
 {
-	*data_ready_now = vsock_stream_has_data(vsk) >= target;
+	*data_ready_now = virtio_transport_is_readable(vsk, target);
 
 	return 0;
 }
@@ -1602,7 +1627,9 @@ virtio_transport_recv_connected(struct sock *sk,
 			vsock_remove_sock(vsk);
 			break;
 		}
-		vsock_data_ready(sk);
+		if (virtio_transport_is_readable(vsk, sk->sk_rcvlowat) ||
+		    sock_flag(sk, SOCK_DONE))
+			sk->sk_data_ready(sk);
 		return err;
 	case VIRTIO_VSOCK_OP_CREDIT_REQUEST:
 		virtio_transport_send_credit_update(vsk);
@@ -2022,6 +2049,50 @@ int virtio_transport_purge_skbs(void *vsk, struct sk_buff_head *queue)
 }
 EXPORT_SYMBOL_GPL(virtio_transport_purge_skbs);
 
+/*
+ * RX skbs are neither shared nor cloned and have no frag_list.
+ * The consumed offset does not exceed skb->len.
+ */
+static void virtio_transport_skb_trim_head(struct sk_buff *skb, u32 offset)
+{
+	struct skb_shared_info *shinfo;
+	u32 headlen = skb_headlen(skb);
+	int i, k = 0;
+	u32 eat;
+
+	if (offset <= headlen) {
+		__skb_pull(skb, offset);
+		return;
+	}
+
+	if (headlen) {
+		__skb_pull(skb, headlen);
+		offset -= headlen;
+	}
+
+	shinfo = skb_shinfo(skb);
+	eat = offset;
+	for (i = 0; i < shinfo->nr_frags; i++) {
+		u32 size = skb_frag_size(&shinfo->frags[i]);
+
+		if (size <= eat) {
+			skb_frag_unref(skb, i);
+			eat -= size;
+		} else {
+			shinfo->frags[k] = shinfo->frags[i];
+			if (eat) {
+				skb_frag_off_add(&shinfo->frags[k], eat);
+				skb_frag_size_sub(&shinfo->frags[k], eat);
+				eat = 0;
+			}
+			k++;
+		}
+	}
+	shinfo->nr_frags = k;
+	skb->data_len -= offset;
+	skb->len -= offset;
+}
+
 int virtio_transport_read_skb(struct vsock_sock *vsk, skb_read_actor_t recv_actor)
 {
 	struct virtio_vsock_sock *vvs = vsk->trans;
@@ -2029,6 +2100,7 @@ int virtio_transport_read_skb(struct vsock_sock *vsk, skb_read_actor_t recv_acto
 	struct virtio_vsock_hdr *hdr;
 	struct sk_buff *skb;
 	u32 bytes_read;
+	u32 consumed;
 	u32 pkt_len;
 	int off = 0;
 	int err;
@@ -2048,9 +2120,15 @@ int virtio_transport_read_skb(struct vsock_sock *vsk, skb_read_actor_t recv_acto
 		vvs->msg_count--;
 
 	pkt_len = le32_to_cpu(hdr->len);
-	bytes_read = skb->len - VIRTIO_VSOCK_SKB_CB(skb)->offset;
+	consumed = VIRTIO_VSOCK_SKB_CB(skb)->offset;
+	bytes_read = skb->len - consumed;
 	virtio_transport_dec_rx_pkt(vvs, bytes_read, pkt_len);
 	spin_unlock_bh(&vvs->rx_lock);
+
+	if (unlikely(consumed)) {
+		virtio_transport_skb_trim_head(skb, consumed);
+		VIRTIO_VSOCK_SKB_CB(skb)->offset = 0;
+	}
 
 	virtio_transport_send_credit_update(vsk);
 

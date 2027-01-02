@@ -304,6 +304,7 @@ struct mtk_flow_entry {
 		} l2_data;
 	};
 	struct rhash_head node;
+	struct hlist_node block_node;
 	unsigned long cookie;
 };
 

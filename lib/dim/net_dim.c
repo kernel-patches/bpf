@@ -140,28 +140,31 @@ int net_dim_init_irq_moder(struct net_device *dev, u8 profile_flags,
 free_rxp:
 	kfree(rxp);
 free_moder:
+	dev->irq_moder = NULL;
 	kfree(moder);
 	return -ENOMEM;
 }
 EXPORT_SYMBOL(net_dim_init_irq_moder);
 
-/* RTNL lock is held. */
+/* RTNL lock is held; @dev must not be registered. */
 void net_dim_free_irq_moder(struct net_device *dev)
 {
+	struct dim_irq_moder *moder = dev->irq_moder;
 	struct dim_cq_moder *rxp, *txp;
 
-	if (!dev->irq_moder)
+	if (!moder)
 		return;
 
-	rxp = rtnl_dereference(dev->irq_moder->rx_profile);
-	txp = rtnl_dereference(dev->irq_moder->tx_profile);
+	rxp = rtnl_dereference(moder->rx_profile);
+	txp = rtnl_dereference(moder->tx_profile);
 
-	rcu_assign_pointer(dev->irq_moder->rx_profile, NULL);
-	rcu_assign_pointer(dev->irq_moder->tx_profile, NULL);
+	rcu_assign_pointer(moder->rx_profile, NULL);
+	rcu_assign_pointer(moder->tx_profile, NULL);
+	dev->irq_moder = NULL;
 
 	kfree_rcu(rxp, rcu);
 	kfree_rcu(txp, rcu);
-	kfree(dev->irq_moder);
+	kfree(moder);
 }
 EXPORT_SYMBOL(net_dim_free_irq_moder);
 

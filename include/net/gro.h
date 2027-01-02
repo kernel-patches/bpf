@@ -10,6 +10,7 @@
 #include <linux/skbuff.h>
 #include <net/udp.h>
 #include <net/hotdata.h>
+#include <net/sock.h>
 
 /* This should be increased if a protocol with a bigger head is added. */
 #define GRO_MAX_HEAD (MAX_HEADER + 128)
@@ -169,11 +170,30 @@ static inline void skb_gro_frag0_invalidate(struct sk_buff *skb)
 	NAPI_GRO_CB(skb)->frag0_len = 0;
 }
 
+/* pskb_may_pull() for GRO. pskb_expand_head() does not update the truesize of
+ * a socket-owned skb, so charge the growth of the head to the socket here.
+ */
+static inline bool skb_gro_pull_header(struct sk_buff *skb, unsigned int hlen)
+{
+	unsigned int osize = skb_end_offset(skb);
+	unsigned int delta;
+
+	if (!pskb_may_pull(skb, hlen))
+		return false;
+
+	delta = skb_end_offset(skb) - osize;
+	if (unlikely(delta && is_skb_wmem(skb))) {
+		refcount_add(delta, &skb->sk->sk_wmem_alloc);
+		skb->truesize += delta;
+	}
+	return true;
+}
+
 static inline void *skb_gro_header_slow(struct sk_buff *skb, unsigned int hlen,
 					unsigned int offset)
 {
 	skb_gro_frag0_invalidate(skb);
-	if (!pskb_may_pull(skb, hlen))
+	if (!skb_gro_pull_header(skb, hlen))
 		return NULL;
 
 	return skb->data + offset;

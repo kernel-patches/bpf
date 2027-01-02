@@ -261,6 +261,12 @@ void tcp_fastopen_add_skb(struct sock *sk, struct sk_buff *skb)
 	if (TCP_SKB_CB(skb)->end_seq == tp->rcv_nxt)
 		return;
 
+	/* If the data is not queued it is not acked, so the peer resends it */
+	if (!sk_rmem_schedule(sk, skb, skb->truesize)) {
+		NET_INC_STATS(sock_net(sk), LINUX_MIB_TCPRCVQDROP);
+		return;
+	}
+
 	skb = skb_clone(skb, GFP_ATOMIC);
 	if (!skb)
 		return;
