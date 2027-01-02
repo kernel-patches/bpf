@@ -16621,6 +16621,62 @@ bool bpf_obj_free_runs_dtor(const struct btf *btf, u32 btf_id)
 					    BPF_GRAPH_ROOT | BPF_KPTR_REF | BPF_KPTR_PERCPU);
 }
 
+static int check_dynptr_slice_buf(struct bpf_verifier_env *env,
+				  struct bpf_call_arg_meta *meta,
+				  struct bpf_reg_state *buf)
+{
+	bool dynptr_is_pkt = meta->dynptr.type == BPF_DYNPTR_TYPE_SKB ||
+			     meta->dynptr.type == BPF_DYNPTR_TYPE_XDP;
+	u32 buf_id;
+
+	if (bpf_register_is_null(buf))
+		return 0;
+
+	buf_id = reg_lifetime_id(env, buf);
+
+	switch (base_type(buf->type)) {
+	case PTR_TO_STACK:
+		if (!(type_flag(buf->type) & ~PTR_MAYBE_NULL) && !buf_id) {
+			meta->slice_buf.frameno = buf->frameno;
+			meta->slice_buf.off = reg_smin(buf);
+			meta->slice_buf.size = reg_smax(buf) - reg_smin(buf) +
+					       meta->arg_constant.value;
+			return 0;
+		}
+		break;
+	case PTR_TO_MAP_VALUE:
+	case PTR_TO_BUF:
+	case PTR_TO_CTX:
+		if (!(type_flag(buf->type) & ~PTR_MAYBE_NULL) && !buf_id)
+			return 0;
+		break;
+	case PTR_TO_PACKET:
+	case PTR_TO_PACKET_META:
+		if (!(type_flag(buf->type) & ~PTR_MAYBE_NULL) &&
+		    dynptr_is_pkt && !buf_id)
+			return 0;
+		break;
+	case PTR_TO_MEM:
+		if ((type_flag(buf->type) &
+		     ~(PTR_MAYBE_NULL | DYNPTR_TYPE_FLAG_MASK)) ||
+		    (reg_is_dynptr_slice_pkt(buf) && !dynptr_is_pkt))
+			break;
+		if (buf_id && buf_id != meta->dynptr.id) {
+			verbose(env, "R3 lifetime does not match dynptr for slice buffer\n");
+			return -EINVAL;
+		}
+		/* a slice is the buffer of the next one */
+		meta->slice_buf = buf->buf;
+		return 0;
+	default:
+		break;
+	}
+
+	verbose(env, "R3 type=%s is not allowed as dynptr slice buffer\n",
+		reg_type_str(env, buf->type));
+	return -EINVAL;
+}
+
 static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			    int *insn_idx_p)
 {
@@ -16934,17 +16990,9 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	if ((is_kfunc_call(&meta, special_kfunc_list[KF_bpf_dynptr_slice]) ||
 	     is_kfunc_call(&meta, special_kfunc_list[KF_bpf_dynptr_slice_rdwr])) &&
 	    dynptr_slice_may_be_buffer(meta.dynptr.type)) {
-		struct bpf_reg_state *buf = &regs[BPF_REG_3];
-
-		if (buf->type == PTR_TO_STACK) {
-			meta.slice_buf.frameno = buf->frameno;
-			meta.slice_buf.off = reg_smin(buf);
-			meta.slice_buf.size = reg_smax(buf) - reg_smin(buf) +
-					      meta.arg_constant.value;
-		} else if (base_type(buf->type) == PTR_TO_MEM) {
-			/* a slice is the buffer of the next one */
-			meta.slice_buf = buf->buf;
-		}
+		err = check_dynptr_slice_buf(env, &meta, &regs[BPF_REG_3]);
+		if (err)
+			return err;
 	}
 
 	/* bpf_throw() is never called. The frame is cancelled here, see unwind_frame(). */
