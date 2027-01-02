@@ -395,6 +395,8 @@ priority:
 		return -ENOMEM;
 	}
 
+	/* Pairs with test_bit_acquire() in tipc_l2_rcv_msg() and tipc_udp_recv() */
+	smp_mb__before_atomic();
 	test_and_set_bit_lock(0, &b->up);
 	rcu_assign_pointer(tn->bearer_list[bearer_id], b);
 	if (skb)
@@ -536,8 +538,10 @@ int tipc_l2_send_msg(struct net *net, struct sk_buff *skb,
 	int delta;
 
 	dev = (struct net_device *)rcu_dereference(b->media_ptr);
-	if (!dev)
+	if (!dev) {
+		kfree_skb(skb);
 		return 0;
+	}
 
 	delta = SKB_DATA_ALIGN(dev->hard_header_len - skb_headroom(skb));
 	if ((delta > 0) && pskb_expand_head(skb, delta, 0, GFP_ATOMIC)) {
@@ -714,7 +718,7 @@ static int tipc_l2_rcv_msg(struct sk_buff *skb, struct net_device *dev,
 	rcu_read_lock();
 	b = rcu_dereference(dev->tipc_ptr) ?:
 		rcu_dereference(orig_dev->tipc_ptr);
-	if (likely(b && test_bit(0, &b->up) &&
+	if (likely(b && test_bit_acquire(0, &b->up) &&
 		   (skb->pkt_type <= PACKET_MULTICAST))) {
 		skb_mark_not_on_list(skb);
 		TIPC_SKB_CB(skb)->flags = 0;

@@ -224,7 +224,8 @@ devcom_component_get(struct mlx5_devcom_dev *devc,
 	devcom_for_each_component(comp) {
 		if (devcom_component_equal(comp, id, attr)) {
 			if (handler == comp->handler) {
-				kref_get(&comp->ref);
+				if (!kref_get_unless_zero(&comp->ref))
+					continue;
 				return comp;
 			}
 

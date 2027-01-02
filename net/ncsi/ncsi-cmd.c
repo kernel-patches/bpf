@@ -8,6 +8,7 @@
 #include <linux/init.h>
 #include <linux/etherdevice.h>
 #include <linux/netdevice.h>
+#include <linux/rcupdate.h>
 #include <linux/skbuff.h>
 
 #include <net/ncsi.h>
@@ -303,7 +304,7 @@ static struct ncsi_request *ncsi_alloc_command(struct ncsi_cmd_arg *nca)
 	/* Allocate skb */
 	skb = alloc_skb(len, GFP_ATOMIC);
 	if (!skb) {
-		ncsi_free_request(nr);
+		ncsi_put_request(nr);
 		return NULL;
 	}
 
@@ -320,10 +321,30 @@ static struct ncsi_request *ncsi_alloc_command(struct ncsi_cmd_arg *nca)
 int ncsi_xmit_cmd(struct ncsi_cmd_arg *nca)
 {
 	struct ncsi_cmd_handler *nch = NULL;
+	struct ncsi_dev_priv *ndp = nca->ndp;
 	struct ncsi_request *nr;
+	unsigned long flags;
+	struct sk_buff *skb;
 	unsigned char type;
 	struct ethhdr *eh;
 	int i, ret;
+
+	/* Hold the RCU read lock from before touching ndp so device
+	 * removal waits for an in-flight sender. RX events are queued on
+	 * ndp->rx_events and processed in RX context under the caller's
+	 * RCU read lock, or by the RX tasklet which takes its own, for
+	 * package and channel lookups while packages and channels are
+	 * released after an RCU grace period.
+	 */
+	rcu_read_lock();
+
+	spin_lock_irqsave(&ndp->lock, flags);
+	if (ndp->stopping) {
+		spin_unlock_irqrestore(&ndp->lock, flags);
+		ret = -ENODEV;
+		goto err_unlock;
+	}
+	spin_unlock_irqrestore(&ndp->lock, flags);
 
 	/* Use OEM generic handler for Netlink request */
 	if (nca->req_flags == NCSI_REQ_FLAG_NETLINK_DRIVEN)
@@ -346,7 +367,8 @@ int ncsi_xmit_cmd(struct ncsi_cmd_arg *nca)
 	if (!nch) {
 		netdev_err(nca->ndp->ndev.dev,
 			   "Cannot send packet with type 0x%02x\n", nca->type);
-		return -ENOENT;
+		ret = -ENOENT;
+		goto err_unlock;
 	}
 
 	/* Get packet payload length and allocate the request
@@ -357,8 +379,10 @@ int ncsi_xmit_cmd(struct ncsi_cmd_arg *nca)
 	if (nch->payload >= 0)
 		nca->payload = nch->payload;
 	nr = ncsi_alloc_command(nca);
-	if (!nr)
-		return -ENOMEM;
+	if (!nr) {
+		ret = -ENOMEM;
+		goto err_unlock;
+	}
 
 	/* track netlink information */
 	if (nca->req_flags == NCSI_REQ_FLAG_NETLINK_DRIVEN) {
@@ -371,8 +395,14 @@ int ncsi_xmit_cmd(struct ncsi_cmd_arg *nca)
 	nca->id = nr->id;
 	ret = nch->handler(nr->cmd, nca);
 	if (ret) {
-		ncsi_free_request(nr);
-		return ret;
+		spin_lock_irqsave(&ndp->lock, flags);
+		if (nr->flags & NCSI_REQ_FLAG_EVENT_DRIVEN) {
+			nr->flags &= ~NCSI_REQ_FLAG_EVENT_DRIVEN;
+			ndp->pending_req_num--;
+		}
+		spin_unlock_irqrestore(&ndp->lock, flags);
+		ncsi_put_request(nr);
+		goto err_unlock;
 	}
 
 	/* Fill the ethernet header */
@@ -389,20 +419,50 @@ int ncsi_xmit_cmd(struct ncsi_cmd_arg *nca)
 	else
 		eth_broadcast_addr(eh->h_source);
 
-	/* Start the timer for the request that might not have
-	 * corresponding response. Given NCSI is an internal
-	 * connection a 1 second delay should be sufficient.
+	/* Arm the response timer only after a successful transmit and
+	 * only if no early response was queued.
 	 */
-	nr->enabled = true;
-	mod_timer(&nr->timer, jiffies + 1 * HZ);
+	skb = skb_get(nr->cmd);
+	spin_lock_irqsave(&ndp->lock, flags);
+	nr->xmit = true;
+	spin_unlock_irqrestore(&ndp->lock, flags);
 
-	/* Send NCSI packet */
-	skb_get(nr->cmd);
-	ret = dev_queue_xmit(nr->cmd);
+	ret = dev_queue_xmit(skb);
+	if (ret > 0)
+		ret = net_xmit_errno(ret);
+
+	spin_lock_irqsave(&ndp->lock, flags);
+	nr->xmit = false;
 	if (ret < 0) {
-		ncsi_free_request(nr);
+		/* Drop the early response; it is still on rx_events. */
+		if (nr->rsp)
+			__skb_unlink(nr->rsp, &ndp->rx_events);
+		/* The caller handles the failure; do not wake the worker. */
+		if (nr->flags & NCSI_REQ_FLAG_EVENT_DRIVEN) {
+			nr->flags &= ~NCSI_REQ_FLAG_EVENT_DRIVEN;
+			ndp->pending_req_num--;
+		}
+		spin_unlock_irqrestore(&ndp->lock, flags);
+		ncsi_put_request(nr);
+		ncsi_rx_schedule(ndp);
+		rcu_read_unlock();
 		return ret;
 	}
-
+	if (nr->rsp) {
+		/* The queued response event owns this reference now. */
+		spin_unlock_irqrestore(&ndp->lock, flags);
+		ncsi_rx_schedule(ndp);
+		rcu_read_unlock();
+		return 0;
+	}
+	refcount_inc(&nr->refs);
+	mod_timer(&nr->timer, jiffies + HZ);
+	spin_unlock_irqrestore(&ndp->lock, flags);
+	ncsi_put_request(nr);
+	rcu_read_unlock();
 	return 0;
+
+err_unlock:
+	rcu_read_unlock();
+	return ret;
 }

@@ -429,12 +429,9 @@ static void qlcnic_83xx_idc_attach_driver(struct qlcnic_adapter *adapter)
 {
 	struct net_device *netdev = adapter->netdev;
 
-	if (netif_running(netdev)) {
-		if (qlcnic_up(adapter, netdev))
-			goto done;
-		qlcnic_restore_indev_addr(netdev, NETDEV_UP);
-	}
-done:
+	if (netif_running(netdev))
+		qlcnic_up_and_restore_addr(adapter, netdev);
+
 	netif_device_attach(netdev);
 }
 

@@ -9,7 +9,7 @@ import time
 from lib.py import bkg, ip, ksft_exit, ksft_run, ksft_eq, ksft_ge, ksft_true, KsftSkipEx
 from lib.py import ksft_in, ksft_not_in, ksft_not_none
 from lib.py import CmdExitFailure, NetNS, NetNSEnter, RtnlAddrFamily, RtnlRouteFamily
-from lib.py import defer
+from lib.py import defer, ksft_variants, Netlink
 
 IPV4_ALL_HOSTS_MULTICAST = b'\xe0\x00\x00\x01'
 IPV4_TEST_MULTICAST = b'\xef\x01\x01\x01'
@@ -23,7 +23,10 @@ ETH_PEER_MULTICAST = bytes.fromhex(ETH_PEER_MULTICAST_STR.replace(':', ''))
 NLMSG_ERROR = 2
 NLMSG_DONE = 3
 RTM_GETADDR = 22
+RTM_GETROUTE = 26
+RTN_UNREACHABLE = 7
 NLM_F_REQUEST = 0x1
+NLM_F_DUMP_INTR = 0x10
 NLM_F_DUMP = 0x300
 
 
@@ -253,6 +256,58 @@ def dump_addr6_unregister_check() -> None:
 
     addrs = [f"2001:db8:1::{i:x}/128 nodad" for i in range(1000)]
     _addr_dump_unregister(socket.AF_INET6, addrs, "2001:db8:2::1/64 nodad")
+
+
+def _dump_route6(change: bool) -> tuple[int, bool]:
+    """Count the unreachable routes in table 100 and check for interruption."""
+    count = 0
+    flags = 0
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW,
+                       socket.NETLINK_ROUTE) as sock:
+        sock.setsockopt(Netlink.SOL_NETLINK, Netlink.NETLINK_GET_STRICT_CHK, 1)
+        sock.send(struct.pack("=IHHIIB3xB7x", 16 + 12, RTM_GETROUTE,
+                              NLM_F_REQUEST | NLM_F_DUMP, 1, 0, socket.AF_INET6, 100))
+        while True:
+            buf = sock.recv(65536)
+            off = 0
+            while off < len(buf):
+                length, msg_type, msg_flags = struct.unpack_from("=IHH", buf, off)
+                flags |= msg_flags
+                if msg_type in (NLMSG_DONE, NLMSG_ERROR):
+                    err = struct.unpack_from("=i", buf, off + 16)[0]
+                    if err < 0:
+                        raise OSError(-err, os.strerror(-err))
+                    return count, bool(flags & NLM_F_DUMP_INTR)
+                # rtm_type in the rtmsg following the nlmsghdr
+                if buf[off + 16 + 7] == RTN_UNREACHABLE:
+                    count += 1
+                off += (length + 3) & ~3
+
+            if change:
+                ip("-6 route flush table 100 type blackhole")
+                ip("-6 route add blackhole 2001:db8:3::1 table 100")
+                change = False
+
+
+@ksft_variants([1, 1024])
+def dump_route6_restart(stable: int) -> None:
+    """A restarted dump must not silently skip unchanged routes."""
+    with NetNS() as ns, NetNSEnter(str(ns)):
+        # The second round is already queued when the first recv() returns.
+        # Delete enough earlier prefixes to make the old position overshoot.
+        # With one remaining route the restart can produce just NLMSG_DONE;
+        # with many, the interruption must survive further filtered rounds.
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8") as f:
+            for kind, subnet, size in (("blackhole", 1, 1024), ("unreachable", 2, stable)):
+                f.writelines(f"route add {kind} 2001:db8:{subnet}::{i:x}/128 table 100\n"
+                             for i in range(size))
+            f.flush()
+            ip(f"-6 -batch {f.name}")
+
+        ksft_eq(_dump_route6(False), (stable, False))
+        seen, interrupted = _dump_route6(True)
+        ksft_true(interrupted or seen == stable,
+                  f"dump returned {seen} of {stable} unchanged routes without NLM_F_DUMP_INTR")
 
 
 def ipv4_devconf_notify() -> None:
@@ -576,6 +631,7 @@ def ipv6_verify_inter_scope_addr_order() -> None:
 def main() -> None:
     ksft_run([dump_mcaddr_check, dump_mcaddr6_check, dump_mcaddr_l2_check,
               dump_addr_unregister_check, dump_addr6_unregister_check,
+              dump_route6_restart,
               ipv4_devconf_notify,
               ipv6_route_del_reason_expired,
               ipv6_route_del_reason_ra_withdrawn,

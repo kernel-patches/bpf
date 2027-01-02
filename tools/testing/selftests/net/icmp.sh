@@ -37,6 +37,12 @@ trap cleanup EXIT
 # Namespaces
 setup_ns NS1 NS2
 
+# Neighbour solicitations of v4-via-v6 routes need a non-tentative link-local
+for ns in $NS1 $NS2; do
+	ip netns exec $ns sysctl -qw net.ipv6.conf.all.accept_dad=0
+	ip netns exec $ns sysctl -qw net.ipv6.conf.default.accept_dad=0
+done
+
 # Connectivity
 ip -netns $NS1 link add veth0 type veth peer name veth0 netns $NS2
 ip -netns $NS1 link set dev veth0 up
@@ -55,6 +61,14 @@ ip netns exec $NS1 tc filter add dev veth0 ingress \
 	protocol ip pref 1 handle 1 flower \
 	src_ip 192.0.0.8 ip_proto icmp type 3 code 0 \
 	action pass
+
+# The IPv4 ping below cannot resolve its IPv6 nexthop while the link-local
+# address of veth0 is tentative. Resolve it first with an IPv6 ping, whose
+# solicitations are sourced from the nodad address.
+if ! slowwait 10 ip netns exec $NS1 ping -6 -c 1 -W 1 $H2_IP6 >/dev/null 2>&1; then
+    echo "FAIL - $H2_IP6 not reachable from $NS1"
+    exit 1
+fi
 
 # Send ping to trigger ICMP unreachable from ns2
 ip netns exec $NS1 ping -c 1 $PINGADDR >/dev/null 2>&1

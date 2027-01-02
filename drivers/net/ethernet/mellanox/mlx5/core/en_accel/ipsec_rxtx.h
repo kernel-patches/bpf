@@ -57,7 +57,7 @@ void mlx5e_ipsec_set_iv_esn(struct sk_buff *skb, struct xfrm_state *x,
 void mlx5e_ipsec_set_iv(struct sk_buff *skb, struct xfrm_state *x,
 			struct xfrm_offload *xo);
 bool mlx5e_ipsec_handle_tx_skb(struct net_device *netdev,
-			       struct sk_buff *skb,
+			       struct mlx5e_txqsq *sq, struct sk_buff *skb,
 			       struct mlx5e_accel_tx_ipsec_state *ipsec_st);
 void mlx5e_ipsec_handle_tx_wqe(struct mlx5e_tx_wqe *wqe,
 			       struct mlx5e_accel_tx_ipsec_state *ipsec_st,
@@ -80,6 +80,15 @@ static inline bool mlx5_ipsec_is_rx_flow(struct mlx5_cqe64 *cqe)
 static inline bool mlx5e_ipsec_eseg_meta(struct mlx5_wqe_eth_seg *eseg)
 {
 	return eseg->flow_table_metadata & cpu_to_be32(MLX5_ETH_WQE_FT_META_IPSEC);
+}
+
+/* RX packet offload leaves a plain packet with the secpath of its SA */
+static inline bool mlx5e_ipsec_skb_is_offload(struct sk_buff *skb)
+{
+	struct xfrm_offload *xo = xfrm_offload(skb);
+
+	return xo && !(xo->flags & XFRM_GRO) &&
+	       xfrm_input_state(skb)->xso.type != XFRM_DEV_OFFLOAD_PACKET;
 }
 
 void mlx5e_ipsec_tx_build_eseg(struct mlx5e_priv *priv, struct sk_buff *skb,

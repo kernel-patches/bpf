@@ -965,6 +965,10 @@ int ip6_fragment(struct net *net, struct sock *sk, struct sk_buff *skb,
 		struct ip6_fraglist_iter iter;
 		struct sk_buff *frag2;
 
+		/* sock_wfree() below needs a truesize that is charged to sk */
+		if (skb->sk && !is_skb_wmem(skb))
+			goto slow_path;
+
 		if (first_len - hlen > mtu ||
 		    ((first_len - hlen) & 7) ||
 		    skb_cloned(skb) ||
@@ -978,8 +982,12 @@ int ip6_fragment(struct net *net, struct sock *sk, struct sk_buff *skb,
 			    skb_headroom(frag) < (hlen + hroom + sizeof(struct frag_hdr)))
 				goto slow_path_clean;
 
-			/* Partially cloned skb? */
-			if (skb_shared(frag))
+			/* The header of this fragment is written in front of
+			 * its data. Reassembly makes only the first fragment
+			 * private, so a clone can still share the head of a
+			 * member that has a single user.
+			 */
+			if (skb_shared(frag) || skb_cloned(frag))
 				goto slow_path_clean;
 
 			BUG_ON(frag->sk);
@@ -1576,6 +1584,8 @@ emsgsize:
 			}
 		} else if (sock_flag(sk, SOCK_ZEROCOPY)) {
 			uarg = msg_zerocopy_realloc(sk, length, skb_zcopy(skb),
+						    getfrag == ip_generic_getfrag ?
+						    &msg->msg_iter : NULL,
 						    false);
 			if (!uarg)
 				return -ENOBUFS;

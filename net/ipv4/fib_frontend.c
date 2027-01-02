@@ -1023,7 +1023,7 @@ int ip_valid_fib_dump_req(struct net *net, const struct nlmsghdr *nlh,
 	if (filter->flags || filter->protocol || filter->rt_type ||
 	    filter->table_id || filter->dev) {
 		filter->filter_set = 1;
-		cb->answer_flags = NLM_F_DUMP_FILTERED;
+		cb->answer_flags |= NLM_F_DUMP_FILTERED;
 	}
 
 	return 0;

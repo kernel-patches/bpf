@@ -259,7 +259,7 @@ void mlx5e_ipsec_tx_build_eseg(struct mlx5e_priv *priv, struct sk_buff *skb,
 }
 
 bool mlx5e_ipsec_handle_tx_skb(struct net_device *netdev,
-			       struct sk_buff *skb,
+			       struct mlx5e_txqsq *sq, struct sk_buff *skb,
 			       struct mlx5e_accel_tx_ipsec_state *ipsec_st)
 {
 	struct mlx5e_priv *priv = netdev_priv(netdev);
@@ -268,6 +268,11 @@ bool mlx5e_ipsec_handle_tx_skb(struct net_device *netdev,
 	struct xfrm_state *x;
 	struct sec_path *sp;
 
+	/* Not every queue and representor supports IPsec */
+	if (unlikely(!test_bit(MLX5E_SQ_STATE_IPSEC, &sq->state) ||
+		     !priv->ipsec))
+		goto drop;
+
 	sp = skb_sec_path(skb);
 	if (unlikely(sp->len != 1)) {
 		atomic64_inc(&priv->ipsec->sw_stats.ipsec_tx_drop_bundle);
@@ -275,7 +280,8 @@ bool mlx5e_ipsec_handle_tx_skb(struct net_device *netdev,
 	}
 
 	x = xfrm_input_state(skb);
-	if (unlikely(!x)) {
+	/* RX crypto offload leaves an ESP packet with a clear text payload */
+	if (unlikely(!x || x->xso.dir == XFRM_DEV_OFFLOAD_IN)) {
 		atomic64_inc(&priv->ipsec->sw_stats.ipsec_tx_drop_no_state);
 		goto drop;
 	}

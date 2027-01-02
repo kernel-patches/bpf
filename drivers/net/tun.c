@@ -643,6 +643,7 @@ static void __tun_detach(struct tun_file *tfile, bool clean)
 		tun_set_real_num_queues(tun);
 	} else if (tfile->detached && clean) {
 		tun = tun_enable_queue(tfile);
+		tun_queue_purge(tfile);
 		sock_put(&tfile->sk);
 	}
 
@@ -1999,10 +2000,12 @@ static ssize_t tun_get_user(struct tun_struct *tun, struct tun_file *tfile,
 		skb->protocol = eth_type_trans(skb, tun->dev);
 
 	/* copy skb_ubuf_info for callback when skb has no error */
-	if (zerocopy)
+	if (zerocopy) {
 		skb_zcopy_init(skb, msg_control);
-	else if (msg_control)
+		more = false;
+	} else if (msg_control) {
 		net_zcopy_complete(NULL, msg_control, false);
+	}
 
 	skb_reset_network_header(skb);
 	skb_probe_transport_header(skb);

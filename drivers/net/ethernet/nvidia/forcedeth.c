@@ -1825,6 +1825,7 @@ static int nv_alloc_rx(struct net_device *dev)
 			if (unlikely(dma_mapping_error(&np->pci_dev->dev,
 						       np->put_rx_ctx->dma))) {
 				kfree_skb(skb);
+				np->put_rx_ctx->skb = NULL;
 				goto packet_dropped;
 			}
 			np->put_rx_ctx->dma_len = skb_tailroom(skb);
@@ -1866,6 +1867,7 @@ static int nv_alloc_rx_optimized(struct net_device *dev)
 			if (unlikely(dma_mapping_error(&np->pci_dev->dev,
 						       np->put_rx_ctx->dma))) {
 				kfree_skb(skb);
+				np->put_rx_ctx->skb = NULL;
 				goto packet_dropped;
 			}
 			np->put_rx_ctx->dma_len = skb_tailroom(skb);
@@ -4864,15 +4866,16 @@ static int nv_set_loopback(struct net_device *dev, netdev_features_t features)
 	u32 miicontrol;
 	int err, retval = 0;
 
+	nv_disable_irq(dev);
 	spin_lock_irqsave(&np->lock, flags);
 	miicontrol = mii_rw(dev, np->phyaddr, MII_BMCR, MII_READ);
 	if (features & NETIF_F_LOOPBACK) {
 		if (miicontrol & BMCR_LOOPBACK) {
 			spin_unlock_irqrestore(&np->lock, flags);
+			nv_enable_irq(dev);
 			netdev_info(dev, "Loopback already enabled\n");
 			return 0;
 		}
-		nv_disable_irq(dev);
 		/* Turn on loopback mode */
 		miicontrol |= BMCR_LOOPBACK | BMCR_FULLDPLX | BMCR_SPEED1000;
 		err = mii_rw(dev, np->phyaddr, MII_BMCR, miicontrol);
@@ -4895,19 +4898,17 @@ static int nv_set_loopback(struct net_device *dev, netdev_features_t features)
 	} else {
 		if (!(miicontrol & BMCR_LOOPBACK)) {
 			spin_unlock_irqrestore(&np->lock, flags);
+			nv_enable_irq(dev);
 			netdev_info(dev, "Loopback already disabled\n");
 			return 0;
 		}
-		nv_disable_irq(dev);
 		/* Turn off loopback */
 		spin_unlock_irqrestore(&np->lock, flags);
 		netdev_info(dev, "Internal PHY loopback mode disabled.\n");
 		phy_init(dev);
 	}
 	msleep(500);
-	spin_lock_irqsave(&np->lock, flags);
 	nv_enable_irq(dev);
-	spin_unlock_irqrestore(&np->lock, flags);
 
 	return retval;
 }

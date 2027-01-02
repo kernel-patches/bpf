@@ -3795,7 +3795,7 @@ static void bpf_skb_clear_encap(struct sk_buff *skb, u32 off)
 }
 
 static int bpf_skb_net_shrink(struct sk_buff *skb, u32 off, u32 len_diff,
-			      u64 flags)
+			      u32 mode, u64 flags)
 {
 	bool decap = flags & BPF_F_ADJ_ROOM_DECAP_L3_MASK;
 	int ret;
@@ -3868,14 +3868,35 @@ static int bpf_skb_net_shrink(struct sk_buff *skb, u32 off, u32 len_diff,
 		/* Clear encapsulation flag only when no tunnel GSO flags remain */
 		if (flags & (BPF_F_ADJ_ROOM_DECAP_L4_MASK |
 			     BPF_F_ADJ_ROOM_DECAP_IPXIP_MASK)) {
+			bool outer_fixedid = shinfo->gso_type &
+					     SKB_GSO_TCP_FIXEDID_OUTER;
+
+			/*
+			 * The outer flag describes the outer header, which
+			 * only BPF_ADJ_ROOM_MAC removes. BPF_ADJ_ROOM_NET keeps
+			 * it, and it is the header SKB_GSO_TCP_FIXEDID
+			 * describes once the packet is no longer encapsulated.
+			 */
+			if (mode == BPF_ADJ_ROOM_MAC)
+				shinfo->gso_type &= ~SKB_GSO_TCP_FIXEDID_OUTER;
 			if (!(shinfo->gso_type & (SKB_GSO_UDP_TUNNEL |
 						  SKB_GSO_UDP_TUNNEL_CSUM |
 						  SKB_GSO_GRE |
 						  SKB_GSO_GRE_CSUM |
 						  SKB_GSO_IPXIP4 |
 						  SKB_GSO_IPXIP6 |
-						  SKB_GSO_ESP)))
+						  SKB_GSO_ESP))) {
+				if (mode == BPF_ADJ_ROOM_NET &&
+				    skb->encapsulation) {
+					shinfo->gso_type &=
+						~(SKB_GSO_TCP_FIXEDID |
+						  SKB_GSO_TCP_FIXEDID_OUTER);
+					if (outer_fixedid)
+						shinfo->gso_type |=
+							SKB_GSO_TCP_FIXEDID;
+				}
 				bpf_skb_clear_encap(skb, off);
+			}
 		}
 
 		/* Header must be checked, and gso_segs recomputed. */
@@ -4026,7 +4047,7 @@ BPF_CALL_4(bpf_skb_adjust_room, struct sk_buff *, skb, s32, len_diff,
 			 !skb_is_gso(skb))))
 		return -ENOTSUPP;
 
-	ret = shrink ? bpf_skb_net_shrink(skb, off, len_diff_abs, flags) :
+	ret = shrink ? bpf_skb_net_shrink(skb, off, len_diff_abs, mode, flags) :
 		       bpf_skb_net_grow(skb, off, len_diff_abs, flags);
 	if (!ret && !(flags & BPF_F_ADJ_ROOM_NO_CSUM_RESET))
 		__skb_reset_checksum_unnecessary(skb);
@@ -4714,12 +4735,31 @@ int xdp_do_redirect(struct net_device *dev, struct xdp_buff *xdp,
 {
 	struct bpf_redirect_info *ri = bpf_net_ctx_get_ri();
 	enum bpf_map_type map_type = ri->map_type;
+	struct xdp_frame *xdpf;
+	bool zc;
+	int err;
 
 	if (map_type == BPF_MAP_TYPE_XSKMAP)
 		return __xdp_do_redirect_xsk(ri, dev, xdp, xdp_prog);
 
-	return __xdp_do_redirect_frame(ri, dev, xdp_convert_buff_to_frame(xdp),
-				       xdp_prog);
+	zc = xdp->rxq->mem.type == MEM_TYPE_XSK_BUFF_POOL;
+	if (unlikely(zc))
+		xdpf = __xdp_convert_zc_to_xdp_frame(xdp, false);
+	else
+		xdpf = xdp_convert_buff_to_frame(xdp);
+	err = __xdp_do_redirect_frame(ri, dev, xdpf, xdp_prog);
+	if (unlikely(zc)) {
+		/*
+		 * On error, the XSK buffer is still owned and freed by the
+		 * driver, only its copy has to be released here.
+		 */
+		if (!err)
+			xsk_buff_free(xdp);
+		else if (xdpf)
+			xdp_return_frame(xdpf);
+	}
+
+	return err;
 }
 EXPORT_SYMBOL_GPL(xdp_do_redirect);
 
@@ -7131,8 +7171,9 @@ BPF_CALL_4(bpf_lwt_seg6_action, struct sk_buff *, skb,
 		__skb_pull(skb, hdroff);
 		skb_postpull_rcsum(skb, skb_network_header(skb), hdroff);
 		skb_reset_network_header(skb);
-		skb_reset_transport_header(skb);
+		skb_set_transport_header(skb, sizeof(struct ipv6hdr));
 		skb->encapsulation = 0;
+		srh_state->reset_ip6cb = true;
 
 		bpf_compute_data_pointers(skb);
 		bpf_update_srh_state(skb);

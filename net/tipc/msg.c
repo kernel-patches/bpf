@@ -866,3 +866,34 @@ void tipc_skb_reject(struct net *net, int err, struct sk_buff *skb,
 	if (tipc_msg_reverse(tipc_own_addr(net), &skb, err))
 		__skb_queue_tail(xmitq, skb);
 }
+
+/**
+ * tipc_msg_validate_src_addr - check if the source address of the skb is not
+ *                              local node' address (except the rerouted one)
+ * @net: the associated network namespace
+ * @skb: message to check
+ *
+ * Return:
+ * * true   - the source address is valid
+ * * false  - the source address is invalid
+ *
+ */
+bool tipc_msg_validate_src_addr(struct net *net, struct sk_buff *skb)
+{
+	struct tipc_msg *hdr = buf_msg(skb);
+	u32 self = tipc_own_addr(net);
+
+	if (unlikely(msg_orignode(hdr) == self)) {
+		/* A genuine rerouted message sent by tipc_msg_lookup_dest()
+		 * is a named message with data and it does not have error
+		 * bit set. It has rerouted bit set to 1.
+		 */
+		if (msg_isdata(hdr) && msg_named(hdr) && !msg_errcode(hdr) &&
+		    msg_reroute_cnt(hdr) == 1)
+			return true;
+
+		return false;
+	}
+
+	return true;
+}

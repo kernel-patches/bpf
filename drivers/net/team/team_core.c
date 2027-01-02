@@ -3042,7 +3042,8 @@ rtnl_unlock:
 }
 
 static const struct genl_multicast_group team_nl_mcgrps[] = {
-	{ .name = TEAM_GENL_CHANGE_EVENT_MC_GRP_NAME, },
+	{ .name = TEAM_GENL_CHANGE_EVENT_MC_GRP_NAME,
+	  .flags = GENL_MCAST_CAP_NET_ADMIN, },
 };
 
 static struct genl_family team_nl_family __ro_after_init = {

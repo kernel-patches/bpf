@@ -336,12 +336,19 @@ struct sk_buff *hsr_create_tagged_frame(struct hsr_frame_info *frame,
 	int movelen;
 
 	if (frame->skb_hsr) {
-		struct hsr_ethhdr *hsr_ethhdr =
-			(struct hsr_ethhdr *)skb_mac_header(frame->skb_hsr);
+		struct hsr_ethhdr *hsr_ethhdr;
 
+		skb = skb_clone(frame->skb_hsr, GFP_ATOMIC);
+		if (!skb)
+			return NULL;
+		if (skb_cow_head(skb, 0)) {
+			kfree_skb(skb);
+			return NULL;
+		}
+		hsr_ethhdr = (struct hsr_ethhdr *)skb_mac_header(skb);
 		/* set the lane id properly */
 		hsr_set_path_id(frame, hsr_ethhdr, port);
-		return skb_clone(frame->skb_hsr, GFP_ATOMIC);
+		return skb;
 	} else if (port->dev->features & NETIF_F_HW_HSR_TAG_INS) {
 		return skb_clone(frame->skb_std, GFP_ATOMIC);
 	}
@@ -374,6 +381,8 @@ struct sk_buff *hsr_create_tagged_frame(struct hsr_frame_info *frame,
 struct sk_buff *prp_create_tagged_frame(struct hsr_frame_info *frame,
 					struct hsr_port *port)
 {
+	int min_size = frame->is_vlan ? VLAN_ETH_ZLEN : ETH_ZLEN;
+	int tailroom = HSR_HLEN;
 	struct sk_buff *skb;
 
 	if (frame->skb_prp) {
@@ -390,8 +399,14 @@ struct sk_buff *prp_create_tagged_frame(struct hsr_frame_info *frame,
 		return skb_clone(frame->skb_std, GFP_ATOMIC);
 	}
 
+	/* prp_fill_rct() pads short frames before it appends the RCT, so the
+	 * copy needs tailroom for both.
+	 */
+	if (frame->skb_std->len < min_size)
+		tailroom += min_size - frame->skb_std->len;
+
 	skb = skb_copy_expand(frame->skb_std, skb_headroom(frame->skb_std),
-			      skb_tailroom(frame->skb_std) + HSR_HLEN,
+			      skb_tailroom(frame->skb_std) + tailroom,
 			      GFP_ATOMIC);
 	return prp_fill_rct(skb, frame, port);
 }

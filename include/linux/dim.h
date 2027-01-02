@@ -253,6 +253,9 @@ int net_dim_init_irq_moder(struct net_device *dev, u8 profile_flags,
 /**
  * net_dim_free_irq_moder - free fields for irq moderation
  * @dev: target network device
+ *
+ * Must be called under RTNL lock after unregister_netdev() or on a
+ * probe error path before register_netdev().
  */
 void net_dim_free_irq_moder(struct net_device *dev);
 

@@ -372,10 +372,9 @@ int __ipv6_dev_ac_inc(struct inet6_dev *idev, const struct in6_addr *addr)
 	rcu_assign_pointer(idev->ac_list, aca);
 
 	ipv6_add_acaddr_hash(net, aca);
+	ip6_ins_rt(net, f6i);
 
 	write_unlock_bh(&idev->lock);
-
-	ip6_ins_rt(net, f6i);
 
 	addrconf_join_solict(idev->dev, &aca->aca_addr);
 
@@ -447,13 +446,12 @@ void ipv6_ac_destroy_dev(struct inet6_dev *idev)
 	write_lock_bh(&idev->lock);
 	while ((aca = ac_dereference(idev->ac_list, idev)) != NULL) {
 		rcu_assign_pointer(idev->ac_list, aca->aca_next);
+		ip6_del_rt(dev_net(idev->dev), aca->aca_rt, false);
 		write_unlock_bh(&idev->lock);
 
 		ipv6_del_acaddr_hash(aca);
 
 		addrconf_leave_solict(idev, &aca->aca_addr);
-
-		ip6_del_rt(dev_net(idev->dev), aca->aca_rt, false);
 
 		aca_put(aca);
 

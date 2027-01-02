@@ -1693,8 +1693,10 @@ done:
 	 * padding bytes in mCRC calculation
 	 */
 	if (tx_ring->preemptible && skb->len < ETH_ZLEN) {
-		if (skb_padto(skb, ETH_ZLEN))
-			goto out_drop;
+		if (skb_padto(skb, ETH_ZLEN)) {
+			first->skb = NULL;
+			return NETDEV_TX_OK;
+		}
 		skb_put(skb, ETH_ZLEN - skb->len);
 	}
 

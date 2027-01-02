@@ -264,9 +264,10 @@ static int hinic_register_vf_msg_handler(void *hwdev, u16 vf_id,
 	int err;
 
 	nic_io = &hw_dev->func_to_io;
-	if (vf_id > nic_io->max_vfs) {
-		dev_err(&hw_dev->hwif->pdev->dev, "Register VF id %d exceed limit[0-%d]\n",
-			HW_VF_ID_TO_OS(vf_id), HW_VF_ID_TO_OS(nic_io->max_vfs));
+	if (!vf_id || vf_id > nic_io->max_vfs) {
+		dev_err(&hw_dev->hwif->pdev->dev,
+			"Register VF id %d exceeds valid range [1-%d]\n",
+			vf_id, nic_io->max_vfs);
 		register_info->status = EFAULT;
 		return -EFAULT;
 	}
@@ -292,7 +293,7 @@ static int hinic_unregister_vf_msg_handler(void *hwdev, u16 vf_id,
 
 	nic_io = &hw_dev->func_to_io;
 	*out_size = 0;
-	if (vf_id > nic_io->max_vfs)
+	if (!vf_id || vf_id > nic_io->max_vfs)
 		return 0;
 
 	nic_io->vf_infos[HW_VF_ID_TO_OS(vf_id)].registered = false;

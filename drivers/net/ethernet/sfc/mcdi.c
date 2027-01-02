@@ -1905,11 +1905,22 @@ enum reset_type efx_mcdi_map_reset_reason(enum reset_type reason)
 
 int efx_mcdi_reset(struct efx_nic *efx, enum reset_type method)
 {
+	struct pci_dev *bridge;
 	int rc;
 
 	/* If MCDI is down, we can't handle_assertion */
 	if (method == RESET_TYPE_MCDI_TIMEOUT) {
-		rc = pci_reset_function(efx->pci_dev);
+		bridge = (!(efx->pci_dev->dev_flags &
+			    PCI_DEV_FLAGS_NO_BUS_RESET) &&
+			  !efx->pci_dev->is_virtfn) ?
+			 pci_upstream_bridge(efx->pci_dev) : NULL;
+		if (bridge)
+			pci_cfg_access_lock(bridge);
+		pci_cfg_access_lock(efx->pci_dev);
+		rc = pci_reset_function_locked(efx->pci_dev);
+		pci_cfg_access_unlock(efx->pci_dev);
+		if (bridge)
+			pci_cfg_access_unlock(bridge);
 		if (rc)
 			return rc;
 		/* Re-enable polled MCDI completion */

@@ -358,7 +358,7 @@ struct sk_buff *
 tls_validate_xmit_skb_sw(struct sock *sk, struct net_device *dev,
 			 struct sk_buff *skb);
 
-static inline bool tls_is_skb_tx_device_offloaded(const struct sk_buff *skb)
+static inline bool tls_skb_tx_device_bound(const struct sk_buff *skb)
 {
 #ifdef CONFIG_TLS_DEVICE
 	struct sock *sk = skb->sk;
@@ -369,6 +369,11 @@ static inline bool tls_is_skb_tx_device_offloaded(const struct sk_buff *skb)
 #else
 	return false;
 #endif
+}
+
+static inline bool tls_is_skb_tx_device_offloaded(const struct sk_buff *skb)
+{
+	return tls_skb_tx_device_bound(skb) && skb_is_decrypted(skb);
 }
 
 static inline struct tls_context *tls_get_ctx(const struct sock *sk)
@@ -493,11 +498,9 @@ tls_offload_rx_resync_set_type(struct sock *sk, enum tls_offload_sync_type type)
 static inline bool tls_offload_tx_resync_pending(struct sock *sk)
 {
 	struct tls_context *tls_ctx = tls_get_ctx(sk);
-	bool ret;
 
-	ret = test_bit(TLS_TX_SYNC_SCHED, &tls_ctx->flags);
-	smp_mb__after_atomic();
-	return ret;
+	/* Pairs with clear_bit_unlock() in tls_device_resync_tx(). */
+	return test_bit_acquire(TLS_TX_SYNC_SCHED, &tls_ctx->flags);
 }
 
 struct sk_buff *tls_encrypt_skb(struct sk_buff *skb);

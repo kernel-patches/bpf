@@ -813,7 +813,7 @@ devlink_nl_region_read_fill(struct sk_buff *skb, devlink_chunk_fill_t *cb,
 	while (curr_offset < end_offset) {
 		u32 data_size;
 
-		data_size = min_t(u32, end_offset - curr_offset,
+		data_size = min_t(u64, end_offset - curr_offset,
 				  DEVLINK_REGION_READ_CHUNK_SIZE);
 
 		err = cb(cb_priv, data, data_size, curr_offset, extack);

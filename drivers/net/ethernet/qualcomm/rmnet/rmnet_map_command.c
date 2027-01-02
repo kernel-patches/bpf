@@ -52,7 +52,6 @@ static void rmnet_map_send_ack(struct sk_buff *skb,
 {
 	struct rmnet_map_header *map_header = (void *)skb->data;
 	struct rmnet_map_control_command *cmd;
-	struct net_device *dev = skb->dev;
 
 	if (data_format & RMNET_FLAGS_INGRESS_MAP_CKSUMV4)
 		skb_trim(skb,
@@ -64,9 +63,11 @@ static void rmnet_map_send_ack(struct sk_buff *skb,
 	cmd = (struct rmnet_map_control_command *)(map_header + 1);
 	cmd->cmd_type = type & 0x03;
 
-	netif_tx_lock(dev);
-	dev->netdev_ops->ndo_start_xmit(skb, dev);
-	netif_tx_unlock(dev);
+	/* The skb can still carry state from the receive path */
+	skb->ip_summed = CHECKSUM_NONE;
+	skb_clear_tstamp(skb);
+	skb_reset_network_header(skb);
+	dev_queue_xmit(skb);
 }
 
 /* Process MAP command frame and send N/ACK message as appropriate. Message cmd

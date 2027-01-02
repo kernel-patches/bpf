@@ -151,11 +151,54 @@ static const struct drop_reason_list drop_reasons_core = {
 	.n_reasons = ARRAY_SIZE(drop_reasons),
 };
 
-const struct drop_reason_list __rcu *
+static const struct drop_reason_list __rcu *
 drop_reasons_by_subsys[SKB_DROP_REASON_SUBSYS_NUM] = {
 	[SKB_DROP_REASON_SUBSYS_CORE] = RCU_INITIALIZER(&drop_reasons_core),
 };
-EXPORT_SYMBOL(drop_reasons_by_subsys);
+
+const char *drop_reason_lookup(unsigned long long value)
+{
+	unsigned long long subsys_id = value >> SKB_DROP_REASON_SUBSYS_SHIFT;
+	u32 reason = value & ~SKB_DROP_REASON_SUBSYS_MASK;
+	const struct drop_reason_list *subsys;
+
+	if (subsys_id >= SKB_DROP_REASON_SUBSYS_NUM)
+		return NULL;
+
+	subsys = rcu_dereference(drop_reasons_by_subsys[subsys_id]);
+	if (!subsys)
+		return NULL;
+	if (reason >= subsys->n_reasons)
+		return NULL;
+	return subsys->reasons[reason];
+}
+EXPORT_SYMBOL(drop_reason_lookup);
+
+#ifdef CONFIG_TRACEPOINTS
+void drop_reason_show(struct seq_file *m)
+{
+	u32 subsys_id;
+
+	rcu_read_lock();
+	for (subsys_id = 0; subsys_id < SKB_DROP_REASON_SUBSYS_NUM; subsys_id++) {
+		const struct drop_reason_list *subsys;
+		u32 i;
+
+		subsys = rcu_dereference(drop_reasons_by_subsys[subsys_id]);
+		if (!subsys)
+			continue;
+
+		for (i = 0; i < subsys->n_reasons; i++) {
+			if (!subsys->reasons[i])
+				continue;
+			seq_printf(m, ", { %u, \"%s\" }",
+				   (subsys_id << SKB_DROP_REASON_SUBSYS_SHIFT) | i,
+				   subsys->reasons[i]);
+		}
+	}
+	rcu_read_unlock();
+}
+#endif
 
 /**
  * drop_reasons_register_subsys - register another drop reason subsystem
@@ -1524,6 +1567,27 @@ void napi_skb_free_stolen_head(struct sk_buff *skb)
 	napi_skb_cache_put(skb);
 }
 
+/*
+ * Only hand an alien skb back to its allocating CPU when that CPU is on
+ * another memory node. A same-node free goes to this CPU's percpu slab
+ * sheaf as cheaply as it would on the allocating CPU, so deferring it only
+ * adds the remote kick. A remote-node object cannot use the local sheaf
+ * and is still worth returning to its own node.
+ */
+static bool skb_alloc_cpu_on_remote_node(const struct sk_buff *skb)
+{
+	unsigned int cpu = skb->alloc_cpu;
+
+	if (cpu == smp_processor_id())
+		return false;
+
+	/* Let skb_attempt_defer_free() handle, and warn about, bogus values. */
+	if (unlikely(cpu >= nr_cpu_ids))
+		return true;
+
+	return cpu_to_mem(cpu) != numa_mem_id();
+}
+
 /**
  * napi_consume_skb() - consume skb in NAPI context, try to feed skb cache
  * @skb: buffer to free
@@ -1546,7 +1610,7 @@ void napi_consume_skb(struct sk_buff *skb, int budget)
 	DEBUG_NET_WARN_ON_ONCE(!in_softirq());
 
 	if (!static_branch_unlikely(&skb_defer_disable_key) &&
-	    skb->alloc_cpu != smp_processor_id() && !skb_shared(skb)) {
+	    skb_alloc_cpu_on_remote_node(skb) && !skb_shared(skb)) {
 		skb_release_head_state(skb);
 		return skb_attempt_defer_free(skb);
 	}
@@ -1663,19 +1727,28 @@ static struct sk_buff *__skb_clone(struct sk_buff *n, struct sk_buff *skb)
  */
 struct sk_buff *alloc_skb_for_msg(struct sk_buff *first)
 {
+	unsigned int headroom = skb_headroom(first);
 	struct sk_buff *n;
 
-	n = alloc_skb(0, GFP_ATOMIC);
+	n = alloc_skb(headroom, GFP_ATOMIC);
 	if (!n)
 		return NULL;
 
+	/* __copy_skb_header() copies the header offsets of @first, which
+	 * point into its headroom.  Copy the headroom as well, so that the
+	 * offsets still lead to its headers.
+	 */
+	skb_reserve(n, headroom);
+	memcpy(n->head, first->head, headroom);
+
 	n->len = first->len;
 	n->data_len = first->len;
-	n->truesize = first->truesize;
+	n->truesize += first->truesize;
 
 	skb_shinfo(n)->frag_list = first;
 
 	__copy_skb_header(n, first);
+	n->mac_len = first->mac_len;
 	n->destructor = NULL;
 
 	return n;
@@ -1699,7 +1772,8 @@ struct sk_buff *skb_morph(struct sk_buff *dst, struct sk_buff *src)
 }
 EXPORT_SYMBOL_GPL(skb_morph);
 
-int mm_account_pinned_pages(struct mmpin *mmp, size_t size)
+int mm_account_pinned_pages(struct mmpin *mmp, size_t size,
+			    struct iov_iter *iter)
 {
 	unsigned long max_pg, num_pg, new_pg, old_pg, rlim;
 	struct user_struct *user;
@@ -1711,8 +1785,16 @@ int mm_account_pinned_pages(struct mmpin *mmp, size_t size)
 	if (rlim == RLIM_INFINITY)
 		return 0;
 
-	num_pg = (size >> PAGE_SHIFT) + 2;	/* worst case */
 	max_pg = rlim >> PAGE_SHIFT;
+	if (iter) {
+		int cap = min_t(unsigned long, max_pg + 1, INT_MAX);
+
+		num_pg = iov_iter_npages_cap(iter, cap, size);
+		if (!num_pg)
+			return 0;
+	} else {
+		num_pg = (size >> PAGE_SHIFT) + 2;	/* worst case */
+	}
 	user = mmp->user ? : current_user();
 
 	old_pg = atomic_long_read(&user->locked_vm);
@@ -1743,7 +1825,7 @@ void mm_unaccount_pinned_pages(struct mmpin *mmp)
 EXPORT_SYMBOL_GPL(mm_unaccount_pinned_pages);
 
 static struct ubuf_info *msg_zerocopy_alloc(struct sock *sk, size_t size,
-					    bool devmem)
+					    struct iov_iter *iter, bool devmem)
 {
 	struct ubuf_info_msgzc *uarg;
 	struct sk_buff *skb;
@@ -1758,7 +1840,7 @@ static struct ubuf_info *msg_zerocopy_alloc(struct sock *sk, size_t size,
 	uarg = (void *)skb->cb;
 	uarg->mmp.user = NULL;
 
-	if (likely(!devmem) && mm_account_pinned_pages(&uarg->mmp, size)) {
+	if (likely(!devmem) && mm_account_pinned_pages(&uarg->mmp, size, iter)) {
 		kfree_skb(skb);
 		return NULL;
 	}
@@ -1781,7 +1863,8 @@ static inline struct sk_buff *skb_from_uarg(struct ubuf_info_msgzc *uarg)
 }
 
 struct ubuf_info *msg_zerocopy_realloc(struct sock *sk, size_t size,
-				       struct ubuf_info *uarg, bool devmem)
+				       struct ubuf_info *uarg,
+				       struct iov_iter *iter, bool devmem)
 {
 	if (uarg) {
 		struct ubuf_info_msgzc *uarg_zc;
@@ -1812,7 +1895,7 @@ struct ubuf_info *msg_zerocopy_realloc(struct sock *sk, size_t size,
 		next = (u32)atomic_read(&sk->sk_zckey);
 		if ((u32)(uarg_zc->id + uarg_zc->len) == next) {
 			if (likely(!devmem) &&
-			    mm_account_pinned_pages(&uarg_zc->mmp, size))
+			    mm_account_pinned_pages(&uarg_zc->mmp, size, iter))
 				return NULL;
 			uarg_zc->len++;
 			uarg_zc->bytelen = bytelen;
@@ -1827,7 +1910,7 @@ struct ubuf_info *msg_zerocopy_realloc(struct sock *sk, size_t size,
 	}
 
 new_alloc:
-	return msg_zerocopy_alloc(sk, size, devmem);
+	return msg_zerocopy_alloc(sk, size, iter, devmem);
 }
 EXPORT_SYMBOL_GPL(msg_zerocopy_realloc);
 
@@ -6400,6 +6483,7 @@ static int skb_checksum_setup_ipv6(struct sk_buff *skb, bool recalculate)
 	u8 nexthdr;
 	unsigned int off;
 	unsigned int len;
+	int exthdr_cnt = 0;
 	bool fragment;
 	bool done;
 	__sum16 *csum;
@@ -6416,7 +6500,7 @@ static int skb_checksum_setup_ipv6(struct sk_buff *skb, bool recalculate)
 	nexthdr = ipv6_hdr(skb)->nexthdr;
 
 	len = sizeof(struct ipv6hdr) + ntohs(ipv6_hdr(skb)->payload_len);
-	while (off <= len && !done) {
+	while (off <= len) {
 		switch (nexthdr) {
 		case IPPROTO_DSTOPTS:
 		case IPPROTO_HOPOPTS:
@@ -6476,6 +6560,8 @@ static int skb_checksum_setup_ipv6(struct sk_buff *skb, bool recalculate)
 			done = true;
 			break;
 		}
+		if (done || unlikely(exthdr_cnt++ >= IP6_MAX_EXT_HDRS_CNT))
+			break;
 	}
 
 	err = -EPROTO;
@@ -7285,6 +7371,9 @@ struct sk_buff *alloc_skb_with_frags(unsigned long header_len,
 	int nr_frags = 0;
 
 	*errcode = -EMSGSIZE;
+	if (unlikely(header_len > SKB_WITH_OVERHEAD(KMALLOC_MAX_SIZE)))
+		return NULL;
+
 	if (unlikely(data_len > MAX_SKB_FRAGS * (PAGE_SIZE << order)))
 		return NULL;
 

@@ -836,7 +836,11 @@ static struct xsk_addrs *xsk_addrs_alloc(struct sk_buff *skb)
 
 static int xsk_skb_destructor_set_addr(struct sk_buff *skb, u64 addr)
 {
-	if (IS_ENABLED(CONFIG_64BIT)) {
+	/* The lowest bit marks an address that is stored directly. So store an
+	 * odd address in struct xsk_addrs, because
+	 * xsk_skb_complete_tx_timestamp() needs the exact address.
+	 */
+	if (IS_ENABLED(CONFIG_64BIT) && likely(!(addr & 0x1UL))) {
 		skb_shinfo(skb)->destructor_arg = (void *)((uintptr_t)addr | 0x1UL);
 		return 0;
 	}
@@ -918,22 +922,40 @@ static void xsk_cq_cancel_locked(struct xsk_buff_pool *pool, u32 n)
 	spin_unlock(&pool->cq->cq_cached_prod_lock);
 }
 
+static void xsk_skb_complete_tx_timestamp(struct sk_buff *skb)
+{
+	struct xsk_buff_pool *pool = xdp_sk(skb->sk)->pool;
+	struct xsk_tx_metadata *meta;
+	struct xsk_addrs *xsk_addr;
+	u64 addr;
+
+	if (likely(xsk_skb_destructor_is_addr(skb))) {
+		addr = xsk_skb_destructor_get_addr(skb);
+	} else {
+		xsk_addr = (struct xsk_addrs *)skb_shinfo(skb)->destructor_arg;
+		addr = xsk_addr->addrs[0];
+	}
+
+	meta = xsk_buff_raw_get_data(pool, addr) - pool->tx_metadata_len;
+	/* sw completion timestamp, not a real one */
+	meta->completion.tx_timestamp = ktime_get_tai_fast_ns();
+}
+
 INDIRECT_CALLABLE_SCOPE
 void xsk_destruct_skb(struct sk_buff *skb)
 {
-	struct xsk_tx_metadata_compl *compl = &skb_shinfo(skb)->xsk_meta;
-
-	if (compl->tx_timestamp) {
-		/* sw completion timestamp, not a real one */
-		*compl->tx_timestamp = ktime_get_tai_fast_ns();
-	}
-
 	xsk_cq_submit_addr_locked(xdp_sk(skb->sk)->pool, skb);
 	sock_wfree(skb);
 }
 
+static void xsk_destruct_skb_tx_stamp(struct sk_buff *skb)
+{
+	xsk_skb_complete_tx_timestamp(skb);
+	xsk_destruct_skb(skb);
+}
+
 static int xsk_skb_init_misc(struct sk_buff *skb, struct xdp_sock *xs,
-			     u64 addr)
+			     u64 addr, bool tx_timestamp)
 {
 	int err;
 
@@ -946,26 +968,9 @@ static int xsk_skb_init_misc(struct sk_buff *skb, struct xdp_sock *xs,
 	skb->dev = xs->dev;
 	skb->priority = READ_ONCE(xs->sk.sk_priority);
 	skb->mark = READ_ONCE(xs->sk.sk_mark);
-	skb->destructor = xsk_destruct_skb;
+	skb->destructor = tx_timestamp ? xsk_destruct_skb_tx_stamp :
+					 xsk_destruct_skb;
 	return 0;
-}
-
-static void xsk_consume_skb(struct sk_buff *skb)
-{
-	struct xdp_sock *xs = xdp_sk(skb->sk);
-	u32 num_descs = xsk_get_num_desc(skb);
-	struct xsk_addrs *xsk_addr;
-
-	if (unlikely(!xsk_skb_destructor_is_addr(skb))) {
-		xsk_addr = (struct xsk_addrs *)skb_shinfo(skb)->destructor_arg;
-		kmem_cache_free(xsk_tx_generic_cache, xsk_addr);
-	}
-
-	skb->destructor = sock_wfree;
-	xsk_cq_cancel_locked(xs->pool, num_descs);
-	/* Free skb without triggering the perf drop trace */
-	consume_skb(skb);
-	xs->skb = NULL;
 }
 
 static void xsk_drop_skb(struct sk_buff *skb)
@@ -975,11 +980,12 @@ static void xsk_drop_skb(struct sk_buff *skb)
 	xs->tx->invalid_descs += xsk_get_num_desc(skb);
 	consume_skb(skb);
 	xs->skb = NULL;
+	xs->skb_ready = false;
 }
 
 static int xsk_skb_metadata(struct sk_buff *skb, void *buffer,
 			    struct xdp_desc *desc, struct xsk_buff_pool *pool,
-			    u32 hr)
+			    u32 hr, bool *tx_timestamp)
 {
 	struct xsk_tx_metadata *meta = NULL;
 	u16 csum_start, csum_offset;
@@ -1008,9 +1014,7 @@ static int xsk_skb_metadata(struct sk_buff *skb, void *buffer,
 
 	if (flags & XDP_TXMD_FLAGS_LAUNCH_TIME)
 		skb->skb_mstamp_ns = READ_ONCE(meta->request.launch_time);
-	if (!(flags & XDP_TXMD_FLAGS_TIMESTAMP))
-		meta = NULL;
-	xsk_tx_metadata_to_compl(meta, &skb_shinfo(skb)->xsk_meta);
+	*tx_timestamp = flags & XDP_TXMD_FLAGS_TIMESTAMP;
 
 	return 0;
 }
@@ -1090,7 +1094,8 @@ static int xsk_skb_csum(struct sk_buff *skb, struct xsk_buff_pool *pool)
 }
 
 static struct sk_buff *xsk_build_skb_zerocopy(struct xdp_sock *xs,
-					      struct xdp_desc *desc)
+					      struct xdp_desc *desc,
+					      bool *tx_timestamp)
 {
 	struct xsk_buff_pool *pool = xs->pool;
 	u32 hr, len, ts, offset, copy, copied;
@@ -1112,7 +1117,8 @@ static struct sk_buff *xsk_build_skb_zerocopy(struct xdp_sock *xs,
 
 		skb_reserve(skb, hr);
 		if (desc->options & XDP_TX_METADATA) {
-			err = xsk_skb_metadata(skb, buffer, desc, pool, hr);
+			err = xsk_skb_metadata(skb, buffer, desc, pool, hr,
+					       tx_timestamp);
 			if (unlikely(err)) {
 				kfree_skb(skb);
 				return ERR_PTR(err);
@@ -1170,10 +1176,11 @@ static struct sk_buff *xsk_build_skb(struct xdp_sock *xs,
 {
 	struct net_device *dev = xs->dev;
 	struct sk_buff *skb = xs->skb;
+	bool tx_timestamp = false;
 	int err;
 
 	if (dev->priv_flags & IFF_TX_SKB_NO_LINEAR) {
-		skb = xsk_build_skb_zerocopy(xs, desc);
+		skb = xsk_build_skb_zerocopy(xs, desc, &tx_timestamp);
 		if (IS_ERR(skb)) {
 			err = PTR_ERR(skb);
 			skb = NULL;
@@ -1202,7 +1209,8 @@ static struct sk_buff *xsk_build_skb(struct xdp_sock *xs,
 
 			if (desc->options & XDP_TX_METADATA) {
 				err = xsk_skb_metadata(skb, buffer, desc,
-						       xs->pool, hr);
+						       xs->pool, hr,
+						       &tx_timestamp);
 				if (unlikely(err))
 					goto free_err;
 			}
@@ -1241,7 +1249,7 @@ static struct sk_buff *xsk_build_skb(struct xdp_sock *xs,
 	}
 
 	if (!xs->skb) {
-		err = xsk_skb_init_misc(skb, xs, desc->addr);
+		err = xsk_skb_init_misc(skb, xs, desc->addr, tx_timestamp);
 		if (unlikely(err))
 			goto free_err;
 	}
@@ -1271,6 +1279,30 @@ free_err:
 	return ERR_PTR(err);
 }
 
+/* Transmit a complete packet. On NETDEV_TX_BUSY, it is kept in xs->skb and
+ * retried first in the next call, as its descriptors may already have been
+ * released to user space, so they cannot be put back on the Tx ring.
+ */
+static int xsk_xmit_skb(struct xdp_sock *xs, struct sk_buff *skb)
+{
+	int err = __dev_direct_xmit(skb, xs->queue_id);
+
+	if (err == NETDEV_TX_BUSY) {
+		xs->skb = skb;
+		xs->skb_ready = true;
+		/* Tell user-space to retry the send */
+		return -EAGAIN;
+	}
+
+	xs->skb = NULL;
+	xs->skb_ready = false;
+	/* Ignore NET_XMIT_CN as packet might have been sent */
+	if (err == NET_XMIT_DROP)
+		/* SKB completed but not sent */
+		return -EBUSY;
+	return err;
+}
+
 static int __xsk_generic_xmit(struct sock *sk)
 {
 	struct xdp_sock *xs = xdp_sk(sk);
@@ -1291,6 +1323,16 @@ static int __xsk_generic_xmit(struct sock *sk)
 
 	if (xs->queue_id >= xs->dev->real_num_tx_queues)
 		goto out;
+
+	if (unlikely(xs->skb_ready)) {
+		/* A driver that returned NETDEV_TX_BUSY can have changed
+		 * skb->dev, as veth does when it forwards the skb to its peer.
+		 */
+		xs->skb->dev = xs->dev;
+		err = xsk_xmit_skb(xs, xs->skb);
+		if (err < 0)
+			goto out;
+	}
 
 	max_batch = READ_ONCE(xs->max_tx_budget);
 	while (xskq_cons_peek_desc(xs->tx, &desc, xs->pool)) {
@@ -1342,24 +1384,9 @@ static int __xsk_generic_xmit(struct sock *sk)
 			goto out;
 		}
 
-		err = __dev_direct_xmit(skb, xs->queue_id);
-		if  (err == NETDEV_TX_BUSY) {
-			/* Tell user-space to retry the send */
-			xskq_cons_cancel_n(xs->tx, xsk_get_num_desc(skb));
-			xsk_consume_skb(skb);
-			err = -EAGAIN;
+		err = xsk_xmit_skb(xs, skb);
+		if (err < 0)
 			goto out;
-		}
-
-		/* Ignore NET_XMIT_CN as packet might have been sent */
-		if (err == NET_XMIT_DROP) {
-			/* SKB completed but not sent */
-			err = -EBUSY;
-			xs->skb = NULL;
-			goto out;
-		}
-
-		xs->skb = NULL;
 	}
 
 	if (xskq_has_descs(xs->tx)) {

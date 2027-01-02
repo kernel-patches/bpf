@@ -1019,7 +1019,7 @@ struct efx_nic {
 	bool eeh_disabled_legacy_irq;
 	struct workqueue_struct *workqueue;
 	char workqueue_name[16];
-	struct work_struct reset_work;
+	struct delayed_work reset_work;
 	resource_size_t membase_phys;
 	void __iomem *membase;
 

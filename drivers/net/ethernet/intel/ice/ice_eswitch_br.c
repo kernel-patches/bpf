@@ -1004,11 +1004,13 @@ ice_eswitch_br_deinit(struct ice_esw_br_offloads *br_offloads,
 	rhashtable_destroy(&bridge->fdb_ht);
 
 	br_offloads->bridge = NULL;
+	netdev_put(bridge->netdev, &bridge->netdev_tracker);
 	kfree(bridge);
 }
 
 static struct ice_esw_br *
-ice_eswitch_br_init(struct ice_esw_br_offloads *br_offloads, int ifindex)
+ice_eswitch_br_init(struct ice_esw_br_offloads *br_offloads,
+		    struct net_device *br_netdev)
 {
 	struct ice_esw_br *bridge;
 	int err;
@@ -1025,7 +1027,8 @@ ice_eswitch_br_init(struct ice_esw_br_offloads *br_offloads, int ifindex)
 
 	INIT_LIST_HEAD(&bridge->fdb_list);
 	bridge->br_offloads = br_offloads;
-	bridge->ifindex = ifindex;
+	bridge->netdev = br_netdev;
+	netdev_hold(br_netdev, &bridge->netdev_tracker, GFP_KERNEL);
 	bridge->ageing_time = clock_t_to_jiffies(BR_DEFAULT_AGEING_TIME);
 	xa_init(&bridge->ports);
 	br_offloads->bridge = bridge;
@@ -1034,13 +1037,14 @@ ice_eswitch_br_init(struct ice_esw_br_offloads *br_offloads, int ifindex)
 }
 
 static struct ice_esw_br *
-ice_eswitch_br_get(struct ice_esw_br_offloads *br_offloads, int ifindex,
+ice_eswitch_br_get(struct ice_esw_br_offloads *br_offloads,
+		   struct net_device *br_netdev,
 		   struct netlink_ext_ack *extack)
 {
 	struct ice_esw_br *bridge = br_offloads->bridge;
 
 	if (bridge) {
-		if (bridge->ifindex != ifindex) {
+		if (bridge->netdev != br_netdev) {
 			NL_SET_ERR_MSG_MOD(extack,
 					   "Only one bridge is supported per eswitch");
 			return ERR_PTR(-EOPNOTSUPP);
@@ -1049,7 +1053,7 @@ ice_eswitch_br_get(struct ice_esw_br_offloads *br_offloads, int ifindex,
 	}
 
 	/* Create the bridge if it doesn't exist yet */
-	bridge = ice_eswitch_br_init(br_offloads, ifindex);
+	bridge = ice_eswitch_br_init(br_offloads, br_netdev);
 	if (IS_ERR(bridge))
 		NL_SET_ERR_MSG_MOD(extack, "Failed to init the bridge");
 
@@ -1069,7 +1073,8 @@ ice_eswitch_br_verify_deinit(struct ice_esw_br_offloads *br_offloads,
 
 static int
 ice_eswitch_br_port_unlink(struct ice_esw_br_offloads *br_offloads,
-			   struct net_device *dev, int ifindex,
+			   struct net_device *dev,
+			   struct net_device *br_netdev,
 			   struct netlink_ext_ack *extack)
 {
 	struct ice_esw_br_port *br_port = ice_eswitch_br_netdev_to_port(dev);
@@ -1081,7 +1086,7 @@ ice_eswitch_br_port_unlink(struct ice_esw_br_offloads *br_offloads,
 		return -EINVAL;
 	}
 
-	if (br_port->bridge->ifindex != ifindex) {
+	if (br_port->bridge->netdev != br_netdev) {
 		NL_SET_ERR_MSG_MOD(extack,
 				   "Port representor is attached to another bridge");
 		return -EINVAL;
@@ -1098,7 +1103,8 @@ ice_eswitch_br_port_unlink(struct ice_esw_br_offloads *br_offloads,
 
 static int
 ice_eswitch_br_port_link(struct ice_esw_br_offloads *br_offloads,
-			 struct net_device *dev, int ifindex,
+			 struct net_device *dev,
+			 struct net_device *br_netdev,
 			 struct netlink_ext_ack *extack)
 {
 	struct ice_esw_br *bridge;
@@ -1110,7 +1116,7 @@ ice_eswitch_br_port_link(struct ice_esw_br_offloads *br_offloads,
 		return -EINVAL;
 	}
 
-	bridge = ice_eswitch_br_get(br_offloads, ifindex, extack);
+	bridge = ice_eswitch_br_get(br_offloads, br_netdev, extack);
 	if (IS_ERR(bridge))
 		return PTR_ERR(bridge);
 
@@ -1128,8 +1134,10 @@ ice_eswitch_br_port_link(struct ice_esw_br_offloads *br_offloads,
 		else
 			ice_dev = dev;
 
-		if (!ice_dev)
+		if (!ice_dev) {
+			ice_eswitch_br_verify_deinit(br_offloads, bridge);
 			return 0;
+		}
 
 		pf = ice_netdev_to_pf(ice_dev);
 
@@ -1170,10 +1178,10 @@ ice_eswitch_br_port_changeupper(struct notifier_block *nb, void *ptr)
 
 	if (info->linking)
 		return ice_eswitch_br_port_link(br_offloads, dev,
-						upper->ifindex, extack);
+						upper, extack);
 	else
 		return ice_eswitch_br_port_unlink(br_offloads, dev,
-						  upper->ifindex, extack);
+						  upper, extack);
 }
 
 static int

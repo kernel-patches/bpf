@@ -38,7 +38,8 @@ static void atm_pop_raw(struct atm_vcc *vcc, struct sk_buff *skb)
 		 vcc->vci, sk_wmem_alloc_get(sk), ATM_SKB(skb)->acct_truesize);
 	atm_return_tx(vcc, skb);
 	dev_kfree_skb_any(skb);
-	sk->sk_write_space(sk);
+	if (!sock_flag(sk, SOCK_DEAD))
+		sk->sk_write_space(sk);
 }
 
 static int atm_send_aal0(struct atm_vcc *vcc, struct sk_buff *skb)

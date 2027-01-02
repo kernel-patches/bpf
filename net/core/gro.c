@@ -135,6 +135,16 @@ int skb_gro_receive(struct sk_buff *p, struct sk_buff *skb)
 		if (nr_frags > MAX_SKB_FRAGS)
 			goto merge;
 
+		/* all fragments truesize : remove (head size + sk_buff) */
+		new_truesize = SKB_TRUESIZE(skb_end_offset(skb));
+
+		/* pskb_expand_head() does not grow the truesize of a socket-owned
+		 * skb, so what is left for the frags can be less than their size,
+		 * or even negative. Keep the skb and its whole charge then.
+		 */
+		if (unlikely(skb->truesize < new_truesize + len))
+			goto merge;
+
 		offset -= headlen;
 		pinfo->nr_frags = nr_frags;
 		skbinfo->nr_frags = 0;
@@ -148,8 +158,6 @@ int skb_gro_receive(struct sk_buff *p, struct sk_buff *skb)
 		skb_frag_off_add(frag, offset);
 		skb_frag_size_sub(frag, offset);
 
-		/* all fragments truesize : remove (head size + sk_buff) */
-		new_truesize = SKB_TRUESIZE(skb_end_offset(skb));
 		delta_truesize = skb->truesize - new_truesize;
 
 		skb->truesize = new_truesize;
@@ -246,7 +254,7 @@ int skb_gro_receive_list(struct sk_buff *p, struct sk_buff *skb)
 		return -EINVAL;
 
 	skb_gro_frag0_invalidate(skb);
-	if (!pskb_may_pull(skb, skb_gro_offset(skb))) {
+	if (!skb_gro_pull_header(skb, skb_gro_offset(skb))) {
 		NAPI_GRO_CB(skb)->flush = 1;
 		return -ENOMEM;
 	}
@@ -472,7 +480,7 @@ static bool gro_try_pull_from_frag0(struct sk_buff *skb)
 		gro_pull_from_frag0(skb, grow);
 		return true;
 	}
-	return pskb_may_pull(skb, skb_gro_offset(skb));
+	return skb_gro_pull_header(skb, skb_gro_offset(skb));
 }
 
 static void gro_flush_oldest(struct gro_node *gro, struct list_head *head)

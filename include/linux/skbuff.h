@@ -589,7 +589,8 @@ struct ubuf_info_msgzc {
 #define uarg_to_msgzc(ubuf_ptr)	container_of((ubuf_ptr), struct ubuf_info_msgzc, \
 					     ubuf)
 
-int mm_account_pinned_pages(struct mmpin *mmp, size_t size);
+int mm_account_pinned_pages(struct mmpin *mmp, size_t size,
+			    struct iov_iter *iter);
 void mm_unaccount_pinned_pages(struct mmpin *mmp);
 
 /* Preserve some data across TX submission and completion.
@@ -613,10 +614,7 @@ struct skb_shared_info {
 	/* Warning: this field is not always filled in (UFO)! */
 	unsigned short	gso_segs;
 	struct sk_buff	*frag_list;
-	union {
-		struct skb_shared_hwtstamps hwtstamps;
-		struct xsk_tx_metadata_compl xsk_meta;
-	};
+	struct skb_shared_hwtstamps hwtstamps;
 	unsigned int	gso_type;
 	u32		tskey;
 
@@ -724,9 +722,24 @@ enum {
 
 	/* These indirectly map onto the same netdev feature.
 	 * If NETIF_F_TSO_MANGLEID is set it may mangle both inner and outer IDs.
+	 * SKB_GSO_TCP_FIXEDID describes the innermost IPv4 header and
+	 * SKB_GSO_TCP_FIXEDID_OUTER the outermost one. Adding a header in
+	 * iptunnel_handle_offloads() or with BPF LWT clears the outer flag, and
+	 * so does removing one in iptunnel_pull_offloads() or in
+	 * bpf_skb_adjust_room() with BPF_ADJ_ROOM_MAC and a
+	 * BPF_F_ADJ_ROOM_DECAP_L4_* or BPF_F_ADJ_ROOM_DECAP_IPXIP* flag;
+	 * with BPF_ADJ_ROOM_NET, which keeps the outer header, that moves it
+	 * to SKB_GSO_TCP_FIXEDID once the packet is no longer encapsulated.
+	 * xfrm_output() sets it from the inner flag for ESP transport mode
+	 * offload, which keeps the header, and for BEET mode over IPv4, which
+	 * keeps its ID.
+	 * Software segmentation uses SKB_GSO_TCP_FIXEDID for any header in
+	 * between. geneve sets the outer flag for the nested header that its
+	 * GRO hint decapsulation leaves outermost, whose ID GRO and
+	 * segmentation keep fixed.
 	 */
 	SKB_GSO_TCP_FIXEDID = 1 << 30,
-	SKB_GSO_TCP_FIXEDID_INNER = 1 << 31,
+	SKB_GSO_TCP_FIXEDID_OUTER = 1 << 31,
 };
 
 #if BITS_PER_LONG > 32
@@ -1770,7 +1783,8 @@ void net_zcopy_complete(struct sk_buff *skb, struct ubuf_info *uarg,
 			bool zerocopy_success);
 
 struct ubuf_info *msg_zerocopy_realloc(struct sock *sk, size_t size,
-				       struct ubuf_info *uarg, bool devmem);
+				       struct ubuf_info *uarg,
+				       struct iov_iter *iter, bool devmem);
 
 void msg_zerocopy_put_abort(struct ubuf_info *uarg, bool have_uref);
 

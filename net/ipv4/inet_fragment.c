@@ -571,12 +571,24 @@ void *inet_frag_reasm_prepare(struct inet_frag_queue *q, struct sk_buff *skb,
 	struct sock *sk = skb->sk;
 	int delta;
 
-	if (sk && is_skb_wmem(skb)) {
+	if (sk && (is_skb_wmem(skb) || skb->destructor == sock_efree)) {
+		unsigned int charge = q->truesize;
+
 		/* skb->truesize is already charged to sk, and is part of
 		 * q->truesize. inet_frag_reasm_finish() settles the charge.
 		 */
-		if (!inet_frag_wmem_reserve(sk, q->truesize - skb->truesize))
+		if (is_skb_wmem(skb))
+			charge -= skb->truesize;
+		if (!inet_frag_wmem_reserve(sk, charge))
 			return NULL;
+		/* skb_orphan_partial() left a reference without a charge.
+		 * skb is charged now, so that the code below keeps sk alive
+		 * and ip_do_fragment() can use sock_wfree() for the fragments.
+		 */
+		if (skb->destructor == sock_efree) {
+			skb->destructor = sock_wfree;
+			sock_put(sk);
+		}
 		/* TX: skb->sk might have been passed as argument to
 		 * dst->output and must remain valid until tx completes.
 		 *
@@ -584,6 +596,11 @@ void *inet_frag_reasm_prepare(struct inet_frag_queue *q, struct sk_buff *skb,
 		 */
 		orig_truesize = skb->truesize;
 		destructor = skb->destructor;
+	} else {
+		/* xsk_destruct_skb() uncharges skb->truesize too, but it also
+		 * needs the shared info of skb, so it has to run now.
+		 */
+		skb_orphan(skb);
 	}
 
 	if (head != skb) {

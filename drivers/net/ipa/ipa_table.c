@@ -236,6 +236,7 @@ ipa_filter_reset_table(struct ipa *ipa, bool hashed, bool ipv6, bool modem)
 	u64 ep_mask = ipa->filtered;
 	struct gsi_trans *trans;
 	enum gsi_ee_id ee_id;
+	u16 slot = 0;
 
 	trans = ipa_cmd_trans_alloc(ipa, hweight64(ep_mask));
 	if (!trans) {
@@ -245,7 +246,8 @@ ipa_filter_reset_table(struct ipa *ipa, bool hashed, bool ipv6, bool modem)
 	}
 
 	ee_id = modem ? GSI_EE_MODEM : GSI_EE_AP;
-	while (ep_mask) {
+	/* The table has one slot for each bit set in the endpoint bitmap */
+	for (; ep_mask; slot++) {
 		u32 endpoint_id = __ffs(ep_mask);
 		struct ipa_endpoint *endpoint;
 
@@ -255,7 +257,7 @@ ipa_filter_reset_table(struct ipa *ipa, bool hashed, bool ipv6, bool modem)
 		if (endpoint->ee_id != ee_id)
 			continue;
 
-		ipa_table_reset_add(trans, true, hashed, ipv6, endpoint_id, 1);
+		ipa_table_reset_add(trans, true, hashed, ipv6, slot, 1);
 	}
 
 	gsi_trans_commit_wait(trans);

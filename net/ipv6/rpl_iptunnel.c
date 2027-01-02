@@ -16,8 +16,21 @@ struct rpl_iptunnel_encap {
 	DECLARE_FLEX_ARRAY(struct ipv6_rpl_sr_hdr, srh);
 };
 
+struct rpl_flow_key {
+	struct in6_addr saddr;
+	__be32 flowlabel;
+	__u32 mark;
+	int iif;
+};
+
+struct rpl_dst_cache {
+	struct dst_cache dst;
+	struct rpl_flow_key __percpu *flow;
+};
+
 struct rpl_lwt {
-	struct dst_cache cache;
+	struct rpl_dst_cache cache_input;
+	struct rpl_dst_cache cache_output;
 	struct rpl_iptunnel_encap tuninfo;
 };
 
@@ -30,6 +43,107 @@ static inline struct rpl_iptunnel_encap *
 rpl_encap_lwtunnel(struct lwtunnel_state *lwt)
 {
 	return &rpl_lwt_lwtunnel(lwt)->tuninfo;
+}
+
+static int rpl_cache_init(struct rpl_dst_cache *rc, gfp_t gfp)
+{
+	int err;
+
+	rc->flow = alloc_percpu_gfp(struct rpl_flow_key, gfp | __GFP_ZERO);
+	if (!rc->flow)
+		return -ENOMEM;
+
+	err = dst_cache_init(&rc->dst, gfp);
+	if (err) {
+		free_percpu(rc->flow);
+		rc->flow = NULL;
+		return err;
+	}
+
+	return 0;
+}
+
+static void rpl_cache_destroy(struct rpl_dst_cache *rc)
+{
+	dst_cache_destroy(&rc->dst);
+	free_percpu(rc->flow);
+}
+
+static void rpl_init_flow_key(struct rpl_flow_key *key,
+			      const struct sk_buff *skb, int iif)
+{
+	const struct ipv6hdr *hdr = ipv6_hdr(skb);
+
+	key->saddr = hdr->saddr;
+	key->flowlabel = ip6_flowinfo(hdr);
+	key->mark = skb->mark;
+	key->iif = iif;
+}
+
+static bool rpl_flow_key_equal(const struct rpl_flow_key *a,
+			       const struct rpl_flow_key *b)
+{
+	return a->iif == b->iif &&
+	       a->mark == b->mark &&
+	       a->flowlabel == b->flowlabel &&
+	       ipv6_addr_equal(&a->saddr, &b->saddr);
+}
+
+static struct dst_entry *rpl_cache_get(struct rpl_dst_cache *rc,
+				       const struct rpl_flow_key *key)
+{
+	struct dst_entry *dst = NULL;
+
+	local_bh_disable();
+	if (rpl_flow_key_equal(this_cpu_ptr(rc->flow), key))
+		dst = dst_cache_get(&rc->dst);
+	local_bh_enable();
+
+	return dst;
+}
+
+static void rpl_cache_set(struct rpl_dst_cache *rc, struct dst_entry *dst,
+			  const struct rpl_flow_key *key)
+{
+	local_bh_disable();
+	*this_cpu_ptr(rc->flow) = *key;
+	dst_cache_set_ip6(&rc->dst, dst, &key->saddr);
+	local_bh_enable();
+}
+
+static bool rpl_can_use_cache(const struct net *net,
+			      const struct rpl_lwt *rlwt, bool is_input)
+{
+	if (fib6_has_custom_rules(net) || fib6_routes_require_src(net))
+		return false;
+
+	if (is_input && rt6_need_strict(&rlwt->tuninfo.srh->rpl_segaddr[0]))
+		return false;
+
+	return true;
+}
+
+static bool rpl_dst_is_cacheable(const struct lwtunnel_state *lwtst,
+				 const struct dst_entry *dst)
+{
+	const struct rt6_info *rt = dst_rt6_info(dst);
+	const struct fib6_info *from;
+	bool multipath = false;
+
+	if (dst->error || lwtst == dst->lwtstate)
+		return false;
+
+	if (rt->rt6i_flags & RTF_CACHE)
+		return false;
+
+	rcu_read_lock();
+	from = rcu_dereference(rt->from);
+	if (from && (from->fib6_nsiblings ||
+		     (from->nh && nexthop_is_multipath(from->nh))))
+		multipath = true;
+	rcu_read_unlock();
+
+	return !multipath;
 }
 
 static const struct nla_policy rpl_iptunnel_policy[RPL_IPTUNNEL_MAX + 1] = {
@@ -102,11 +216,13 @@ static int rpl_build_state(struct net *net, struct nlattr *nla,
 
 	rlwt = rpl_lwt_lwtunnel(newts);
 
-	err = dst_cache_init(&rlwt->cache, GFP_KERNEL);
-	if (err) {
-		kfree(newts);
-		return err;
-	}
+	err = rpl_cache_init(&rlwt->cache_input, GFP_KERNEL);
+	if (err)
+		goto err_free_newts;
+
+	err = rpl_cache_init(&rlwt->cache_output, GFP_KERNEL);
+	if (err)
+		goto err_destroy_input;
 
 	memcpy(&rlwt->tuninfo.srh, srh, srh_len);
 
@@ -117,11 +233,20 @@ static int rpl_build_state(struct net *net, struct nlattr *nla,
 	*ts = newts;
 
 	return 0;
+
+err_destroy_input:
+	rpl_cache_destroy(&rlwt->cache_input);
+err_free_newts:
+	kfree(newts);
+	return err;
 }
 
 static void rpl_destroy_state(struct lwtunnel_state *lwt)
 {
-	dst_cache_destroy(&rpl_lwt_lwtunnel(lwt)->cache);
+	struct rpl_lwt *rlwt = rpl_lwt_lwtunnel(lwt);
+
+	rpl_cache_destroy(&rlwt->cache_input);
+	rpl_cache_destroy(&rlwt->cache_output);
 }
 
 static int rpl_do_srh_inline(struct sk_buff *skb, const struct rpl_lwt *rlwt,
@@ -205,14 +330,22 @@ static int rpl_output(struct net *net, struct sock *sk, struct sk_buff *skb)
 {
 	struct dst_entry *orig_dst = skb_dst(skb);
 	struct dst_entry *dst = NULL;
+	struct rpl_flow_key key;
 	struct rpl_lwt *rlwt;
+	bool use_cache;
 	int err;
 
-	rlwt = rpl_lwt_lwtunnel(orig_dst->lwtstate);
+	if (unlikely(skb->protocol != htons(ETH_P_IPV6))) {
+		err = -EINVAL;
+		goto drop;
+	}
 
-	local_bh_disable();
-	dst = dst_cache_get(&rlwt->cache);
-	local_bh_enable();
+	rlwt = rpl_lwt_lwtunnel(orig_dst->lwtstate);
+	rpl_init_flow_key(&key, skb, LOOPBACK_IFINDEX);
+	use_cache = rpl_can_use_cache(net, rlwt, false);
+
+	if (use_cache)
+		dst = rpl_cache_get(&rlwt->cache_output, &key);
 
 	err = rpl_do_srh(skb, rlwt, dst);
 	if (unlikely(err))
@@ -235,12 +368,9 @@ static int rpl_output(struct net *net, struct sock *sk, struct sk_buff *skb)
 			goto drop;
 		}
 
-		/* cache only if we don't create a dst reference loop */
-		if (orig_dst->lwtstate != dst->lwtstate) {
-			local_bh_disable();
-			dst_cache_set_ip6(&rlwt->cache, dst, &fl6.saddr);
-			local_bh_enable();
-		}
+		/* cache only if safe and we don't create a dst reference loop */
+		if (use_cache && rpl_dst_is_cacheable(orig_dst->lwtstate, dst))
+			rpl_cache_set(&rlwt->cache_output, dst, &key);
 
 		err = skb_cow_head(skb, LL_RESERVED_SPACE(dst_dev(dst)));
 		if (unlikely(err))
@@ -261,10 +391,18 @@ drop:
 static int rpl_input(struct sk_buff *skb)
 {
 	struct dst_entry *orig_dst = skb_dst(skb);
+	struct net *net = dev_net(skb->dev);
 	struct dst_entry *dst = NULL;
 	struct lwtunnel_state *lwtst;
+	struct rpl_flow_key key;
 	struct rpl_lwt *rlwt;
+	bool use_cache;
 	int err;
+
+	if (unlikely(skb->protocol != htons(ETH_P_IPV6))) {
+		err = -EINVAL;
+		goto drop;
+	}
 
 	/* We cannot dereference "orig_dst" once ip6_route_input() or
 	 * skb_dst_drop() is called. However, in order to detect a dst loop, we
@@ -274,10 +412,11 @@ static int rpl_input(struct sk_buff *skb)
 	lwtst = orig_dst->lwtstate;
 
 	rlwt = rpl_lwt_lwtunnel(lwtst);
+	rpl_init_flow_key(&key, skb, skb->dev->ifindex);
+	use_cache = rpl_can_use_cache(net, rlwt, true);
 
-	local_bh_disable();
-	dst = dst_cache_get(&rlwt->cache);
-	local_bh_enable();
+	if (use_cache)
+		dst = rpl_cache_get(&rlwt->cache_input, &key);
 
 	err = rpl_do_srh(skb, rlwt, dst);
 	if (unlikely(err)) {
@@ -298,13 +437,9 @@ static int rpl_input(struct sk_buff *skb)
 			goto drop;
 		}
 
-		/* cache only if we don't create a dst reference loop */
-		if (!dst->error && lwtst != dst->lwtstate) {
-			local_bh_disable();
-			dst_cache_set_ip6(&rlwt->cache, dst,
-					  &ipv6_hdr(skb)->saddr);
-			local_bh_enable();
-		}
+		/* cache only if safe and we don't create a dst reference loop */
+		if (use_cache && rpl_dst_is_cacheable(lwtst, dst))
+			rpl_cache_set(&rlwt->cache_input, dst, &key);
 
 		err = skb_cow_head(skb, LL_RESERVED_SPACE(dst_dev(dst)));
 		if (unlikely(err))

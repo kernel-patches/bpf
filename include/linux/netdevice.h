@@ -2788,12 +2788,22 @@ struct netdev_queue *netdev_core_pick_tx(struct net_device *dev,
 					 struct sk_buff *skb,
 					 struct net_device *sb_dev);
 
+/* The headroom is only a hint that saves reallocations. A master device passes
+ * it on to its other ports, and devices on top of these add to it. Limit it, so
+ * that it does not grow every time it is passed on, until the 16 bit header
+ * offsets in struct sk_buff overflow.
+ */
+#define NETDEV_MAX_FWD_HEADROOM	1024
+
 /* returns the headroom that the master device needs to take in account
  * when forwarding to this dev
  */
 static inline unsigned netdev_get_fwd_headroom(struct net_device *dev)
 {
-	return dev->priv_flags & IFF_PHONY_HEADROOM ? 0 : dev->needed_headroom;
+	if (dev->priv_flags & IFF_PHONY_HEADROOM)
+		return 0;
+
+	return min(dev->needed_headroom, NETDEV_MAX_FWD_HEADROOM);
 }
 
 static inline void netdev_set_rx_headroom(struct net_device *dev, int new_hr)
@@ -3585,6 +3595,10 @@ static inline int dev_parse_header(const struct sk_buff *skb,
 
 	if (!dev->header_ops || !dev->header_ops->parse)
 		return 0;
+
+	if (skb_mac_header_len(skb) < dev->hard_header_len)
+		return 0;
+
 	return dev->header_ops->parse(skb, dev, haddr);
 }
 
@@ -3722,6 +3736,25 @@ static inline int dev_recursion_level(void)
 	return this_cpu_read(softnet_data.xmit.recursion);
 }
 
+/* Like dev_recursion_level(), but also count the devices with a qdisc. They use
+ * the same stack if the qdisc calls the driver directly.
+ */
+static inline int dev_xmit_nest_level(void)
+{
+	return this_cpu_read(softnet_data.xmit.recursion) +
+	       this_cpu_read(softnet_data.xmit.qdisc_nest);
+}
+
+static inline void dev_xmit_qdisc_nest_inc(void)
+{
+	__this_cpu_inc(softnet_data.xmit.qdisc_nest);
+}
+
+static inline void dev_xmit_qdisc_nest_dec(void)
+{
+	__this_cpu_dec(softnet_data.xmit.qdisc_nest);
+}
+
 static inline bool dev_xmit_recursion(void)
 {
 	return unlikely(__this_cpu_read(softnet_data.xmit.recursion) >
@@ -3741,6 +3774,21 @@ static inline void dev_xmit_recursion_dec(void)
 static inline int dev_recursion_level(void)
 {
 	return current->net_xmit.recursion;
+}
+
+static inline int dev_xmit_nest_level(void)
+{
+	return current->net_xmit.recursion + current->net_xmit.qdisc_nest;
+}
+
+static inline void dev_xmit_qdisc_nest_inc(void)
+{
+	current->net_xmit.qdisc_nest++;
+}
+
+static inline void dev_xmit_qdisc_nest_dec(void)
+{
+	current->net_xmit.qdisc_nest--;
 }
 
 static inline bool dev_xmit_recursion(void)
@@ -5580,7 +5628,7 @@ static inline bool net_gso_ok(netdev_features_t features, int gso_type)
 {
 	netdev_features_t feature;
 
-	if (gso_type & (SKB_GSO_TCP_FIXEDID | SKB_GSO_TCP_FIXEDID_INNER))
+	if (gso_type & (SKB_GSO_TCP_FIXEDID | SKB_GSO_TCP_FIXEDID_OUTER))
 		gso_type |= __SKB_GSO_TCP_FIXEDID;
 
 	feature = ((netdev_features_t)gso_type << NETIF_F_GSO_SHIFT) & NETIF_F_GSO_MASK;

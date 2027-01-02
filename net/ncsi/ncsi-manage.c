@@ -55,7 +55,6 @@ static void ncsi_report_link(struct ncsi_dev_priv *ndp, bool force_down)
 	struct ncsi_channel *nc;
 	unsigned long flags;
 
-	nd->state = ncsi_dev_state_functional;
 	if (force_down) {
 		nd->link_up = 0;
 		goto report;
@@ -84,6 +83,91 @@ static void ncsi_report_link(struct ncsi_dev_priv *ndp, bool force_down)
 
 report:
 	nd->handler(nd);
+}
+
+static void ncsi_set_idle(struct ncsi_dev_priv *ndp)
+{
+	unsigned long flags;
+	bool reset = false;
+	bool kick = false;
+
+	spin_lock_irqsave(&ndp->lock, flags);
+	ndp->active_channel = NULL;
+	ndp->active_package = NULL;
+	ndp->ndev.state = ncsi_dev_state_functional;
+	if (ndp->pending_req_num) {
+		ndp->busy = true;
+	} else if (ndp->flags & NCSI_DEV_RESET) {
+		ndp->busy = true;
+		reset = true;
+	} else {
+		kick = !ndp->stopping &&
+		       !list_empty(&ndp->channel_queue);
+		ndp->busy = kick;
+	}
+	spin_unlock_irqrestore(&ndp->lock, flags);
+
+	if (reset || kick)
+		schedule_work(&ndp->work);
+}
+
+static unsigned int ncsi_count_pending_locked(struct ncsi_dev_priv *ndp)
+{
+	unsigned int pending = 0;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(ndp->requests); i++) {
+		struct ncsi_request *nr = &ndp->requests[i];
+
+		if ((nr->flags & NCSI_REQ_FLAG_EVENT_DRIVEN) && nr->cmd)
+			pending++;
+	}
+	return pending;
+}
+
+/* The active channel failed to configure, suspend or probe. Restore its
+ * previous state, release active-channel ownership and report the link down.
+ * Outstanding event-driven requests are accounted for and queued channels
+ * are handed to the work item once no request remains.
+ */
+static void ncsi_abort_active_channel(struct ncsi_dev_priv *ndp,
+				      int channel_state)
+{
+	struct ncsi_channel *nc = ndp->active_channel;
+	unsigned long flags;
+	bool kick = false;
+	bool restart = false;
+
+	if (nc && channel_state >= 0) {
+		spin_lock_irqsave(&nc->lock, flags);
+		nc->state = channel_state;
+		if (channel_state == NCSI_CHANNEL_ACTIVE &&
+		    !nc->monitor.enabled)
+			restart = true;
+		spin_unlock_irqrestore(&nc->lock, flags);
+		if (restart)
+			ncsi_start_channel_monitor(nc);
+	}
+
+	spin_lock_irqsave(&ndp->lock, flags);
+	ndp->active_channel = NULL;
+	ndp->active_package = NULL;
+	ndp->ndev.state = ncsi_dev_state_functional;
+	if (ndp->flags & NCSI_DEV_RESETTING) {
+		ndp->flags &= ~(NCSI_DEV_RESET | NCSI_DEV_RESETTING);
+		if (ndp->flags & NCSI_DEV_RESET_PENDING) {
+			ndp->flags &= ~NCSI_DEV_RESET_PENDING;
+			ndp->flags |= NCSI_DEV_RESET;
+		}
+	}
+	ndp->pending_req_num = ncsi_count_pending_locked(ndp);
+	ndp->busy = !ndp->stopping;
+	kick = !ndp->stopping && !ndp->pending_req_num;
+	spin_unlock_irqrestore(&ndp->lock, flags);
+
+	ncsi_report_link(ndp, true);
+	if (kick)
+		schedule_work(&ndp->work);
 }
 
 static void ncsi_channel_monitor(struct timer_list *t)
@@ -141,7 +225,9 @@ bad_state:
 		netdev_err(ndp->ndev.dev, "NCSI Channel %d timed out!\n",
 			   nc->id);
 		ncsi_report_link(ndp, true);
+		spin_lock_irqsave(&ndp->lock, flags);
 		ndp->flags |= NCSI_DEV_RESHUFFLE;
+		spin_unlock_irqrestore(&ndp->lock, flags);
 
 		ncm = &nc->modes[NCSI_MODE_LINK];
 		spin_lock_irqsave(&nc->lock, flags);
@@ -182,10 +268,6 @@ void ncsi_stop_channel_monitor(struct ncsi_channel *nc)
 	unsigned long flags;
 
 	spin_lock_irqsave(&nc->lock, flags);
-	if (!nc->monitor.enabled) {
-		spin_unlock_irqrestore(&nc->lock, flags);
-		return;
-	}
 	nc->monitor.enabled = false;
 	spin_unlock_irqrestore(&nc->lock, flags);
 
@@ -242,28 +324,38 @@ struct ncsi_channel *ncsi_add_channel(struct ncsi_package *np, unsigned char id)
 	return nc;
 }
 
+static void ncsi_free_channel_rcu(struct rcu_head *head)
+{
+	struct ncsi_channel *nc = container_of(head, struct ncsi_channel, rcu);
+
+	kfree(nc->mac_filter.addrs);
+	kfree(nc->vlan_filter.vids);
+	kfree(nc);
+}
+
 static void ncsi_remove_channel(struct ncsi_channel *nc)
 {
+	struct ncsi_dev_priv *ndp = nc->package->ndp;
 	struct ncsi_package *np = nc->package;
 	unsigned long flags;
 
 	spin_lock_irqsave(&nc->lock, flags);
 
-	/* Release filters */
-	kfree(nc->mac_filter.addrs);
-	kfree(nc->vlan_filter.vids);
-
 	nc->state = NCSI_CHANNEL_INACTIVE;
 	spin_unlock_irqrestore(&nc->lock, flags);
 	ncsi_stop_channel_monitor(nc);
 
-	/* Remove and free channel */
+	/* Remove and free channel after an RCU grace period */
 	spin_lock_irqsave(&np->lock, flags);
 	list_del_rcu(&nc->node);
 	np->channel_num--;
 	spin_unlock_irqrestore(&np->lock, flags);
 
-	kfree(nc);
+	spin_lock_irqsave(&ndp->lock, flags);
+	list_del_init(&nc->link);
+	spin_unlock_irqrestore(&ndp->lock, flags);
+
+	call_rcu(&nc->rcu, ncsi_free_channel_rcu);
 }
 
 struct ncsi_package *ncsi_find_package(struct ncsi_dev_priv *ndp,
@@ -320,13 +412,13 @@ void ncsi_remove_package(struct ncsi_package *np)
 	list_for_each_entry_safe(nc, tmp, &np->channels, node)
 		ncsi_remove_channel(nc);
 
-	/* Remove and free package */
+	/* Remove and free package after an RCU grace period */
 	spin_lock_irqsave(&ndp->lock, flags);
 	list_del_rcu(&np->node);
 	ndp->package_num--;
 	spin_unlock_irqrestore(&ndp->lock, flags);
 
-	kfree(np);
+	kfree_rcu(np, rcu);
 }
 
 void ncsi_find_package_and_channel(struct ncsi_dev_priv *ndp,
@@ -360,24 +452,26 @@ struct ncsi_request *ncsi_alloc_request(struct ncsi_dev_priv *ndp,
 	/* Check if there is one available request until the ceiling */
 	spin_lock_irqsave(&ndp->lock, flags);
 	for (i = ndp->request_id; i < limit; i++) {
-		if (ndp->requests[i].used)
+		if (refcount_read(&ndp->requests[i].refs))
 			continue;
 
 		nr = &ndp->requests[i];
-		nr->used = true;
+		refcount_set(&nr->refs, 1);
 		nr->flags = req_flags;
+		nr->xmit = false;
 		ndp->request_id = i + 1;
 		goto found;
 	}
 
 	/* Fail back to check from the starting cursor */
 	for (i = NCSI_REQ_START_IDX; i < ndp->request_id; i++) {
-		if (ndp->requests[i].used)
+		if (refcount_read(&ndp->requests[i].refs))
 			continue;
 
 		nr = &ndp->requests[i];
-		nr->used = true;
+		refcount_set(&nr->refs, 1);
 		nr->flags = req_flags;
+		nr->xmit = false;
 		ndp->request_id = i + 1;
 		goto found;
 	}
@@ -387,29 +481,26 @@ found:
 	return nr;
 }
 
-void ncsi_free_request(struct ncsi_request *nr)
+void ncsi_put_request(struct ncsi_request *nr)
 {
 	struct ncsi_dev_priv *ndp = nr->ndp;
 	struct sk_buff *cmd, *rsp;
 	unsigned long flags;
 	bool driven;
 
-	if (nr->enabled) {
-		nr->enabled = false;
-		timer_delete_sync(&nr->timer);
-	}
+	/* Keep the slot unavailable until the last user detaches both skbs. */
+	if (!refcount_dec_and_lock_irqsave(&nr->refs, &ndp->lock, &flags))
+		return;
 
-	spin_lock_irqsave(&ndp->lock, flags);
 	cmd = nr->cmd;
 	rsp = nr->rsp;
 	nr->cmd = NULL;
 	nr->rsp = NULL;
-	nr->used = false;
+	nr->xmit = false;
 	driven = !!(nr->flags & NCSI_REQ_FLAG_EVENT_DRIVEN);
-	spin_unlock_irqrestore(&ndp->lock, flags);
-
-	if (driven && cmd && --ndp->pending_req_num == 0)
+	if (driven && cmd && !--ndp->pending_req_num)
 		schedule_work(&ndp->work);
+	spin_unlock_irqrestore(&ndp->lock, flags);
 
 	/* Release command and response */
 	consume_skb(cmd);
@@ -428,6 +519,38 @@ struct ncsi_dev *ncsi_find_dev(struct net_device *dev)
 	return NULL;
 }
 
+struct ncsi_dev_priv *ncsi_dev_get(struct net_device *dev)
+{
+	struct ncsi_dev_priv *ndp = NULL;
+	struct ncsi_dev *nd;
+	unsigned long flags;
+
+	rcu_read_lock();
+	nd = ncsi_find_dev(dev);
+	if (nd) {
+		ndp = TO_NCSI_DEV_PRIV(nd);
+		spin_lock_irqsave(&ndp->lock, flags);
+		if (ndp->stopping) {
+			spin_unlock_irqrestore(&ndp->lock, flags);
+			ndp = NULL;
+		} else {
+			atomic_inc(&ndp->users);
+			spin_unlock_irqrestore(&ndp->lock, flags);
+		}
+	}
+	rcu_read_unlock();
+
+	return ndp;
+}
+
+void ncsi_dev_put(struct ncsi_dev_priv *ndp)
+{
+	rcu_read_lock();
+	if (atomic_dec_and_test(&ndp->users))
+		wake_up_all(&ndp->users_wq);
+	rcu_read_unlock();
+}
+
 static void ncsi_request_timeout(struct timer_list *t)
 {
 	struct ncsi_request *nr = timer_container_of(nr, t, timer);
@@ -435,33 +558,20 @@ static void ncsi_request_timeout(struct timer_list *t)
 	struct ncsi_cmd_pkt *cmd;
 	struct ncsi_package *np;
 	struct ncsi_channel *nc;
-	unsigned long flags;
 
-	/* If the request already had associated response,
-	 * let the response handler to release it.
+	/* The timer expired, so RX didn't cancel it. The callback owns
+	 * the timer reference, so nr->cmd stays attached until the put.
 	 */
-	spin_lock_irqsave(&ndp->lock, flags);
-	nr->enabled = false;
-	if (nr->rsp || !nr->cmd) {
-		spin_unlock_irqrestore(&ndp->lock, flags);
-		return;
-	}
-	spin_unlock_irqrestore(&ndp->lock, flags);
-
 	if (nr->flags == NCSI_REQ_FLAG_NETLINK_DRIVEN) {
-		if (nr->cmd) {
-			/* Find the package */
-			cmd = (struct ncsi_cmd_pkt *)
-			      skb_network_header(nr->cmd);
-			ncsi_find_package_and_channel(ndp,
-						      cmd->cmd.common.channel,
-						      &np, &nc);
-			ncsi_send_netlink_timeout(nr, np, nc);
-		}
+		rcu_read_lock();
+		cmd = (struct ncsi_cmd_pkt *)skb_network_header(nr->cmd);
+		ncsi_find_package_and_channel(ndp, cmd->cmd.common.channel,
+					      &np, &nc);
+		ncsi_send_netlink_timeout(nr, np, nc);
+		rcu_read_unlock();
 	}
 
-	/* Release the request */
-	ncsi_free_request(nr);
+	ncsi_put_request(nr);
 }
 
 static void ncsi_suspend_channel(struct ncsi_dev_priv *ndp)
@@ -471,12 +581,15 @@ static void ncsi_suspend_channel(struct ncsi_dev_priv *ndp)
 	struct ncsi_channel *nc, *tmp;
 	struct ncsi_cmd_arg nca;
 	unsigned long flags;
+	bool channel_disabled;
 	int ret;
 
 	np = ndp->active_package;
 	nc = ndp->active_channel;
 	nca.ndp = ndp;
 	nca.req_flags = NCSI_REQ_FLAG_EVENT_DRIVEN;
+	channel_disabled = nd->state == ncsi_dev_state_suspend_dc ||
+			   nd->state == ncsi_dev_state_suspend_deselect;
 	switch (nd->state) {
 	case ncsi_dev_state_suspend:
 		nd->state = ncsi_dev_state_suspend_select;
@@ -591,7 +704,14 @@ static void ncsi_suspend_channel(struct ncsi_dev_priv *ndp)
 
 	return;
 error:
-	nd->state = ncsi_dev_state_functional;
+	/* DCNT has been attempted once the state advanced to suspend_dc,
+	 * so the channel may already be disabled. A DC or DP failure leaves
+	 * the channel INACTIVE; it stays link-down until a new reset or
+	 * start request reconfigures it. Earlier failures restore ACTIVE.
+	 */
+	ncsi_abort_active_channel(ndp, channel_disabled ?
+				  NCSI_CHANNEL_INACTIVE :
+				  NCSI_CHANNEL_ACTIVE);
 }
 
 /* Check the VLAN filter bitmap for a set filter, and construct a
@@ -1245,7 +1365,7 @@ static void ncsi_configure_channel(struct ncsi_dev_priv *ndp)
 	return;
 
 error:
-	ncsi_report_link(ndp, true);
+	ncsi_abort_active_channel(ndp, NCSI_CHANNEL_INACTIVE);
 }
 
 static int ncsi_choose_active_channel(struct ncsi_dev_priv *ndp)
@@ -1329,6 +1449,7 @@ static int ncsi_choose_active_channel(struct ncsi_dev_priv *ndp)
 	} else if (!found) {
 		netdev_warn(ndp->ndev.dev,
 			    "NCSI: No channel found to configure!\n");
+		ncsi_set_idle(ndp);
 		ncsi_report_link(ndp, true);
 		return -ENODEV;
 	}
@@ -1542,7 +1663,7 @@ error:
 	netdev_err(ndp->ndev.dev,
 		   "NCSI: Failed to transmit cmd 0x%x during probe\n",
 		   nca.type);
-	ncsi_report_link(ndp, true);
+	ncsi_abort_active_channel(ndp, -1);
 }
 
 static void ncsi_dev_work(struct work_struct *work)
@@ -1550,6 +1671,8 @@ static void ncsi_dev_work(struct work_struct *work)
 	struct ncsi_dev_priv *ndp = container_of(work,
 			struct ncsi_dev_priv, work);
 	struct ncsi_dev *nd = &ndp->ndev;
+	unsigned long flags;
+	bool queued;
 
 	switch (nd->state & ncsi_dev_state_major) {
 	case ncsi_dev_state_probe:
@@ -1560,6 +1683,23 @@ static void ncsi_dev_work(struct work_struct *work)
 		break;
 	case ncsi_dev_state_config:
 		ncsi_configure_channel(ndp);
+		break;
+	case ncsi_dev_state_functional:
+		spin_lock_irqsave(&ndp->lock, flags);
+		if (ndp->pending_req_num) {
+			spin_unlock_irqrestore(&ndp->lock, flags);
+			break;
+		}
+		if (ndp->flags & NCSI_DEV_RESET) {
+			spin_unlock_irqrestore(&ndp->lock, flags);
+			ncsi_reset_dev(nd);
+			break;
+		}
+		queued = !list_empty(&ndp->channel_queue);
+		ndp->busy = queued;
+		spin_unlock_irqrestore(&ndp->lock, flags);
+		if (queued)
+			ncsi_process_next_channel(ndp);
 		break;
 	default:
 		netdev_warn(nd->dev, "Wrong NCSI state 0x%x in workqueue\n",
@@ -1572,25 +1712,63 @@ int ncsi_process_next_channel(struct ncsi_dev_priv *ndp)
 	struct ncsi_channel *nc;
 	int old_state;
 	unsigned long flags;
+	bool kick = false;
+
+	/* Channel selection and active-channel ownership belong to the
+	 * state machine work item. External callers have already queued
+	 * the channel; reserve the idle state machine before scheduling
+	 * the worker so another kick cannot queue a second invocation
+	 * while the first has not claimed its channel yet.
+	 */
+	if (current_work() != &ndp->work) {
+		spin_lock_irqsave(&ndp->lock, flags);
+		if (!ndp->busy && !ndp->stopping &&
+		    ndp->ndev.state == ncsi_dev_state_functional &&
+		    !list_empty(&ndp->channel_queue)) {
+			ndp->busy = true;
+			kick = true;
+		}
+		spin_unlock_irqrestore(&ndp->lock, flags);
+		if (kick)
+			schedule_work(&ndp->work);
+		return 0;
+	}
 
 	spin_lock_irqsave(&ndp->lock, flags);
 	nc = list_first_or_null_rcu(&ndp->channel_queue,
 				    struct ncsi_channel, link);
 	if (!nc) {
+		ndp->active_channel = NULL;
+		ndp->active_package = NULL;
+		if (ndp->flags & NCSI_DEV_RESET) {
+			ndp->ndev.state = ncsi_dev_state_functional;
+			ndp->busy = true;
+			spin_unlock_irqrestore(&ndp->lock, flags);
+			schedule_work(&ndp->work);
+			return 0;
+		}
+		if (ndp->flags & NCSI_DEV_RESHUFFLE) {
+			ndp->flags &= ~NCSI_DEV_RESHUFFLE;
+			spin_unlock_irqrestore(&ndp->lock, flags);
+			return ncsi_choose_active_channel(ndp);
+		}
+		ndp->ndev.state = ncsi_dev_state_functional;
+		ndp->busy = false;
 		spin_unlock_irqrestore(&ndp->lock, flags);
-		goto out;
+		ncsi_report_link(ndp, false);
+		return -ENODEV;
 	}
 
 	list_del_init(&nc->link);
+	ndp->active_channel = nc;
+	ndp->active_package = nc->package;
+	ndp->busy = true;
 	spin_unlock_irqrestore(&ndp->lock, flags);
 
 	spin_lock_irqsave(&nc->lock, flags);
 	old_state = nc->state;
 	nc->state = NCSI_CHANNEL_INVISIBLE;
 	spin_unlock_irqrestore(&nc->lock, flags);
-
-	ndp->active_channel = nc;
-	ndp->active_package = nc->package;
 
 	switch (old_state) {
 	case NCSI_CHANNEL_INACTIVE:
@@ -1608,22 +1786,12 @@ int ncsi_process_next_channel(struct ncsi_dev_priv *ndp)
 	default:
 		netdev_err(ndp->ndev.dev, "Invalid state 0x%x on %d:%d\n",
 			   old_state, nc->package->id, nc->id);
+		ncsi_set_idle(ndp);
 		ncsi_report_link(ndp, false);
 		return -EINVAL;
 	}
 
 	return 0;
-
-out:
-	ndp->active_channel = NULL;
-	ndp->active_package = NULL;
-	if (ndp->flags & NCSI_DEV_RESHUFFLE) {
-		ndp->flags &= ~NCSI_DEV_RESHUFFLE;
-		return ncsi_choose_active_channel(ndp);
-	}
-
-	ncsi_report_link(ndp, false);
-	return -ENODEV;
 }
 
 static int ncsi_kick_channels(struct ncsi_dev_priv *ndp)
@@ -1681,39 +1849,44 @@ int ncsi_vlan_rx_add_vid(struct net_device *dev, __be16 proto, u16 vid)
 	struct ncsi_dev_priv *ndp;
 	unsigned int n_vids = 0;
 	struct vlan_vid *vlan;
-	struct ncsi_dev *nd;
 	bool found = false;
+	int ret;
 
 	if (vid == 0)
 		return 0;
 
-	nd = ncsi_find_dev(dev);
-	if (!nd) {
+	ndp = ncsi_dev_get(dev);
+	if (!ndp) {
 		netdev_warn(dev, "NCSI: No net_device?\n");
 		return 0;
 	}
 
-	ndp = TO_NCSI_DEV_PRIV(nd);
-
 	/* Add the VLAN id to our internal list */
+	rcu_read_lock();
 	list_for_each_entry_rcu(vlan, &ndp->vlan_vids, list) {
 		n_vids++;
 		if (vlan->vid == vid) {
+			rcu_read_unlock();
 			netdev_dbg(dev, "NCSI: vid %u already registered\n",
 				   vid);
+			ncsi_dev_put(ndp);
 			return 0;
 		}
 	}
+	rcu_read_unlock();
 	if (n_vids >= NCSI_MAX_VLAN_VIDS) {
 		netdev_warn(dev,
 			    "tried to add vlan id %u but NCSI max already registered (%u)\n",
 			    vid, NCSI_MAX_VLAN_VIDS);
+		ncsi_dev_put(ndp);
 		return -ENOSPC;
 	}
 
 	vlan = kzalloc_obj(*vlan);
-	if (!vlan)
+	if (!vlan) {
+		ncsi_dev_put(ndp);
 		return -ENOMEM;
+	}
 
 	vlan->proto = proto;
 	vlan->vid = vid;
@@ -1722,8 +1895,9 @@ int ncsi_vlan_rx_add_vid(struct net_device *dev, __be16 proto, u16 vid)
 	netdev_dbg(dev, "NCSI: Added new vid %u\n", vid);
 
 	found = ncsi_kick_channels(ndp) != 0;
-
-	return found ? ncsi_process_next_channel(ndp) : 0;
+	ret = found ? ncsi_process_next_channel(ndp) : 0;
+	ncsi_dev_put(ndp);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(ncsi_vlan_rx_add_vid);
 
@@ -1731,19 +1905,17 @@ int ncsi_vlan_rx_kill_vid(struct net_device *dev, __be16 proto, u16 vid)
 {
 	struct vlan_vid *vlan, *tmp;
 	struct ncsi_dev_priv *ndp;
-	struct ncsi_dev *nd;
 	bool found = false;
+	int ret;
 
 	if (vid == 0)
 		return 0;
 
-	nd = ncsi_find_dev(dev);
-	if (!nd) {
+	ndp = ncsi_dev_get(dev);
+	if (!ndp) {
 		netdev_warn(dev, "NCSI: no net_device?\n");
 		return 0;
 	}
-
-	ndp = TO_NCSI_DEV_PRIV(nd);
 
 	/* Remove the VLAN id from our internal list */
 	list_for_each_entry_safe(vlan, tmp, &ndp->vlan_vids, list)
@@ -1756,12 +1928,14 @@ int ncsi_vlan_rx_kill_vid(struct net_device *dev, __be16 proto, u16 vid)
 
 	if (!found) {
 		netdev_err(dev, "NCSI: vid %u wasn't registered!\n", vid);
+		ncsi_dev_put(ndp);
 		return -EINVAL;
 	}
 
 	found = ncsi_kick_channels(ndp) != 0;
-
-	return found ? ncsi_process_next_channel(ndp) : 0;
+	ret = found ? ncsi_process_next_channel(ndp) : 0;
+	ncsi_dev_put(ndp);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(ncsi_vlan_rx_kill_vid);
 
@@ -1776,7 +1950,9 @@ struct ncsi_dev *ncsi_register_dev(struct net_device *dev,
 	int i;
 
 	/* Check if the device has been registered or not */
+	rcu_read_lock();
 	nd = ncsi_find_dev(dev);
+	rcu_read_unlock();
 	if (nd)
 		return nd;
 
@@ -1790,8 +1966,11 @@ struct ncsi_dev *ncsi_register_dev(struct net_device *dev,
 	nd->dev = dev;
 	nd->handler = handler;
 	ndp->pending_req_num = 0;
+	atomic_set(&ndp->users, 0);
+	init_waitqueue_head(&ndp->users_wq);
 	INIT_LIST_HEAD(&ndp->channel_queue);
 	INIT_LIST_HEAD(&ndp->vlan_vids);
+	ncsi_rx_init(ndp);
 	INIT_WORK(&ndp->work, ncsi_dev_work);
 	ndp->package_whitelist = UINT_MAX;
 
@@ -1831,15 +2010,23 @@ EXPORT_SYMBOL_GPL(ncsi_register_dev);
 int ncsi_start_dev(struct ncsi_dev *nd)
 {
 	struct ncsi_dev_priv *ndp = TO_NCSI_DEV_PRIV(nd);
+	unsigned long flags;
 
 	if (nd->state != ncsi_dev_state_registered &&
 	    nd->state != ncsi_dev_state_functional)
 		return -ENOTTY;
 
 	if (!(ndp->flags & NCSI_DEV_PROBED)) {
+		spin_lock_irqsave(&ndp->lock, flags);
+		if (ndp->busy) {
+			spin_unlock_irqrestore(&ndp->lock, flags);
+			return -EBUSY;
+		}
 		ndp->package_probe_id = 0;
 		ndp->channel_probe_id = 0;
 		nd->state = ncsi_dev_state_probe;
+		ndp->busy = true;
+		spin_unlock_irqrestore(&ndp->lock, flags);
 		schedule_work(&ndp->work);
 		return 0;
 	}
@@ -1889,6 +2076,16 @@ int ncsi_reset_dev(struct ncsi_dev *nd)
 
 	spin_lock_irqsave(&ndp->lock, flags);
 
+	if ((ndp->flags & NCSI_DEV_RESETTING) &&
+	    current_work() != &ndp->work) {
+		/* Record demand for a newer configuration update while
+		 * an executing reset may still fail and be cancelled.
+		 */
+		ndp->flags |= NCSI_DEV_RESET_PENDING;
+		spin_unlock_irqrestore(&ndp->lock, flags);
+		return 0;
+	}
+
 	if (!(ndp->flags & NCSI_DEV_RESET)) {
 		/* Haven't been called yet, check states */
 		switch (nd->state & ncsi_dev_state_major) {
@@ -1906,13 +2103,32 @@ int ncsi_reset_dev(struct ncsi_dev *nd)
 			ndp->flags |= NCSI_DEV_RESET;
 			spin_unlock_irqrestore(&ndp->lock, flags);
 			return 0;
+		case ncsi_dev_state_functional:
+			if (ndp->busy) {
+				/* A worker kick already owns the transition
+				 * out of the idle state.
+				 */
+				ndp->flags |= NCSI_DEV_RESET;
+				spin_unlock_irqrestore(&ndp->lock, flags);
+				return 0;
+			}
+			break;
 		}
 	} else {
 		switch (nd->state) {
 		case ncsi_dev_state_suspend_done:
 		case ncsi_dev_state_config_done:
+			if (current_work() != &ndp->work) {
+				spin_unlock_irqrestore(&ndp->lock, flags);
+				return 0;
+			}
+			break;
 		case ncsi_dev_state_functional:
-			/* Ok */
+			if (ndp->busy &&
+			    current_work() != &ndp->work) {
+				spin_unlock_irqrestore(&ndp->lock, flags);
+				return 0;
+			}
 			break;
 		default:
 			/* Current reset operation happening */
@@ -1926,6 +2142,8 @@ int ncsi_reset_dev(struct ncsi_dev *nd)
 		list_for_each_entry_safe(nc, tmp, &ndp->channel_queue, link)
 			list_del_init(&nc->link);
 	}
+	ndp->flags |= NCSI_DEV_RESET | NCSI_DEV_RESETTING;
+	ndp->busy = true;
 	spin_unlock_irqrestore(&ndp->lock, flags);
 
 	active = NULL;
@@ -1948,22 +2166,97 @@ int ncsi_reset_dev(struct ncsi_dev *nd)
 	}
 
 	if (!active) {
+		bool kick;
+		int ret;
+
 		/* Done */
 		spin_lock_irqsave(&ndp->lock, flags);
-		ndp->flags &= ~NCSI_DEV_RESET;
+		ndp->flags &= ~(NCSI_DEV_RESET | NCSI_DEV_RESETTING |
+				NCSI_DEV_RESET_PENDING);
+		ndp->active_channel = NULL;
+		ndp->active_package = NULL;
 		spin_unlock_irqrestore(&ndp->lock, flags);
-		return ncsi_choose_active_channel(ndp);
+
+		ret = ncsi_choose_active_channel(ndp);
+		if (!ret && current_work() != &ndp->work) {
+			spin_lock_irqsave(&ndp->lock, flags);
+			kick = !ndp->stopping && !ndp->pending_req_num &&
+			       !list_empty(&ndp->channel_queue);
+			spin_unlock_irqrestore(&ndp->lock, flags);
+			if (kick)
+				schedule_work(&ndp->work);
+		}
+		return ret;
 	}
 
 	spin_lock_irqsave(&ndp->lock, flags);
-	ndp->flags |= NCSI_DEV_RESET;
 	ndp->active_channel = active;
 	ndp->active_package = active->package;
+	nd->state = ncsi_dev_state_suspend;
+	ndp->busy = true;
 	spin_unlock_irqrestore(&ndp->lock, flags);
 
-	nd->state = ncsi_dev_state_suspend;
 	schedule_work(&ndp->work);
 	return 0;
+}
+
+static void ncsi_flush_vlan_vids(struct ncsi_dev_priv *ndp)
+{
+	struct vlan_vid *vlan, *tmp;
+
+	list_for_each_entry_safe(vlan, tmp, &ndp->vlan_vids, list) {
+		list_del_rcu(&vlan->list);
+		kfree_rcu(vlan, rcu_head);
+	}
+}
+
+static void ncsi_shutdown_requests(struct ncsi_dev_priv *ndp)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(ndp->requests); i++) {
+		struct ncsi_request *nr = &ndp->requests[i];
+
+		if (timer_shutdown_sync(&nr->timer))
+			ncsi_put_request(nr);
+	}
+}
+
+static void ncsi_flush_rx_events(struct ncsi_dev_priv *ndp)
+{
+	struct ncsi_pkt_hdr *hdr;
+	struct ncsi_request *nr;
+	struct sk_buff *skb;
+	unsigned long flags;
+
+	for (;;) {
+		spin_lock_irqsave(&ndp->lock, flags);
+		skb = __skb_dequeue(&ndp->rx_events);
+		if (!skb) {
+			spin_unlock_irqrestore(&ndp->lock, flags);
+			break;
+		}
+
+		hdr = (struct ncsi_pkt_hdr *)skb_network_header(skb);
+		if (hdr->type == NCSI_PKT_AEN) {
+			spin_unlock_irqrestore(&ndp->lock, flags);
+			consume_skb(skb);
+			continue;
+		}
+
+		nr = &ndp->requests[hdr->id];
+		if (nr->rsp != skb) {
+			spin_unlock_irqrestore(&ndp->lock, flags);
+			WARN_ON_ONCE(1);
+			kfree_skb(skb);
+			continue;
+		}
+		nr->rsp = NULL;
+		spin_unlock_irqrestore(&ndp->lock, flags);
+
+		consume_skb(skb);
+		ncsi_put_request(nr);
+	}
 }
 
 void ncsi_unregister_dev(struct ncsi_dev *nd)
@@ -1974,15 +2267,35 @@ void ncsi_unregister_dev(struct ncsi_dev *nd)
 
 	dev_remove_pack(&ndp->ptype);
 
-	list_for_each_entry_safe(np, tmp, &ndp->packages, node)
-		ncsi_remove_package(np);
-
 	spin_lock_irqsave(&ncsi_dev_lock, flags);
 	list_del_rcu(&ndp->node);
 	spin_unlock_irqrestore(&ncsi_dev_lock, flags);
 
-	disable_work_sync(&ndp->work);
+	spin_lock_irqsave(&ndp->lock, flags);
+	ndp->stopping = true;
+	spin_unlock_irqrestore(&ndp->lock, flags);
 
-	kfree(ndp);
+	wait_event(ndp->users_wq, atomic_read(&ndp->users) == 0);
+
+	disable_work_sync(&ndp->work);
+	synchronize_rcu();
+
+	tasklet_kill(&ndp->rx_tasklet);
+
+	list_for_each_entry(np, &ndp->packages, node) {
+		struct ncsi_channel *nc;
+
+		list_for_each_entry(nc, &np->channels, node)
+			ncsi_stop_channel_monitor(nc);
+	}
+
+	list_for_each_entry_safe(np, tmp, &ndp->packages, node)
+		ncsi_remove_package(np);
+
+	ncsi_shutdown_requests(ndp);
+	ncsi_flush_rx_events(ndp);
+	ncsi_flush_vlan_vids(ndp);
+
+	kfree_rcu(ndp, rcu);
 }
 EXPORT_SYMBOL_GPL(ncsi_unregister_dev);

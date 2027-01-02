@@ -18,6 +18,7 @@
 #include <linux/if_phonet.h>
 #include <net/tcp_states.h>
 #include <net/phonet/gprs.h>
+#include <net/phonet/pep.h>
 
 #include <trace/events/sock.h>
 
@@ -64,14 +65,17 @@ static void gprs_writeable(struct gprs_dev *gp)
 
 static void gprs_state_change(struct sock *sk)
 {
-	struct gprs_dev *gp = sk->sk_user_data;
+	struct gprs_dev *gp;
 
-	if (sk->sk_state == TCP_CLOSE_WAIT) {
+	rcu_read_lock();
+	gp = rcu_dereference_sk_user_data(sk);
+	if (gp && sk->sk_state == TCP_CLOSE_WAIT) {
 		struct net_device *dev = gp->dev;
 
 		netif_stop_queue(dev);
 		netif_carrier_off(dev);
 	}
+	rcu_read_unlock();
 }
 
 static int gprs_recv(struct gprs_dev *gp, struct sk_buff *skb)
@@ -137,23 +141,41 @@ drop:
 
 static void gprs_data_ready(struct sock *sk)
 {
-	struct gprs_dev *gp = sk->sk_user_data;
+	struct gprs_dev *gp;
 	struct sk_buff *skb;
 
 	trace_sk_data_ready(sk);
 
-	while ((skb = pep_read(sk)) != NULL) {
-		skb_orphan(skb);
-		gprs_recv(gp, skb);
+	rcu_read_lock();
+	gp = rcu_dereference_sk_user_data(sk);
+	if (gp) {
+		while ((skb = pep_read(sk)) != NULL) {
+			skb_orphan(skb);
+			gprs_recv(gp, skb);
+		}
 	}
+	rcu_read_unlock();
 }
 
 static void gprs_write_space(struct sock *sk)
 {
-	struct gprs_dev *gp = sk->sk_user_data;
+	void (*write_space)(struct sock *sk) = NULL;
+	struct gprs_dev *gp;
 
-	if (netif_running(gp->dev))
-		gprs_writeable(gp);
+	rcu_read_lock();
+	gp = rcu_dereference_sk_user_data(sk);
+	if (gp) {
+		if (netif_running(gp->dev))
+			gprs_writeable(gp);
+	} else {
+		/* Pairs with rcu_assign_sk_user_data() in gprs_detach(). */
+		smp_rmb();
+		write_space = READ_ONCE(sk->sk_write_space);
+	}
+	rcu_read_unlock();
+
+	if (write_space && write_space != gprs_write_space)
+		write_space(sk);
 }
 
 /*
@@ -243,7 +265,7 @@ int gprs_attach(struct sock *sk)
 	static const char ifname[] = "gprs%d";
 	struct gprs_dev *gp;
 	struct net_device *dev;
-	int err;
+	int err, ifindex;
 
 	if (unlikely(sk->sk_type == SOCK_STREAM))
 		return -EINVAL; /* need packet boundaries */
@@ -273,18 +295,22 @@ int gprs_attach(struct sock *sk)
 		err = -EINVAL;
 		goto out_rel;
 	}
-	sk->sk_user_data	= gp;
+	sock_hold(sk);
 	gp->old_state_change	= sk->sk_state_change;
 	gp->old_data_ready	= sk->sk_data_ready;
 	gp->old_write_space	= sk->sk_write_space;
-	sk->sk_state_change	= gprs_state_change;
-	sk->sk_data_ready	= gprs_data_ready;
-	sk->sk_write_space	= gprs_write_space;
-	release_sock(sk);
-	sock_hold(sk);
+	rcu_assign_sk_user_data(sk, gp);
+	/* Ensure sk_user_data is published before installing callbacks. */
+	smp_wmb();
+	WRITE_ONCE(sk->sk_state_change, gprs_state_change);
+	WRITE_ONCE(sk->sk_data_ready, gprs_data_ready);
+	WRITE_ONCE(sk->sk_write_space, gprs_write_space);
 
-	printk(KERN_DEBUG"%s: attached\n", dev->name);
-	return dev->ifindex;
+	ifindex = dev->ifindex;
+	WRITE_ONCE(pep_sk(sk)->ifindex, ifindex);
+	netdev_dbg(dev, "attached\n");
+	release_sock(sk);
+	return ifindex;
 
 out_rel:
 	release_sock(sk);
@@ -294,14 +320,22 @@ out_rel:
 
 void gprs_detach(struct sock *sk)
 {
-	struct gprs_dev *gp = sk->sk_user_data;
-	struct net_device *dev = gp->dev;
+	struct gprs_dev *gp;
+	struct net_device *dev;
 
 	lock_sock(sk);
-	sk->sk_user_data	= NULL;
-	sk->sk_state_change	= gp->old_state_change;
-	sk->sk_data_ready	= gp->old_data_ready;
-	sk->sk_write_space	= gp->old_write_space;
+	gp = sk->sk_user_data;
+	if (!gp) {
+		release_sock(sk);
+		return;
+	}
+	dev = gp->dev;
+
+	WRITE_ONCE(sk->sk_state_change, gp->old_state_change);
+	WRITE_ONCE(sk->sk_data_ready, gp->old_data_ready);
+	WRITE_ONCE(sk->sk_write_space, gp->old_write_space);
+	rcu_assign_sk_user_data(sk, NULL);
+	WRITE_ONCE(pep_sk(sk)->ifindex, 0);
 	release_sock(sk);
 
 	printk(KERN_DEBUG"%s: detached\n", dev->name);

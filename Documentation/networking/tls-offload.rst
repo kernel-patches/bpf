@@ -38,10 +38,10 @@ intercepts them, inserts record framing, performs encryption (in ``TLS_SW``
 mode) and then hands the modified scatter list to the TCP layer. From this
 point on the TCP stack proceeds as normal.
 
-In ``TLS_HW`` mode the encryption is not performed in the TLS ULP.
-Instead packets reach a device driver, the driver will mark the packets
-for crypto offload based on the socket the packet is attached to,
-and send them to the device for encryption and transmission.
+In ``TLS_HW`` mode, the TLS ULP leaves encryption to the NIC. The driver
+uses ``tls_is_skb_tx_device_offloaded()`` to check that the socket is
+bound for TLS TX offload and that ``skb->decrypted`` is set. On TX, this
+bit means the packet still needs encryption.
 
 RX
 --
@@ -138,6 +138,14 @@ through the driver and which belong to the offloaded socket will be after
 the expected sequence number and will have kernel record information.
 In particular, already encrypted data may have been queued to the socket
 before installing the connection state in the kernel.
+Such segments do not have ``skb->decrypted`` set, and
+``tls_is_skb_tx_device_offloaded()`` returns false for them, as it does for
+the output of the software fallback. Drivers must not apply TLS offload to
+them.
+
+Use ``tls_skb_tx_device_bound()`` for TX queue or bond member selection.
+It checks the socket's TX offload binding regardless of whether the skb
+needs encryption, so pure ACKs and data use the same selection policy.
 
 RX
 --
@@ -518,7 +526,9 @@ by the driver:
  * ``tx_tls_skip_no_sync_data`` - number of TX packets which were part of
    a TLS stream and arrived out-of-order, but skipped the HW offload routine
    and went to the regular transmit flow as they were retransmissions of the
-   connection handshake.
+   connection handshake. Such packets do not have ``skb->decrypted`` set, so
+   ``tls_is_skb_tx_device_offloaded()`` keeps them from the offload routine
+   and this counter no longer increments.
  * ``tx_tls_drop_no_sync_data`` - number of TX packets which were part of
    a TLS stream dropped, because they arrived out of order and associated
    record could not be found.

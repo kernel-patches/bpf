@@ -221,19 +221,12 @@ static bool i40e_ddp_is_pkg_hdr_valid(struct net_device *netdev,
 				      size_t size_huge)
 {
 	u32 size = 0xFFFFFFFFU & size_huge;
-	u32 pkg_hdr_size;
+	size_t pkg_hdr_size;
 	u32 segment;
 
 	if (!pkg_hdr)
 		return false;
 
-	if (pkg_hdr->version.major > 0) {
-		struct i40e_ddp_version ver = pkg_hdr->version;
-
-		netdev_err(netdev, "Unsupported DDP profile version %u.%u.%u.%u",
-			   ver.major, ver.minor, ver.update, ver.draft);
-		return false;
-	}
 	if (size_huge > size) {
 		netdev_err(netdev, "Invalid DDP profile - size is bigger than 4G");
 		return false;
@@ -243,8 +236,21 @@ static bool i40e_ddp_is_pkg_hdr_valid(struct net_device *netdev,
 		netdev_err(netdev, "Invalid DDP profile - size is too small.");
 		return false;
 	}
+	if (pkg_hdr->version.major > 0) {
+		struct i40e_ddp_version ver = pkg_hdr->version;
 
-	pkg_hdr_size = sizeof(u32) * (pkg_hdr->segment_count + 2U);
+		netdev_err(netdev, "Unsupported DDP profile version %u.%u.%u.%u",
+			   ver.major, ver.minor, ver.update, ver.draft);
+		return false;
+	}
+
+	if (pkg_hdr->segment_count >
+	    (size - sizeof(*pkg_hdr)) / sizeof(u32)) {
+		netdev_err(netdev, "Invalid DDP profile - too many segments");
+		return false;
+	}
+	pkg_hdr_size = sizeof(*pkg_hdr) +
+		       (size_t)pkg_hdr->segment_count * sizeof(u32);
 	if (size < pkg_hdr_size) {
 		netdev_err(netdev, "Invalid DDP profile - too many segments");
 		return false;
@@ -258,7 +264,8 @@ static bool i40e_ddp_is_pkg_hdr_valid(struct net_device *netdev,
 				   segment);
 			return false;
 		}
-		if (pkg_hdr_size > offset || offset >= size) {
+		if (pkg_hdr_size > offset || offset > size ||
+		    size - offset < sizeof(struct i40e_generic_seg_header)) {
 			netdev_err(netdev,
 				   "Invalid DDP profile %u segment offset",
 				   segment);
@@ -292,6 +299,7 @@ static int i40e_ddp_load(struct net_device *netdev, const u8 *data, size_t size,
 	struct i40e_vsi *vsi = np->vsi;
 	struct i40e_pf *pf = vsi->back;
 	u32 track_id;
+	size_t metadata_off, profile_off;
 	int istatus;
 	int status;
 
@@ -313,11 +321,25 @@ static int i40e_ddp_load(struct net_device *netdev, const u8 *data, size_t size,
 		return -EINVAL;
 	}
 
+	metadata_off = (const u8 *)metadata_hdr - data;
+	if (metadata_off > size ||
+	    size - metadata_off < sizeof(*metadata_hdr)) {
+		netdev_err(netdev, "Invalid metadata segment in DDP recipe.");
+		return -EINVAL;
+	}
+
 	track_id = metadata_hdr->track_id;
 	profile_hdr = (struct i40e_profile_segment *)
 		i40e_find_segment_in_package(SEGMENT_TYPE_I40E, pkg_hdr);
 	if (!profile_hdr) {
 		netdev_err(netdev, "Failed to find profile segment in DDP recipe.");
+		return -EINVAL;
+	}
+
+	profile_off = (const u8 *)profile_hdr - data;
+	if (profile_off > size ||
+	    size - profile_off < sizeof(*profile_hdr)) {
+		netdev_err(netdev, "Invalid profile segment in DDP recipe.");
 		return -EINVAL;
 	}
 
@@ -360,7 +382,8 @@ static int i40e_ddp_load(struct net_device *netdev, const u8 *data, size_t size,
 
 	/* Load profile data */
 	if (is_add) {
-		status = i40e_write_profile(&pf->hw, profile_hdr, track_id);
+		status = i40e_write_profile(&pf->hw, profile_hdr, track_id,
+					    size - profile_off);
 		if (status) {
 			if (status == -ENODEV) {
 				netdev_err(netdev,
@@ -371,7 +394,8 @@ static int i40e_ddp_load(struct net_device *netdev, const u8 *data, size_t size,
 			return -EIO;
 		}
 	} else {
-		status = i40e_rollback_profile(&pf->hw, profile_hdr, track_id);
+		status = i40e_rollback_profile(&pf->hw, profile_hdr, track_id,
+					       size - profile_off);
 		if (status) {
 			netdev_err(netdev, "Failed to remove DDP profile.");
 			return -EIO;

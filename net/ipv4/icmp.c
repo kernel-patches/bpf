@@ -1482,6 +1482,12 @@ int icmp_rcv(struct sk_buff *skb)
 		if (!pskb_may_pull(skb, sizeof(*icmph) + sizeof(struct iphdr)))
 			goto drop;
 
+		/* Only an error message quotes a packet after its header. */
+		if (!icmp_is_err(icmp_hdr(skb)->type)) {
+			reason = SKB_DROP_REASON_XFRM_POLICY;
+			goto drop;
+		}
+
 		nh = skb_network_offset(skb);
 		skb_set_network_header(skb, sizeof(*icmph));
 

@@ -787,9 +787,8 @@ D: Assorted sched/mm titbits
 S: Oxfordshire, UK.
 
 N: Kees Cook
+E: kees@kernel.org
 E: kees@outflux.net
-E: kees@ubuntu.com
-E: keescook@chromium.org
 W: http://outflux.net/blog/
 P: 4096R/DC6DC026 A5C3 F68F 229D D60F 723E  6E13 8972 F4DF DC6D C026
 D: Various security things, bug fixes, and documentation.
@@ -1115,6 +1114,10 @@ N: Cyrus Durgin
 E: cider@speakeasy.org
 W: http://www.speakeasy.org/~cider/
 D: implemented kmod
+
+N: Paul Durrant
+E: paul@xen.org
+D: Xen network backend driver (xen-netback) maintainer
 
 N: Torsten Duwe
 E: Torsten.Duwe@informatik.uni-erlangen.de
@@ -2500,6 +2503,10 @@ W: http://www.crosswinds.net/~tuxer
 D: PCILynx patch to work with 1394a PHY and without local RAM
 S: (ask for current address)
 S: Germany
+
+N: Wei Liu
+E: wei.liu@kernel.org
+D: Xen network backend driver (xen-netback) maintainer
 
 N: Christophe Lizzi
 E: lizzi@cnam.fr

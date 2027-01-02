@@ -91,7 +91,6 @@ struct enetc_rx_swbd {
 	struct page *page;
 	u16 page_offset;
 	enum dma_data_direction dir;
-	u16 len;
 };
 
 /* ENETC overhead: optional extension BD + 1 BD gap */
@@ -112,8 +111,8 @@ struct enetc_ring_stats {
 	unsigned long bytes;
 	unsigned long rx_alloc_errs;
 	unsigned long xdp_drops;
-	unsigned long xdp_tx;
-	unsigned long xdp_tx_drops;
+	atomic_long_t xdp_tx;
+	atomic_long_t xdp_tx_drops;
 	unsigned long xdp_redirect;
 	unsigned long xdp_redirect_failures;
 	unsigned long recycles;

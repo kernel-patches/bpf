@@ -35,6 +35,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/slab.h>
 #include <asm/irq.h>
+#include <net/netdev_queues.h>
 
 #define PHY_MAX_ADDR		32
 #define PHY_ID_ANY		0x1f
@@ -688,15 +689,9 @@ static void sis190_tx_interrupt(struct net_device *dev,
 {
 	struct net_device_stats *stats = &dev->stats;
 	u32 pending, dirty_tx = tp->dirty_tx;
-	/*
-	 * It would not be needed if queueing was allowed to be enabled
-	 * again too early (hint: think preempt and unclocked smp systems).
-	 */
-	unsigned int queue_stopped;
 
 	smp_rmb();
-	pending = tp->cur_tx - dirty_tx;
-	queue_stopped = (pending == NUM_TX_DESC);
+	pending = READ_ONCE(tp->cur_tx) - dirty_tx;
 
 	for (; pending; pending--, dirty_tx++) {
 		unsigned int entry = dirty_tx % NUM_TX_DESC;
@@ -721,9 +716,12 @@ static void sis190_tx_interrupt(struct net_device *dev,
 	}
 
 	if (tp->dirty_tx != dirty_tx) {
-		tp->dirty_tx = dirty_tx;
-		smp_wmb();
-		if (queue_stopped)
+		/* Ensure descriptor and Tx_skbuff cleanup completes first. */
+		smp_store_release(&tp->dirty_tx, dirty_tx);
+		/* Pairs with netif_subqueue_maybe_stop() in sis190_start_xmit(). */
+		smp_mb();
+		if (netif_queue_stopped(dev) &&
+		    (READ_ONCE(tp->cur_tx) - dirty_tx) < NUM_TX_DESC)
 			netif_wake_queue(dev);
 	}
 }
@@ -1177,14 +1175,34 @@ static int sis190_close(struct net_device *dev)
 	return 0;
 }
 
+static u32 sis190_tx_avail(struct sis190_private *tp)
+{
+	/* Pairs with smp_store_release() in sis190_tx_interrupt(). */
+	u32 used = tp->cur_tx - smp_load_acquire(&tp->dirty_tx);
+
+	return used < NUM_TX_DESC ? NUM_TX_DESC - used : 0;
+}
+
 static netdev_tx_t sis190_start_xmit(struct sk_buff *skb,
 				     struct net_device *dev)
 {
 	struct sis190_private *tp = netdev_priv(dev);
 	void __iomem *ioaddr = tp->mmio_addr;
-	u32 len, entry, dirty_tx;
+	u32 len, entry;
 	struct TxDesc *desc;
 	dma_addr_t mapping;
+
+	/*
+	 * Lockless wakeups can race with a full ring; stop and re-check
+	 * before touching Tx_skbuff[] or the next descriptor.
+	 * Pairs with smp_mb() in sis190_tx_interrupt().
+	 */
+	if (unlikely(!netif_subqueue_maybe_stop(dev, 0, sis190_tx_avail(tp),
+						1, 1))) {
+		netif_err(tp, tx_err, dev,
+			  "BUG! Tx Ring full when queue awake!\n");
+		return NETDEV_TX_BUSY;
+	}
 
 	if (unlikely(skb->len < ETH_ZLEN)) {
 		if (skb_padto(skb, ETH_ZLEN)) {
@@ -1202,7 +1220,7 @@ static netdev_tx_t sis190_start_xmit(struct sk_buff *skb,
 	if (unlikely(le32_to_cpu(desc->status) & OWNbit)) {
 		netif_stop_queue(dev);
 		netif_err(tp, tx_err, dev,
-			  "BUG! Tx Ring full when queue awake!\n");
+			  "BUG! Tx descriptor still owned by device!\n");
 		return NETDEV_TX_BUSY;
 	}
 
@@ -1233,19 +1251,14 @@ static netdev_tx_t sis190_start_xmit(struct sk_buff *skb,
 			desc->status |= cpu_to_le32(EXTEN | BSTEN); /* gigabit HD */
 	}
 
-	tp->cur_tx++;
+	WRITE_ONCE(tp->cur_tx, tp->cur_tx + 1);
 
 	smp_wmb();
 
 	SIS_W32(TxControl, 0x1a00 | CmdReset | CmdTxEnb);
 
-	dirty_tx = tp->dirty_tx;
-	if ((tp->cur_tx - NUM_TX_DESC) == dirty_tx) {
-		netif_stop_queue(dev);
-		smp_rmb();
-		if (dirty_tx != tp->dirty_tx)
-			netif_wake_queue(dev);
-	}
+	/* Pairs with smp_mb() in sis190_tx_interrupt(). */
+	netif_subqueue_maybe_stop(dev, 0, sis190_tx_avail(tp), 1, 1);
 out:
 	return NETDEV_TX_OK;
 }

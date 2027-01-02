@@ -121,14 +121,16 @@ int efx_siena_create_reset_workqueue(void)
 	return 0;
 }
 
+#define EFX_RESET_WORK_RETRY_DELAY msecs_to_jiffies(10)
+
 void efx_siena_queue_reset_work(struct efx_nic *efx)
 {
-	queue_work(reset_workqueue, &efx->reset_work);
+	queue_delayed_work(reset_workqueue, &efx->reset_work, 0);
 }
 
 void efx_siena_flush_reset_workqueue(struct efx_nic *efx)
 {
-	cancel_work_sync(&efx->reset_work);
+	cancel_delayed_work_sync(&efx->reset_work);
 }
 
 void efx_siena_destroy_reset_workqueue(void)
@@ -878,9 +880,11 @@ out:
  */
 static void efx_reset_work(struct work_struct *data)
 {
-	struct efx_nic *efx = container_of(data, struct efx_nic, reset_work);
-	unsigned long pending;
+	struct efx_nic *efx = container_of(data, struct efx_nic,
+					   reset_work.work);
+	struct pci_dev *bridge = NULL;
 	enum reset_type method;
+	unsigned long pending;
 
 	pending = READ_ONCE(efx->reset_pending);
 	method = fls(pending) - 1;
@@ -896,6 +900,25 @@ static void efx_reset_work(struct work_struct *data)
 	if (!pending)
 		return;
 
+	if (method == RESET_TYPE_MCDI_TIMEOUT) {
+		bridge = (!(efx->pci_dev->dev_flags &
+			    PCI_DEV_FLAGS_NO_BUS_RESET) &&
+			  !efx->pci_dev->is_virtfn) ?
+			 pci_upstream_bridge(efx->pci_dev) : NULL;
+		if (bridge && !device_trylock(&bridge->dev))
+			goto retry_reset;
+		if (!device_trylock(&efx->pci_dev->dev)) {
+			if (bridge)
+				device_unlock(&bridge->dev);
+retry_reset:
+			if (READ_ONCE(efx->state) == STATE_READY)
+				mod_delayed_work(reset_workqueue,
+						 &efx->reset_work,
+						 EFX_RESET_WORK_RETRY_DELAY);
+			return;
+		}
+	}
+
 	rtnl_lock();
 
 	/* We checked the state in efx_siena_schedule_reset() but it may
@@ -906,6 +929,12 @@ static void efx_reset_work(struct work_struct *data)
 		(void)efx_siena_reset(efx, method);
 
 	rtnl_unlock();
+
+	if (method == RESET_TYPE_MCDI_TIMEOUT) {
+		device_unlock(&efx->pci_dev->dev);
+		if (bridge)
+			device_unlock(&bridge->dev);
+	}
 }
 
 void efx_siena_schedule_reset(struct efx_nic *efx, enum reset_type type)
@@ -995,7 +1024,7 @@ int efx_siena_init_struct(struct efx_nic *efx,
 #ifdef CONFIG_SFC_SIENA_MTD
 	INIT_LIST_HEAD(&efx->mtd_list);
 #endif
-	INIT_WORK(&efx->reset_work, efx_reset_work);
+	INIT_DELAYED_WORK(&efx->reset_work, efx_reset_work);
 	INIT_DELAYED_WORK(&efx->monitor_work, efx_monitor);
 	efx_siena_selftest_async_init(efx);
 	efx->pci_dev = pci_dev;

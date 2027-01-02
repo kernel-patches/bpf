@@ -133,8 +133,9 @@ static inline bool mlx5e_accel_tx_begin(struct net_device *dev,
 #endif
 
 #ifdef CONFIG_MLX5_EN_IPSEC
-	if (test_bit(MLX5E_SQ_STATE_IPSEC, &sq->state) && xfrm_offload(skb)) {
-		if (unlikely(!mlx5e_ipsec_handle_tx_skb(dev, skb, &state->ipsec)))
+	if (mlx5e_ipsec_skb_is_offload(skb)) {
+		if (unlikely(!mlx5e_ipsec_handle_tx_skb(dev, sq, skb,
+							&state->ipsec)))
 			return false;
 	}
 #endif
@@ -182,7 +183,7 @@ static inline void mlx5e_accel_tx_eseg(struct mlx5e_priv *priv,
 #endif
 
 #ifdef CONFIG_MLX5_EN_IPSEC
-	if (xfrm_offload(skb))
+	if (accel->ipsec.xo)
 		mlx5e_ipsec_tx_build_eseg(priv, skb, eseg);
 #endif
 

@@ -33,6 +33,19 @@ static DECLARE_DELAYED_WORK(linkwatch_work, linkwatch_event);
 static LIST_HEAD(lweventlist);
 static DEFINE_SPINLOCK(lweventlist_lock);
 
+/*
+ * The ifindex returned by dev_get_iflink() belongs to the netns the lower
+ * device lives in, which is not necessarily the netns of @dev.
+ */
+static struct net *linkwatch_iflink_net(const struct net_device *dev)
+{
+	if (dev->netdev_ops->ndo_get_iflink && dev->rtnl_link_ops &&
+	    dev->rtnl_link_ops->get_link_net)
+		return dev->rtnl_link_ops->get_link_net(dev);
+
+	return dev_net(dev);
+}
+
 static unsigned int default_operstate(const struct net_device *dev)
 {
 	if (netif_testing(dev))
@@ -43,6 +56,7 @@ static unsigned int default_operstate(const struct net_device *dev)
 	 */
 	if (!netif_carrier_ok(dev)) {
 		struct net_device *peer;
+		struct net *link_net;
 		int iflink;
 
 		/* If called from netdev_run_todo()/linkwatch_sync_dev(),
@@ -53,11 +67,17 @@ static unsigned int default_operstate(const struct net_device *dev)
 		else
 			iflink = dev->ifindex;
 
-		if (iflink == dev->ifindex)
+		if (iflink == dev->ifindex &&
+		    (dev->reg_state > NETREG_REGISTERED ||
+		     !dev->netdev_ops->ndo_get_iflink))
 			return IF_OPER_DOWN;
 
 		ASSERT_RTNL();
-		peer = __dev_get_by_index(dev_net(dev), iflink);
+		link_net = linkwatch_iflink_net(dev);
+		if (iflink == dev->ifindex && net_eq(link_net, dev_net(dev)))
+			return IF_OPER_DOWN;
+
+		peer = __dev_get_by_index(link_net, iflink);
 		if (!peer)
 			return IF_OPER_DOWN;
 

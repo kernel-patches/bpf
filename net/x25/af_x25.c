@@ -710,6 +710,7 @@ static int x25_release(struct socket *sock)
 
 	sock_hold(sk);
 	lock_sock(sk);
+	sock_orphan(sk);
 	switch (x25->state) {
 
 		case X25_STATE_0:
@@ -739,7 +740,6 @@ static int x25_release(struct socket *sock)
 			goto out;
 	}
 
-	sock_orphan(sk);
 out:
 	release_sock(sk);
 	sock_put(sk);
@@ -898,6 +898,9 @@ static int x25_connect(struct socket *sock, struct sockaddr_unsized *uaddr,
 		goto out_put_route;
 
 	rc = x25_wait_for_connection_establishment(sk);
+	/* Like a nonblocking connect, a signal leaves the call in progress */
+	if (rc == -ERESTARTSYS)
+		goto out_put_route;
 	if (rc)
 		goto out_put_neigh;
 

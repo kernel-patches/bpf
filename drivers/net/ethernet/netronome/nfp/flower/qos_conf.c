@@ -161,6 +161,25 @@ static int nfp_policer_validate(const struct flow_action *action,
 	return 0;
 }
 
+static void nfp_flower_qos_stats_get(struct nfp_flower_priv *fl_priv)
+{
+	spin_lock_bh(&fl_priv->qos_stats_lock);
+	fl_priv->qos_rate_limiters++;
+	if (fl_priv->qos_rate_limiters == 1)
+		schedule_delayed_work(&fl_priv->qos_stats_work,
+				      NFP_FL_QOS_UPDATE);
+	spin_unlock_bh(&fl_priv->qos_stats_lock);
+}
+
+static void nfp_flower_qos_stats_put(struct nfp_flower_priv *fl_priv)
+{
+	spin_lock_bh(&fl_priv->qos_stats_lock);
+	fl_priv->qos_rate_limiters--;
+	if (!fl_priv->qos_rate_limiters)
+		cancel_delayed_work(&fl_priv->qos_stats_work);
+	spin_unlock_bh(&fl_priv->qos_stats_lock);
+}
+
 static int
 nfp_flower_install_rate_limiter(struct nfp_app *app, struct net_device *netdev,
 				struct tc_cls_matchall_offload *flow,
@@ -277,10 +296,7 @@ nfp_flower_install_rate_limiter(struct nfp_app *app, struct net_device *netdev,
 		}
 	}
 	repr_priv->qos_table.netdev_port_id = netdev_port_id;
-	fl_priv->qos_rate_limiters++;
-	if (fl_priv->qos_rate_limiters == 1)
-		schedule_delayed_work(&fl_priv->qos_stats_work,
-				      NFP_FL_QOS_UPDATE);
+	nfp_flower_qos_stats_get(fl_priv);
 
 	return 0;
 }
@@ -314,9 +330,7 @@ nfp_flower_remove_rate_limiter(struct nfp_app *app, struct net_device *netdev,
 	}
 
 	memset(&repr_priv->qos_table, 0, sizeof(struct nfp_fl_qos));
-	fl_priv->qos_rate_limiters--;
-	if (!fl_priv->qos_rate_limiters)
-		cancel_delayed_work_sync(&fl_priv->qos_stats_work);
+	nfp_flower_qos_stats_put(fl_priv);
 	for (i = 0 ; i < NFP_FL_QOS_TYPE_MAX; i++) {
 		if (i == NFP_FL_QOS_TYPE_PPS && !pps_support)
 			break;
@@ -458,7 +472,11 @@ static void update_stats_cache(struct work_struct *work)
 	nfp_flower_stats_rlim_request_all(fl_priv);
 	nfp_flower_stats_meter_request_all(fl_priv);
 
-	schedule_delayed_work(&fl_priv->qos_stats_work, NFP_FL_QOS_UPDATE);
+	spin_lock_bh(&fl_priv->qos_stats_lock);
+	if (fl_priv->qos_rate_limiters)
+		schedule_delayed_work(&fl_priv->qos_stats_work,
+				      NFP_FL_QOS_UPDATE);
+	spin_unlock_bh(&fl_priv->qos_stats_lock);
 }
 
 static int
@@ -591,10 +609,7 @@ nfp_flower_add_meter_entry(struct nfp_app *app, u32 meter_id)
 		return NULL;
 	}
 
-	priv->qos_rate_limiters++;
-	if (priv->qos_rate_limiters == 1)
-		schedule_delayed_work(&priv->qos_stats_work,
-				      NFP_FL_QOS_UPDATE);
+	nfp_flower_qos_stats_get(priv);
 
 	return meter_entry;
 }
@@ -613,9 +628,7 @@ static void nfp_flower_del_meter_entry(struct nfp_app *app, u32 meter_id)
 			       &meter_entry->ht_node,
 			       stats_meter_table_params);
 	kfree(meter_entry);
-	priv->qos_rate_limiters--;
-	if (!priv->qos_rate_limiters)
-		cancel_delayed_work_sync(&priv->qos_stats_work);
+	nfp_flower_qos_stats_put(priv);
 }
 
 int nfp_flower_setup_meter_entry(struct nfp_app *app,

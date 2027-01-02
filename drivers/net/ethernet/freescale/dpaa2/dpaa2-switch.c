@@ -882,8 +882,10 @@ static int dpaa2_switch_port_open(struct net_device *netdev)
 
 	dpaa2_switch_enable_ctrl_if_napi(ethsw);
 
-	if (dpaa2_switch_port_is_type_phy(port_priv))
+	if (dpaa2_switch_port_is_type_phy(port_priv)) {
+		netif_tx_start_all_queues(netdev);
 		dpaa2_mac_start(port_priv->mac);
+	}
 
 	mutex_unlock(&port_priv->mac_lock);
 
@@ -904,6 +906,7 @@ static int dpaa2_switch_port_stop(struct net_device *netdev)
 		netif_tx_stop_all_queues(netdev);
 		netif_carrier_off(netdev);
 	}
+	port_priv->link_state = 0;
 
 	mutex_unlock(&port_priv->mac_lock);
 
@@ -1682,9 +1685,16 @@ static int dpaa2_switch_port_connect_mac(struct ethsw_port_priv *port_priv)
 		}
 	}
 
+	rtnl_lock();
 	mutex_lock(&port_priv->mac_lock);
 	port_priv->mac = mac;
 	mutex_unlock(&port_priv->mac_lock);
+
+	if (dpaa2_mac_is_type_phy(mac) && netif_running(port_priv->netdev)) {
+		netif_tx_start_all_queues(port_priv->netdev);
+		dpaa2_mac_start(mac);
+	}
+	rtnl_unlock();
 
 	return 0;
 
@@ -1701,10 +1711,20 @@ static void dpaa2_switch_port_disconnect_mac(struct ethsw_port_priv *port_priv)
 {
 	struct dpaa2_mac *mac;
 
+	rtnl_lock();
 	mutex_lock(&port_priv->mac_lock);
 	mac = port_priv->mac;
 	port_priv->mac = NULL;
 	mutex_unlock(&port_priv->mac_lock);
+
+	if (dpaa2_mac_is_type_phy(mac) && netif_running(port_priv->netdev)) {
+		dpaa2_mac_stop(mac);
+
+		/* dpaa2_mac_stop() turned the carrier off, stop TX queues */
+		netif_tx_stop_all_queues(port_priv->netdev);
+		port_priv->link_state = 0;
+	}
+	rtnl_unlock();
 
 	if (!mac)
 		return;
@@ -1722,9 +1742,8 @@ static irqreturn_t dpaa2_switch_irq0_handler_thread(int irq_num, void *arg)
 	struct device *dev = (struct device *)arg;
 	struct ethsw_core *ethsw = dev_get_drvdata(dev);
 	struct ethsw_port_priv *port_priv;
+	u32 status = 0;
 	int err, if_id;
-	bool had_mac;
-	u32 status;
 
 	err = dpsw_get_irq_status(ethsw->mc_io, 0, ethsw->dpsw_handle,
 				  DPSW_IRQ_INDEX_IF, &status);
@@ -1748,12 +1767,14 @@ static irqreturn_t dpaa2_switch_irq0_handler_thread(int irq_num, void *arg)
 		/* We can avoid locking because the "endpoint changed" IRQ
 		 * handler is the only one who changes priv->mac at runtime,
 		 * so we are not racing with anyone.
+		 *
+		 * Disconnect previous MAC, then connect to current endpoint.
 		 */
-		had_mac = !!port_priv->mac;
-		if (had_mac)
+		if (port_priv->mac) {
 			dpaa2_switch_port_disconnect_mac(port_priv);
-		else
-			dpaa2_switch_port_connect_mac(port_priv);
+			dpaa2_switch_port_link_state_update(port_priv->netdev);
+		}
+		dpaa2_switch_port_connect_mac(port_priv);
 	}
 
 out_clear:
@@ -1830,6 +1851,7 @@ static void dpaa2_switch_teardown_irqs(struct fsl_mc_device *sw_dev)
 {
 	struct device *dev = &sw_dev->dev;
 	struct ethsw_core *ethsw = dev_get_drvdata(dev);
+	struct fsl_mc_device_irq *irq = sw_dev->irqs[DPSW_IRQ_INDEX_IF];
 	int err;
 
 	err = dpsw_set_irq_enable(ethsw->mc_io, 0, ethsw->dpsw_handle,
@@ -1837,6 +1859,7 @@ static void dpaa2_switch_teardown_irqs(struct fsl_mc_device *sw_dev)
 	if (err)
 		dev_err(dev, "dpsw_set_irq_enable err %d\n", err);
 
+	devm_free_irq(dev, irq->virq, dev);
 	fsl_mc_free_irqs(sw_dev);
 }
 
@@ -3978,6 +4001,9 @@ static void dpaa2_switch_remove(struct fsl_mc_device *sw_dev)
 
 	dpsw_disable(ethsw->mc_io, 0, ethsw->dpsw_handle);
 
+	for (i = 0; i < ethsw->sw_attr.num_ifs; i++)
+		dpaa2_switch_port_disconnect_mac(ethsw->ports[i]);
+
 	/* Unregister all the netdevs so that they are brought down and the
 	 * shared NAPI instances gets disabled.
 	 */
@@ -4187,9 +4213,11 @@ static int dpaa2_switch_probe(struct fsl_mc_device *sw_dev)
 	return 0;
 
 err_unregister_ports:
-	while (registered_ports)
-		unregister_netdev(ethsw->ports[--registered_ports]->netdev);
 	dpaa2_switch_teardown_irqs(sw_dev);
+	while (registered_ports--) {
+		dpaa2_switch_port_disconnect_mac(ethsw->ports[registered_ports]);
+		unregister_netdev(ethsw->ports[registered_ports]->netdev);
+	}
 err_stop:
 	dpsw_disable(ethsw->mc_io, 0, ethsw->dpsw_handle);
 	for (i = 0; i < DPAA2_SWITCH_RX_NUM_FQS; i++)

@@ -1119,6 +1119,20 @@ void tcp_rate_check_app_limited(struct sock *sk)
 }
 EXPORT_SYMBOL_GPL(tcp_rate_check_app_limited);
 
+/* TLS sets record bounds before queuing data. A writer that waited for
+ * the socket lock or for memory must not take sequence space in a record.
+ * PSP also sets sk_validate_xmit_skb but doesn't use MSG_SENDPAGE_DECRYPTED.
+ */
+static bool tcp_sendmsg_bypasses_offload(const struct sock *sk, int flags)
+{
+#ifdef CONFIG_SOCK_VALIDATE_XMIT
+	return unlikely(READ_ONCE(sk->sk_validate_xmit_skb)) &&
+	       !(flags & MSG_SENDPAGE_DECRYPTED) && !psp_sk_assoc(sk);
+#else
+	return false;
+#endif
+}
+
 int tcp_sendmsg_locked(struct sock *sk, struct msghdr *msg, size_t size)
 {
 	struct net_devmem_dmabuf_binding *binding = NULL;
@@ -1151,6 +1165,7 @@ int tcp_sendmsg_locked(struct sock *sk, struct msghdr *msg, size_t size)
 		} else if (sock_flag(sk, SOCK_ZEROCOPY)) {
 			skb = tcp_write_queue_tail(sk);
 			uarg = msg_zerocopy_realloc(sk, size, skb_zcopy(skb),
+						    &msg->msg_iter,
 						    !sockc_err && sockc.dmabuf_id);
 			if (!uarg) {
 				err = -ENOBUFS;
@@ -1244,6 +1259,10 @@ restart:
 	if (READ_ONCE(sk->sk_err) || (sk->sk_shutdown & SEND_SHUTDOWN))
 		goto do_error;
 
+	err = -EBUSY;
+	if (tcp_sendmsg_bypasses_offload(sk, flags))
+		goto do_error;
+
 	while (msg_data_left(msg)) {
 		int copy = 0;
 
@@ -1287,6 +1306,10 @@ new_segment:
 			if (tp->repair)
 				TCP_SKB_CB(skb)->sacked |= TCPCB_REPAIRED;
 		}
+
+		/* skb can have a clone if a previous transmit failed. */
+		if (skb_unclone_keeptruesize(skb, sk->sk_allocation))
+			goto wait_for_space;
 
 		/* Try to append data to the end of skb. */
 		if (copy > msg_data_left(msg))
@@ -1427,6 +1450,10 @@ wait_for_space:
 
 		err = sk_stream_wait_memory(sk, &timeo);
 		if (err != 0)
+			goto do_error;
+
+		err = -EBUSY;
+		if (tcp_sendmsg_bypasses_offload(sk, flags))
 			goto do_error;
 
 		mss_now = tcp_send_mss(sk, &size_goal, flags);
@@ -2765,13 +2792,20 @@ static int tcp_recvmsg_locked(struct sock *sk, struct msghdr *msg, size_t len,
 		skb_queue_walk(&sk->sk_receive_queue, skb) {
 			last = skb;
 			/* Now that we have two receive queues this
-			 * shouldn't happen.
+			 * shouldn't happen, unless MSG_PEEK is used
+			 * with a huge sk_peek_off.
 			 */
-			if (WARN(before(*seq, TCP_SKB_CB(skb)->seq),
-				 "TCP recvmsg seq # bug: copied %X, seq %X, rcvnxt %X, fl %X\n",
-				 *seq, TCP_SKB_CB(skb)->seq, tp->rcv_nxt,
-				 flags))
+			if (unlikely(before(*seq, TCP_SKB_CB(skb)->seq))) {
+				/* Keep walking so that @last is the tail,
+				 * as sk_wait_data() expects.
+				 */
+				if (flags & MSG_PEEK)
+					continue;
+				WARN(1, "TCP recvmsg seq # bug: copied %X, seq %X, rcvnxt %X, fl %X\n",
+				     *seq, TCP_SKB_CB(skb)->seq, tp->rcv_nxt,
+				     flags);
 				break;
+			}
 
 			offset = *seq - TCP_SKB_CB(skb)->seq;
 			if (unlikely(TCP_SKB_CB(skb)->tcp_flags & TCPHDR_SYN)) {
@@ -5157,8 +5191,6 @@ void tcp_done(struct sock *sk)
 int tcp_abort(struct sock *sk, int err)
 {
 	int state = inet_sk_state_load(sk);
-	bool listener = false;
-	int ret = 0;
 
 	if (state == TCP_NEW_SYN_RECV) {
 		struct request_sock *req = inet_reqsk(sk);
@@ -5194,32 +5226,23 @@ int tcp_abort(struct sock *sk, int err)
 
 	if (sk->sk_state == TCP_LISTEN) {
 		tcp_set_state(sk, TCP_CLOSE);
-		inet_csk_listen_stop(sk);
-		listener = true;
+		/* bpf_iter_tcp_seq_show() does it after the prog */
+		if (!has_current_bpf_ctx())
+			inet_csk_listen_stop(sk);
 	}
 
-	/* Don't race with BH socket closes such as inet_csk_listen_stop. */
 	local_bh_disable();
 	bh_lock_sock(sk);
-
-	/* An unaccepted child might have been closed by
-	 * inet_csk_listen_stop() while we were not holding its BH lock.
-	 */
-	if (!listener && sk->sk_state == TCP_CLOSE) {
-		ret = -ENOENT;
-		goto out;
-	}
 
 	if (tcp_need_reset(sk->sk_state))
 		tcp_send_active_reset(sk, SK_RST_REASON_TCP_STATE);
 	tcp_done_with_error(sk, err);
 
-out:
 	bh_unlock_sock(sk);
 	local_bh_enable();
 	if (!has_current_bpf_ctx())
 		release_sock(sk);
-	return ret;
+	return 0;
 }
 EXPORT_SYMBOL_GPL(tcp_abort);
 

@@ -10,8 +10,8 @@
 # +--------------------------------+
 # | H1                             |
 # |                     $h1 +      |
-# |   198.51.100.{2-253}/24 |      |
-# |   2001:db8:1::{2-fd}/64 |      |
+# |    198.51.100.2-103.253 |      |
+# |  2001:db8:1::{2-401}/64 |      |
 # +-------------------------|------+
 #                           |
 # +-------------------------|-------------------+
@@ -71,8 +71,8 @@
 # +-------------------------|------+
 # |                         |      |
 # |                     $h2 +      |
-# |    203.0.113.{2-253}/24        |
-# |   2001:db8:2::{2-fd}/64     H2 |
+# |     203.0.112.2-115.253        |
+# |  2001:db8:2::{2-401}/64     H2 |
 # +--------------------------------+
 
 ALL_TESTS="
@@ -108,14 +108,14 @@ sw1_create()
 	__simple_if_init g1 v$ol1 2001:db8:3::1/128
 	ip route add vrf v$ol1 2001:db8:3::2/128 via 2001:db8:10::2
 
-	ip route add vrf v$ol1 203.0.113.0/24 dev g1
+	ip route add vrf v$ol1 203.0.112.0/22 dev g1
 	ip -6 route add vrf v$ol1 2001:db8:2::/64 dev g1
 }
 
 sw1_destroy()
 {
 	ip -6 route del vrf v$ol1 2001:db8:2::/64
-	ip route del vrf v$ol1 203.0.113.0/24
+	ip route del vrf v$ol1 203.0.112.0/22
 
 	ip route del vrf v$ol1 2001:db8:3::2/128
 	__simple_if_fini g1 2001:db8:3::1/128
@@ -279,15 +279,15 @@ ping_ipv6()
 send_src_ipv4()
 {
 	ip vrf exec v$h1 $MZ $h1 -q -p 64 \
-		-A "198.51.100.2-198.51.100.253" -B 203.0.113.2 \
-		-d $MZ_DELAY -c 50 -t udp "sp=20000,dp=30000"
+		-A "198.51.100.2-198.51.103.253" -B 203.0.113.2 \
+		-d $MZ_DELAY -c 12 -t udp "sp=20000,dp=30000"
 }
 
 send_dst_ipv4()
 {
 	ip vrf exec v$h1 $MZ $h1 -q -p 64 \
-		-A 198.51.100.2 -B "203.0.113.2-203.0.113.253" \
-		-d $MZ_DELAY -c 50 -t udp "sp=20000,dp=30000"
+		-A 198.51.100.2 -B "203.0.112.2-203.0.115.253" \
+		-d $MZ_DELAY -c 12 -t udp "sp=20000,dp=30000"
 }
 
 send_src_udp4()
@@ -307,15 +307,15 @@ send_dst_udp4()
 send_src_ipv6()
 {
 	ip vrf exec v$h1 $MZ -6 $h1 -q -p 64 \
-		-A "2001:db8:1::2-2001:db8:1::fd" -B 2001:db8:2::2 \
-		-d $MZ_DELAY -c 50 -t udp "sp=20000,dp=30000"
+		-A "2001:db8:1::2-2001:db8:1::401" -B 2001:db8:2::2 \
+		-d $MZ_DELAY -c 12 -t udp "sp=20000,dp=30000"
 }
 
 send_dst_ipv6()
 {
 	ip vrf exec v$h1 $MZ -6 $h1 -q -p 64 \
-		-A 2001:db8:1::2 -B "2001:db8:2::2-2001:db8:2::fd" \
-		-d $MZ_DELAY -c 50 -t udp "sp=20000,dp=30000"
+		-A 2001:db8:1::2 -B "2001:db8:2::2-2001:db8:2::401" \
+		-d $MZ_DELAY -c 12 -t udp "sp=20000,dp=30000"
 }
 
 send_flowlabel()
@@ -378,6 +378,10 @@ custom_hash_v4()
 {
 	log_info "Running IPv4 overlay custom multipath hash tests"
 
+	# Spoofed sources outside $ol1's subnet must not fail reverse-path checks.
+	sysctl_set net.ipv4.conf.all.rp_filter 0
+	sysctl_set net.ipv4.conf.$ol1.rp_filter 0
+
 	# Prevent the neighbour table from overflowing, as different neighbour
 	# entries will be created on $ol4 when using different destination IPs.
 	sysctl_set net.ipv4.neigh.default.gc_thresh1 1024
@@ -403,6 +407,8 @@ custom_hash_v4()
 	sysctl_restore net.ipv4.neigh.default.gc_thresh3
 	sysctl_restore net.ipv4.neigh.default.gc_thresh2
 	sysctl_restore net.ipv4.neigh.default.gc_thresh1
+	sysctl_restore net.ipv4.conf.$ol1.rp_filter
+	sysctl_restore net.ipv4.conf.all.rp_filter
 }
 
 custom_hash_v6()
@@ -411,9 +417,9 @@ custom_hash_v6()
 
 	# Prevent the neighbour table from overflowing, as different neighbour
 	# entries will be created on $ol4 when using different destination IPs.
-	sysctl_set net.ipv6.neigh.default.gc_thresh1 1024
-	sysctl_set net.ipv6.neigh.default.gc_thresh2 1024
-	sysctl_set net.ipv6.neigh.default.gc_thresh3 1024
+	sysctl_set net.ipv6.neigh.default.gc_thresh1 4096
+	sysctl_set net.ipv6.neigh.default.gc_thresh2 4096
+	sysctl_set net.ipv6.neigh.default.gc_thresh3 4096
 
 	sysctl_set net.ipv6.fib_multipath_hash_fields 0x0040
 	custom_hash_test "Inner source IP" "balanced" send_src_ipv6

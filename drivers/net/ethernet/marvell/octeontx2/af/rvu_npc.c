@@ -444,7 +444,7 @@ static u64 npc_get_default_entry_action(struct rvu *rvu, struct npc_mcam *mcam,
 	u64 reg;
 
 	/* get ucast entry rule entry index */
-	if (nix_get_nixlf(rvu, pf_func, &nixlf, NULL)) {
+	if (__nix_get_nixlf(rvu, pf_func, &nixlf, NULL)) {
 		dev_err(rvu->dev, "%s: nixlf not attached to pcifunc:0x%x\n",
 			__func__, pf_func);
 		/* Action 0 is drop */
@@ -475,7 +475,7 @@ static u64 npc_get_default_entry_action(struct rvu *rvu, struct npc_mcam *mcam,
 
 static void npc_fixup_vf_rule(struct rvu *rvu, struct npc_mcam *mcam,
 			      int blkaddr, int index, struct mcam_entry *entry,
-			      bool *enable)
+			      bool *enable, bool flow_rule)
 {
 	struct rvu_npc_mcam_rule *rule;
 	u16 owner, target_func;
@@ -500,6 +500,8 @@ static void npc_fixup_vf_rule(struct rvu *rvu, struct npc_mcam *mcam,
 		*enable = false;
 
 	/* fix up not needed for the rules added by user(ntuple filters) */
+	if (flow_rule)
+		return;
 	list_for_each_entry(rule, &mcam->mcam_rules, list) {
 		if (rule->entry == index)
 			return;
@@ -518,7 +520,8 @@ static void npc_fixup_vf_rule(struct rvu *rvu, struct npc_mcam *mcam,
 
 static void npc_config_mcam_entry(struct rvu *rvu, struct npc_mcam *mcam,
 				  int blkaddr, int index, u8 intf,
-				  struct mcam_entry *entry, bool enable)
+				  struct mcam_entry *entry, bool enable,
+				  bool flow_rule)
 {
 	int bank = npc_get_bank(mcam, index);
 	int kw = 0, actbank, actindex;
@@ -576,7 +579,8 @@ static void npc_config_mcam_entry(struct rvu *rvu, struct npc_mcam *mcam,
 
 	/* PF installing VF rule */
 	if (is_npc_intf_rx(intf) && actindex < mcam->bmap_entries)
-		npc_fixup_vf_rule(rvu, mcam, blkaddr, actindex, entry, &enable);
+		npc_fixup_vf_rule(rvu, mcam, blkaddr, actindex, entry, &enable,
+				  flow_rule);
 
 	/* Set 'action' */
 	rvu_write64(rvu, blkaddr,
@@ -2358,19 +2362,37 @@ void npc_mcam_rsrcs_deinit(struct rvu *rvu)
 	struct npc_mcam *mcam = &rvu->hw->mcam;
 
 	bitmap_free(mcam->bmap);
+	mcam->bmap = NULL;
 	bitmap_free(mcam->bmap_reverse);
+	mcam->bmap_reverse = NULL;
 	kfree(mcam->entry2pfvf_map);
+	mcam->entry2pfvf_map = NULL;
 	kfree(mcam->cntr2pfvf_map);
+	mcam->cntr2pfvf_map = NULL;
 	kfree(mcam->entry2cntr_map);
+	mcam->entry2cntr_map = NULL;
 	kfree(mcam->cntr_refcnt);
+	mcam->cntr_refcnt = NULL;
 	kfree(mcam->entry2target_pffunc);
+	mcam->entry2target_pffunc = NULL;
 	kfree(mcam->counters.bmap);
+	mcam->counters.bmap = NULL;
 }
 
 int npc_mcam_rsrcs_init(struct rvu *rvu, int blkaddr)
 {
 	int nixlf_count = rvu_get_nixlf_count(rvu);
 	struct npc_mcam *mcam = &rvu->hw->mcam;
+	u16 total_entries, bmap_entries;
+	struct rsrc_bmap counters = {};
+	unsigned long *bmap_reverse;
+	u16 *entry2target_pffunc;
+	unsigned long *bmap;
+	u16 *entry2pfvf_map;
+	u16 *entry2cntr_map;
+	u16 *cntr2pfvf_map;
+	u8 banks_per_entry;
+	u16 *cntr_refcnt;
 	int rsvd, err;
 	u16 index;
 	int cntr;
@@ -2378,30 +2400,29 @@ int npc_mcam_rsrcs_init(struct rvu *rvu, int blkaddr)
 
 	cfg = (rvu_read64(rvu, blkaddr,
 			  NPC_AF_INTFX_KEX_CFG(0)) >> 32) & 0x07;
-	mcam->keysize = cfg;
 
 	/* Number of banks combined per MCAM entry */
 	if (is_cn20k(rvu->pdev)) {
 		/* In cn20k, x2 entries is allowed for x4 profile.
 		 * set total_entries as 8192 * 2 and key size as x2.
 		 */
-		mcam->total_entries = mcam->banks * mcam->banksize;
+		total_entries = mcam->banks * mcam->banksize;
 		if (cfg == NPC_MCAM_KEY_X2)
-			mcam->banks_per_entry = 1;
+			banks_per_entry = 1;
 		else
-			mcam->banks_per_entry = 2;
+			banks_per_entry = 2;
 
 		rsvd = 0;
 	} else {
-		mcam->total_entries = (mcam->banks / BIT_ULL(cfg)) *
-						mcam->banksize;
+		total_entries = (mcam->banks / BIT_ULL(cfg)) *
+					mcam->banksize;
 
 		if (cfg == NPC_MCAM_KEY_X4)
-			mcam->banks_per_entry = 4;
+			banks_per_entry = 4;
 		else if (cfg == NPC_MCAM_KEY_X2)
-			mcam->banks_per_entry = 2;
+			banks_per_entry = 2;
 		else
-			mcam->banks_per_entry = 1;
+			banks_per_entry = 1;
 
 		/* Reserve one MCAM entry for each of the NIX LF to
 		 * guarantee space to install default matching DMAC rule.
@@ -2412,106 +2433,118 @@ int npc_mcam_rsrcs_init(struct rvu *rvu, int blkaddr)
 		 */
 		rsvd = (nixlf_count * RSVD_MCAM_ENTRIES_PER_NIXLF) +
 			((rvu->hw->total_pfs - 1) * RSVD_MCAM_ENTRIES_PER_PF);
-		if (mcam->total_entries <= rsvd) {
+		if (total_entries <= rsvd) {
 			dev_warn(rvu->dev,
 				 "Insufficient NPC MCAM size %d for pkt I/O, exiting\n",
-				 mcam->total_entries);
+				 total_entries);
 			return -ENOMEM;
 		}
 	}
 
-	mcam->bmap_entries = mcam->total_entries - rsvd;
-	/* cn20k does not need offsets to alloc mcam entries */
-	if (!is_cn20k(rvu->pdev)) {
-		mcam->nixlf_offset = mcam->bmap_entries;
-		mcam->pf_offset = mcam->nixlf_offset + nixlf_count;
-	}
+	bmap_entries = total_entries - rsvd;
 
 	/* Allocate bitmaps for managing MCAM entries */
-	mcam->bmap = bitmap_zalloc(mcam->bmap_entries, GFP_KERNEL);
-	if (!mcam->bmap)
+	bmap = bitmap_zalloc(bmap_entries, GFP_KERNEL);
+	if (!bmap)
 		return -ENOMEM;
 
-	mcam->bmap_reverse = bitmap_zalloc(mcam->bmap_entries, GFP_KERNEL);
-	if (!mcam->bmap_reverse)
+	bmap_reverse = bitmap_zalloc(bmap_entries, GFP_KERNEL);
+	if (!bmap_reverse)
 		goto free_bmap;
 
-	mcam->bmap_fcnt = mcam->bmap_entries;
-
 	/* Alloc memory for saving entry to RVU PFFUNC allocation mapping */
-	mcam->entry2pfvf_map = kzalloc_objs(u16, mcam->bmap_entries);
-
-	if (!mcam->entry2pfvf_map)
+	entry2pfvf_map = kzalloc_objs(u16, bmap_entries);
+	if (!entry2pfvf_map)
 		goto free_bmap_reverse;
-
-	/* Reserve 1/8th of MCAM entries at the bottom for low priority
-	 * allocations and another 1/8th at the top for high priority
-	 * allocations.
-	 */
-	if (!is_cn20k(rvu->pdev)) {
-		mcam->lprio_count = mcam->bmap_entries / 8;
-		if (mcam->lprio_count > BITS_PER_LONG)
-			mcam->lprio_count = round_down(mcam->lprio_count,
-						       BITS_PER_LONG);
-		mcam->lprio_start = mcam->bmap_entries - mcam->lprio_count;
-		mcam->hprio_count = mcam->lprio_count;
-		mcam->hprio_end = mcam->hprio_count;
-	}
 
 	/* Allocate bitmap for managing MCAM counters and memory
 	 * for saving counter to RVU PFFUNC allocation mapping.
 	 */
-	err = rvu_alloc_bitmap(&mcam->counters);
+	counters.max = mcam->counters.max;
+	err = rvu_alloc_bitmap(&counters);
 	if (err)
 		goto free_entry_map;
 
-	mcam->cntr2pfvf_map = kzalloc_objs(u16, mcam->counters.max);
-	if (!mcam->cntr2pfvf_map)
+	cntr2pfvf_map = kzalloc_objs(u16, counters.max);
+	if (!cntr2pfvf_map)
 		goto free_cntr_bmap;
 
 	/* Alloc memory for MCAM entry to counter mapping and for tracking
 	 * counter's reference count.
 	 */
-	mcam->entry2cntr_map = kzalloc_objs(u16, mcam->total_entries);
-	if (!mcam->entry2cntr_map)
+	entry2cntr_map = kzalloc_objs(u16, total_entries);
+	if (!entry2cntr_map)
 		goto free_cntr_map;
 
-	mcam->cntr_refcnt = kzalloc_objs(u16, mcam->counters.max);
-	if (!mcam->cntr_refcnt)
+	cntr_refcnt = kzalloc_objs(u16, counters.max);
+	if (!cntr_refcnt)
 		goto free_entry_cntr_map;
 
 	/* Alloc memory for saving target device of mcam rule */
-	mcam->entry2target_pffunc = kzalloc_objs(u16, mcam->total_entries);
-	if (!mcam->entry2target_pffunc)
+	entry2target_pffunc = kzalloc_objs(u16, total_entries);
+	if (!entry2target_pffunc)
 		goto free_cntr_refcnt;
 
-	for (index = 0; index < mcam->bmap_entries; index++)
-		mcam->entry2pfvf_map[index] = NPC_MCAM_INVALID_MAP;
+	for (index = 0; index < bmap_entries; index++)
+		entry2pfvf_map[index] = NPC_MCAM_INVALID_MAP;
 
-	for (index = 0; index < mcam->total_entries; index++)
-		mcam->entry2cntr_map[index] = NPC_MCAM_INVALID_MAP;
+	for (index = 0; index < total_entries; index++)
+		entry2cntr_map[index] = NPC_MCAM_INVALID_MAP;
 
-	for (cntr = 0; cntr < mcam->counters.max; cntr++)
-		mcam->cntr2pfvf_map[cntr] = NPC_MCAM_INVALID_MAP;
+	for (cntr = 0; cntr < counters.max; cntr++)
+		cntr2pfvf_map[cntr] = NPC_MCAM_INVALID_MAP;
 
-	mutex_init(&mcam->lock);
+	mutex_lock(&mcam->lock);
+	npc_mcam_rsrcs_deinit(rvu);
+
+	mcam->keysize = cfg;
+	mcam->total_entries = total_entries;
+	mcam->banks_per_entry = banks_per_entry;
+	mcam->bmap_entries = bmap_entries;
+	mcam->bmap_fcnt = bmap_entries;
+
+	/* Reserve 1/8th of MCAM entries at the bottom for low priority
+	 * allocations and another 1/8th at the top for high priority
+	 * allocations. cn20k does not need offsets to alloc mcam entries.
+	 */
+	if (!is_cn20k(rvu->pdev)) {
+		mcam->nixlf_offset = bmap_entries;
+		mcam->pf_offset = mcam->nixlf_offset + nixlf_count;
+		mcam->lprio_count = bmap_entries / 8;
+		if (mcam->lprio_count > BITS_PER_LONG)
+			mcam->lprio_count = round_down(mcam->lprio_count,
+						       BITS_PER_LONG);
+		mcam->lprio_start = bmap_entries - mcam->lprio_count;
+		mcam->hprio_count = mcam->lprio_count;
+		mcam->hprio_end = mcam->hprio_count;
+	}
+
+	mcam->bmap = bmap;
+	mcam->bmap_reverse = bmap_reverse;
+	mcam->entry2pfvf_map = entry2pfvf_map;
+	mcam->counters.bmap = counters.bmap;
+	mcam->cntr2pfvf_map = cntr2pfvf_map;
+	mcam->entry2cntr_map = entry2cntr_map;
+	mcam->cntr_refcnt = cntr_refcnt;
+	mcam->entry2target_pffunc = entry2target_pffunc;
+	mutex_unlock(&mcam->lock);
 
 	return 0;
 
 free_cntr_refcnt:
-	kfree(mcam->cntr_refcnt);
+	kfree(cntr_refcnt);
 free_entry_cntr_map:
-	kfree(mcam->entry2cntr_map);
+	kfree(entry2cntr_map);
 free_cntr_map:
-	kfree(mcam->cntr2pfvf_map);
+	kfree(cntr2pfvf_map);
 free_cntr_bmap:
-	kfree(mcam->counters.bmap);
+	kfree(counters.bmap);
 free_entry_map:
-	kfree(mcam->entry2pfvf_map);
+	kfree(entry2pfvf_map);
 free_bmap_reverse:
-	bitmap_free(mcam->bmap_reverse);
+	bitmap_free(bmap_reverse);
 free_bmap:
-	bitmap_free(mcam->bmap);
+	bitmap_free(bmap);
 
 	return -ENOMEM;
 }
@@ -2670,6 +2703,8 @@ int rvu_npc_init(struct rvu *rvu)
 	struct npc_pkind *pkind = &rvu->hw->pkind;
 	struct npc_mcam *mcam = &rvu->hw->mcam;
 	int blkaddr, entry, bank, err;
+
+	mutex_init(&mcam->lock);
 
 	blkaddr = rvu_get_blkaddr(rvu, BLKTYPE_NPC, 0);
 	if (blkaddr < 0) {
@@ -3559,9 +3594,9 @@ int rvu_mbox_handler_npc_mcam_read_entry(struct rvu *rvu,
 	return rc;
 }
 
-int rvu_mbox_handler_npc_mcam_write_entry(struct rvu *rvu,
-					  struct npc_mcam_write_entry_req *req,
-					  struct msg_rsp *rsp)
+/* The caller holds rsrc_lock or sets flow_rule to skip the LF lookup */
+int npc_mcam_write_entry(struct rvu *rvu, struct npc_mcam_write_entry_req *req,
+			 bool flow_rule)
 {
 	struct rvu_pfvf *pfvf = rvu_get_pfvf(rvu, req->hdr.pcifunc);
 	struct npc_mcam *mcam = &rvu->hw->mcam;
@@ -3602,7 +3637,7 @@ int rvu_mbox_handler_npc_mcam_write_entry(struct rvu *rvu,
 		nix_intf = req->intf;
 
 	npc_config_mcam_entry(rvu, mcam, blkaddr, req->entry, nix_intf,
-			      &req->entry_data, req->enable_entry);
+			      &req->entry_data, req->enable_entry, flow_rule);
 
 	if (req->set_cntr)
 		npc_map_mcam_entry_and_cntr(rvu, mcam, blkaddr,
@@ -3611,6 +3646,18 @@ int rvu_mbox_handler_npc_mcam_write_entry(struct rvu *rvu,
 	rc = 0;
 exit:
 	mutex_unlock(&mcam->lock);
+	return rc;
+}
+
+int rvu_mbox_handler_npc_mcam_write_entry(struct rvu *rvu,
+					  struct npc_mcam_write_entry_req *req,
+					  struct msg_rsp *rsp)
+{
+	int rc;
+
+	mutex_lock(&rvu->rsrc_lock);
+	rc = npc_mcam_write_entry(rvu, req, false);
+	mutex_unlock(&rvu->rsrc_lock);
 	return rc;
 }
 
@@ -4048,6 +4095,9 @@ int rvu_mbox_handler_npc_mcam_alloc_and_write_entry(struct rvu *rvu,
 	if (!is_npc_interface_valid(rvu, req->intf))
 		return NPC_MCAM_INVALID_REQ;
 
+	/* No detach of the requester between the allocation and the write */
+	mutex_lock(&rvu->rsrc_lock);
+
 	/* Try to allocate a MCAM entry */
 	entry_req.hdr.pcifunc = req->hdr.pcifunc;
 	entry_req.contig = true;
@@ -4058,10 +4108,12 @@ int rvu_mbox_handler_npc_mcam_alloc_and_write_entry(struct rvu *rvu,
 	rc = rvu_mbox_handler_npc_mcam_alloc_entry(rvu,
 						   &entry_req, &entry_rsp);
 	if (rc)
-		return rc;
+		goto unlock;
 
-	if (!entry_rsp.count)
-		return NPC_MCAM_ALLOC_FAILED;
+	if (!entry_rsp.count) {
+		rc = NPC_MCAM_ALLOC_FAILED;
+		goto unlock;
+	}
 
 	entry = entry_rsp.entry;
 
@@ -4080,7 +4132,7 @@ int rvu_mbox_handler_npc_mcam_alloc_and_write_entry(struct rvu *rvu,
 		mcam->entry2pfvf_map[entry] = NPC_MCAM_INVALID_MAP;
 		npc_mcam_clear_bit(mcam, entry);
 		mutex_unlock(&mcam->lock);
-		return rc;
+		goto unlock;
 	}
 
 	cntr = cntr_rsp.cntr;
@@ -4094,7 +4146,7 @@ write_entry:
 		nix_intf = pfvf->nix_rx_intf;
 
 	npc_config_mcam_entry(rvu, mcam, blkaddr, entry, nix_intf,
-			      &req->entry_data, req->enable_entry);
+			      &req->entry_data, req->enable_entry, false);
 
 	if (req->alloc_cntr)
 		npc_map_mcam_entry_and_cntr(rvu, mcam, blkaddr, entry, cntr);
@@ -4102,8 +4154,10 @@ write_entry:
 
 	rsp->entry = entry;
 	rsp->cntr = cntr;
-
-	return 0;
+	rc = 0;
+unlock:
+	mutex_unlock(&rvu->rsrc_lock);
+	return rc;
 }
 
 #define GET_KEX_CFG(intf) \
@@ -4353,31 +4407,31 @@ int rvu_mbox_handler_npc_read_base_steer_rule(struct rvu *rvu,
 	}
 
 	/* Find the pkt steering rule installed by PF to this VF */
+	mutex_lock(&rvu->rsrc_lock);
 	mutex_lock(&mcam->lock);
 	for (index = 0; index < mcam->bmap_entries; index++) {
 		if (mcam->entry2target_pffunc[index] == pcifunc)
 			goto read_entry;
 	}
 
-	rc = nix_get_nixlf(rvu, pcifunc, &nixlf, NULL);
-	if (rc < 0) {
-		mutex_unlock(&mcam->lock);
-		goto out;
-	}
+	rc = __nix_get_nixlf(rvu, pcifunc, &nixlf, NULL);
+	if (rc < 0)
+		goto unlock;
 	/* Read the default ucast entry if there is no pkt steering rule */
 	index = npc_get_nixlf_mcam_index(mcam, pcifunc, nixlf,
 					 NIXLF_UCAST_ENTRY);
 	if (index < 0) {
-		mutex_unlock(&mcam->lock);
 		rc = NIX_AF_ERR_AF_LF_INVALID;
-		goto out;
+		goto unlock;
 	}
 
 read_entry:
 	/* Read the mcam entry */
 	npc_read_mcam_entry(rvu, mcam, blkaddr, index, &rsp->entry, &intf,
 			    &enable);
+unlock:
 	mutex_unlock(&mcam->lock);
+	mutex_unlock(&rvu->rsrc_lock);
 out:
 	return rc;
 }

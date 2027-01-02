@@ -25,7 +25,8 @@ struct unix_skb_parms {
 #define UNIXCB(skb)	(*(struct unix_skb_parms *)&((skb)->cb))
 
 /* GC for SCM_RIGHTS */
-void unix_add_edges(struct scm_fp_list *fpl, struct unix_sock *receiver);
+void unix_add_edges(struct scm_fp_list *fpl, struct unix_sock *receiver,
+		    struct sk_buff *skb, bool update_inq_len);
 void unix_del_edges(struct scm_fp_list *fpl);
 void unix_update_edges(struct unix_sock *receiver);
 int unix_prepare_fpl(struct scm_fp_list *fpl);

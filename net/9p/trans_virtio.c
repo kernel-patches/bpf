@@ -48,7 +48,8 @@ static atomic_t vp_pinned = ATOMIC_INIT(0);
  * @lock: protects multiple elements within this structure
  * @client: client instance
  * @vdev: virtio dev associated with this channel
- * @vq: virtio queue associated with this channel
+ * @vq: virtio queue associated with this channel, NULL while the device is
+ *	frozen for suspend or hibernation
  * @ring_bufs_avail: flag to indicate there is some available in the ring buf
  * @vc_wq: wait queue for waiting for thing to be added to ring buf
  * @p9_max_pages: maximum number of pinned pages
@@ -712,7 +713,7 @@ p9_virtio_create(struct p9_client *client, struct fs_context *fc)
 	mutex_lock(&virtio_9p_lock);
 	list_for_each_entry(chan, &virtio_chan_list, chan_list) {
 		if (!strcmp(devname, chan->tag)) {
-			if (!chan->inuse) {
+			if (!chan->inuse && chan->vq) {
 				chan->inuse = true;
 				found = 1;
 				break;
@@ -776,6 +777,72 @@ static void p9_virtio_remove(struct virtio_device *vdev)
 
 }
 
+/**
+ * p9_virtio_freeze - prepare a virtio 9p device for suspend or hibernation
+ * @vdev: virtio device to freeze
+ *
+ * The transport resets the device on suspend and hibernation, and a reset
+ * makes the server drop all fids of the session.  The 9p client cannot
+ * recover from that, so refuse to freeze a channel that is in use, and abort
+ * the transition instead of hanging the mount after resume.  For an idle
+ * channel, delete the virtqueue, so that p9_virtio_restore() can set it up
+ * again.
+ *
+ * Return: 0 on success, -EBUSY if the channel is in use.
+ */
+
+static int p9_virtio_freeze(struct virtio_device *vdev)
+{
+	struct virtio_chan *chan = vdev->priv;
+
+	mutex_lock(&virtio_9p_lock);
+	if (chan->inuse) {
+		mutex_unlock(&virtio_9p_lock);
+		dev_err(&vdev->dev,
+			"mount tag %s in use, the device reset would lose the 9p session; unmount it to suspend or hibernate\n",
+			chan->tag);
+		return -EBUSY;
+	}
+
+	virtio_reset_device(vdev);
+	vdev->config->del_vqs(vdev);
+	/* No new mounts on this channel until p9_virtio_restore(). */
+	chan->vq = NULL;
+	mutex_unlock(&virtio_9p_lock);
+
+	return 0;
+}
+
+/**
+ * p9_virtio_restore - set up a virtio 9p device again after resume
+ * @vdev: virtio device to restore
+ *
+ * Return: 0 on success, or a negative error code if the virtqueue cannot be
+ * set up again.  The channel then stays unavailable for mounts.
+ */
+
+static int p9_virtio_restore(struct virtio_device *vdev)
+{
+	struct virtio_chan *chan = vdev->priv;
+	struct virtqueue *vq;
+
+	mutex_lock(&virtio_9p_lock);
+	vq = virtio_find_single_vq(vdev, req_done, "requests");
+	if (IS_ERR(vq)) {
+		mutex_unlock(&virtio_9p_lock);
+		dev_err(&vdev->dev, "failed to set up virtqueue on restore: %pe\n",
+			vq);
+		return PTR_ERR(vq);
+	}
+
+	chan->vq = vq;
+	chan->ring_bufs_avail = 1;
+	virtio_device_ready(vdev);
+	mutex_unlock(&virtio_9p_lock);
+
+	return 0;
+}
+
 static struct virtio_device_id id_table[] = {
 	{ VIRTIO_ID_9P, VIRTIO_DEV_ANY_ID },
 	{ 0 },
@@ -793,6 +860,8 @@ static struct virtio_driver p9_virtio_drv = {
 	.id_table	= id_table,
 	.probe		= p9_virtio_probe,
 	.remove		= p9_virtio_remove,
+	.freeze		= pm_sleep_ptr(p9_virtio_freeze),
+	.restore	= pm_sleep_ptr(p9_virtio_restore),
 };
 
 static struct p9_trans_module p9_virtio_trans = {

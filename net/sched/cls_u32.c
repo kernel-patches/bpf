@@ -304,7 +304,7 @@ static void *u32_get(struct tcf_proto *tp, u32 handle)
 	else
 		ht = u32_lookup_ht(tp_c, TC_U32_HTID(handle));
 
-	if (!ht)
+	if (!ht || (ht->is_root && ht != rtnl_dereference(tp->root)))
 		return NULL;
 
 	if (TC_U32_KEY(handle) == 0)
@@ -903,6 +903,7 @@ static int u32_change(struct net *net, struct sk_buff *in_skb,
 	struct nlattr *tb[TCA_U32_MAX + 1];
 	u32 htid, userflags = 0;
 	size_t sel_size;
+	bool pin_ht = false;
 	int err;
 
 	if (!opt) {
@@ -1043,7 +1044,8 @@ static int u32_change(struct net *net, struct sk_buff *in_skb,
 			htid = ht->handle;
 		} else {
 			ht = u32_lookup_ht(tp->data, TC_U32_HTID(htid));
-			if (!ht) {
+			if (!ht ||
+			    (ht->is_root && ht != rtnl_dereference(tp->root))) {
 				NL_SET_ERR_MSG_MOD(extack, "Specified hash table not found");
 				return -EINVAL;
 			}
@@ -1117,6 +1119,14 @@ static int u32_change(struct net *net, struct sk_buff *in_skb,
 		handle = gen_new_kid(ht, htid, &err);
 		if (err)
 			return u32_kid_extack(err, extack);
+	}
+
+	/* Non-root hash tables can be removed by RTM_DELTFILTER while
+	 * u32_set_parms() drops RTNL to load an action module.
+	 */
+	if (!ht->is_root) {
+		refcount_inc(&ht->refcnt);
+		pin_ht = true;
 	}
 
 	if (tb[TCA_U32_SEL] == NULL) {
@@ -1213,6 +1223,8 @@ static int u32_change(struct net *net, struct sk_buff *in_skb,
 		rcu_assign_pointer(*ins, n);
 		tp_c->knodes++;
 		*arg = n;
+		if (pin_ht)
+			refcount_dec(&ht->refcnt);
 		return 0;
 	}
 
@@ -1235,6 +1247,8 @@ errfree:
 	kfree(n);
 erridr:
 	idr_remove(&ht->handle_idr, handle);
+	if (pin_ht)
+		refcount_dec(&ht->refcnt);
 	return err;
 }
 

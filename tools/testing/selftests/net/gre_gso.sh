@@ -70,6 +70,14 @@ get_linklocal()
 	return 0
 }
 
+# The tunnel underlay uses the veth0 link-local addresses, which are
+# unusable while DAD is in progress.
+veth0_dad_done()
+{
+	[ -z "$(ip -6 addr show dev veth0 tentative)" ] &&
+	[ -z "$($IP -6 addr show dev veth0 tentative)" ]
+}
+
 gre_create_tun()
 {
 	local a1=$1
@@ -127,7 +135,7 @@ gre6_gso_test()
 	ip  -6 addr add 2001:db8:1::1/64 dev gre1 nodad
 	$IP -6 addr add 2001:db8:1::2/64 dev gre1 nodad
 
-	sleep 2
+	slowwait 10 veth0_dad_done
 
 	gre_gst_test_checks GREv6/v4 172.16.2.2 4
 	gre_gst_test_checks GREv6/v6 2001:db8:1::2 6

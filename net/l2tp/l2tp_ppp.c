@@ -102,14 +102,14 @@
 #define PPPOL2TP_DRV_VERSION	"V2.0"
 
 /* Space for UDP, L2TP and PPP headers */
-#define PPPOL2TP_HEADER_OVERHEAD	40
+#define PPPOL2TP_HEADER_OVERHEAD	44
 
 /* Number of bytes to build transmit L2TP headers.
  * Unfortunately the size is different depending on whether sequence numbers
  * are enabled.
  */
-#define PPPOL2TP_L2TP_HDR_SIZE_SEQ		10
-#define PPPOL2TP_L2TP_HDR_SIZE_NOSEQ		6
+#define PPPOL2TP_L2TP_HDR_SIZE_SEQ		12
+#define PPPOL2TP_L2TP_HDR_SIZE_NOSEQ		8
 
 /* Private data of each session. This data lives at the end of struct
  * l2tp_session, referenced via session->priv[].
@@ -731,6 +731,11 @@ static int pppol2tp_connect(struct socket *sock, struct sockaddr_unsized *userva
 		 * been connected yet.
 		 */
 		mutex_lock(&ps->sk_lock);
+		if (test_bit(0, &session->dead)) {
+			mutex_unlock(&ps->sk_lock);
+			error = -ENODEV;
+			goto end;
+		}
 		if (rcu_dereference_protected(ps->sk,
 					      lockdep_is_held(&ps->sk_lock)) ||
 		    ps->__sk) {

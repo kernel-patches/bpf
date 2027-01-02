@@ -581,14 +581,18 @@ static void rvu_nix_health_reporters_destroy(struct rvu_devlink *rvu_dl)
 
 	nix_reporters = rvu_dl->rvu_nix_health_reporter;
 
-	if (!nix_reporters || !nix_reporters->rvu_hw_nix_ras_reporter)
+	if (!nix_reporters)
 		return;
 
-	rvu_nix_unregister_interrupts(rvu);
-	cancel_work_sync(&nix_reporters->intr_work);
-	cancel_work_sync(&nix_reporters->gen_work);
-	cancel_work_sync(&nix_reporters->err_work);
-	cancel_work_sync(&nix_reporters->ras_work);
+	/* NIX IRQ setup follows reporter and workqueue setup. */
+	if (!IS_ERR_OR_NULL(nix_reporters->rvu_hw_nix_ras_reporter) &&
+	    rvu_dl->devlink_wq) {
+		rvu_nix_unregister_interrupts(rvu);
+		cancel_work_sync(&nix_reporters->intr_work);
+		cancel_work_sync(&nix_reporters->gen_work);
+		cancel_work_sync(&nix_reporters->err_work);
+		cancel_work_sync(&nix_reporters->ras_work);
+	}
 
 	if (!IS_ERR_OR_NULL(nix_reporters->rvu_hw_nix_intr_reporter))
 		devlink_health_reporter_destroy(nix_reporters->rvu_hw_nix_intr_reporter);
@@ -1516,7 +1520,9 @@ static int rvu_af_dl_nix_maxlf_get(struct devlink *devlink, u32 id,
 	struct rvu_devlink *rvu_dl = devlink_priv(devlink);
 	struct rvu *rvu = rvu_dl->rvu;
 
+	mutex_lock(&rvu->rsrc_lock);
 	ctx->val.vu16 = (u16)rvu_get_nixlf_count(rvu);
+	mutex_unlock(&rvu->rsrc_lock);
 
 	return 0;
 }
@@ -1527,21 +1533,49 @@ static int rvu_af_dl_nix_maxlf_set(struct devlink *devlink, u32 id,
 {
 	struct rvu_devlink *rvu_dl = devlink_priv(devlink);
 	struct rvu *rvu = rvu_dl->rvu;
+	u16 old_max[MAX_NIX_BLKS];
 	struct rvu_block *block;
 	int blkaddr = 0;
+	int err, i = 0;
 
-	npc_mcam_rsrcs_deinit(rvu);
+	mutex_lock(&rvu->rsrc_lock);
 	blkaddr = rvu_get_next_nix_blkaddr(rvu, blkaddr);
-	while (blkaddr) {
+	while (blkaddr && i < MAX_NIX_BLKS) {
+		block = &rvu->hw->block[blkaddr];
+		if (rvu_rsrc_free_count(&block->lf) != block->lf.max) {
+			NL_SET_ERR_MSG_MOD(extack,
+					   "NIX LFs already assigned, can't resize");
+			err = -EPERM;
+			goto unlock;
+		}
+		old_max[i++] = block->lf.max;
+		blkaddr = rvu_get_next_nix_blkaddr(rvu, blkaddr);
+	}
+
+	blkaddr = rvu_get_next_nix_blkaddr(rvu, 0);
+	i = 0;
+	while (blkaddr && i < MAX_NIX_BLKS) {
 		block = &rvu->hw->block[blkaddr];
 		block->lf.max = ctx->val.vu16;
+		i++;
 		blkaddr = rvu_get_next_nix_blkaddr(rvu, blkaddr);
 	}
 
 	blkaddr = rvu_get_blkaddr(rvu, BLKTYPE_NPC, 0);
-	npc_mcam_rsrcs_init(rvu, blkaddr);
+	err = npc_mcam_rsrcs_init(rvu, blkaddr);
+	if (err) {
+		blkaddr = rvu_get_next_nix_blkaddr(rvu, 0);
+		i = 0;
+		while (blkaddr && i < MAX_NIX_BLKS) {
+			block = &rvu->hw->block[blkaddr];
+			block->lf.max = old_max[i++];
+			blkaddr = rvu_get_next_nix_blkaddr(rvu, blkaddr);
+		}
+	}
 
-	return 0;
+unlock:
+	mutex_unlock(&rvu->rsrc_lock);
+	return err;
 }
 
 static int rvu_af_dl_nix_maxlf_validate(struct devlink *devlink, u32 id,
@@ -1566,12 +1600,14 @@ static int rvu_af_dl_nix_maxlf_validate(struct devlink *devlink, u32 id,
 	 * can be done only before any LF attach requests from PFs and VFs
 	 * and not later or concurrently.
 	 */
+	mutex_lock(&rvu->rsrc_lock);
 	blkaddr = rvu_get_next_nix_blkaddr(rvu, blkaddr);
 	while (blkaddr) {
 		block = &rvu->hw->block[blkaddr];
 
 		free_lfs = rvu_rsrc_free_count(&block->lf);
 		if (free_lfs != block->lf.max) {
+			mutex_unlock(&rvu->rsrc_lock);
 			NL_SET_ERR_MSG_MOD(extack,
 					   "NIX LFs already assigned, can't resize");
 			return -EPERM;
@@ -1579,6 +1615,7 @@ static int rvu_af_dl_nix_maxlf_validate(struct devlink *devlink, u32 id,
 
 		blkaddr = rvu_get_next_nix_blkaddr(rvu, blkaddr);
 	}
+	mutex_unlock(&rvu->rsrc_lock);
 
 	if (max_nix0_lf && val->vu16 > max_nix0_lf) {
 		NL_SET_ERR_MSG_MOD(extack,

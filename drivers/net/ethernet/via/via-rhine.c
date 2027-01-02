@@ -114,6 +114,7 @@ static const int multicast_filter_limit = 32;
 #include <asm/irq.h>
 #include <linux/uaccess.h>
 #include <linux/dmi.h>
+#include <net/netdev_queues.h>
 
 MODULE_AUTHOR("Donald Becker <becker@scyld.com>");
 MODULE_DESCRIPTION("VIA Rhine PCI Fast Ethernet driver");
@@ -1868,7 +1869,8 @@ static netdev_tx_t rhine_start_tx(struct sk_buff *skb,
 	/* dirty_tx may be pessimistically out-of-sync. See rhine_tx. */
 	if (rhine_tx_queue_full(rp)) {
 		netif_stop_queue(dev);
-		smp_rmb();
+		/* Pairs with netdev_txq_completed_mb() in rhine_tx(). */
+		smp_mb__after_atomic();
 		/* Rejuvenate. */
 		if (!rhine_tx_queue_full(rp))
 			netif_wake_queue(dev);
@@ -1989,10 +1991,12 @@ static void rhine_tx(struct net_device *dev)
 	}
 
 	rp->dirty_tx = dirty_tx;
-	/* Pity we can't rely on the nearby BQL completion implicit barrier. */
-	smp_wmb();
-
-	netdev_completed_queue(dev, pkts_compl, bytes_compl);
+	/* Pairs with smp_mb__after_atomic() in rhine_start_tx(). */
+	netdev_txq_completed_mb(netdev_get_tx_queue(dev, 0),
+				pkts_compl, bytes_compl);
+	if (unlikely(pkts_compl && !bytes_compl))
+		/* netdev_txq_completed_mb() skips smp_mb() when bytes is 0. */
+		smp_mb();
 
 	/* cur_tx may be optimistically out-of-sync. See rhine_start_tx. */
 	if (!rhine_tx_queue_full(rp) && netif_queue_stopped(dev)) {

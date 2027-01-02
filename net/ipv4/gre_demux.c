@@ -17,11 +17,13 @@
 #include <linux/ip.h>
 #include <linux/netdevice.h>
 #include <linux/if_tunnel.h>
+#include <linux/if_vlan.h>
 #include <linux/spinlock.h>
 #include <net/protocol.h>
 #include <net/gre.h>
 #include <net/erspan.h>
 
+#include <net/dst_metadata.h>
 #include <net/icmp.h>
 #include <net/route.h>
 #include <net/xfrm.h>
@@ -162,6 +164,26 @@ gre_parse_header(struct sk_buff *skb, struct tnl_ptk_info *tpi,
 	return SKB_NOT_DROPPED_YET;
 }
 EXPORT_SYMBOL(gre_parse_header);
+
+netdev_features_t gre_features_check(struct sk_buff *skb,
+				     struct net_device *dev,
+				     netdev_features_t features)
+{
+	const struct ip_tunnel_info *info;
+
+	features = vlan_features_check(skb, features);
+	if (!skb_is_gso(skb))
+		return features;
+
+	/* GSO would give all segments the same sequence number */
+	info = skb_tunnel_info(skb);
+	if (info && (info->mode & IP_TUNNEL_INFO_TX) &&
+	    test_bit(IP_TUNNEL_SEQ_BIT, info->key.tun_flags))
+		features &= ~NETIF_F_GSO_MASK;
+
+	return features;
+}
+EXPORT_SYMBOL_GPL(gre_features_check);
 
 static int gre_rcv(struct sk_buff *skb)
 {

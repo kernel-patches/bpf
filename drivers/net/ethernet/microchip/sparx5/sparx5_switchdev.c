@@ -837,44 +837,44 @@ int sparx5_register_notifier_blocks(struct sparx5 *s5)
 {
 	int err;
 
+	sparx5_owq = alloc_ordered_workqueue("sparx5_order", 0);
+	if (!sparx5_owq)
+		return -ENOMEM;
+
 	s5->netdevice_nb.notifier_call = sparx5_netdevice_event;
 	s5->switchdev_blocking_nb.notifier_call = sparx5_switchdev_blocking_event;
 	err = register_netdevice_notifier(&s5->netdevice_nb);
 	if (err)
-		return err;
+		goto err_free_workqueue;
 
 	s5->switchdev_nb.notifier_call = sparx5_switchdev_event;
 	err = register_switchdev_notifier(&s5->switchdev_nb);
 	if (err)
-		goto err_switchdev_nb;
+		goto err_unregister_netdevice_nb;
 
 	err = register_switchdev_blocking_notifier(&s5->switchdev_blocking_nb);
 	if (err)
-		goto err_switchdev_blocking_nb;
-
-	sparx5_owq = alloc_ordered_workqueue("sparx5_order", 0);
-	if (!sparx5_owq) {
-		err = -ENOMEM;
-		goto err_alloc_workqueue;
-	}
+		goto err_unregister_switchdev_nb;
 
 	return 0;
 
-err_alloc_workqueue:
-	unregister_switchdev_blocking_notifier(&s5->switchdev_blocking_nb);
-err_switchdev_blocking_nb:
+err_unregister_switchdev_nb:
 	unregister_switchdev_notifier(&s5->switchdev_nb);
-err_switchdev_nb:
+err_unregister_netdevice_nb:
 	unregister_netdevice_notifier(&s5->netdevice_nb);
+err_free_workqueue:
+	destroy_workqueue(sparx5_owq);
+	sparx5_owq = NULL;
 
 	return err;
 }
 
 void sparx5_unregister_notifier_blocks(struct sparx5 *s5)
 {
-	destroy_workqueue(sparx5_owq);
-
-	unregister_switchdev_blocking_notifier(&s5->switchdev_blocking_nb);
 	unregister_switchdev_notifier(&s5->switchdev_nb);
+	unregister_switchdev_blocking_notifier(&s5->switchdev_blocking_nb);
 	unregister_netdevice_notifier(&s5->netdevice_nb);
+
+	destroy_workqueue(sparx5_owq);
+	sparx5_owq = NULL;
 }

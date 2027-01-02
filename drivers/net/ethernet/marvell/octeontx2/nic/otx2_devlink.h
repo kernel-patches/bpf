@@ -15,6 +15,7 @@ struct otx2_devlink {
 
 /* Devlink APIs */
 int otx2_register_dl(struct otx2_nic *pfvf);
+void otx2_unregister_dl_locked(struct otx2_nic *pfvf);
 void otx2_unregister_dl(struct otx2_nic *pfvf);
 
 #endif /* OTX2_DEVLINK_H */

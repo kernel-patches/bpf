@@ -233,29 +233,22 @@ static struct mlx5_modify_hdr *
 sample_modify_hdr_get(struct mlx5_core_dev *mdev, u32 obj_id,
 		      struct mlx5e_tc_mod_hdr_acts *mod_acts)
 {
+	int num_actions = mod_acts->num_actions;
 	struct mlx5_modify_hdr *modify_hdr;
 	int err;
 
 	err = mlx5e_tc_match_to_reg_set(mdev, mod_acts, MLX5_FLOW_NAMESPACE_FDB,
 					MAPPED_OBJ_TO_REG, obj_id);
 	if (err)
-		goto err_set_regc0;
+		return ERR_PTR(err);
 
 	modify_hdr = mlx5_modify_header_alloc(mdev, MLX5_FLOW_NAMESPACE_FDB,
 					      mod_acts->num_actions,
 					      mod_acts->actions);
-	if (IS_ERR(modify_hdr)) {
-		err = PTR_ERR(modify_hdr);
-		goto err_modify_hdr;
-	}
+	/* Keep the actions of the flow, it may be offloaded again. */
+	mod_acts->num_actions = num_actions;
 
-	mlx5e_mod_hdr_dealloc(mod_acts);
 	return modify_hdr;
-
-err_modify_hdr:
-	mlx5e_mod_hdr_dealloc(mod_acts);
-err_set_regc0:
-	return ERR_PTR(err);
 }
 
 static struct mlx5e_sample_restore *

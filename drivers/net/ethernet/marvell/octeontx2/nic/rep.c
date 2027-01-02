@@ -232,7 +232,7 @@ rvu_rep_devlink_set_switch_id(struct otx2_nic *priv,
 
 static void rvu_rep_devlink_port_unregister(struct rep_dev *rep)
 {
-	devlink_port_unregister(&rep->dl_port);
+	devl_port_unregister(&rep->dl_port);
 }
 
 static int rvu_rep_devlink_port_register(struct rep_dev *rep)
@@ -843,10 +843,14 @@ err_set_drv_data:
 static void rvu_rep_remove(struct pci_dev *pdev)
 {
 	struct otx2_nic *priv = pci_get_drvdata(pdev);
+	struct devlink *dl = priv->dl->dl;
 
-	otx2_unregister_dl(priv);
+	devl_lock(dl);
 	if (!(priv->flags & OTX2_FLAG_INTF_DOWN))
 		rvu_rep_destroy(priv);
+	otx2_unregister_dl_locked(priv);
+	devl_unlock(dl);
+	devlink_free(dl);
 	otx2_detach_resources(&priv->mbox);
 	if (priv->hw.lmt_info)
 		free_percpu(priv->hw.lmt_info);

@@ -2392,11 +2392,16 @@ static int taprio_graft(struct Qdisc *sch, unsigned long cl,
 	 */
 	*old = q->qdiscs[cl - 1];
 	if (FULL_OFFLOAD_IS_ENABLED(q->flags)) {
+		dev_reset_queue(dev, dev_queue, NULL);
 		WARN_ON_ONCE(dev_graft_qdisc(dev_queue, new) != *old);
 		if (new != &noop_qdisc)
 			qdisc_refcount_inc(new);
 		if (*old && *old != &noop_qdisc)
 			qdisc_put(*old);
+	} else if (*old && *old != &noop_qdisc) {
+		sch_tree_lock(sch);
+		qdisc_reset(*old);
+		sch_tree_unlock(sch);
 	}
 
 	q->qdiscs[cl - 1] = new;

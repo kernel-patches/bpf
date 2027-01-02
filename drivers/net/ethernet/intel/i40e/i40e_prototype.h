@@ -448,10 +448,10 @@ i40e_find_segment_in_package(u32 segment_type,
 			     struct i40e_package_header *pkg_header);
 int
 i40e_write_profile(struct i40e_hw *hw, struct i40e_profile_segment *i40e_seg,
-		   u32 track_id);
+		   u32 track_id, size_t profile_size);
 int
 i40e_rollback_profile(struct i40e_hw *hw, struct i40e_profile_segment *i40e_seg,
-		      u32 track_id);
+		      u32 track_id, size_t profile_size);
 /* i40e_ddp */
 int i40e_ddp_flash(struct net_device *netdev, struct ethtool_flash *flash);
 

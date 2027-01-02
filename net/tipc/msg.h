@@ -1180,6 +1180,7 @@ bool tipc_msg_pskb_copy(u32 dst, struct sk_buff_head *msg,
 bool __tipc_skb_queue_sorted(struct sk_buff_head *list, u16 seqno,
 			     struct sk_buff *skb);
 bool tipc_msg_skb_clone(struct sk_buff_head *msg, struct sk_buff_head *cpy);
+bool tipc_msg_validate_src_addr(struct net *net, struct sk_buff *skb);
 
 static inline u16 buf_seqno(struct sk_buff *skb)
 {

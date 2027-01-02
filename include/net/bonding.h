@@ -208,6 +208,8 @@ struct bond_up_slave {
 struct bond_ipsec {
 	struct list_head list;
 	struct xfrm_state *xs;
+	/* the SA is deleted from this device but not freed yet */
+	struct net_device *old_dev;
 };
 
 /*

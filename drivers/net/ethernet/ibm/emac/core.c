@@ -41,6 +41,7 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
+#include <net/ip.h>
 
 #include <asm/processor.h>
 #include <asm/io.h>
@@ -745,8 +746,15 @@ static void emac_full_tx_reset(struct emac_instance *dev)
 
 	emac_tx_disable(dev);
 	mal_disable_tx_channel(dev->mal, dev->mal_tx_chan);
+
+	/* MAL NAPI runs emac_poll_tx() even while polling of this EMAC is
+	 * disabled. A cleaned descriptor reads as completed, so clean the
+	 * ring under the TX lock or emac_poll_tx() frees the skbs again.
+	 */
+	netif_tx_lock_bh(dev->ndev);
 	emac_clean_tx_ring(dev);
 	dev->tx_cnt = dev->tx_slot = dev->ack_slot = 0;
+	netif_tx_unlock_bh(dev->ndev);
 
 	emac_configure(dev);
 
@@ -981,7 +989,11 @@ static void emac_set_multicast_list(struct net_device *ndev)
 
 	DBG(dev, "multicast" NL);
 
-	BUG_ON(!netif_running(dev->ndev));
+	/* IPv6 sockets can change the list without RTNL while the device is
+	 * being closed. __dev_open() programs it again.
+	 */
+	if (!netif_running(ndev))
+		return;
 
 	if (dev->no_mcast) {
 		dev->mcast_pending = 1;
@@ -1405,6 +1417,19 @@ static int emac_close(struct net_device *ndev)
 	netif_carrier_off(ndev);
 
 	return 0;
+}
+
+static netdev_features_t emac_features_check(struct sk_buff *skb,
+					     struct net_device *ndev,
+					     netdev_features_t features)
+{
+	/* The TAH aborts IPv4 packets with IP options */
+	if (skb->ip_summed == CHECKSUM_PARTIAL &&
+	    vlan_get_protocol(skb) == htons(ETH_P_IP) &&
+	    ip_hdrlen(skb) != sizeof(struct iphdr))
+		features &= ~(NETIF_F_CSUM_MASK | NETIF_F_GSO_MASK);
+
+	return vlan_features_check(skb, features);
 }
 
 static inline u16 emac_tx_csum(struct emac_instance *dev,
@@ -2982,6 +3007,7 @@ static const struct net_device_ops emac_netdev_ops = {
 	.ndo_validate_addr	= eth_validate_addr,
 	.ndo_set_mac_address	= emac_set_mac_address,
 	.ndo_start_xmit		= emac_start_xmit,
+	.ndo_features_check	= emac_features_check,
 };
 
 static const struct net_device_ops emac_gige_netdev_ops = {
@@ -2994,6 +3020,7 @@ static const struct net_device_ops emac_gige_netdev_ops = {
 	.ndo_validate_addr	= eth_validate_addr,
 	.ndo_set_mac_address	= emac_set_mac_address,
 	.ndo_start_xmit		= emac_start_xmit_sg,
+	.ndo_features_check	= emac_features_check,
 	.ndo_change_mtu		= emac_change_mtu,
 };
 

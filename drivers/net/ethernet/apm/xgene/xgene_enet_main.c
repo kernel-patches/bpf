@@ -1674,6 +1674,12 @@ static void xgene_enet_gpiod_get(struct xgene_enet_pdata *pdata)
 		pdata->sfp_rdy = gpiod_get(dev, "sfp", GPIOD_IN);
 }
 
+static void xgene_enet_gpiod_put(struct xgene_enet_pdata *pdata)
+{
+	if (!IS_ERR_OR_NULL(pdata->sfp_rdy))
+		gpiod_put(pdata->sfp_rdy);
+}
+
 static int xgene_enet_get_resources(struct xgene_enet_pdata *pdata)
 {
 	struct platform_device *pdev;
@@ -2074,7 +2080,7 @@ static int xgene_enet_probe(struct platform_device *pdev)
 			INIT_DELAYED_WORK(&pdata->link_work, link_state);
 
 		if (ret)
-			goto err1;
+			goto err_rings;
 	}
 
 	spin_lock_init(&pdata->stats_lock);
@@ -2097,14 +2103,18 @@ err1:
 	 * the effects of xgene_enet_napi_add()'s calls to netif_napi_add().
 	 */
 
+	if (!pdata->mdio_driver &&
+	    phy_interface_mode_is_rgmii(pdata->phy_mode))
+		xgene_enet_mdio_remove(pdata);
+
+err_rings:
 	xgene_enet_delete_desc_rings(pdata);
 
 err2:
 	if (pdata->mdio_driver)
 		xgene_enet_phy_disconnect(pdata);
-	else if (phy_interface_mode_is_rgmii(pdata->phy_mode))
-		xgene_enet_mdio_remove(pdata);
 err:
+	xgene_enet_gpiod_put(pdata);
 	free_netdev(ndev);
 	return ret;
 }
@@ -2130,6 +2140,7 @@ static void xgene_enet_remove(struct platform_device *pdev)
 	unregister_netdev(ndev);
 	xgene_enet_delete_desc_rings(pdata);
 	pdata->port_ops->shutdown(pdata);
+	xgene_enet_gpiod_put(pdata);
 	free_netdev(ndev);
 }
 

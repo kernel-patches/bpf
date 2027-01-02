@@ -167,6 +167,7 @@ static void __rds_conn_path_init(struct rds_connection *conn,
 	atomic_set(&cp->cp_state, RDS_CONN_DOWN);
 	cp->cp_send_gen = 0;
 	cp->cp_reconnect_jiffies = 0;
+	atomic_set(&cp->cp_rdma_map_pending, 0);
 	cp->cp_conn->c_proposed_version = RDS_PROTOCOL_VERSION;
 	INIT_DELAYED_WORK(&cp->cp_send_w, rds_send_worker);
 	INIT_DELAYED_WORK(&cp->cp_recv_w, rds_recv_worker);
@@ -262,6 +263,7 @@ static struct rds_connection *__rds_conn_create(struct net *net,
 	}
 	conn->c_path = kzalloc_objs(struct rds_conn_path, npaths, gfp);
 	if (!conn->c_path) {
+		rds_cong_put_maps(conn);
 		kmem_cache_free(rds_conn_slab, conn);
 		conn = ERR_PTR(-ENOMEM);
 		goto out;
@@ -292,6 +294,7 @@ static struct rds_connection *__rds_conn_create(struct net *net,
 	ret = rds_cong_get_maps(conn);
 	if (ret) {
 		kfree(conn->c_path);
+		rds_cong_put_maps(conn);
 		kmem_cache_free(rds_conn_slab, conn);
 		conn = ERR_PTR(ret);
 		goto out;
@@ -320,6 +323,7 @@ static struct rds_connection *__rds_conn_create(struct net *net,
 				 * does, reset/destroy the connection.
 				 */
 				kfree(conn->c_path);
+				rds_cong_put_maps(conn);
 				kmem_cache_free(rds_conn_slab, conn);
 				conn = ERR_PTR(-EOPNOTSUPP);
 				goto out;
@@ -355,6 +359,7 @@ static struct rds_connection *__rds_conn_create(struct net *net,
 	if (ret) {
 		rcu_read_unlock();
 		free_cp = conn->c_path;
+		rds_cong_put_maps(conn);
 		kmem_cache_free(rds_conn_slab, conn);
 		conn = ERR_PTR(ret);
 		goto out;
@@ -383,6 +388,7 @@ static struct rds_connection *__rds_conn_create(struct net *net,
 			 */
 			rds_conn_free_transport_data(conn, npaths);
 			free_cp = conn->c_path;
+			rds_cong_put_maps(conn);
 			kmem_cache_free(rds_conn_slab, conn);
 			conn = ERR_PTR(-ENETDOWN);
 		} else if (rcu_access_pointer(parent->c_passive)) {
@@ -391,6 +397,7 @@ static struct rds_connection *__rds_conn_create(struct net *net,
 			passive = rds_conn_passive_locked(parent);
 			rds_conn_free_transport_data(conn, npaths);
 			free_cp = conn->c_path;
+			rds_cong_put_maps(conn);
 			kmem_cache_free(rds_conn_slab, conn);
 			/* A passive conn still installed here cannot have
 			 * its own destroy begun: rds_conn_destroy() sets
@@ -423,6 +430,7 @@ static struct rds_connection *__rds_conn_create(struct net *net,
 		if (found) {
 			rds_conn_free_transport_data(conn, npaths);
 			free_cp = conn->c_path;
+			rds_cong_put_maps(conn);
 			kmem_cache_free(rds_conn_slab, conn);
 			conn = found;
 		} else {
@@ -688,6 +696,7 @@ static void rds_conn_destroy_fini(struct kref *kref)
 		rds_conn_path_free(&conn->c_path[i]);
 
 	kfree(conn->c_path);
+	rds_cong_put_maps(conn);
 	kmem_cache_free(rds_conn_slab, conn);
 
 	/* only after everything the transport module owns has been
@@ -840,11 +849,7 @@ void rds_conn_destroy(struct rds_connection *conn)
 		BUG_ON(!list_empty(&cp->cp_retrans));
 	}
 
-	/*
-	 * The congestion maps aren't freed up here.  They're
-	 * freed by rds_cong_exit() after all the connections
-	 * have been freed.
-	 */
+	/* Keep the map references until the connection's final free. */
 	rds_cong_remove_conn(conn);
 
 	/* Drop the reference our c_passive pointer held, if any, and

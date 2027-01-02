@@ -79,6 +79,19 @@ expect the addresses to work immediately afterwards. IPv6 needs help::
 Without those the address is flushed when the link goes down, or spends
 a second unusable while waiting for DAD to finish.
 
+Dedicated NETIF
+~~~~~~~~~~~~~~~
+
+The TLS bond, RX-only link flap and ipvlan reroute tests require a
+dedicated ``NETIF``. Do not stack other devices on ``NETIF``, even in
+another network namespace: the tests can only check their own.
+
+The bond and ipvlan tests require an on-link peer. The bond tests move
+the configured ``LOCAL_V4`` and ``LOCAL_V6`` addresses to a temporary
+bond and restore only those addresses. The ipvlan test creates an L2
+ipvlan. All ipvlan devices on the same port share the mode, and deleting
+the test device does not restore the previous mode.
+
 LOCAL_PREFIX_V6
 ~~~~~~~~~~~~~~~
 

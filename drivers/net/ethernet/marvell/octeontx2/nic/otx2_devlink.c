@@ -231,14 +231,26 @@ err_dl:
 }
 EXPORT_SYMBOL(otx2_register_dl);
 
+void otx2_unregister_dl_locked(struct otx2_nic *pfvf)
+{
+	struct otx2_devlink *otx2_dl = pfvf->dl;
+	struct devlink *dl = otx2_dl->dl;
+
+	devl_assert_locked(dl);
+	devl_unregister(dl);
+	devl_params_unregister(dl, otx2_dl_params,
+			       ARRAY_SIZE(otx2_dl_params));
+}
+EXPORT_SYMBOL(otx2_unregister_dl_locked);
+
 void otx2_unregister_dl(struct otx2_nic *pfvf)
 {
 	struct otx2_devlink *otx2_dl = pfvf->dl;
 	struct devlink *dl = otx2_dl->dl;
 
-	devlink_unregister(dl);
-	devlink_params_unregister(dl, otx2_dl_params,
-				  ARRAY_SIZE(otx2_dl_params));
+	devl_lock(dl);
+	otx2_unregister_dl_locked(pfvf);
+	devl_unlock(dl);
 	devlink_free(dl);
 }
 EXPORT_SYMBOL(otx2_unregister_dl);

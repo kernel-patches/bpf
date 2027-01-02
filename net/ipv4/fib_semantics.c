@@ -143,13 +143,12 @@ static void rt_fibinfo_free(struct rtable __rcu **rtp)
 	if (!rt)
 		return;
 
-	/* Not even needed : RCU_INIT_POINTER(*rtp, NULL);
-	 * because we waited an RCU grace period before calling
-	 * free_fib_info_rcu()
+	/* Another owner such as sk->sk_rx_dst or sk->sk_dst_cache may have
+	 * dropped its reference without scheduling an RCU grace period while
+	 * we still held ours, so release @rt->dst after a grace period.
 	 */
-
 	dst_dev_put(&rt->dst);
-	dst_release_immediate(&rt->dst);
+	dst_release(&rt->dst);
 }
 
 static void free_nh_exceptions(struct fib_nh_common *nhc)
@@ -193,7 +192,7 @@ static void rt_fibinfo_free_cpus(struct rtable __rcu * __percpu *rtp)
 		rt = rcu_dereference_protected(*per_cpu_ptr(rtp, cpu), 1);
 		if (rt) {
 			dst_dev_put(&rt->dst);
-			dst_release_immediate(&rt->dst);
+			dst_release(&rt->dst);
 		}
 	}
 	free_percpu(rtp);

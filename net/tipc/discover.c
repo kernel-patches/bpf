@@ -219,10 +219,15 @@ void tipc_disc_rcv(struct net *net, struct sk_buff *skb,
 	}
 	hdr = buf_msg(skb);
 
-	if (caps & TIPC_NODE_ID128)
+	if (caps & TIPC_NODE_ID128) {
+		if (unlikely(msg_data_sz(hdr) < NODE_ID_LEN)) {
+			kfree_skb(skb);
+			return;
+		}
 		memcpy(peer_id, msg_node_id(hdr), NODE_ID_LEN);
-	else
+	} else {
 		sprintf(peer_id, "%x", src);
+	}
 
 	err = b->media->msg2addr(b, &maddr, msg_media_addr(hdr));
 	kfree_skb(skb);
