@@ -65,7 +65,7 @@ struct Opcode {
 	unsigned int implicit_def = 0, implicit_use = 0;	/* the first ones, LLVM registers */
 	bool unmodeled = false, sets_flags = false;
 	const mc_pattern *ret = nullptr;	/* of kind TEXT_RETURN */
-	const mc_pattern *nop = nullptr, *cond = nullptr, *address = nullptr;
+	const mc_pattern *nop = nullptr, *trap = nullptr, *cond = nullptr, *address = nullptr;
 	std::vector<const mc_pattern *> patterns;
 };
 
@@ -232,6 +232,8 @@ bool read_opcodes()
 			it->second->implicit_defs |= pattern->defs;
 			if (pattern->nop)
 				it->second->nop = pattern;
+			if (pattern->trap)
+				it->second->trap = pattern;
 		}
 	}
 	return ok;
@@ -431,7 +433,8 @@ int decode(const void *code, unsigned int len, u64 addr, text_insn *ti)
 	ti->defs = defs_of(inst, o);
 	ti->uses = uses_of(inst, o);
 	ti->load = d.MII->get(inst.getOpcode()).mayLoad();
-	ti->trap = d.MII->get(inst.getOpcode()).isTrap();
+	ti->trap = d.MII->get(inst.getOpcode()).isTrap() ||
+		   (o.trap && holds(inst, o.trap->predicates[0]));
 	ti->sets_flags = o.sets_flags;
 	ti->cond = cond_of(inst, o);
 	if (o.address && holds(inst, o.address->predicates[0])) {

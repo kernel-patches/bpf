@@ -52,7 +52,9 @@ struct mc_predicate {
  * how LLVM says that MCInstrDesc does not tell all about an opcode: it writes
  * TEXT_ALL_REGS, unless such a pattern says that it writes what MCInstrDesc
  * has, and DEFS.
- * With NOP the instruction is a nop if the first predicate holds.
+ * With NOP the instruction is a nop if the first predicate holds, and with TRAP
+ * it is a trap, as BUG() and WARN() emit, if the first predicate holds. That is
+ * for an arch whose trap instruction LLVM does not describe with isTrap().
  *
  * An opcode which this LLVM does not have is an error, unless the pattern is
  * OPTIONAL: then it is left out. That is for an opcode which LLVM split off
@@ -93,6 +95,7 @@ struct mc_pattern {
 	s64 value;
 	u32 defs;		/* of TEXT_OTHER */
 	bool nop;		/* of TEXT_OTHER */
+	bool trap;		/* of TEXT_OTHER */
 	bool cond;
 	u8 scale;
 	bool optional;		/* the opcode is missing in some LLVM releases */
