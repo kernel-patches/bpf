@@ -175,7 +175,11 @@ bool read_regs()
 		}
 	});
 	ok &= for_each_reg(mc_arch.regs32, [&](unsigned int r, unsigned int) { d.regs[r].bits = 32; });
-	ok &= for_each_reg(mc_arch.zero_regs, [&](unsigned int r, unsigned int) { d.regs[r].nr = ZERO_REG; });
+	/* A zero register is never a use or a def, even if it is one of REGS */
+	ok &= for_each_reg(mc_arch.zero_regs, [&](unsigned int r, unsigned int) {
+		d.regs[r].nr = ZERO_REG;
+		d.regs[r].mask = 0;
+	});
 	ok &= for_each_reg(mc_arch.flags_reg, [&](unsigned int r, unsigned int) { d.flags = r; });
 	return ok;
 }
@@ -400,8 +404,9 @@ u8 cond_of(const MCInst &inst, const Opcode &o)
 	if (!o.cond || !holds(inst, o.cond->predicates[0]))
 		return 0;
 	code = o.cond->fixed ? o.cond->value : inst.getOperand(o.cond->imm).getImm();
-	/* Of "csel w0, wzr, w1" match() takes w1 for src */
-	code ^= reg_of(inst, o, 1, false).nr == ZERO_REG;
+	/* Of "csel w0, wzr, w1" match() takes w1 for src. "blt a0, zero" is a0 < 0 */
+	if (!d.MII->get(inst.getOpcode()).isBranch())
+		code ^= reg_of(inst, o, 1, false).nr == ZERO_REG;
 	cond = mc_arch.conds[code / 2];
 	return cond && code & 1 ? ~cond : cond;
 }

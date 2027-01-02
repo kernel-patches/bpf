@@ -118,6 +118,7 @@ struct mc_arch {
 	 * alias is not a copy.
 	 */
 	const char *regs, *regs32;
+	/* The registers which read as 0, whether they are in REGS or not */
 	const char *zero_regs, *flags_reg;
 	/* The text_insn.cond of condition code 2 * N. Code 2 * N + 1 is its opposite */
 	u8 conds[8];
