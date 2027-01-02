@@ -23,6 +23,7 @@ enum mc_predicate_kind {
 	MC_ZERO_REG,	/* operand A is the zero register */
 	MC_SAME_REG,	/* operands A and B are the same register */
 	MC_IMM,		/* operand A is the immediate B */
+	MC_REG,		/* operand A is register B of text_insn.h */
 };
 
 struct mc_predicate {
@@ -34,6 +35,7 @@ struct mc_predicate {
 #define ZERO_REG(a)	{ MC_ZERO_REG, a, 0 }
 #define SAME_REG(a, b)	{ MC_SAME_REG, a, b }
 #define IMM(a, b)	{ MC_IMM, a, b }
+#define REG(a, b)	{ MC_REG, a, b }
 #define VALUE(v)	.fixed = true, .value = v
 #define COND(operand)	.cond = true, .imm = operand
 #define ADDRESS(base, off, n)	.src = base, .imm = off, .scale = n
@@ -63,7 +65,8 @@ struct mc_predicate {
  * A pattern of kind TEXT_RETURN names a return to the caller. isReturn() holds
  * for a return from an exception as well, which does not hand the return value
  * register to a caller. Without such a pattern it is an opcode like any other,
- * and LLVM says hasUnmodeledSideEffects() of it.
+ * and LLVM says hasUnmodeledSideEffects() of it. The predicates tell a return from
+ * the other uses of an opcode which is a call or a jump as well.
  *
  * A pattern with COND has no kind, and comes on top of the others: the immediate is
  * the condition code of a branch or a select, if the first predicate holds.

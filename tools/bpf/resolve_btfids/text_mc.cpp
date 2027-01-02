@@ -63,7 +63,8 @@ struct Opcode {
 	u32 implicit_defs = 0;
 	u32 implicit_uses = 0;
 	unsigned int implicit_def = 0, implicit_use = 0;	/* the first ones, LLVM registers */
-	bool unmodeled = false, is_return = false, sets_flags = false;
+	bool unmodeled = false, sets_flags = false;
+	const mc_pattern *ret = nullptr;	/* of kind TEXT_RETURN */
 	const mc_pattern *nop = nullptr, *cond = nullptr, *address = nullptr;
 	std::vector<const mc_pattern *> patterns;
 };
@@ -215,7 +216,7 @@ bool read_opcodes()
 			error() << "no opcode " << pattern->opcode << "\n";
 			ok = false;
 		} else if (pattern->kind == TEXT_RETURN) {
-			it->second->is_return = true;
+			it->second->ret = pattern;
 		} else if (pattern->cond) {
 			it->second->cond = pattern;
 		} else if (pattern->scale) {
@@ -262,6 +263,8 @@ bool holds(const MCInst &inst, const mc_predicate &p)
 		return a->isReg() && b->isReg() && a->getReg() == b->getReg();
 	case MC_IMM:
 		return a->isImm() && a->getImm() == p.b;
+	case MC_REG:
+		return a->isReg() && d.regs[a->getReg()].nr == p.b && d.regs[a->getReg()].bits == 64;
 	}
 	return false;
 }
@@ -327,7 +330,7 @@ void control_flow(const MCInst &inst, const Opcode &o, u64 addr, text_insn *ti)
 	const MCInstrAnalysis &MIA = *thread_state().MIA;
 	u64 target;
 
-	if (o.is_return)
+	if (o.ret && holds(inst, o.ret->predicates[0]) && holds(inst, o.ret->predicates[1]))
 		ti->kind = TEXT_RETURN;
 	else if (MIA.isCall(inst))
 		ti->kind = TEXT_CALL;
