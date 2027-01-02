@@ -588,33 +588,33 @@ mtk_flow_entry_update_l2(struct mtk_ppe *ppe, struct mtk_flow_entry *entry)
 	}
 }
 
-static void
+/* Returns true if the hardware has the flow bound. */
+static bool
 mtk_flow_entry_update(struct mtk_ppe *ppe, struct mtk_flow_entry *entry)
 {
 	struct mtk_foe_entry foe = {};
 	struct mtk_foe_entry *hwe;
 
-	spin_lock_bh(&ppe_lock);
+	lockdep_assert_held(&ppe_lock);
 
 	if (entry->type == MTK_FLOW_TYPE_L2) {
 		mtk_flow_entry_update_l2(ppe, entry);
-		goto out;
+		return !hlist_empty(&entry->l2_flows);
 	}
 
 	if (entry->hash == 0xffff)
-		goto out;
+		return false;
 
 	hwe = mtk_foe_get_entry(ppe, entry->hash);
 	memcpy(&foe, hwe, ppe->eth->soc->foe_entry_size);
 	if (!mtk_flow_entry_match(ppe->eth, entry, &foe)) {
 		entry->hash = 0xffff;
-		goto out;
+		return false;
 	}
 
 	entry->data.ib1 = foe.ib1;
 
-out:
-	spin_unlock_bh(&ppe_lock);
+	return true;
 }
 
 static void
@@ -820,9 +820,15 @@ out:
 
 int mtk_foe_entry_idle_time(struct mtk_ppe *ppe, struct mtk_flow_entry *entry)
 {
-	mtk_flow_entry_update(ppe, entry);
+	int idle = -ENOENT;
 
-	return __mtk_foe_entry_idle_time(ppe, entry->data.ib1);
+	spin_lock_bh(&ppe_lock);
+	/* The timestamp is only valid while the hardware has the flow bound. */
+	if (mtk_flow_entry_update(ppe, entry))
+		idle = __mtk_foe_entry_idle_time(ppe, entry->data.ib1);
+	spin_unlock_bh(&ppe_lock);
+
+	return idle;
 }
 
 int mtk_ppe_prepare_reset(struct mtk_ppe *ppe)
