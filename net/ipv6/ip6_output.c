@@ -1584,6 +1584,8 @@ emsgsize:
 			}
 		} else if (sock_flag(sk, SOCK_ZEROCOPY)) {
 			uarg = msg_zerocopy_realloc(sk, length, skb_zcopy(skb),
+						    getfrag == ip_generic_getfrag ?
+						    &msg->msg_iter : NULL,
 						    false);
 			if (!uarg)
 				return -ENOBUFS;

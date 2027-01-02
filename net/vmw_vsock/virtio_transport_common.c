@@ -347,7 +347,8 @@ static int virtio_transport_send_pkt_info(struct vsock_sock *vsk,
 			can_zcopy = virtio_transport_can_zcopy(t_ops, info, pkt_len);
 		} else if (sock_flag(sk_vsock(vsk), SOCK_ZEROCOPY)) {
 			uarg = msg_zerocopy_realloc(sk_vsock(vsk), pkt_len,
-						    NULL, false);
+						    NULL, &info->msg->msg_iter,
+						    false);
 			if (!uarg) {
 				virtio_transport_put_credit(vvs, pkt_len);
 				return -ENOMEM;

@@ -1772,7 +1772,8 @@ struct sk_buff *skb_morph(struct sk_buff *dst, struct sk_buff *src)
 }
 EXPORT_SYMBOL_GPL(skb_morph);
 
-int mm_account_pinned_pages(struct mmpin *mmp, size_t size)
+int mm_account_pinned_pages(struct mmpin *mmp, size_t size,
+			    struct iov_iter *iter)
 {
 	unsigned long max_pg, num_pg, new_pg, old_pg, rlim;
 	struct user_struct *user;
@@ -1784,8 +1785,16 @@ int mm_account_pinned_pages(struct mmpin *mmp, size_t size)
 	if (rlim == RLIM_INFINITY)
 		return 0;
 
-	num_pg = (size >> PAGE_SHIFT) + 2;	/* worst case */
 	max_pg = rlim >> PAGE_SHIFT;
+	if (iter) {
+		int cap = min_t(unsigned long, max_pg + 1, INT_MAX);
+
+		num_pg = iov_iter_npages_cap(iter, cap, size);
+		if (!num_pg)
+			return 0;
+	} else {
+		num_pg = (size >> PAGE_SHIFT) + 2;	/* worst case */
+	}
 	user = mmp->user ? : current_user();
 
 	old_pg = atomic_long_read(&user->locked_vm);
@@ -1816,7 +1825,7 @@ void mm_unaccount_pinned_pages(struct mmpin *mmp)
 EXPORT_SYMBOL_GPL(mm_unaccount_pinned_pages);
 
 static struct ubuf_info *msg_zerocopy_alloc(struct sock *sk, size_t size,
-					    bool devmem)
+					    struct iov_iter *iter, bool devmem)
 {
 	struct ubuf_info_msgzc *uarg;
 	struct sk_buff *skb;
@@ -1831,7 +1840,7 @@ static struct ubuf_info *msg_zerocopy_alloc(struct sock *sk, size_t size,
 	uarg = (void *)skb->cb;
 	uarg->mmp.user = NULL;
 
-	if (likely(!devmem) && mm_account_pinned_pages(&uarg->mmp, size)) {
+	if (likely(!devmem) && mm_account_pinned_pages(&uarg->mmp, size, iter)) {
 		kfree_skb(skb);
 		return NULL;
 	}
@@ -1854,7 +1863,8 @@ static inline struct sk_buff *skb_from_uarg(struct ubuf_info_msgzc *uarg)
 }
 
 struct ubuf_info *msg_zerocopy_realloc(struct sock *sk, size_t size,
-				       struct ubuf_info *uarg, bool devmem)
+				       struct ubuf_info *uarg,
+				       struct iov_iter *iter, bool devmem)
 {
 	if (uarg) {
 		struct ubuf_info_msgzc *uarg_zc;
@@ -1885,7 +1895,7 @@ struct ubuf_info *msg_zerocopy_realloc(struct sock *sk, size_t size,
 		next = (u32)atomic_read(&sk->sk_zckey);
 		if ((u32)(uarg_zc->id + uarg_zc->len) == next) {
 			if (likely(!devmem) &&
-			    mm_account_pinned_pages(&uarg_zc->mmp, size))
+			    mm_account_pinned_pages(&uarg_zc->mmp, size, iter))
 				return NULL;
 			uarg_zc->len++;
 			uarg_zc->bytelen = bytelen;
@@ -1900,7 +1910,7 @@ struct ubuf_info *msg_zerocopy_realloc(struct sock *sk, size_t size,
 	}
 
 new_alloc:
-	return msg_zerocopy_alloc(sk, size, devmem);
+	return msg_zerocopy_alloc(sk, size, iter, devmem);
 }
 EXPORT_SYMBOL_GPL(msg_zerocopy_realloc);
 

@@ -589,7 +589,8 @@ struct ubuf_info_msgzc {
 #define uarg_to_msgzc(ubuf_ptr)	container_of((ubuf_ptr), struct ubuf_info_msgzc, \
 					     ubuf)
 
-int mm_account_pinned_pages(struct mmpin *mmp, size_t size);
+int mm_account_pinned_pages(struct mmpin *mmp, size_t size,
+			    struct iov_iter *iter);
 void mm_unaccount_pinned_pages(struct mmpin *mmp);
 
 /* Preserve some data across TX submission and completion.
@@ -1782,7 +1783,8 @@ void net_zcopy_complete(struct sk_buff *skb, struct ubuf_info *uarg,
 			bool zerocopy_success);
 
 struct ubuf_info *msg_zerocopy_realloc(struct sock *sk, size_t size,
-				       struct ubuf_info *uarg, bool devmem);
+				       struct ubuf_info *uarg,
+				       struct iov_iter *iter, bool devmem);
 
 void msg_zerocopy_put_abort(struct ubuf_info *uarg, bool have_uref);
 
