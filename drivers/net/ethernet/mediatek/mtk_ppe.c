@@ -612,6 +612,13 @@ mtk_flow_entry_update(struct mtk_ppe *ppe, struct mtk_flow_entry *entry)
 		return false;
 	}
 
+	/* The hardware unbinds an entry that aged out but keeps its tuple and
+	 * counters. Keep the slot, but not ib1: the next commit would write an
+	 * unbound entry.
+	 */
+	if (FIELD_GET(MTK_FOE_IB1_STATE, foe.ib1) != MTK_FOE_STATE_BIND)
+		return false;
+
 	entry->data.ib1 = foe.ib1;
 
 	return true;
