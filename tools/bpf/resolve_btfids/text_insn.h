@@ -23,6 +23,9 @@ enum text_insn_kind {
 	TEXT_MOV,		/* dst = src */
 	TEXT_SEXT32,		/* dst = (s32)src */
 	TEXT_SELECT,		/* dst = src or src2 */
+	TEXT_MASK_EQZ,		/* dst = src2 == 0 ? 0 : src */
+	TEXT_MASK_NEZ,		/* dst = src2 != 0 ? 0 : src */
+	TEXT_OR_REG,		/* dst = src | src2, possibly a select of two masked values */
 	TEXT_SELECT_IMM,	/* dst = src or imm */
 	TEXT_CMP_IMM,		/* the flags = src compared with imm, dst is not written */
 	/*
@@ -73,6 +76,7 @@ struct text_insn {
 	/* The registers which it reads. TEXT_ALL_REGS if the decoder does not know it */
 	u32 uses;
 	bool load;	/* It reads memory */
+	bool branch_target;	/* A branch can enter here */
 	bool trap;	/* BUG() or WARN() */
 	bool sets_flags;
 	/*

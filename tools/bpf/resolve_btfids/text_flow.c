@@ -164,8 +164,11 @@ void text_flow_resolve_branches(struct text_flow *flow)
 		struct text_insn *insn = &flow->insns[i];
 
 		insn->target = TEXT_NO_INSN;
-		if ((insn->kind == TEXT_BRANCH || insn->kind == TEXT_COND_BRANCH) && insn->imm)
+		if ((insn->kind == TEXT_BRANCH || insn->kind == TEXT_COND_BRANCH) && insn->imm) {
 			insn->target = insn_at(flow, insn->imm);
+			if (insn->target != TEXT_NO_INSN)
+				flow->insns[insn->target].branch_target = true;
+		}
 	}
 }
 
@@ -233,8 +236,11 @@ static struct text_facts transfer(const struct text_flow *flow, u32 i)
 	case TEXT_MOV_IMM:
 	case TEXT_ALU_IMM:
 	case TEXT_AND_REG:
+	case TEXT_OR_REG:
 		kill(&in, BIT(insn->dst));
 		break;
+	case TEXT_MASK_EQZ:
+	case TEXT_MASK_NEZ:
 	case TEXT_MOV:
 	case TEXT_SEXT32:
 	case TEXT_SELECT:
@@ -309,6 +315,38 @@ static void solve_forward(struct text_flow *flow)
 }
 
 /*
+ * (c ? x : 0) | (c ? 0 : y) selects x or y. GCC emits the masks next
+ * to each other. Clang may load the second constant between them.
+ * Do not follow an ordinary OR, or a path that bypasses either mask.
+ */
+static bool masked_select(const struct text_flow *flow, u32 i)
+{
+	const struct text_insn *or_insn = &flow->insns[i], *a, *b;
+	u32 j;
+
+	if (i < 2)
+		return false;
+	b = &flow->insns[i - 1];
+	j = i - 2;
+	if (j && flow->insns[j].kind == TEXT_MOV_IMM)
+		j--;
+	a = &flow->insns[j];
+	if (!((a->kind == TEXT_MASK_EQZ && b->kind == TEXT_MASK_NEZ) ||
+	      (a->kind == TEXT_MASK_NEZ && b->kind == TEXT_MASK_EQZ)))
+		return false;
+	if (a->src2 != b->src2 || a->dst == a->src2 || a->dst == b->dst)
+		return false;
+	if ((BIT(or_insn->src) | BIT(or_insn->src2)) != (BIT(a->dst) | BIT(b->dst)))
+		return false;
+	if (j + 3 == i && (a[1].dst == a->dst || a[1].dst == a->src2))
+		return false;
+	for (; j < i; j++)
+		if (next_insn(flow, j) != j + 1 || flow->insns[j + 1].branch_target)
+			return false;
+	return true;
+}
+
+/*
  * Sweep from the last instruction to the first one until nothing changes. The
  * sets only grow, and one more sweep is needed only for what goes around a loop.
  */
@@ -318,6 +356,9 @@ void text_flow_solve(struct text_flow *flow)
 	u32 i;
 
 	memset(flow->facts, 0, flow->nr_insns * sizeof(*flow->facts));
+	for (i = 0; i < flow->nr_insns; i++)
+		if (flow->insns[i].kind == TEXT_OR_REG && masked_select(flow, i))
+			flow->insns[i].kind = TEXT_SELECT;
 	/* Where do the pointers go? A call which gets none is not an effect. Then the paths */
 	solve_forward(flow);
 	for (i = 0; i < flow->nr_insns; i++)

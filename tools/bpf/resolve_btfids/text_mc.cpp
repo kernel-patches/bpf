@@ -277,7 +277,8 @@ bool writes_dst(u8 kind)
 /* Of two sources */
 bool has_src2(u8 kind)
 {
-	return kind == TEXT_SELECT || kind == TEXT_CMP || kind == TEXT_COND_BRANCH;
+	return kind == TEXT_SELECT || kind == TEXT_CMP || kind == TEXT_COND_BRANCH ||
+	       kind == TEXT_MASK_EQZ || kind == TEXT_MASK_NEZ || kind == TEXT_OR_REG;
 }
 
 /* Describe INST as PATTERN says. Return false, and leave TI alone, if it does not match */
@@ -313,6 +314,10 @@ bool match(const MCInst &inst, const Opcode &o, const mc_pattern &pattern, text_
 		src = src2 = reg_of(inst, o, pattern.src, false).nr;
 		if (has_src2(kind))
 			src2 = reg_of(inst, o, pattern.src2, false).nr;
+		/* A mask never copies its condition, even if the value is zero */
+		if ((kind == TEXT_MASK_EQZ || kind == TEXT_MASK_NEZ) &&
+		    (src == ZERO_REG || src2 == ZERO_REG || (kind == TEXT_MASK_NEZ && src == src2)))
+			return false;
 		/* The zero register is a constant which is not an error: only the other source counts */
 		if (src == ZERO_REG)
 			src = src2;
