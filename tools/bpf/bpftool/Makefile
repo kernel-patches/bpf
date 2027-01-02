@@ -169,6 +169,7 @@ endif
 include $(wildcard $(OUTPUT)*.d)
 
 all: $(OUTPUT)bpftool
+	@:
 
 SRCS := $(wildcard *.c)
 
@@ -258,6 +259,7 @@ VMLINUX_BTF_PATHS ?= $(if $(O),$(O)/vmlinux)				\
 VMLINUX_BTF ?= $(abspath $(firstword $(wildcard $(VMLINUX_BTF_PATHS))))
 
 bootstrap: $(BPFTOOL_BOOTSTRAP)
+	@:
 
 ifneq ($(VMLINUX_BTF)$(VMLINUX_H),)
 ifeq ($(feature-clang-bpf-co-re),1)
