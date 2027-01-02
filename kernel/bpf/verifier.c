@@ -25498,8 +25498,11 @@ static int do_check_all(struct bpf_verifier_env *env)
 			if (!replayed && !env->for_log && bpf_partition_for_pessimized(env) > 0) {
 				env->max_cost = min(env->max_cost, env->cost + BPF_MIN_BUDGET);
 				good_pass = save_snapshot(env, good_pass);
-				if (good_pass)
+				if (good_pass) {
+					if (!offload)
+						bpf_flow_note_proven_loops(env);
 					continue;
+				}
 			}
 			if (!offload || replay) {
 				err = 0;
