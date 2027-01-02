@@ -989,7 +989,11 @@ static void emac_set_multicast_list(struct net_device *ndev)
 
 	DBG(dev, "multicast" NL);
 
-	BUG_ON(!netif_running(dev->ndev));
+	/* IPv6 sockets can change the list without RTNL while the device is
+	 * being closed. __dev_open() programs it again.
+	 */
+	if (!netif_running(ndev))
+		return;
 
 	if (dev->no_mcast) {
 		dev->mcast_pending = 1;
