@@ -429,32 +429,6 @@ bpf_ringbuf_restore_from_rec(struct bpf_ringbuf_hdr *hdr)
 	return (void*)((addr & PAGE_MASK) - off);
 }
 
-static bool bpf_ringbuf_has_space(const struct bpf_ringbuf *rb,
-				  unsigned long new_prod_pos,
-				  unsigned long cons_pos,
-				  unsigned long pend_pos)
-{
-	/*
-	 * No space if oldest not yet committed record until the newest
-	 * record span more than (ringbuf_size - 1).
-	 */
-	if (new_prod_pos - pend_pos > rb->mask)
-		return false;
-
-	/* Ok, we have space in overwrite mode */
-	if (unlikely(rb->overwrite_mode))
-		return true;
-
-	/*
-	 * No space if producer position advances more than (ringbuf_size - 1)
-	 * ahead of consumer position when not in overwrite mode.
-	 */
-	if (new_prod_pos - cons_pos > rb->mask)
-		return false;
-
-	return true;
-}
-
 static u32 bpf_ringbuf_round_up_hdr_len(u32 hdr_len)
 {
 	hdr_len &= ~BPF_RINGBUF_DISCARD_BIT;
@@ -471,7 +445,7 @@ static void *__bpf_ringbuf_reserve(struct bpf_ringbuf *rb, u64 size)
 		return NULL;
 
 	len = round_up(size + BPF_RINGBUF_HDR_SZ, 8);
-	if (len > ringbuf_total_data_sz(rb))
+	if (len > rb->mask)
 		return NULL;
 
 	cons_pos = smp_load_acquire(&rb->consumer_pos);
@@ -479,22 +453,38 @@ static void *__bpf_ringbuf_reserve(struct bpf_ringbuf *rb, u64 size)
 	if (raw_res_spin_lock_irqsave(&rb->spinlock, flags))
 		return NULL;
 
-	pend_pos = rb->pending_pos;
 	prod_pos = rb->producer_pos;
 	new_prod_pos = prod_pos + len;
 
-	while (prod_pos - pend_pos > 0) {
-		hdr = (void *)rb->data + (pend_pos & rb->mask);
-		hdr_len = READ_ONCE(hdr->len);
-		if (hdr_len & BPF_RINGBUF_BUSY_BIT)
-			break;
-		pend_pos += bpf_ringbuf_round_up_hdr_len(hdr_len);
-	}
-	rb->pending_pos = pend_pos;
-
-	if (!bpf_ringbuf_has_space(rb, new_prod_pos, cons_pos, pend_pos)) {
+	/*
+	 * No space if producer position advances more than (ringbuf_size - 1)
+	 * ahead of consumer position when not in overwrite mode.
+	 */
+	if (!rb->overwrite_mode && new_prod_pos - cons_pos > rb->mask) {
 		raw_res_spin_unlock_irqrestore(&rb->spinlock, flags);
 		return NULL;
+	}
+
+	/*
+	 * Lazily advance pending_pos only when the new reservation would wrap
+	 * past the oldest potentially uncommitted record. Because len <= rb->mask,
+	 * new_prod_pos - pend_pos > rb->mask implies pend_pos < prod_pos, so
+	 * pend_pos always addresses an existing record header.
+	 */
+	pend_pos = rb->pending_pos;
+	if (unlikely(new_prod_pos - pend_pos > rb->mask)) {
+		do {
+			hdr = (void *)rb->data + (pend_pos & rb->mask);
+			hdr_len = READ_ONCE(hdr->len);
+			if (hdr_len & BPF_RINGBUF_BUSY_BIT) {
+				rb->pending_pos = pend_pos;
+				raw_res_spin_unlock_irqrestore(&rb->spinlock,
+							       flags);
+				return NULL;
+			}
+			pend_pos += bpf_ringbuf_round_up_hdr_len(hdr_len);
+		} while (new_prod_pos - pend_pos > rb->mask);
+		rb->pending_pos = pend_pos;
 	}
 
 	/*
@@ -508,7 +498,7 @@ static void *__bpf_ringbuf_reserve(struct bpf_ringbuf *rb, u64 size)
 			hdr = (void *)rb->data + (over_pos & rb->mask);
 			hdr_len = READ_ONCE(hdr->len);
 			/*
-			 * The bpf_ringbuf_has_space() check above ensures we won’t
+			 * The pending_pos check above ensures we won't
 			 * step over a record currently being worked on by another
 			 * producer.
 			 */
