@@ -18,6 +18,7 @@
  *
  * Only one condition counts: a register which is compared with -MAX_ERRNO, as
  * by IS_ERR(), leaves the set. The function returns no error which it tests.
+ * The constant may be an immediate or be in another register.
  *
  * A copy may convert the value, and only the last conversion counts. So there
  * are three sets.
@@ -95,7 +96,8 @@ int text_flow_track_retval(const struct text_flow *flow, u32 call_idx, struct te
 /*
  * Fold constants: "dst = imm or imm2" and a later "dst = src op imm" in the same
  * straight line of code give "dst = imm' or imm2'". Compilers select one of two
- * constants without a branch in this way.
+ * constants without a branch in this way. A compare of a register with another
+ * one which holds a constant becomes a compare with the constant.
  */
 void text_flow_fold(struct text_flow *flow);
 /* Compute the facts */

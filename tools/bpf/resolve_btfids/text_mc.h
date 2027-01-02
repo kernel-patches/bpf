@@ -59,8 +59,12 @@ struct mc_predicate {
  * from another one in some release, while the pattern of the old one stays
  * for the releases before. The tests show that one of the two matches.
  *
- * A pattern of kind TEXT_CMP_IMM writes no register: DST is the register which
- * gives the width of the compare.
+ * A pattern of kind TEXT_CMP_IMM or TEXT_CMP writes no register: DST is the
+ * register which gives the width of the compare. A register which holds the
+ * result of a TEXT_CMP is one of the defs which MCInstrDesc has.
+ *
+ * A pattern of kind TEXT_COND_BRANCH names the registers which a branch compares,
+ * SRC and SRC2. The target is the one which MCInstrAnalysis finds.
  *
  * A pattern of kind TEXT_RETURN names a return to the caller. isReturn() holds
  * for a return from an exception as well, which does not hand the return value

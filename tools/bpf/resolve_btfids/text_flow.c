@@ -35,7 +35,8 @@ u32 text_flow_defs(const struct text_flow *flow, const struct text_insn *insn)
 		return 0;
 	if (insn->kind == TEXT_CALL)
 		return insn->defs | flow->arch->caller_saved;
-	if (insn->kind != TEXT_OTHER && insn->kind != TEXT_CMP_IMM && insn->kind < TEXT_BRANCH)
+	if (insn->kind != TEXT_OTHER && insn->kind != TEXT_CMP_IMM && insn->kind != TEXT_CMP &&
+	    insn->kind < TEXT_BRANCH)
 		return insn->defs | BIT(insn->dst);
 	return insn->defs;
 }
@@ -52,8 +53,57 @@ static u64 alu(const struct text_insn *insn, u64 v)
 	case TEXT_SUB:
 		v -= insn->imm;
 		break;
+	case TEXT_OR:
+		v |= insn->imm;
+		break;
 	}
 	return insn->is32 ? (u32)v : v;
+}
+
+static bool is_err_limit(u64 value)
+{
+	return value == -(u64)MAX_ERRNO || value == -(u64)MAX_ERRNO - 1;
+}
+
+/* Does the constant of instruction I, if any, stand for a single value? */
+static bool is_constant(const struct text_flow *flow, u32 i)
+{
+	return i != TEXT_NO_INSN && flow->insns[i].imm == flow->insns[i].imm2;
+}
+
+/*
+ * A compare of two registers, one of which holds a constant: compare the other
+ * one with the constant. A TEXT_CMP which does not become a TEXT_CMP_IMM is any
+ * other instruction.
+ */
+static void fold_cmp(struct text_flow *flow, struct text_insn *insn, const u32 *def)
+{
+	u32 left = def[insn->src], right = def[insn->src2];
+	u8 src = insn->src;
+	u32 c = right;
+
+	/*
+	 * Both operands may be constants, e.g. IS_ERR(ERR_PTR(-ENOMEM)).
+	 * Prefer the limit so that transfer() drops the error, whichever
+	 * way round the compiler compares the two registers.
+	 */
+	if (is_constant(flow, left) &&
+	    (!is_constant(flow, right) || is_err_limit(flow->insns[left].imm))) {
+		c = left;
+		src = insn->src2;
+	}
+	if (insn->src == insn->src2 || !is_constant(flow, c)) {
+		if (insn->kind == TEXT_CMP)
+			insn->kind = TEXT_OTHER;
+		return;
+	}
+	if (insn->kind == TEXT_CMP)
+		insn->kind = TEXT_CMP_IMM;
+	insn->src = insn->src2 = src;
+	insn->imm2 = flow->insns[c].imm;
+	/* The target of a branch stays */
+	if (insn->kind == TEXT_CMP_IMM)
+		insn->imm = insn->imm2;
 }
 
 void text_flow_fold(struct text_flow *flow)
@@ -74,6 +124,8 @@ void text_flow_fold(struct text_flow *flow)
 			insn->imm2 = alu(insn, flow->insns[def[insn->src]].imm2);
 			insn->imm = alu(insn, flow->insns[def[insn->src]].imm);
 		}
+		if (insn->kind == TEXT_CMP || insn->kind == TEXT_COND_BRANCH)
+			fold_cmp(flow, insn, def);
 		if (insn->kind == TEXT_BRANCH || insn->kind == TEXT_RETURN)
 			defs = TEXT_ALL_REGS;
 		else if (insn->kind == TEXT_CALL)
@@ -194,9 +246,9 @@ static struct text_facts transfer(const struct text_flow *flow, u32 i)
 			copy(&in, &out, insn->dst, insn->src2, cast);
 		break;
 	case TEXT_CMP_IMM:
+	case TEXT_COND_BRANCH:
 		/* IS_ERR(src) ? NULL : src. Count no error which the function tests itself */
-		if (!insn->is32 &&
-		    (insn->imm == -(u64)MAX_ERRNO || insn->imm == -(u64)MAX_ERRNO - 1))
+		if (!insn->is32 && is_err_limit(insn->imm2))
 			kill(&in, BIT(insn->src));
 		break;
 	}

@@ -269,11 +269,22 @@ bool holds(const MCInst &inst, const mc_predicate &p)
 	return false;
 }
 
+bool writes_dst(u8 kind)
+{
+	return kind != TEXT_CMP_IMM && kind != TEXT_CMP && kind != TEXT_COND_BRANCH;
+}
+
+/* Of two sources */
+bool has_src2(u8 kind)
+{
+	return kind == TEXT_SELECT || kind == TEXT_CMP || kind == TEXT_COND_BRANCH;
+}
+
 /* Describe INST as PATTERN says. Return false, and leave TI alone, if it does not match */
 bool match(const MCInst &inst, const Opcode &o, const mc_pattern &pattern, text_insn *ti)
 {
 	u8 kind = pattern.kind, src = 0, src2 = 0;
-	const Reg &dst = reg_of(inst, o, pattern.dst, kind != TEXT_CMP_IMM);
+	const Reg &dst = reg_of(inst, o, pattern.dst, writes_dst(kind));
 	bool is32 = dst.bits == 32;
 	u64 imm = pattern.value;
 
@@ -281,7 +292,7 @@ bool match(const MCInst &inst, const Opcode &o, const mc_pattern &pattern, text_
 		return false;
 	if (dst.nr >= TEXT_MAX_REGS || !dst.bits)
 		return false;
-	if (kind != TEXT_MOV && kind != TEXT_SEXT32 && kind != TEXT_SELECT) {
+	if (kind != TEXT_MOV && kind != TEXT_SEXT32 && !has_src2(kind)) {
 		if (!pattern.fixed) {
 			if (pattern.imm >= inst.getNumOperands() || !inst.getOperand(pattern.imm).isImm())
 				return false;
@@ -300,7 +311,7 @@ bool match(const MCInst &inst, const Opcode &o, const mc_pattern &pattern, text_
 	}
 	if (kind != TEXT_MOV_IMM) {
 		src = src2 = reg_of(inst, o, pattern.src, false).nr;
-		if (kind == TEXT_SELECT)
+		if (has_src2(kind))
 			src2 = reg_of(inst, o, pattern.src2, false).nr;
 		/* The zero register is a constant which is not an error: only the other source counts */
 		if (src == ZERO_REG)
@@ -312,7 +323,7 @@ bool match(const MCInst &inst, const Opcode &o, const mc_pattern &pattern, text_
 	}
 	ti->kind = kind;
 	ti->is32 = is32;
-	ti->dst = kind == TEXT_CMP_IMM ? 0 : dst.nr;
+	ti->dst = writes_dst(kind) ? dst.nr : 0;
 	ti->src = src;
 	ti->src2 = src2;
 	ti->op = pattern.op;
@@ -420,9 +431,11 @@ int decode(const void *code, unsigned int len, u64 addr, text_insn *ti)
 	}
 	for (const mc_pattern *pattern : o.patterns) {
 		if (match(inst, o, *pattern, ti)) {
-			if (ti->kind != TEXT_CMP_IMM)
+			if (writes_dst(ti->kind))
 				ti->defs &= ~(1U << ti->dst);
-			return 0;
+			if (ti->kind != TEXT_COND_BRANCH)
+				return 0;
+			break;
 		}
 	}
 	control_flow(inst, o, addr, ti);

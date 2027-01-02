@@ -25,8 +25,15 @@ enum text_insn_kind {
 	TEXT_SELECT,		/* dst = src or src2 */
 	TEXT_SELECT_IMM,	/* dst = src or imm */
 	TEXT_CMP_IMM,		/* the flags = src compared with imm, dst is not written */
+	/*
+	 * The flags = src compared with src2, dst is not written. The result
+	 * may be in a register of defs. text_flow_fold() makes it a TEXT_CMP_IMM
+	 * if src or src2 holds a constant, else a TEXT_OTHER.
+	 */
+	TEXT_CMP,
 	TEXT_BRANCH,		/* to imm, 0 if it is computed */
-	TEXT_COND_BRANCH,	/* to imm or to the next instruction */
+	/* To imm or to the next instruction. src is compared with imm2 if it is not 0 */
+	TEXT_COND_BRANCH,
 	TEXT_CALL,		/* of imm, 0 if it is computed */
 	TEXT_RETURN,
 };
@@ -35,6 +42,7 @@ enum text_alu_op {
 	TEXT_AND,
 	TEXT_XOR,
 	TEXT_SUB,
+	TEXT_OR,
 };
 
 /* The result of a compare. LT and GT are the signed order, BELOW and ABOVE the unsigned one */
