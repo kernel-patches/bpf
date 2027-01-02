@@ -156,4 +156,13 @@ config BPF_JIT_KASAN
 	  automatically enabled if the needed set of KASAN and BPF
 	  configuration options is enabled.
 
+config VMLINUX_H
+	bool "Generate vmlinux.h from BTF"
+	depends on DEBUG_INFO_BTF
+	help
+	  Enables the generation of vmlinux.h from BTF debug symbols.
+	  This can be used to build coRE eBPF programs.
+
+	  If you are unsure how to answer this question, answer N.
+
 endmenu # "BPF subsystem"
