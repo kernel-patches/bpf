@@ -3199,6 +3199,11 @@ __bpf_kfunc struct task_struct *bpf_task_from_vpid(s32 vpid)
  * the returned pointer when the program stores to the buffer (helpers and kfuncs
  * may fill it), or returns from the function that has it.
  *
+ * Buffers with independent lifetimes (such as ringbuf reservations,
+ * bpf_obj_new() allocations, or slices of a different dynptr) or incompatible
+ * packet-invalidation tracking cannot be passed as buffer__nullable when the
+ * slice may return the buffer.
+ *
  * Return: NULL if the call failed (eg invalid dynptr), pointer to a read-only
  * data slice (can be either direct pointer to the data or a pointer to the user
  * provided buffer, with its contents containing the data, if unable to obtain
@@ -3290,6 +3295,11 @@ __bpf_kfunc void *bpf_dynptr_slice(const struct bpf_dynptr *p, u64 offset,
  * may fill it), or returns from the function that has it. Change the data through
  * the returned pointer, and before the comparison with the buffer, as in the
  * example above: after it the compiler may use one pointer in place of the other.
+ *
+ * Buffers with independent lifetimes (such as ringbuf reservations,
+ * bpf_obj_new() allocations, or slices of a different dynptr) or incompatible
+ * packet-invalidation tracking cannot be passed as buffer__nullable when the
+ * slice may return the buffer.
  *
  * Please also note that in the case of skb and xdp dynptrs, bpf_dynptr_slice_rdwr
  * does not change the underlying packet data pointers, so a call to

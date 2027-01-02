@@ -7,6 +7,7 @@
 #include <linux/bpf.h>
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
+#include <bpf/bpf_core_read.h>
 #include <linux/if_ether.h>
 #include "bpf_misc.h"
 #include "bpf_kfuncs.h"
@@ -1557,6 +1558,210 @@ int slice_buf_dynptr_arg(struct __sk_buff *skb)
 
 	bpf_dynptr_from_skb(skb, 0, &ptr);
 	return slice_buf_global(&ptr);
+}
+
+struct slice_buf_obj {
+	__u64 data;
+};
+
+int bpf_dynptr_file_discard(struct bpf_dynptr *ptr) __weak __ksym;
+void *bpf_obj_new_impl(__u64 local_type_id, void *meta) __weak __ksym;
+void bpf_obj_drop_impl(void *kptr, void *meta) __weak __ksym;
+
+/* A ringbuf reservation cannot be passed as a dynptr slice fallback buffer */
+SEC("?tc")
+__failure __msg("R3 type=ringbuf_mem is not allowed as dynptr slice buffer")
+int slice_buf_ringbuf(struct __sk_buff *skb)
+{
+	struct bpf_dynptr ptr;
+	__u64 *rb, *p;
+
+	rb = bpf_ringbuf_reserve(&ringbuf, sizeof(*rb), 0);
+	if (!rb)
+		return SK_DROP;
+
+	bpf_dynptr_from_skb(skb, 0, &ptr);
+	p = bpf_dynptr_slice(&ptr, 0, rb, sizeof(*rb));
+	if (p)
+		val = *p;
+	bpf_ringbuf_discard(rb, 0);
+	return SK_PASS;
+}
+
+SEC("?tc")
+__failure __msg("R3 type=ringbuf_mem is not allowed as dynptr slice buffer")
+int slice_buf_ringbuf_rdwr(struct __sk_buff *skb)
+{
+	struct bpf_dynptr ptr;
+	__u64 *rb, *p;
+
+	rb = bpf_ringbuf_reserve(&ringbuf, sizeof(*rb), 0);
+	if (!rb)
+		return SK_DROP;
+
+	bpf_dynptr_from_skb(skb, 0, &ptr);
+	p = bpf_dynptr_slice_rdwr(&ptr, 0, rb, sizeof(*rb));
+	if (p)
+		*p = 1;
+	bpf_ringbuf_discard(rb, 0);
+	return SK_PASS;
+}
+
+/* A data slice from a ringbuf dynptr cannot be used as a slice buffer for another dynptr */
+SEC("?tc")
+__failure __msg("R3 lifetime does not match dynptr for slice buffer")
+int slice_buf_ringbuf_dynptr(struct __sk_buff *skb)
+{
+	struct bpf_dynptr skb_ptr, rb_ptr;
+	__u64 *rb_data, *p;
+
+	if (bpf_ringbuf_reserve_dynptr(&ringbuf, sizeof(*rb_data), 0, &rb_ptr)) {
+		bpf_ringbuf_discard_dynptr(&rb_ptr, 0);
+		return SK_DROP;
+	}
+
+	rb_data = bpf_dynptr_data(&rb_ptr, 0, sizeof(*rb_data));
+	if (!rb_data) {
+		bpf_ringbuf_discard_dynptr(&rb_ptr, 0);
+		return SK_DROP;
+	}
+
+	bpf_dynptr_from_skb(skb, 0, &skb_ptr);
+	p = bpf_dynptr_slice_rdwr(&skb_ptr, 0, rb_data, sizeof(*rb_data));
+	if (p)
+		*p = 1;
+	bpf_ringbuf_discard_dynptr(&rb_ptr, 0);
+	return SK_PASS;
+}
+
+/* A slice from one skb dynptr cannot be used as the buffer for a different skb dynptr */
+SEC("?tc")
+__failure __msg("R3 lifetime does not match dynptr for slice buffer")
+int slice_buf_other_dynptr(struct __sk_buff *skb)
+{
+	struct bpf_dynptr ptr1, ptr2;
+	__u64 buf = 0, *s1, *s2;
+
+	bpf_dynptr_from_skb(skb, 0, &ptr1);
+	bpf_dynptr_from_skb(skb, 0, &ptr2);
+
+	s1 = bpf_dynptr_slice_rdwr(&ptr1, 0, &buf, sizeof(buf));
+	if (!s1)
+		return SK_DROP;
+
+	s2 = bpf_dynptr_slice_rdwr(&ptr2, 0, s1, sizeof(buf));
+	if (!s2)
+		return SK_DROP;
+
+	*s2 = 1;
+	return SK_PASS;
+}
+
+/* A bpf_obj_new() allocation cannot be passed as a dynptr slice fallback buffer */
+SEC("?tc")
+__failure __msg("R3 type=ptr_ is not allowed as dynptr slice buffer")
+int slice_buf_alloc_obj(struct __sk_buff *skb)
+{
+	struct slice_buf_obj *obj;
+	struct bpf_dynptr ptr;
+	__u64 *p;
+
+	obj = bpf_obj_new_impl(bpf_core_type_id_local(struct slice_buf_obj), NULL);
+	if (!obj)
+		return SK_DROP;
+
+	bpf_dynptr_from_skb(skb, 0, &ptr);
+	p = bpf_dynptr_slice_rdwr(&ptr, 0, obj, sizeof(*obj));
+	if (p)
+		*p = 1;
+	bpf_obj_drop_impl(obj, NULL);
+	return SK_PASS;
+}
+
+/* A file dynptr slice also rejects ringbuf memory as its fallback buffer */
+SEC("?lsm.s/file_open")
+__failure __msg("R3 type=ringbuf_mem is not allowed as dynptr slice buffer")
+int BPF_PROG(slice_buf_file_ringbuf, struct file *file)
+{
+	struct bpf_dynptr ptr;
+	__u64 *rb, *p;
+
+	rb = bpf_ringbuf_reserve(&ringbuf, sizeof(*rb), 0);
+	if (!rb)
+		return 0;
+
+	bpf_dynptr_from_file(file, 0, &ptr);
+	p = bpf_dynptr_slice(&ptr, 0, rb, sizeof(*rb));
+	if (p)
+		val = *p;
+	bpf_ringbuf_discard(rb, 0);
+	bpf_dynptr_file_discard(&ptr);
+	return 0;
+}
+
+/* A map value is allowed as a dynptr slice fallback buffer */
+SEC("?tc")
+__success
+int slice_buf_map_value(struct __sk_buff *skb)
+{
+	struct bpf_dynptr ptr;
+	__u32 key = 0;
+	__u64 *map_val, *p;
+
+	map_val = bpf_map_lookup_elem(&array_map4, &key);
+	if (!map_val)
+		return SK_DROP;
+
+	bpf_dynptr_from_skb(skb, 0, &ptr);
+	p = bpf_dynptr_slice_rdwr(&ptr, 0, map_val, sizeof(*map_val));
+	if (!p)
+		return SK_DROP;
+
+	*p = 1;
+	return SK_PASS;
+}
+
+/* Chaining slices of the same dynptr is allowed */
+SEC("?tc")
+__success
+int slice_buf_same_dynptr(struct __sk_buff *skb)
+{
+	struct bpf_dynptr ptr;
+	__u64 buf = 0, *s1, *s2;
+
+	bpf_dynptr_from_skb(skb, 0, &ptr);
+	s1 = bpf_dynptr_slice_rdwr(&ptr, 0, &buf, sizeof(buf));
+	if (!s1)
+		return SK_DROP;
+
+	s2 = bpf_dynptr_slice_rdwr(&ptr, 0, s1, sizeof(buf));
+	if (!s2)
+		return SK_DROP;
+
+	*s2 = 1;
+	return SK_PASS;
+}
+
+/* A direct packet pointer is allowed as a slice buffer for a packet dynptr */
+SEC("?tc")
+__success
+int slice_buf_pkt(struct __sk_buff *skb)
+{
+	void *data = (void *)(long)skb->data;
+	void *data_end = (void *)(long)skb->data_end;
+	struct bpf_dynptr ptr;
+	__u64 *p;
+
+	if (data + sizeof(*p) > data_end)
+		return SK_PASS;
+
+	bpf_dynptr_from_skb(skb, 0, &ptr);
+	p = bpf_dynptr_slice(&ptr, 0, data, sizeof(*p));
+	if (!p)
+		return SK_DROP;
+
+	val = *p;
+	return SK_PASS;
 }
 
 /* Read-only skb data slice is invalidated on write to skb metadata */
