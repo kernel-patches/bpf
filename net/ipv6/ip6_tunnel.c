@@ -722,24 +722,29 @@ mplsip6_err(struct sk_buff *skb, struct inet6_skb_parm *opt,
 	return err;
 }
 
-static int ip4ip6_dscp_ecn_decapsulate(const struct ip6_tnl *t,
-				       const struct ipv6hdr *ipv6h,
-				       struct sk_buff *skb)
+/* Copy the outer DSCP to the inner IP header for "dscp inherit" and
+ * decapsulate ECN. The inner protocol is not known from the tunnel
+ * protocol for TEB/ERSPAN, so decide from skb->protocol, which holds the
+ * tunnel protocol for L3 tunnels and the inner EtherType after
+ * eth_type_trans() for TEB/ERSPAN. Anything other than IPv4 or IPv6,
+ * including VLAN-tagged frames, is left unchanged.
+ */
+static int ip6_tnl_dscp_ecn_decapsulate(const struct ip6_tnl *t,
+					const struct ipv6hdr *ipv6h,
+					struct sk_buff *skb)
 {
-	__u8 dsfield = ipv6_get_dsfield(ipv6h) & ~INET_ECN_MASK;
+	if (t->parms.flags & IP6_TNL_F_RCV_DSCP_COPY) {
+		__u8 dsfield = ipv6_get_dsfield(ipv6h) & ~INET_ECN_MASK;
 
-	if (t->parms.flags & IP6_TNL_F_RCV_DSCP_COPY)
-		ipv4_change_dsfield(ip_hdr(skb), INET_ECN_MASK, dsfield);
-
-	return IP6_ECN_decapsulate(ipv6h, skb);
-}
-
-static int ip6ip6_dscp_ecn_decapsulate(const struct ip6_tnl *t,
-				       const struct ipv6hdr *ipv6h,
-				       struct sk_buff *skb)
-{
-	if (t->parms.flags & IP6_TNL_F_RCV_DSCP_COPY)
-		ipv6_copy_dscp(ipv6_get_dsfield(ipv6h), ipv6_hdr(skb));
+		switch (skb->protocol) {
+		case htons(ETH_P_IP):
+			ipv4_change_dsfield(ip_hdr(skb), INET_ECN_MASK, dsfield);
+			break;
+		case htons(ETH_P_IPV6):
+			ipv6_copy_dscp(ipv6_get_dsfield(ipv6h), ipv6_hdr(skb));
+			break;
+		}
+	}
 
 	return IP6_ECN_decapsulate(ipv6h, skb);
 }
@@ -920,16 +925,8 @@ int ip6_tnl_rcv(struct ip6_tnl *t, struct sk_buff *skb,
 		struct metadata_dst *tun_dst,
 		bool log_ecn_err)
 {
-	int (*dscp_ecn_decapsulate)(const struct ip6_tnl *t,
-				    const struct ipv6hdr *ipv6h,
-				    struct sk_buff *skb);
-
-	dscp_ecn_decapsulate = ip6ip6_dscp_ecn_decapsulate;
-	if (tpi->proto == htons(ETH_P_IP))
-		dscp_ecn_decapsulate = ip4ip6_dscp_ecn_decapsulate;
-
-	return __ip6_tnl_rcv(t, skb, tpi, tun_dst, dscp_ecn_decapsulate,
-			     log_ecn_err);
+	return __ip6_tnl_rcv(t, skb, tpi, tun_dst,
+			     ip6_tnl_dscp_ecn_decapsulate, log_ecn_err);
 }
 EXPORT_SYMBOL(ip6_tnl_rcv);
 
@@ -1008,13 +1005,13 @@ drop:
 static int ip4ip6_rcv(struct sk_buff *skb)
 {
 	return ipxip6_rcv(skb, IPPROTO_IPIP, &tpi_v4,
-			  ip4ip6_dscp_ecn_decapsulate);
+			  ip6_tnl_dscp_ecn_decapsulate);
 }
 
 static int ip6ip6_rcv(struct sk_buff *skb)
 {
 	return ipxip6_rcv(skb, IPPROTO_IPV6, &tpi_v6,
-			  ip6ip6_dscp_ecn_decapsulate);
+			  ip6_tnl_dscp_ecn_decapsulate);
 }
 
 static int mplsip6_rcv(struct sk_buff *skb)
