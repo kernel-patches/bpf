@@ -36,6 +36,10 @@ enum skb_drop_reason
 gre_parse_header(struct sk_buff *skb, struct tnl_ptk_info *tpi,
 		 bool ignore_csum_err, __be16 proto, int nhs);
 
+netdev_features_t gre_features_check(struct sk_buff *skb,
+				     struct net_device *dev,
+				     netdev_features_t features);
+
 static inline bool netif_is_gretap(const struct net_device *dev)
 {
 	return dev->rtnl_link_ops &&
