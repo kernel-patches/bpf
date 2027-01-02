@@ -151,11 +151,54 @@ static const struct drop_reason_list drop_reasons_core = {
 	.n_reasons = ARRAY_SIZE(drop_reasons),
 };
 
-const struct drop_reason_list __rcu *
+static const struct drop_reason_list __rcu *
 drop_reasons_by_subsys[SKB_DROP_REASON_SUBSYS_NUM] = {
 	[SKB_DROP_REASON_SUBSYS_CORE] = RCU_INITIALIZER(&drop_reasons_core),
 };
-EXPORT_SYMBOL(drop_reasons_by_subsys);
+
+const char *drop_reason_lookup(unsigned long long value)
+{
+	unsigned long long subsys_id = value >> SKB_DROP_REASON_SUBSYS_SHIFT;
+	u32 reason = value & ~SKB_DROP_REASON_SUBSYS_MASK;
+	const struct drop_reason_list *subsys;
+
+	if (subsys_id >= SKB_DROP_REASON_SUBSYS_NUM)
+		return NULL;
+
+	subsys = rcu_dereference(drop_reasons_by_subsys[subsys_id]);
+	if (!subsys)
+		return NULL;
+	if (reason >= subsys->n_reasons)
+		return NULL;
+	return subsys->reasons[reason];
+}
+EXPORT_SYMBOL(drop_reason_lookup);
+
+#ifdef CONFIG_TRACEPOINTS
+void drop_reason_show(struct seq_file *m)
+{
+	u32 subsys_id;
+
+	rcu_read_lock();
+	for (subsys_id = 0; subsys_id < SKB_DROP_REASON_SUBSYS_NUM; subsys_id++) {
+		const struct drop_reason_list *subsys;
+		u32 i;
+
+		subsys = rcu_dereference(drop_reasons_by_subsys[subsys_id]);
+		if (!subsys)
+			continue;
+
+		for (i = 0; i < subsys->n_reasons; i++) {
+			if (!subsys->reasons[i])
+				continue;
+			seq_printf(m, ", { %u, \"%s\" }",
+				   (subsys_id << SKB_DROP_REASON_SUBSYS_SHIFT) | i,
+				   subsys->reasons[i]);
+		}
+	}
+	rcu_read_unlock();
+}
+#endif
 
 /**
  * drop_reasons_register_subsys - register another drop reason subsystem
@@ -1663,19 +1706,28 @@ static struct sk_buff *__skb_clone(struct sk_buff *n, struct sk_buff *skb)
  */
 struct sk_buff *alloc_skb_for_msg(struct sk_buff *first)
 {
+	unsigned int headroom = skb_headroom(first);
 	struct sk_buff *n;
 
-	n = alloc_skb(0, GFP_ATOMIC);
+	n = alloc_skb(headroom, GFP_ATOMIC);
 	if (!n)
 		return NULL;
 
+	/* __copy_skb_header() copies the header offsets of @first, which
+	 * point into its headroom.  Copy the headroom as well, so that the
+	 * offsets still lead to its headers.
+	 */
+	skb_reserve(n, headroom);
+	memcpy(n->head, first->head, headroom);
+
 	n->len = first->len;
 	n->data_len = first->len;
-	n->truesize = first->truesize;
+	n->truesize += first->truesize;
 
 	skb_shinfo(n)->frag_list = first;
 
 	__copy_skb_header(n, first);
+	n->mac_len = first->mac_len;
 	n->destructor = NULL;
 
 	return n;
@@ -7285,6 +7337,9 @@ struct sk_buff *alloc_skb_with_frags(unsigned long header_len,
 	int nr_frags = 0;
 
 	*errcode = -EMSGSIZE;
+	if (unlikely(header_len > SKB_WITH_OVERHEAD(KMALLOC_MAX_SIZE)))
+		return NULL;
+
 	if (unlikely(data_len > MAX_SKB_FRAGS * (PAGE_SIZE << order)))
 		return NULL;
 

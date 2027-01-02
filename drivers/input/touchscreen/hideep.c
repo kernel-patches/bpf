@@ -658,20 +658,24 @@ static int hideep_update_firmware(struct hideep_ts *ts,
 
 static int hideep_power_on(struct hideep_ts *ts)
 {
-	int error = 0;
+	int error;
 
 	error = regulator_enable(ts->vcc_vdd);
-	if (error)
+	if (error) {
 		dev_err(&ts->client->dev,
-			"failed to enable 'vdd' regulator: %d", error);
+			"failed to enable 'vdd' regulator: %d\n", error);
+		return error;
+	}
 
 	usleep_range(999, 1000);
 
 	error = regulator_enable(ts->vcc_vid);
-	if (error)
+	if (error) {
 		dev_err(&ts->client->dev,
-			"failed to enable 'vcc_vid' regulator: %d",
+			"failed to enable 'vcc_vid' regulator: %d\n",
 			error);
+		goto err_disable_vdd;
+	}
 
 	msleep(30);
 
@@ -679,13 +683,21 @@ static int hideep_power_on(struct hideep_ts *ts)
 		gpiod_set_value_cansleep(ts->reset_gpio, 0);
 	} else {
 		error = regmap_write(ts->reg, HIDEEP_RESET_CMD, 0x01);
-		if (error)
+		if (error) {
 			dev_err(&ts->client->dev,
 				"failed to send 'reset' command: %d\n", error);
+			goto err_disable_vid;
+		}
 	}
 
 	msleep(50);
 
+	return 0;
+
+err_disable_vid:
+	regulator_disable(ts->vcc_vid);
+err_disable_vdd:
+	regulator_disable(ts->vcc_vdd);
 	return error;
 }
 
@@ -741,9 +753,13 @@ static void hideep_parse_and_report(struct hideep_ts *ts)
 	key_count = min(key_count, HIDEEP_KEY_MAX);
 	for (i = 0; i < key_count; i++) {
 		u8 key_data = keys[i * 2];
+		u8 key_idx = key_data & HIDEEP_KEY_IDX_MASK;
+
+		if (key_idx >= ts->key_num)
+			continue;
 
 		input_report_key(ts->input_dev,
-				 ts->key_codes[key_data & HIDEEP_KEY_IDX_MASK],
+				 ts->key_codes[key_idx],
 				 key_data & HIDEEP_KEY_PRESSED_MASK);
 	}
 
@@ -934,9 +950,9 @@ static ssize_t hideep_product_id_show(struct device *dev,
 	return sysfs_emit(buf, "%04x\n", be16_to_cpu(ts->dwz_info.product_id));
 }
 
-static DEVICE_ATTR(version, 0664, hideep_fw_version_show, NULL);
-static DEVICE_ATTR(product_id, 0664, hideep_product_id_show, NULL);
-static DEVICE_ATTR(update_fw, 0664, NULL, hideep_update_fw);
+static DEVICE_ATTR(version, 0444, hideep_fw_version_show, NULL);
+static DEVICE_ATTR(product_id, 0444, hideep_product_id_show, NULL);
+static DEVICE_ATTR(update_fw, 0200, NULL, hideep_update_fw);
 
 static struct attribute *hideep_ts_attrs[] = {
 	&dev_attr_version.attr,

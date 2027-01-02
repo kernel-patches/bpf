@@ -28,6 +28,7 @@ Adrian Bunk <bunk@stusta.de>
 Ajay Kaher <ajay.kaher@broadcom.com> <akaher@vmware.com>
 Akhil P Oommen <akhilpo@oss.qualcomm.com> <akhilpo@codeaurora.org>
 Akhil P Oommen <akhilpo@oss.qualcomm.com> <quic_akhilpo@quicinc.com>
+Akhilesh Patil <akhilesh.patil@linux.dev> <akhilesh@ee.iitb.ac.in>
 Alan Cox <alan@lxorguk.ukuu.org.uk>
 Alan Cox <root@hraefn.swansea.linux.org.uk>
 Aleksandar Markovic <aleksandar.markovic@mips.com> <aleksandar.markovic@imgtec.com>
@@ -222,6 +223,8 @@ Carlos Bilbao <carlos.bilbao@kernel.org> <bilbao@vt.edu>
 Changbin Du <changbin.du@intel.com> <changbin.du@gmail.com>
 Chao Yu <chao@kernel.org> <chao2.yu@samsung.com>
 Chao Yu <chao@kernel.org> <yuchao0@huawei.com>
+Chao Yu <chao@kernel.org> <chao.yu@oppo.com>
+Chao Yu <chao@kernel.org> <chaseyu@google.com>
 Charlie Jenkins <thecharlesjenkins@gmail.com> <charlie@rivosinc.com>
 Chen-Yu Tsai <wens@kernel.org> <wens@csie.org>
 Chengming Zhou <chengming.zhou@linux.dev> <zhouchengming@bytedance.com>
@@ -449,6 +452,10 @@ Hui Zhu <zhuhui@kylinos.cn> <hui.zhu@windriver.com>
 Hui Zhu <zhuhui@kylinos.cn> <teawaterz@linux.alibaba.com>
 Hui Zhu <zhuhui@kylinos.cn> <teawater@antgroup.com>
 Ian Ray <ian.ray@gehealthcare.com> <ian.ray@ge.com>
+Icenowy Zheng <uwu@icenowy.me> <zhengxingda@iscas.ac.cn>
+Icenowy Zheng <uwu@icenowy.me> <icenowy@aosc.io>
+Icenowy Zheng <uwu@icenowy.me> <icenowy@aosc.xyz>
+Icenowy Zheng <uwu@icenowy.me> <icenowy@sipeed.com>
 Ignat Korchagin <ignat@linux.win> <ignat@cloudflare.com>
 Igor Korotin <igor.korotin@linux.dev> <igor.korotin.linux@gmail.com>
 Ike Panhc <ikepanhc@gmail.com> <ike.pan@canonical.com>
@@ -571,6 +578,7 @@ Josef Bacik <josef@bacik.io> <jwhiter@redhat.com>
 <josh@joshtriplett.org> <josht@vnet.ibm.com>
 Josh Poimboeuf <jpoimboe@kernel.org> <jpoimboe@redhat.com>
 Josh Poimboeuf <jpoimboe@kernel.org> <jpoimboe@us.ibm.com>
+Joshua Crofts <crofts@kernel.org> <joshua.crofts1@gmail.com>
 Jouni Malinen <quic_jouni@quicinc.com> <jouni@codeaurora.org>
 JP Kobryn <jp.kobryn@linux.dev> <inwardvessel@gmail.com>
 Juha Yrjola <at solidboot.com>
@@ -589,6 +597,7 @@ Kang Yang <kang.yang@oss.qualcomm.com> <quic_kangyang@quicinc.com>
 Karthikeyan Periyasamy <karthikeyan.periyasamy@oss.qualcomm.com> <periyasa@codeaurora.org>
 Karthikeyan Periyasamy <karthikeyan.periyasamy@oss.qualcomm.com> <quic_periyasa@quicinc.com>
 Kathiravan T <quic_kathirav@quicinc.com> <kathirav@codeaurora.org>
+Kavita Kavita <kavita.kavita@oss.qualcomm.com> <quic_kkavita@quicinc.com>
 Kay Sievers <kay.sievers@vrfy.org>
 Kees Cook <kees@kernel.org> <kees.cook@canonical.com>
 Kees Cook <kees@kernel.org> <keescook@chromium.org>
@@ -769,6 +778,7 @@ Mike Rapoport <rppt@kernel.org> <rppt@linux.vnet.ibm.com>
 Mike Tipton <quic_mdtipton@quicinc.com> <mdtipton@codeaurora.org>
 Miodrag Dinic <miodrag.dinic@mips.com> <miodrag.dinic@imgtec.com>
 Miquel Raynal <miquel.raynal@bootlin.com> <miquel.raynal@free-electrons.com>
+Miroslav Benes <mbenes@kernel.org> <mbenes@suse.cz>
 Mitesh shah <mshah@teja.com>
 Mohit Kumar <mohit.kumar@st.com> <mohit.kumar.dhaka@gmail.com>
 Morten Welinder <terra@gnome.org>
@@ -871,6 +881,9 @@ Peter Oruba <peter@oruba.de>
 Peter Rosin <peda@lysator.liu.se> <peda@axentia.se>
 Peter Zijlstra <peterz@infradead.org> <a.p.zijlstra@chello.nl>
 Pierre-Louis Bossart <pierre-louis.bossart@linux.dev> <pierre-louis.bossart@linux.intel.com>
+PJ Waskiewicz <ppwaskie@kernel.org> <pwaskiewicz@jumptrading.com>
+PJ Waskiewicz <ppwaskie@kernel.org> <peter.p.waskiewicz.jr@intel.com>
+PJ Waskiewicz <ppwaskie@kernel.org> <pjwaskiewicz@gmail.com>
 Pratyush Anand <pratyush.anand@gmail.com> <pratyush.anand@st.com>
 Pratyush Yadav <pratyush@kernel.org> <ptyadav@amazon.de>
 Praveen BP <praveenbp@ti.com>
@@ -904,6 +917,7 @@ Ralf Wildenhues <Ralf.Wildenhues@gmx.de>
 Ram Chandra Jangir <quic_rjangir@quicinc.com> <rjangir@codeaurora.org>
 Rameshkumar Sundaram <rameshkumar.sundaram@oss.qualcomm.com> <quic_ramess@quicinc.com>
 Rameshkumar Sundaram <rameshkumar.sundaram@oss.qualcomm.com> <ramess@codeaurora.org>
+Ram Kumar Dwivedi <ram.dwivedi@oss.qualcomm.com> <quic_rdwivedi@quicinc.com>
 Randy Dunlap <rdunlap@infradead.org> <rdunlap@xenotime.net>
 Randy Dunlap <rdunlap@infradead.org> <randy.dunlap@oracle.com>
 Randy Dunlap <rdunlap@infradead.org> <rddunlap@osdl.org>
@@ -935,6 +949,7 @@ Rodrigo Siqueira <siqueira@igalia.com> <Rodrigo.Siqueira@amd.com>
 Roman Gushchin <roman.gushchin@linux.dev> <guro@fb.com>
 Roman Gushchin <roman.gushchin@linux.dev> <guroan@gmail.com>
 Roman Gushchin <roman.gushchin@linux.dev> <klamm@yandex-team.ru>
+Roman Kisel <vdso@mailbox.org> <romank@linux.microsoft.com>
 Ronak Doshi <ronak.doshi@broadcom.com> <doshir@vmware.com>
 Muchun Song <muchun.song@linux.dev> <songmuchun@bytedance.com>
 Muchun Song <muchun.song@linux.dev> <smuchun@gmail.com>

@@ -27,7 +27,6 @@
 #include <linux/net.h>
 #include <linux/workqueue.h>
 #include <linux/mutex.h>
-#include <linux/pagemap.h>
 #include <linux/uio.h>
 #include <asm/ioctls.h>
 #include <linux/sunrpc/types.h>
@@ -1534,9 +1533,9 @@ static ssize_t do_write_flush(char *tbuf, size_t count, loff_t *ppos,
 	 */
 
 	if (cd->flush_time >= now)
-		now = cd->flush_time + 1;
-
-	cd->flush_time = now;
+		cd->flush_time++;
+	else
+		cd->flush_time = now;
 	cd->nextcheck = now;
 	cache_flush();
 

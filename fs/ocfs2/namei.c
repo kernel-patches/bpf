@@ -1851,7 +1851,7 @@ static int ocfs2_symlink(const struct mnt_idmap *idmap,
 	status = dquot_initialize(dir);
 	if (status) {
 		mlog_errno(status);
-		goto bail;
+		return status;
 	}
 
 	sb = dir->i_sb;
@@ -1917,7 +1917,8 @@ static int ocfs2_symlink(const struct mnt_idmap *idmap,
 
 	/* calculate meta data/clusters for setting security xattr */
 	if (si.enable) {
-		status = ocfs2_calc_security_init(dir, &si, &want_clusters,
+		status = ocfs2_calc_security_init(dir, &si, l - 1,
+						  &want_clusters,
 						  &xattr_credits, &xattr_ac);
 		if (status < 0) {
 			mlog_errno(status);

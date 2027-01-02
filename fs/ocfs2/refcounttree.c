@@ -3768,12 +3768,13 @@ int ocfs2_add_refcount_flag(struct inode *inode,
 {
 	int ret;
 	handle_t *handle;
-	int credits = 1, ref_blocks = 0;
+	int credits = 0, ref_blocks = 0;
 	struct ocfs2_super *osb = OCFS2_SB(inode->i_sb);
 	struct ocfs2_alloc_context *meta_ac = NULL;
 
 	/* We need to be able to handle at least an extent tree split. */
 	ref_blocks = ocfs2_extend_meta_needed(data_et->et_root_el);
+	credits = ocfs2_calc_extend_credits(inode->i_sb, data_et->et_root_el);
 
 	ret = ocfs2_calc_refcount_meta_credits(inode->i_sb,
 					       ref_ci, ref_root_bh,
@@ -4883,7 +4884,7 @@ int ocfs2_reflink_inodes_lock(struct inode *s_inode,
 		goto out_i1;
 	}
 	if (!same_inode) {
-		status = ocfs2_rw_lock(inode2, 1);
+		status = ocfs2_rw_lock_nested(inode2, 1, SINGLE_DEPTH_NESTING);
 		if (status) {
 			mlog_errno(status);
 			goto out_i2;
@@ -4902,8 +4903,7 @@ int ocfs2_reflink_inodes_lock(struct inode *s_inode,
 		mlog_errno(-ENOLCK);
 
 	/* lock id1 */
-	status = ocfs2_inode_lock_nested(inode1, &bh1, 1,
-					 OI_LS_REFLINK_TARGET);
+	status = ocfs2_inode_lock_nested(inode1, &bh1, 1, OI_LS_REMAP1);
 	if (status < 0) {
 		if (status != -ENOENT)
 			mlog_errno(status);
@@ -4912,8 +4912,7 @@ int ocfs2_reflink_inodes_lock(struct inode *s_inode,
 
 	/* lock id2 */
 	if (!same_inode) {
-		status = ocfs2_inode_lock_nested(inode2, &bh2, 1,
-						 OI_LS_REFLINK_TARGET);
+		status = ocfs2_inode_lock_nested(inode2, &bh2, 1, OI_LS_REMAP2);
 		if (status < 0) {
 			if (status != -ENOENT)
 				mlog_errno(status);
@@ -4942,7 +4941,8 @@ out_cl1:
 	ocfs2_inode_unlock(inode1, 1);
 	brelse(bh1);
 out_rw2:
-	ocfs2_rw_unlock(inode2, 1);
+	if (!same_inode)
+		ocfs2_rw_unlock(inode2, 1);
 out_i2:
 	ocfs2_rw_unlock(inode1, 1);
 out_i1:

@@ -760,7 +760,9 @@ static void iwl_mld_destroy_sta(struct ieee80211_sta *sta)
 	struct iwl_mld_sta *mld_sta = iwl_mld_sta_from_mac80211(sta);
 
 	kfree(mld_sta->dup_data);
+	mld_sta->dup_data = NULL;
 	kfree(mld_sta->mpdu_counters);
+	mld_sta->mpdu_counters = NULL;
 }
 
 static int
@@ -768,8 +770,11 @@ iwl_mld_alloc_dup_data(struct iwl_mld *mld, struct iwl_mld_sta *mld_sta)
 {
 	struct iwl_mld_rxq_dup_data *dup_data;
 
-	if (mld->fw_status.in_hw_restart)
+	/* Kept across restart */
+	if (mld_sta->dup_data) {
+		WARN_ON(!mld->fw_status.in_hw_restart);
 		return 0;
+	}
 
 	dup_data = kzalloc_objs(*dup_data, mld->trans->info.num_rxqs);
 	if (!dup_data)
@@ -797,8 +802,11 @@ static void iwl_mld_alloc_mpdu_counters(struct iwl_mld *mld,
 	struct iwl_mld_sta *mld_sta = iwl_mld_sta_from_mac80211(sta);
 	struct ieee80211_vif *vif = mld_sta->vif;
 
-	if (mld->fw_status.in_hw_restart)
+	/* Kept across restart */
+	if (mld_sta->mpdu_counters) {
+		WARN_ON(!mld->fw_status.in_hw_restart);
 		return;
+	}
 
 	/* MPDUs are counted only when EMLSR is possible */
 	if (ieee80211_vif_type_p2p(vif) != NL80211_IFTYPE_STATION ||
@@ -1505,6 +1513,18 @@ int iwl_mld_update_nan_mcast_data_sta(struct iwl_mld *mld,
 	iwl_mld_remove_nan_mcast_data_sta(mld, sta);
 
 	return 0;
+}
+
+int iwl_mld_update_nan_bcast_sta(struct iwl_mld *mld,
+				 const struct iwl_mld_int_sta *sta,
+				 u32 link_mask)
+{
+	const u8 bcast_addr[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+
+	if (WARN_ON(sta->sta_type != STATION_TYPE_NAN_BCAST))
+		return -EINVAL;
+
+	return iwl_mld_set_internal_sta_to_fw(mld, sta, link_mask, bcast_addr);
 }
 
 void iwl_mld_remove_nan_bcast_sta(struct iwl_mld *mld,
