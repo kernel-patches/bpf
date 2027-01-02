@@ -10,6 +10,7 @@
 #include <linux/skbuff.h>
 #include <linux/net.h>
 #include <linux/module.h>
+#include <net/gso.h>
 #include <net/ip.h>
 #include <net/ip_tunnels.h>
 #include <net/lwtunnel.h>
@@ -589,8 +590,8 @@ static int seg6_input_finish(struct net *net, struct sock *sk,
 	return dst_input(skb);
 }
 
-static int seg6_input_core(struct net *net, struct sock *sk,
-			   struct sk_buff *skb)
+static int __seg6_input_core(struct net *net, struct sock *sk,
+			     struct sk_buff *skb)
 {
 	struct dst_entry *orig_dst = skb_dst(skb);
 	struct dst_entry *dst = NULL;
@@ -649,6 +650,63 @@ static int seg6_input_core(struct net *net, struct sock *sk,
 drop:
 	kfree_skb(skb);
 	return err;
+}
+
+/* There is no GSO for an Ethernet frame in IPv6, so segment the frame before
+ * it is encapsulated.
+ */
+static int seg6_input_l2_gso(struct net *net, struct sock *sk,
+			     struct sk_buff *skb)
+{
+	unsigned int mac_len = skb->mac_len;
+	struct sk_buff *segs, *next;
+	int err, ret = 0;
+
+	err = -EINVAL;
+	if (!skb_mac_header_was_set(skb))
+		goto drop;
+
+	err = skb_cow_head(skb, mac_len);
+	if (err)
+		goto drop;
+
+	/* each segment needs the MAC header */
+	skb_mac_header_rebuild(skb);
+	skb_push(skb, mac_len);
+
+	segs = __skb_gso_segment(skb, NETIF_F_SG, false, 0);
+	if (IS_ERR_OR_NULL(segs)) {
+		kfree_skb_reason(skb, SKB_DROP_REASON_SKB_GSO_SEG);
+		return segs ? PTR_ERR(segs) : -EINVAL;
+	}
+	consume_skb(skb);
+
+	skb_list_walk_safe(segs, skb, next) {
+		skb_mark_not_on_list(skb);
+		skb_pull(skb, mac_len);
+		err = __seg6_input_core(net, sk, skb);
+		if (err && !ret)
+			ret = err;
+	}
+
+	return ret;
+
+drop:
+	kfree_skb(skb);
+	return err;
+}
+
+static int seg6_input_core(struct net *net, struct sock *sk,
+			   struct sk_buff *skb)
+{
+	struct seg6_iptunnel_encap *tinfo;
+
+	tinfo = seg6_encap_lwtunnel(skb_dst(skb)->lwtstate);
+	if (skb_is_gso(skb) && (tinfo->mode == SEG6_IPTUN_MODE_L2ENCAP ||
+				tinfo->mode == SEG6_IPTUN_MODE_L2ENCAP_RED))
+		return seg6_input_l2_gso(net, sk, skb);
+
+	return __seg6_input_core(net, sk, skb);
 }
 
 static int seg6_input_core_nf(struct net *net, struct sock *sk,
