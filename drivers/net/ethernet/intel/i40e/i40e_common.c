@@ -4895,27 +4895,43 @@ static int i40e_ddp_exec_aq_section(struct i40e_hw *hw,
  * @profile: pointer to the profile segment of the package to be validated
  * @track_id: package tracking id
  * @rollback: flag if the profile is for rollback.
+ * @profile_size: remaining size of the buffer starting at @profile.
  *
- * Validates supported devices and profile's sections.
+ * Validates supported devices, profile layout, and profile sections.
  */
 static int
 i40e_validate_profile(struct i40e_hw *hw, struct i40e_profile_segment *profile,
-		      u32 track_id, bool rollback)
+		      u32 track_id, bool rollback, size_t profile_size)
 {
 	struct i40e_profile_section_header *sec = NULL;
+	struct i40e_profile_aq_section *aq;
 	struct i40e_section_table *sec_tbl;
 	u32 vendor_dev_id;
 	int status = 0;
-	u32 dev_cnt;
+	u32 dev_cnt, nvm_cnt, sec_cnt;
 	u32 sec_off;
 	u32 i;
+	size_t table_off, sec_tbl_off, sec_arr_off;
 
 	if (track_id == I40E_DDP_TRACKID_INVALID) {
 		i40e_debug(hw, I40E_DEBUG_PACKAGE, "Invalid track_id\n");
 		return -EOPNOTSUPP;
 	}
 
+	if (profile_size < sizeof(*profile)) {
+		i40e_debug(hw, I40E_DEBUG_PACKAGE, "Invalid profile size\n");
+		return -EINVAL;
+	}
+
 	dev_cnt = profile->device_table_count;
+	table_off = sizeof(*profile);
+	if (dev_cnt > (profile_size - table_off) /
+			sizeof(profile->device_table[0])) {
+		i40e_debug(hw, I40E_DEBUG_PACKAGE,
+			   "Invalid device table count\n");
+		return -EINVAL;
+	}
+
 	for (i = 0; i < dev_cnt; i++) {
 		vendor_dev_id = profile->device_table[i].vendor_dev_id;
 		if ((vendor_dev_id >> 16) == PCI_VENDOR_ID_INTEL &&
@@ -4928,12 +4944,42 @@ i40e_validate_profile(struct i40e_hw *hw, struct i40e_profile_segment *profile,
 		return -ENODEV;
 	}
 
-	I40E_SECTION_TABLE(profile, sec_tbl);
+	table_off += (size_t)dev_cnt * sizeof(profile->device_table[0]);
+	if (profile_size - table_off < sizeof(nvm_cnt)) {
+		i40e_debug(hw, I40E_DEBUG_PACKAGE, "Invalid NVM table\n");
+		return -EINVAL;
+	}
+	nvm_cnt = *(u32 *)((u8 *)profile + table_off);
+	if ((size_t)nvm_cnt >=
+		(profile_size - table_off) / sizeof(u32)) {
+		i40e_debug(hw, I40E_DEBUG_PACKAGE, "Invalid NVM table count\n");
+		return -EINVAL;
+	}
+	sec_tbl_off = table_off + ((size_t)nvm_cnt + 1) * sizeof(u32);
+	if (profile_size - sec_tbl_off < sizeof(u32)) {
+		i40e_debug(hw, I40E_DEBUG_PACKAGE, "Invalid section table\n");
+		return -EINVAL;
+	}
+	sec_tbl = (struct i40e_section_table *)((u8 *)profile + sec_tbl_off);
+	sec_cnt = sec_tbl->section_count;
+	sec_arr_off = sec_tbl_off + sizeof(u32);
+	if (sec_cnt > (profile_size - sec_arr_off) / sizeof(u32)) {
+		i40e_debug(hw, I40E_DEBUG_PACKAGE,
+			   "Invalid section count\n");
+		return -EINVAL;
+	}
 
-	/* Validate sections types */
-	for (i = 0; i < sec_tbl->section_count; i++) {
-		sec_off = sec_tbl->section_offset[i];
-		sec = I40E_SECTION_HEADER(profile, sec_off);
+	/* Validate section types and boundaries */
+	for (i = 0; i < sec_cnt; i++) {
+		sec_off = ((u32 *)((u8 *)profile + sec_arr_off))[i];
+		if (sec_off > profile_size ||
+		    profile_size - sec_off < sizeof(*sec)) {
+			i40e_debug(hw, I40E_DEBUG_PACKAGE,
+				   "Invalid section offset\n");
+			return -EINVAL;
+		}
+		sec = (struct i40e_profile_section_header *)
+			((u8 *)profile + sec_off);
 		if (rollback) {
 			if (sec->section.type == SECTION_TYPE_MMIO ||
 			    sec->section.type == SECTION_TYPE_AQ ||
@@ -4950,6 +4996,32 @@ i40e_validate_profile(struct i40e_hw *hw, struct i40e_profile_segment *profile,
 				return -EOPNOTSUPP;
 			}
 		}
+
+		if (sec->section.type == SECTION_TYPE_AQ) {
+			if (profile_size - sec_off - sizeof(*sec) < sizeof(*aq)) {
+				i40e_debug(hw, I40E_DEBUG_PACKAGE,
+					   "Invalid AQ section\n");
+				return -EINVAL;
+			}
+			aq = (struct i40e_profile_aq_section *)&sec[1];
+			if (aq->datalen >
+				profile_size - sec_off - sizeof(*sec) - sizeof(*aq)) {
+				i40e_debug(hw, I40E_DEBUG_PACKAGE,
+					   "Invalid AQ section data\n");
+				return -EINVAL;
+			}
+		}
+
+		if (sec->section.type == SECTION_TYPE_MMIO ||
+		    sec->section.type == SECTION_TYPE_RB_MMIO) {
+			if (sec->section.size >
+				profile_size - sec_off - sizeof(*sec) ||
+				sec->section.size > 0xFFFFU - sizeof(*sec)) {
+				i40e_debug(hw, I40E_DEBUG_PACKAGE,
+					   "Invalid MMIO section size\n");
+				return -EINVAL;
+			}
+		}
 	}
 
 	return status;
@@ -4960,12 +5032,13 @@ i40e_validate_profile(struct i40e_hw *hw, struct i40e_profile_segment *profile,
  * @hw: pointer to the hardware structure
  * @profile: pointer to the profile segment of the package to be downloaded
  * @track_id: package tracking id
+ * @profile_size: remaining size of the buffer starting at @profile.
  *
  * Handles the download of a complete package.
  */
 int
 i40e_write_profile(struct i40e_hw *hw, struct i40e_profile_segment *profile,
-		   u32 track_id)
+		   u32 track_id, size_t profile_size)
 {
 	struct i40e_profile_section_header *sec = NULL;
 	struct i40e_profile_aq_section *ddp_aq;
@@ -4976,7 +5049,8 @@ i40e_write_profile(struct i40e_hw *hw, struct i40e_profile_segment *profile,
 	u32 sec_off;
 	u32 i;
 
-	status = i40e_validate_profile(hw, profile, track_id, false);
+	status = i40e_validate_profile(hw, profile, track_id, false,
+				       profile_size);
 	if (status)
 		return status;
 
@@ -5023,12 +5097,13 @@ i40e_write_profile(struct i40e_hw *hw, struct i40e_profile_segment *profile,
  * @hw: pointer to the hardware structure
  * @profile: pointer to the profile segment of the package to be removed
  * @track_id: package tracking id
+ * @profile_size: remaining size of the buffer starting at @profile.
  *
  * Rolls back previously loaded package.
  */
 int
 i40e_rollback_profile(struct i40e_hw *hw, struct i40e_profile_segment *profile,
-		      u32 track_id)
+		      u32 track_id, size_t profile_size)
 {
 	struct i40e_profile_section_header *sec = NULL;
 	struct i40e_section_table *sec_tbl;
@@ -5038,7 +5113,8 @@ i40e_rollback_profile(struct i40e_hw *hw, struct i40e_profile_segment *profile,
 	u32 sec_off;
 	int i;
 
-	status = i40e_validate_profile(hw, profile, track_id, true);
+	status = i40e_validate_profile(hw, profile, track_id, true,
+				       profile_size);
 	if (status)
 		return status;
 
