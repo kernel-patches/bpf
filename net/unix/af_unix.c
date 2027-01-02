@@ -609,15 +609,23 @@ static void unix_write_space(struct sock *sk)
 	rcu_read_unlock();
 }
 
-static void scm_stat_add(struct sock *sk, struct sk_buff *skb)
+static void unix_enqueue_skb(struct sock *sk, struct sk_buff *skb,
+			     bool update_inq_len)
 {
 	struct scm_fp_list *fp = UNIXCB(skb).fp;
 	struct unix_sock *u = unix_sk(sk);
 
 	if (unlikely(fp && fp->count)) {
 		atomic_add(fp->count, &u->scm_stat.nr_fds);
-		unix_add_edges(fp, u);
+		unix_add_edges(fp, u, skb, update_inq_len);
+		return;
 	}
+
+	spin_lock(&sk->sk_receive_queue.lock);
+	if (update_inq_len)
+		WRITE_ONCE(u->inq_len, u->inq_len + skb->len);
+	__skb_queue_tail(&sk->sk_receive_queue, skb);
+	spin_unlock(&sk->sk_receive_queue.lock);
 }
 
 static void scm_stat_del(struct sock *sk, struct sk_buff *skb)
@@ -2302,8 +2310,7 @@ restart_locked:
 	if (sock_flag(other, SOCK_RCVTSTAMP))
 		__net_timestamp(skb);
 
-	scm_stat_add(other, skb);
-	skb_queue_tail(&other->sk_receive_queue, skb);
+	unix_enqueue_skb(other, skb, false);
 	unix_state_unlock(other);
 	READ_ONCE(other->sk_data_ready)(other);
 	sock_put(other);
@@ -2338,7 +2345,6 @@ static int unix_stream_sendmsg(struct socket *sock, struct msghdr *msg,
 	struct sock *sk = sock->sk;
 	struct sk_buff *skb = NULL;
 	struct sock *other = NULL;
-	struct unix_sock *otheru;
 	struct scm_cookie scm;
 	bool fds_sent = false;
 	int err, sent = 0;
@@ -2362,8 +2368,6 @@ static int unix_stream_sendmsg(struct socket *sock, struct msghdr *msg,
 		err = -ENOTCONN;
 		goto out_err;
 	}
-
-	otheru = unix_sk(other);
 
 	if (READ_ONCE(sk->sk_shutdown) & SEND_SHUTDOWN)
 		goto out_pipe;
@@ -2434,12 +2438,7 @@ static int unix_stream_sendmsg(struct socket *sock, struct msghdr *msg,
 			goto out_free;
 		}
 
-		scm_stat_add(other, skb);
-
-		spin_lock(&other->sk_receive_queue.lock);
-		WRITE_ONCE(otheru->inq_len, otheru->inq_len + skb->len);
-		__skb_queue_tail(&other->sk_receive_queue, skb);
-		spin_unlock(&other->sk_receive_queue.lock);
+		unix_enqueue_skb(other, skb, true);
 
 		unix_state_unlock(other);
 		READ_ONCE(other->sk_data_ready)(other);

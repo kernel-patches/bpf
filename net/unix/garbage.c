@@ -190,20 +190,27 @@ static void unix_del_edge(struct scm_fp_list *fpl, struct unix_edge *edge)
 	}
 }
 
-static void unix_free_vertices(struct scm_fp_list *fpl)
+static void __unix_free_vertices(struct list_head *vertices)
 {
 	struct unix_vertex *vertex, *next_vertex;
 
-	list_for_each_entry_safe(vertex, next_vertex, &fpl->vertices, entry) {
+	list_for_each_entry_safe(vertex, next_vertex, vertices, entry) {
 		list_del(&vertex->entry);
 		kfree(vertex);
 	}
 }
 
+static void unix_free_vertices(struct scm_fp_list *fpl)
+{
+	__unix_free_vertices(&fpl->vertices);
+}
+
 static __cacheline_aligned_in_smp DEFINE_SPINLOCK(unix_gc_lock);
 
-void unix_add_edges(struct scm_fp_list *fpl, struct unix_sock *receiver)
+void unix_add_edges(struct scm_fp_list *fpl, struct unix_sock *receiver,
+		    struct sk_buff *skb, bool update_inq_len)
 {
+	LIST_HEAD(unused_vertices);
 	int i = 0, j = 0;
 
 	spin_lock(&unix_gc_lock);
@@ -228,12 +235,18 @@ void unix_add_edges(struct scm_fp_list *fpl, struct unix_sock *receiver)
 	receiver->scm_stat.nr_unix_fds += fpl->count_unix;
 out:
 	WRITE_ONCE(fpl->user->unix_inflight, fpl->user->unix_inflight + fpl->count);
+	fpl->inflight = true;
+	list_splice_init(&fpl->vertices, &unused_vertices);
+
+	spin_lock(&receiver->sk.sk_receive_queue.lock);
+	if (update_inq_len)
+		WRITE_ONCE(receiver->inq_len, receiver->inq_len + skb->len);
+	__skb_queue_tail(&receiver->sk.sk_receive_queue, skb);
+	spin_unlock(&receiver->sk.sk_receive_queue.lock);
 
 	spin_unlock(&unix_gc_lock);
 
-	fpl->inflight = true;
-
-	unix_free_vertices(fpl);
+	__unix_free_vertices(&unused_vertices);
 }
 
 void unix_del_edges(struct scm_fp_list *fpl)
