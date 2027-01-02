@@ -1307,6 +1307,10 @@ new_segment:
 				TCP_SKB_CB(skb)->sacked |= TCPCB_REPAIRED;
 		}
 
+		/* skb can have a clone if a previous transmit failed. */
+		if (skb_unclone_keeptruesize(skb, sk->sk_allocation))
+			goto wait_for_space;
+
 		/* Try to append data to the end of skb. */
 		if (copy > msg_data_left(msg))
 			copy = msg_data_left(msg);

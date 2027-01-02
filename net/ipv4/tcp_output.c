@@ -2476,7 +2476,8 @@ static bool tcp_snd_wnd_test(const struct tcp_sock *tp,
  * tcp_fragment() except that it may make several kinds of assumptions
  * in order to speed up the splitting operation.  In particular, we
  * know that all the data is in scatter-gather pages, and that the
- * packet has never been sent out before (and thus is not cloned).
+ * packet has never been sent out before.  It can still have a clone
+ * if a previous transmit failed.
  */
 static int tso_fragment(struct sock *sk, struct sk_buff *skb, unsigned int len,
 			unsigned int mss_now, gfp_t gfp)
@@ -2487,6 +2488,9 @@ static int tso_fragment(struct sock *sk, struct sk_buff *skb, unsigned int len,
 
 	/* All of a TSO frame must be composed of paged data.  */
 	DEBUG_NET_WARN_ON_ONCE(skb->len != skb->data_len);
+
+	if (skb_unclone_keeptruesize(skb, gfp))
+		return -ENOMEM;
 
 	buff = tcp_stream_alloc_skb(sk, gfp, true);
 	if (unlikely(!buff))
@@ -2675,8 +2679,12 @@ static bool tcp_can_coalesce_send_queue_head(struct sock *sk, int len)
 
 	skb = tcp_send_head(sk);
 	tcp_for_write_queue_from_safe(skb, next, sk) {
-		if (len <= skb->len)
-			break;
+		if (len <= skb->len) {
+			/* tcp_mtu_probe() may trim this skb in place,
+			 * so it must not have a clone.
+			 */
+			return !skb_cloned(skb);
+		}
 
 		if (tcp_has_tx_tstamp(skb) || !tcp_skb_can_collapse(skb, next) ||
 		    skb_zcopy(skb) != skb_zcopy(next))
