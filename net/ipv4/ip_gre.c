@@ -534,7 +534,7 @@ static void gre_fb_xmit(struct sk_buff *skb, struct net_device *dev,
 
 	/* Push Tunnel header. */
 	if (gre_handle_offloads(skb, test_bit(IP_TUNNEL_CSUM_BIT,
-					      tunnel->parms.o_flags))) {
+					      key->tun_flags))) {
 		reason = SKB_DROP_REASON_NOMEM;
 		goto err_free_skb;
 	}
